@@ -606,6 +606,127 @@ if (!in_array('sqlite', PDO::getAvailableDrivers(), true)) {
     $legacyCatCount = (int) $pdo->query("SELECT COUNT(*) FROM categories WHERE family_id = 1 AND name = 'Hus - el'")->fetchColumn();
     $assert($legacyCatCount === 1, 'DB-test: Utan 2026-budget skapas "Hus - el" som egen underkategori utan budgetrader');
 
+    // 6E. CategoryService: Permanent radering & Rollback av svensk standardmall (13/43)
+    $dbImporter->resetSeedData($ctxFamily1);
+    $catSvc = new CategoryService($pdo);
+
+    $grpTest = $catSvc->createGroup($ctxFamily1, ['name' => 'Testgrupp Radering', 'flow_type' => 'EXPENSE', 'color_hex' => '#0F766E']);
+    $catUnused = $catSvc->createCategory($ctxFamily1, ['category_group_id' => $grpTest['id'], 'name' => 'Oanvänd radering']);
+    $catWithZeroBudget = $catSvc->createCategory($ctxFamily1, ['category_group_id' => $grpTest['id'], 'name' => 'Nollbudgetradering']);
+    $catUsedByTx = $catSvc->createCategory($ctxFamily1, ['category_group_id' => $grpTest['id'], 'name' => 'Använd av transaktion']);
+    $catUsedByRule = $catSvc->createCategory($ctxFamily1, ['category_group_id' => $grpTest['id'], 'name' => 'Använd av regel']);
+    $catUsedByBudget = $catSvc->createCategory($ctxFamily1, ['category_group_id' => $grpTest['id'], 'name' => 'Använd av budget']);
+
+    // Skapa nollbudgetrad + AI-förslag på oanvänd kategori -> ska gå att radera permanent
+    $pdo->exec("INSERT INTO budget_versions (id, family_id, budget_year, version_no, effective_from_month, label)
+                VALUES (701, 1, 2026, 1, 1, 'v1')");
+    $pdo->prepare("INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES (1, 701, :cid, 1, '0.00')")
+        ->execute([':cid' => $catWithZeroBudget['id']]);
+    $pdo->prepare("INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES (1, 701, :cid, 1, '1250.00')")
+        ->execute([':cid' => $catUsedByBudget['id']]);
+    $pdo->prepare("INSERT INTO categorization_rules (family_id, priority, match_type, pattern, target_category_id) VALUES (1, 10, 'CONTAINS', 'RULEPAT', :cid)")
+        ->execute([':cid' => $catUsedByRule['id']]);
+    $pdo->prepare("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, row_hash, category_id)
+                   VALUES (750, 1, 10, '2026-02-01', 'Köp Test', '-100.00', 'cat_del_hash_1', :cid)")
+        ->execute([':cid' => $catUsedByTx['id']]);
+    $pdo->prepare("INSERT INTO ai_categorization_suggestions (family_id, bank_transaction_id, suggested_category_id, confidence_pct, status)
+                   VALUES (1, 750, :cid, 80, 'PENDING')")
+        ->execute([':cid' => $catUnused['id']]);
+
+    // Blockera radering av grupp när underkategorier finns kvar
+    $groupBlocked = false;
+    try {
+        $catSvc->deleteGroup($ctxFamily1, (int) $grpTest['id']);
+    } catch (RuntimeException $e) {
+        $groupBlocked = $e->getCode() === 409 && str_contains($e->getMessage(), 'underkategorier');
+    }
+    $assert($groupBlocked, 'CategoryService: Radering av huvudkategori blockeras (409) när underkategorier finns kvar');
+
+    // Radera oanvänd underkategori (med AI-förslag) samt underkategori med endast 0.00-budgetrad
+    $delUnused = $catSvc->deleteCategory($ctxFamily1, (int) $catUnused['id']);
+    $delZeroBudget = $catSvc->deleteCategory($ctxFamily1, (int) $catWithZeroBudget['id']);
+    $assert(
+        $delUnused['id'] === (int) $catUnused['id']
+        && $delZeroBudget['id'] === (int) $catWithZeroBudget['id']
+        && (int) $pdo->query('SELECT COUNT(*) FROM ai_categorization_suggestions WHERE family_id = 1')->fetchColumn() === 0,
+        'CategoryService: Oanvänd underkategori raderas permanent (inkl. 0.00-budgetrader och AI-förslag)'
+    );
+
+    // Blockera radering vid transaktion, regel respektive aktivt budgetbelopp != 0
+    $txBlocked = false;
+    $ruleBlocked = false;
+    $budgetBlocked = false;
+    try {
+        $catSvc->deleteCategory($ctxFamily1, (int) $catUsedByTx['id']);
+    } catch (RuntimeException $e) {
+        $txBlocked = $e->getCode() === 409 && str_contains($e->getMessage(), 'transaktion');
+    }
+    try {
+        $catSvc->deleteCategory($ctxFamily1, (int) $catUsedByRule['id']);
+    } catch (RuntimeException $e) {
+        $ruleBlocked = $e->getCode() === 409 && str_contains($e->getMessage(), 'regel');
+    }
+    try {
+        $catSvc->deleteCategory($ctxFamily1, (int) $catUsedByBudget['id']);
+    } catch (RuntimeException $e) {
+        $budgetBlocked = $e->getCode() === 409 && str_contains($e->getMessage(), 'budgetbelopp');
+    }
+    $assert($txBlocked && $ruleBlocked && $budgetBlocked, 'CategoryService: Radering blockeras (409) vid kopplad transaktion, regel eller aktivt budgetbelopp');
+
+    // Tom grupp ska gå att radera
+    $emptyGrp = $catSvc->createGroup($ctxFamily1, ['name' => 'Tom Grupp', 'flow_type' => 'EXPENSE', 'color_hex' => '#0F766E']);
+    $delGrpRes = $catSvc->deleteGroup($ctxFamily1, (int) $emptyGrp['id']);
+    $assert($delGrpRes['id'] === (int) $emptyGrp['id'], 'CategoryService: Tom huvudkategori kan raderas permanent');
+
+    // Rensa upp testgruppen och testa rollbackStandardTemplate()
+    $pdo->exec('DELETE FROM bank_transactions WHERE family_id = 1');
+    $pdo->exec('DELETE FROM categorization_rules WHERE family_id = 1');
+    $pdo->exec('DELETE FROM budget_lines WHERE family_id = 1');
+    $pdo->exec('DELETE FROM budget_versions WHERE family_id = 1');
+    $dbImporter->resetSeedData($ctxFamily1);
+
+    $seedStats = $catSvc->seedSwedishDefaultTemplate($ctxFamily1);
+    $assert($seedStats['groups_created'] === 13 && $seedStats['categories_created'] === 43, 'CategoryService: Svensk standardmall skapade 13 huvud- och 43 underkategorier');
+
+    // Koppla en transaktion till 'Dagligvaror' och ett budgetbelopp till 'Hus - el'
+    $dagId = (int) $pdo->query("SELECT id FROM categories WHERE family_id = 1 AND name = 'Dagligvaror' LIMIT 1")->fetchColumn();
+    $husElId = (int) $pdo->query("SELECT id FROM categories WHERE family_id = 1 AND name = 'Hus - el' LIMIT 1")->fetchColumn();
+    $pdo->prepare("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, row_hash, category_id)
+                   VALUES (751, 1, 10, '2026-02-02', 'ICA Nära', '-320.00', 'tpl_rb_hash_1', :cid)")
+        ->execute([':cid' => $dagId]);
+    $pdo->exec("INSERT INTO budget_versions (id, family_id, budget_year, version_no, effective_from_month, label)
+                VALUES (702, 1, 2026, 1, 1, 'v1')");
+    $pdo->prepare("INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES (1, 702, :cid, 1, '1800.00')")
+        ->execute([':cid' => $husElId]);
+
+    // Kontrollera listTree() usage & can_delete före rollback
+    $treeBefore = $catSvc->listTree(1, true);
+    $dagCanDelete = true;
+    $lonCanDelete = false;
+    foreach ($treeBefore as $tg) {
+        foreach ($tg['categories'] as $tc) {
+            if ($tc['name'] === 'Dagligvaror') {
+                $dagCanDelete = (bool) $tc['can_delete'];
+            }
+            if ($tc['name'] === 'Lön') {
+                $lonCanDelete = (bool) $tc['can_delete'];
+            }
+        }
+    }
+    $assert($dagCanDelete === false && $lonCanDelete === true, 'CategoryService::listTree() markerar rätt can_delete-flaggor baserat på användning');
+
+    $tplRollback = $catSvc->rollbackStandardTemplate($ctxFamily1);
+    $remCatsAfterRb = (int) $pdo->query('SELECT COUNT(*) FROM categories WHERE family_id = 1')->fetchColumn();
+    $remGroupsAfterRb = (int) $pdo->query('SELECT COUNT(*) FROM category_groups WHERE family_id = 1')->fetchColumn();
+    $assert(
+        $tplRollback['deleted_categories_count'] === 41
+        && $tplRollback['deleted_groups_count'] === 11
+        && $tplRollback['kept_in_use_count'] === 2
+        && $remCatsAfterRb === 2
+        && $remGroupsAfterRb === 2,
+        'rollbackStandardTemplate raderade 41 oanvända standardkategorier & 11 tomma grupper men behöll Dagligvaror och Hus - el'
+    );
+
     Database::setConnection(null);
 }
 
@@ -1143,6 +1264,14 @@ function createInMemorySeedTestDb(): PDO
         FOREIGN KEY (bank_transaction_id) REFERENCES bank_transactions(id) ON DELETE CASCADE,
         FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE RESTRICT
     )');
+    $pdo->exec("CREATE TABLE ai_categorization_suggestions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        bank_transaction_id INTEGER NOT NULL,
+        suggested_category_id INTEGER NOT NULL,
+        confidence_pct INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'PENDING'
+    )");
 
     $pdo->exec("INSERT INTO families (id, name) VALUES (1, 'Familj 1'), (2, 'Familj 2')");
     $pdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@familj1.se')");

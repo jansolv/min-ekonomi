@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.13)
+# Användarguide: Min Ekonomi (v1.14)
 
-> **Version:** v1.13 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.14 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -40,7 +40,9 @@
 
 ## 4. Budget & Helårsprognos (`/budget` & `/admin`)
 - **Kategoriträd (`FAMILY_ADMIN` under `/admin` → *Kategorier*):**
-  - Bygg familjens två-nivåers kategoriträd (Huvudkategorier med flödestyp + Underkategorier), eller klicka på **Ladda svensk standardmall (13 / 43)** för att komma igång på ett klick.
+  - Bygg familjens två-nivåers kategoriträd (Huvudkategorier med flödestyp + Underkategorier), eller klicka på **Ladda svensk standardmall (13 / 43)** (med bekräftelsedialog som varnar om familjen redan har befintliga kategorier) för att komma igång på ett klick.
+  - **Inaktivera vs. Radera permanent:** Underkategorier utan bokförda transaktioner, splittar, kategoriregler eller aktiva budgetbelopp (skilda från noll) samt tomma huvudkategorier har knappen **Radera** (papperskorgsikon + bekräftelsedialog) som tar bort dem permanent (inklusive `0 kr`-budgetrader och AI-förslag). Kategorier som redan används har knappen **Radera** avaktiverad med förklarande tooltip — använd **Inaktivera** istället så historiken bevaras.
+  - **Rulla tillbaka standardmall:** Klicka på **Rulla tillbaka standardmall** (med bekräftelsedialog) för att ta bort oanvända standardkategorier och tomma standardgrupper från 13/43-mallen utan att påverka några kategorier som har transaktioner, regler eller budgetbelopp.
 - **Engångsimport från Excel (`FAMILY_ADMIN` under `/admin` → *Excel Seed-import*):**
   - **Ren ny-seedning (valfri nollställning):** Behöver du börja om från ett helt rent kategoriträd klickar du på den röda varningsknappen **Rensa kategorier, regler & budgetar** och bekräftar i dialogen. Funktionen rensar familjens budgetrader, budgetversioner, kategoriregler, underkategorier och huvudkategorier i säker ordning. **Säkerhetsspärr:** Totalrensningen blockeras automatiskt om familjen redan har bokförda transaktioner i systemet.
   - **Rekommenderad importordning (ger 0 kategoridubbletter och exakta 2026-summor):**
@@ -162,3 +164,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.11 | 2026-12-15 | Uppdaterade Avsnitt 7 för textbaserade Avanza-kontonamn i CSV (t.ex. `Bilspar`, `Mitt pensionsspar`) samt det tredje gate-valet **Koppla till befintligt konto**. |
 | v1.12 | 2026-12-15 | Dokumenterade Avsnitt 6 (skrivskyddad visning av Avanza-transaktioner vid filtrering på `INVESTMENT`-konto i `/transactions`) samt Avsnitt 7 (prioritetsregel mot dubbelräkning av manuella saldosnapshots + One-Click Rollback för Avanza-batcher). |
 | v1.13 | 2026-12-15 | Uppdaterade Avsnitt 7 med stöd för fonder (`FUND`) och automatisk NAV-beräkning från Avanza `positioner.csv` samt skydd mot `0 kr`-överskrivning vid kurssynk. |
+| v1.14 | 2026-12-15 | Uppdaterade Avsnitt 4 med permanent radering av oanvända kategorier/grupper, **Rulla tillbaka standardmall** samt bekräftelsedialog för **Ladda svensk standardmall** i `/admin`. |

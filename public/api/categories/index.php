@@ -8,7 +8,7 @@ use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantGuard;
 use MinEkonomi\Services\Budget\CategoryService;
 
-$method = Response::requireMethod(['GET', 'POST', 'PATCH']);
+$method = Response::requireMethod(['GET', 'POST', 'PATCH', 'DELETE']);
 $service = new CategoryService();
 
 if ($method === 'GET') {
@@ -38,6 +38,34 @@ try {
             ], [], 201);
         }
 
+        if ($action === 'rollback_standard_template') {
+            $stats = $service->rollbackStandardTemplate($ctx);
+            Response::ok([
+                'stats'  => $stats,
+                'groups' => $service->listTree($ctx->requireFamilyId(), true),
+            ]);
+        }
+
+        if ($action === 'delete') {
+            $entity = strtolower(trim((string) ($body['entity'] ?? 'category')));
+            $id = (int) ($body['id'] ?? 0);
+            if ($id <= 0) {
+                Response::error('Ogiltigt ID.', 400, 'INVALID_ID');
+            }
+            $deleted = $entity === 'group'
+                ? $service->deleteGroup($ctx, $id)
+                : ($entity === 'category'
+                    ? $service->deleteCategory($ctx, $id)
+                    : null);
+            if ($deleted === null) {
+                Response::error('Ogiltig entitet (ange group eller category).', 400, 'INVALID_ENTITY');
+            }
+            Response::ok([
+                'deleted' => $deleted,
+                'groups'  => $service->listTree($ctx->requireFamilyId(), true),
+            ]);
+        }
+
         if ($action === 'create_group') {
             $group = $service->createGroup($ctx, $body);
             Response::ok(['group' => $group], [], 201);
@@ -49,6 +77,27 @@ try {
         }
 
         Response::error('Okänd åtgärd för kategorier.', 400, 'INVALID_ACTION');
+    }
+
+    if ($method === 'DELETE') {
+        $entity = strtolower(trim((string) ($body['entity'] ?? $_GET['entity'] ?? 'category')));
+        $id = (int) ($body['id'] ?? $_GET['id'] ?? 0);
+        if ($id <= 0) {
+            Response::error('Ogiltigt ID.', 400, 'INVALID_ID');
+        }
+
+        if ($entity === 'group') {
+            $deleted = $service->deleteGroup($ctx, $id);
+        } elseif ($entity === 'category') {
+            $deleted = $service->deleteCategory($ctx, $id);
+        } else {
+            Response::error('Ogiltig entitet (ange group eller category).', 400, 'INVALID_ENTITY');
+        }
+
+        Response::ok([
+            'deleted' => $deleted,
+            'groups'  => $service->listTree($ctx->requireFamilyId(), true),
+        ]);
     }
 
     // PATCH
@@ -77,5 +126,7 @@ try {
     }
     throw $e;
 } catch (RuntimeException $e) {
-    Response::error($e->getMessage(), 404, 'CATEGORY_ERROR');
+    $status = $e->getCode() === 409 ? 409 : 404;
+    $code = $status === 409 ? 'CATEGORY_IN_USE' : 'CATEGORY_ERROR';
+    Response::error($e->getMessage(), $status, $code);
 }

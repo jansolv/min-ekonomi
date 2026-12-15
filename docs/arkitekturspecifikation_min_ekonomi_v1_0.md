@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.14)
+# Arkitekturspecifikation: Min Ekonomi (v1.15)
 
-> **Version:** v1.14 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.15 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -143,7 +143,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
     /auth/                    # request-link, verify, me, logout, session-settings, accept-invite
     /sysadmin/                # families, invitations
     /accounts/                # index (CRUD 6 kontoklasser), snapshots (saldosnapshots & kontrollpunkter)
-    /categories/              # index (CRUD huvud-/underkategorier & svensk standardmall 13/43)
+    /categories/              # index (GET med användningsstatistik/can_delete, POST/PATCH, DELETE permanent radering av oanvända poster, action=rollback_standard_template & svensk standardmall 13/43)
     /family/                  # members (familjemedlemmar & inbjudningar)
     /import/                  # excel-seed, reset-seed, bank (Skandiabanken/Generisk CSV/XLSX/text-PDF + kolumninspektion), avanza (transaktioner/positioner med Account Gate), avanza-gate (FAMILY_ADMIN beslut/avbryt), ignored-accounts (GET/DELETE), quarantine (rätta/importera eller avfärda), rollback (POST FAMILY_ADMIN + CSRF, bank + Avanza)
     /transactions/            # index (lista/filter + skrivskyddat INVESTMENT-läge för Avanza-konton + manuell pipeline-omkörning), recategorize (regelomkörning + dry_run + valfri AI), review (VERIFIED/MANUAL + skapa regel), split (CRUD transaction_splits med bcmath-validering), update (is_extraordinary + note)
@@ -210,3 +210,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.12 | 2026-12-15 | Utökade `CryptoService` (`buildAvanzaAccountBlindIndex`, `formatAvanzaAccountLabel`), `AvanzaAccountGate` och `AvanzaCsvImporter` för textbaserade Avanza-kontonamn i CSV, `LINK_EXISTING_ACCOUNT`-koppling via `column_header_aliases` (`AVANZA_ACCOUNT_ALIAS`) samt full täckning av Avanzas svenska transaktionstyper. |
 | v1.13 | 2026-12-15 | Införde prioritetsregel i `PortfolioOverviewService` och `AccountService` (samt ren `0.00`-initiering i `CorporateActionEngine`) som förhindrar dubbelräkning mellan manuella saldosnapshots och Avanza-import, stöd för Avanza-rollback i `BankImportService`/`rollback.php` samt skrivskyddat `INVESTMENT`-läge i `TransactionService`/`transactions.js`. |
 | v1.14 | 2026-12-15 | Säkrat fondimport (`Typ = FUND`) i `AvanzaPositionsImporter` med `Kortnamn`-skydd och implicerad NAV-beräkning (`AVANZA_POSITION`), FT NAV-prioritet för fonder i `PriceSyncService` samt strikt `close_price > 0`-spärr och fallback-kedja i `PortfolioOverviewService` och `CorporateActionEngine`. |
+| v1.15 | 2026-12-15 | Utökat `CategoryService` och `/api/categories/index.php` med användningsräknare (`can_delete`), permanent `DELETE`-radering med 409-spärr mot kopplade poster, transaktionell `rollbackStandardTemplate()` samt bekräftelsedialoger i `admin.js`. |

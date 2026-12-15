@@ -41,6 +41,7 @@ window.MinEkonomiAdmin = (() => {
     accountModal: null, // null | { mode: 'create' | 'edit', account: obj|null }
     snapshotModal: null, // null | { accountId: int, loading: bool, data: obj|null }
     categoryModal: null, // null | { type: 'group' | 'category', mode: 'create' | 'edit', item: obj|null, groupId: int|null }
+    categoryConfirmModal: null, // null | { kind: 'seed_template' | 'rollback_standard_template' | 'delete_category' | 'delete_group', id?: int, name?: string }
     rules: [],
     ruleSearch: '',
     ruleModal: null, // null | { mode: 'create' | 'edit', rule: obj|null }
@@ -176,6 +177,7 @@ window.MinEkonomiAdmin = (() => {
       ${renderAccountModal()}
       ${renderSnapshotModal(admin)}
       ${renderCategoryModal()}
+      ${renderCategoryConfirmModal()}
       ${renderRuleModal()}
     `;
 
@@ -291,6 +293,21 @@ window.MinEkonomiAdmin = (() => {
     `;
   }
 
+  function formatCategoryUsageTooltip(c) {
+    const u = c.usage || {};
+    const parts = [];
+    if ((u.transactions || 0) > 0) parts.push(`${u.transactions} transaktion${u.transactions === 1 ? '' : 'er'}`);
+    if ((u.splits || 0) > 0) parts.push(`${u.splits} splitt${u.splits === 1 ? '' : 'ar'}`);
+    if ((u.rules || 0) > 0) parts.push(`${u.rules} regel${u.rules === 1 ? '' : 'r'}`);
+    if ((u.budget_lines || 0) > 0) parts.push(`${u.budget_lines} budgetrader`);
+    if (parts.length === 0) return 'Radera underkategori permanent';
+    return `Har ${parts.join(', ')} – kan endast inaktiveras`;
+  }
+
+  function renderTrashIcon() {
+    return `<svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M8.75 2.5a1.75 1.75 0 0 0-1.74 1.56L6.9 5H4a.75.75 0 0 0 0 1.5h.58l.73 9.09A2.25 2.25 0 0 0 7.55 17.5h4.9a2.25 2.25 0 0 0 2.24-1.91l.73-9.09H16A.75.75 0 0 0 16 5h-2.9l-.11-.94A1.75 1.75 0 0 0 11.25 2.5h-2.5Zm3.08 2.5-.09-.77a.25.25 0 0 0-.25-.23h-2.5a.25.25 0 0 0-.25.23l-.09.77h3.18ZM6.08 6.5l.71 8.92a.75.75 0 0 0 .76.58h4.9a.75.75 0 0 0 .76-.58l.71-8.92H6.08Z" clip-rule="evenodd"/></svg>`;
+  }
+
   function renderCategoriesTab(admin) {
     const totalCats = state.categoriesTree.reduce((sum, g) => sum + (g.categories?.length || 0), 0);
 
@@ -304,37 +321,75 @@ window.MinEkonomiAdmin = (() => {
         : state.categoriesTree
             .map((g) => {
               const meta = FLOW_META[g.flow_type] || FLOW_META.EXPENSE;
+              const groupCanDelete = g.can_delete !== false && (g.total_categories_count ?? (g.categories?.length || 0)) === 0;
               const cats = (g.categories || [])
                 .map(
-                  (c) => `
-                  <div class="flex items-center justify-between border-t border-slate-100 px-4 py-2 ${!c.is_active ? 'opacity-50' : ''}">
-                    <div class="flex items-center gap-2">
-                      <span class="text-sm text-slate-800">${esc(c.name)}</span>
-                      ${!c.is_active ? '<span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">Arkiverad</span>' : ''}
-                    </div>
-                    ${
-                      admin
-                        ? `<button type="button" data-edit-cat="${c.id}" data-group-id="${g.id}" class="text-xs font-medium text-teal-700 hover:text-teal-900">Redigera</button>`
-                        : ''
-                    }
-                  </div>`
-                )
-                .join('');
-
-              return `
-                <div class="rounded-xl border border-slate-200 bg-white overflow-hidden ${!g.is_active ? 'opacity-60' : ''}">
-                  <div class="flex items-center justify-between bg-slate-50 px-4 py-2.5 border-b border-slate-200">
-                    <div class="flex items-center gap-2.5 min-w-0">
-                      <span class="h-3 w-3 rounded-full shrink-0" style="background-color:${esc(g.color_hex)}"></span>
-                      <span class="text-sm font-semibold text-slate-900 truncate">${esc(g.name)}</span>
-                      <span class="inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${meta.cls}">${esc(meta.label)}</span>
+                  (c) => {
+                    const catCanDelete = c.can_delete !== false;
+                    const usageTitle = formatCategoryUsageTooltip(c);
+                    return `
+                  <div class="flex items-center justify-between gap-2 border-t border-slate-100 px-4 py-2 ${!c.is_active ? 'opacity-60' : ''}">
+                    <div class="flex items-center gap-2 min-w-0">
+                      <span class="text-sm text-slate-800 truncate">${esc(c.name)}</span>
+                      ${!c.is_active ? '<span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">Inaktiv</span>' : ''}
                     </div>
                     ${
                       admin
                         ? `
-                      <div class="flex items-center gap-2 shrink-0">
+                      <div class="flex items-center gap-1.5 shrink-0">
+                        <button type="button" data-toggle-cat-active="${c.id}" data-group-id="${g.id}"
+                          class="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50">
+                          ${c.is_active ? 'Inaktivera' : 'Aktivera'}
+                        </button>
+                        <button type="button" data-edit-cat="${c.id}" data-group-id="${g.id}"
+                          class="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-teal-700 hover:bg-teal-50">
+                          Redigera
+                        </button>
+                        <button type="button" data-delete-cat="${c.id}" data-group-id="${g.id}"
+                          ${!catCanDelete ? 'disabled' : ''}
+                          title="${esc(usageTitle)}"
+                          class="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                            catCanDelete
+                              ? 'border-slate-200 bg-white text-slate-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700'
+                              : 'border-slate-100 bg-slate-50 text-slate-300 cursor-not-allowed'
+                          }">
+                          ${renderTrashIcon()}
+                          <span>Radera</span>
+                        </button>
+                      </div>`
+                        : ''
+                    }
+                  </div>`;
+                  }
+                )
+                .join('');
+
+              return `
+                <div class="rounded-xl border border-slate-200 bg-white overflow-hidden ${!g.is_active ? 'opacity-65' : ''}">
+                  <div class="flex items-center justify-between gap-2 bg-slate-50 px-4 py-2.5 border-b border-slate-200">
+                    <div class="flex items-center gap-2 min-w-0">
+                      <span class="h-3 w-3 rounded-full shrink-0" style="background-color:${esc(g.color_hex)}"></span>
+                      <span class="text-sm font-semibold text-slate-900 truncate">${esc(g.name)}</span>
+                      <span class="inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium shrink-0 ${meta.cls}">${esc(meta.label)}</span>
+                      ${!g.is_active ? '<span class="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] text-slate-600 shrink-0">Inaktiv</span>' : ''}
+                    </div>
+                    ${
+                      admin
+                        ? `
+                      <div class="flex items-center gap-1.5 shrink-0">
                         <button type="button" data-add-cat-to-group="${g.id}" class="rounded border border-teal-200 bg-teal-50 px-2 py-0.5 text-xs font-medium text-teal-800 hover:bg-teal-100">+ Underkategori</button>
+                        <button type="button" data-toggle-group-active="${g.id}" class="rounded border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-600 hover:bg-slate-50">${g.is_active ? 'Inaktivera' : 'Aktivera'}</button>
                         <button type="button" data-edit-group="${g.id}" class="rounded border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-50">Redigera</button>
+                        <button type="button" data-delete-group="${g.id}"
+                          ${!groupCanDelete ? 'disabled' : ''}
+                          title="${groupCanDelete ? 'Radera tom huvudkategori permanent' : 'Ta bort eller flytta alla underkategorier först'}"
+                          class="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs font-medium transition-colors ${
+                            groupCanDelete
+                              ? 'border-slate-200 bg-white text-slate-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700'
+                              : 'border-slate-100 bg-slate-50 text-slate-300 cursor-not-allowed'
+                          }">
+                          ${renderTrashIcon()}
+                        </button>
                       </div>`
                         : ''
                     }
@@ -350,12 +405,15 @@ window.MinEkonomiAdmin = (() => {
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-base font-semibold text-slate-900">Kategoriträd (<span class="tabular-nums">${state.categoriesTree.length}</span> huvudkategorier · <span class="tabular-nums">${totalCats}</span> underkategorier)</h2>
-            <p class="text-xs text-slate-500">Tvånivå-hierarki med ekonomisk flödestyp (Inkomst, Utgift, Sparande, Amortering, Utlägg, Intern överföring).</p>
+            <p class="text-xs text-slate-500">Tvånivå-hierarki med ekonomisk flödestyp (Inkomst, Utgift, Sparande, Amortering, Utlägg, Intern överföring). Oanvända kategorier kan raderas permanent.</p>
           </div>
           ${
             admin
               ? `
             <div class="flex flex-wrap gap-2">
+              <button type="button" id="rollback-template-btn" class="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-semibold text-rose-800 hover:bg-rose-100">
+                Rulla tillbaka standardmall
+              </button>
               <button type="button" id="seed-template-btn" class="rounded-lg border border-teal-200 bg-teal-50 px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100">
                 Ladda svensk standardmall (13 / 43)
               </button>
@@ -1004,7 +1062,7 @@ window.MinEkonomiAdmin = (() => {
                 ? `
               <label class="inline-flex items-center gap-2 text-xs text-slate-700">
                 <input type="checkbox" name="is_active" ${item.is_active !== false ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
-                Aktiv (avmarkera för arkivering)
+                Aktiv (avmarkera för inaktivering)
               </label>`
                 : ''
             }
@@ -1014,6 +1072,80 @@ window.MinEkonomiAdmin = (() => {
               <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">Spara</button>
             </div>
           </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderCategoryConfirmModal() {
+    const m = state.categoryConfirmModal;
+    if (!m) return '';
+
+    const hasExistingCats = state.categoriesTree.length > 0;
+    let title = 'Bekräfta åtgärd';
+    let bodyHtml = '';
+    let confirmLabel = 'Bekräfta';
+    let confirmCls = 'bg-teal-700 hover:bg-teal-800 text-white';
+
+    if (m.kind === 'seed_template') {
+      title = 'Ladda svensk standardmall (13 / 43)';
+      confirmLabel = 'Ja, ladda standardmallen';
+      bodyHtml = `
+        <p class="text-xs leading-relaxed text-slate-600">
+          Detta lägger till upp till <strong>13 huvudkategorier och 43 underkategorier</strong> enligt Min Ekonomis svenska standardmall. Befintliga kategorier med samma namn lämnas orörda.
+        </p>
+        ${
+          hasExistingCats
+            ? `<div class="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                <strong>Obs!</strong> Familjen har redan ${state.categoriesTree.length} huvudkategorier. Standardmallen lägger till eventuella saknade standardkategorier ovanpå ditt befintliga kategoriträd.
+              </div>`
+            : ''
+        }
+      `;
+    } else if (m.kind === 'rollback_standard_template') {
+      title = 'Rulla tillbaka svensk standardmall';
+      confirmLabel = 'Ja, rulla tillbaka oanvända';
+      confirmCls = 'bg-rose-600 hover:bg-rose-700 text-white';
+      bodyHtml = `
+        <p class="text-xs leading-relaxed text-slate-600">
+          Detta raderar oanvända underkategorier och tomma huvudkategorier som tillhör den svenska standardmallen (13 / 43).
+        </p>
+        <div class="mt-3 rounded-lg border border-teal-200 bg-teal-50/70 p-3 text-xs text-teal-900">
+          Kategorier som har bokförda transaktioner, splittar, regler eller aktiva budgetbelopp <strong>behålls helt orörda</strong>.
+        </div>
+      `;
+    } else if (m.kind === 'delete_category') {
+      title = 'Radera underkategori permanent';
+      confirmLabel = 'Radera permanent';
+      confirmCls = 'bg-rose-600 hover:bg-rose-700 text-white';
+      bodyHtml = `
+        <p class="text-xs leading-relaxed text-slate-600">
+          Vill du permanent radera underkategorin <strong>${esc(m.name || '')}</strong>? Eventuella <code>0,00 kr</code>-budgetrader och AI-förslag för kategorin tas också bort. Åtgärden kan inte ångras.
+        </p>
+      `;
+    } else if (m.kind === 'delete_group') {
+      title = 'Radera huvudkategori permanent';
+      confirmLabel = 'Radera permanent';
+      confirmCls = 'bg-rose-600 hover:bg-rose-700 text-white';
+      bodyHtml = `
+        <p class="text-xs leading-relaxed text-slate-600">
+          Vill du permanent radera den tomma huvudkategorin <strong>${esc(m.name || '')}</strong>? Åtgärden kan inte ångras.
+        </p>
+      `;
+    }
+
+    return `
+      <div id="category-confirm-modal-overlay" class="fixed inset-0 z-40 flex items-center justify-center drawer-backdrop p-4">
+        <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div class="flex items-center justify-between">
+            <h3 class="text-base font-semibold text-slate-900">${esc(title)}</h3>
+            <button type="button" data-close-modals class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700">✕</button>
+          </div>
+          <div class="mt-3">${bodyHtml}</div>
+          <div class="mt-5 flex justify-end gap-2 border-t border-slate-100 pt-3">
+            <button type="button" data-close-modals class="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Avbryt</button>
+            <button type="button" id="confirm-category-action-btn" class="rounded-lg px-4 py-2 text-xs font-semibold ${confirmCls}">${esc(confirmLabel)}</button>
+          </div>
         </div>
       </div>
     `;
@@ -1032,6 +1164,7 @@ window.MinEkonomiAdmin = (() => {
         state.accountModal = null;
         state.snapshotModal = null;
         state.categoryModal = null;
+        state.categoryConfirmModal = null;
         render(container);
       });
     });
@@ -1129,22 +1262,128 @@ window.MinEkonomiAdmin = (() => {
     });
 
     // Kategorier
-    container.querySelector('#seed-template-btn')?.addEventListener('click', async () => {
+    container.querySelector('#seed-template-btn')?.addEventListener('click', () => {
+      state.categoryConfirmModal = { kind: 'seed_template' };
+      render(container);
+    });
+
+    container.querySelector('#rollback-template-btn')?.addEventListener('click', () => {
+      state.categoryConfirmModal = { kind: 'rollback_standard_template' };
+      render(container);
+    });
+
+    container.querySelector('#confirm-category-action-btn')?.addEventListener('click', async (e) => {
+      const m = state.categoryConfirmModal;
+      if (!m) return;
+      const btn = e.currentTarget;
+      btn.disabled = true;
+
       try {
-        const res = await window.MinEkonomiApp.apiFetch('/api/categories/index.php', {
-          method: 'POST',
-          body: { action: 'seed_template' },
-        });
-        const s = res.data.stats;
-        window.MinEkonomiApp.toast(
-          `Standardmall laddad (+${s.groups_created} huvudkategorier, +${s.categories_created} underkategorier).`,
-          'success'
-        );
-        state.categoriesTree = res.data.groups || [];
+        if (m.kind === 'seed_template') {
+          const res = await window.MinEkonomiApp.apiFetch('/api/categories/index.php', {
+            method: 'POST',
+            body: { action: 'seed_template' },
+          });
+          const s = res.data.stats;
+          window.MinEkonomiApp.toast(
+            `Standardmall laddad (+${s.groups_created} huvudkategorier, +${s.categories_created} underkategorier).`,
+            'success'
+          );
+          state.categoriesTree = res.data.groups || [];
+        } else if (m.kind === 'rollback_standard_template') {
+          const res = await window.MinEkonomiApp.apiFetch('/api/categories/index.php', {
+            method: 'POST',
+            body: { action: 'rollback_standard_template' },
+          });
+          const s = res.data.stats;
+          const keptTxt = (s.kept_in_use_count || 0) > 0 ? ` (${s.kept_in_use_count} i bruk behölls)` : '';
+          window.MinEkonomiApp.toast(
+            `Rollback klar: raderade ${s.deleted_categories_count || 0} underkategorier och ${s.deleted_groups_count || 0} grupper${keptTxt}.`,
+            'success'
+          );
+          state.categoriesTree = res.data.groups || [];
+        } else if (m.kind === 'delete_category' || m.kind === 'delete_group') {
+          const entity = m.kind === 'delete_group' ? 'group' : 'category';
+          const res = await window.MinEkonomiApp.apiFetch('/api/categories/index.php', {
+            method: 'DELETE',
+            body: { entity, id: m.id },
+          });
+          window.MinEkonomiApp.toast(
+            `${entity === 'group' ? 'Huvudkategori' : 'Underkategori'} "${m.name || ''}" raderades permanent.`,
+            'success'
+          );
+          state.categoriesTree = res.data.groups || [];
+        }
+        state.categoryConfirmModal = null;
         render(container);
       } catch (err) {
-        window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda standardmallen.', 'error');
+        btn.disabled = false;
+        window.MinEkonomiApp.toast(err.message || 'Åtgärden misslyckades.', 'error');
       }
+    });
+
+    container.querySelectorAll('[data-toggle-cat-active]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const cid = Number.parseInt(btn.getAttribute('data-toggle-cat-active') || '0', 10);
+        const gid = Number.parseInt(btn.getAttribute('data-group-id') || '0', 10);
+        const g = state.categoriesTree.find((x) => x.id === gid);
+        const c = g?.categories?.find((x) => x.id === cid);
+        if (!c) return;
+        try {
+          await window.MinEkonomiApp.apiFetch('/api/categories/index.php', {
+            method: 'PATCH',
+            body: { entity: 'category', id: cid, is_active: !c.is_active },
+          });
+          window.MinEkonomiApp.toast(c.is_active ? 'Underkategorin inaktiverades.' : 'Underkategorin aktiverades.', 'success');
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte uppdatera status.', 'error');
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-toggle-group-active]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const gid = Number.parseInt(btn.getAttribute('data-toggle-group-active') || '0', 10);
+        const g = state.categoriesTree.find((x) => x.id === gid);
+        if (!g) return;
+        try {
+          await window.MinEkonomiApp.apiFetch('/api/categories/index.php', {
+            method: 'PATCH',
+            body: { entity: 'group', id: gid, is_active: !g.is_active },
+          });
+          window.MinEkonomiApp.toast(g.is_active ? 'Huvudkategorin inaktiverades.' : 'Huvudkategorin aktiverades.', 'success');
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte uppdatera status.', 'error');
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-delete-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        const cid = Number.parseInt(btn.getAttribute('data-delete-cat') || '0', 10);
+        const gid = Number.parseInt(btn.getAttribute('data-group-id') || '0', 10);
+        const g = state.categoriesTree.find((x) => x.id === gid);
+        const c = g?.categories?.find((x) => x.id === cid);
+        if (c) {
+          state.categoryConfirmModal = { kind: 'delete_category', id: cid, name: c.name };
+          render(container);
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-delete-group]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        const gid = Number.parseInt(btn.getAttribute('data-delete-group') || '0', 10);
+        const g = state.categoriesTree.find((x) => x.id === gid);
+        if (g) {
+          state.categoryConfirmModal = { kind: 'delete_group', id: gid, name: g.name };
+          render(container);
+        }
+      });
     });
 
     container.querySelector('#new-group-btn')?.addEventListener('click', () => {

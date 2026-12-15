@@ -69,29 +69,40 @@ final class CategoryService
         $cStmt->execute([':fid' => $familyId]);
         $categories = $cStmt->fetchAll();
 
+        $usageMap = $this->loadCategoryUsageMap($familyId);
+        $groupCatCounts = $this->loadGroupCategoryCounts($familyId);
+
         $byGroup = [];
         foreach ($categories as $cat) {
+            $cid = (int) $cat['id'];
             $gid = (int) $cat['category_group_id'];
+            $u = $usageMap[$cid] ?? ['transactions' => 0, 'splits' => 0, 'rules' => 0, 'budget_lines' => 0];
+            $usageTotal = $u['transactions'] + $u['splits'] + $u['rules'] + $u['budget_lines'];
             $byGroup[$gid][] = [
-                'id'                => (int) $cat['id'],
+                'id'                => $cid,
                 'category_group_id' => $gid,
                 'name'              => (string) $cat['name'],
                 'sort_order'        => (int) $cat['sort_order'],
                 'is_active'         => (int) $cat['is_active'] === 1,
+                'usage'             => $u,
+                'can_delete'        => $usageTotal === 0,
             ];
         }
 
         $tree = [];
         foreach ($groups as $g) {
             $gid = (int) $g['id'];
+            $totalCatCount = $groupCatCounts[$gid] ?? 0;
             $tree[] = [
-                'id'         => $gid,
-                'name'       => (string) $g['name'],
-                'flow_type'  => (string) $g['flow_type'],
-                'color_hex'  => (string) $g['color_hex'],
-                'sort_order' => (int) $g['sort_order'],
-                'is_active'  => (int) $g['is_active'] === 1,
-                'categories' => $byGroup[$gid] ?? [],
+                'id'                     => $gid,
+                'name'                   => (string) $g['name'],
+                'flow_type'              => (string) $g['flow_type'],
+                'color_hex'              => (string) $g['color_hex'],
+                'sort_order'             => (int) $g['sort_order'],
+                'is_active'              => (int) $g['is_active'] === 1,
+                'total_categories_count' => $totalCatCount,
+                'can_delete'             => $totalCatCount === 0,
+                'categories'             => $byGroup[$gid] ?? [],
             ];
         }
 
@@ -316,6 +327,195 @@ final class CategoryService
             'sort_order'        => $sortOrder,
             'is_active'         => $isActive === 1,
         ];
+    }
+
+    /**
+     * Raderar en oanvänd underkategori permanent (inkl. 0.00-budgetrader och AI-förslag).
+     * Blockerar radering med HTTP 409-kod om transaktioner, splittar, regler eller nollskild budget finns.
+     *
+     * @return array{entity: string, id: int, name: string}
+     */
+    public function deleteCategory(TenantContext $ctx, int $categoryId): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        $stmt = $this->pdo->prepare('SELECT id, name FROM categories WHERE id = :id AND family_id = :fid LIMIT 1');
+        $stmt->execute([':id' => $categoryId, ':fid' => $familyId]);
+        $cat = $stmt->fetch();
+
+        if (!is_array($cat)) {
+            throw new RuntimeException('Underkategorin hittades inte.', 404);
+        }
+
+        $catName = (string) $cat['name'];
+        $usage = $this->countCategoryUsage($this->pdo, $familyId, $categoryId);
+        if (($usage['transactions'] + $usage['splits'] + $usage['rules'] + $usage['budget_lines']) > 0) {
+            throw new RuntimeException($this->formatUsageBlockMessage($catName, $usage), 409);
+        }
+
+        Database::transaction(function (PDO $tx) use ($familyId, $categoryId): void {
+            $this->purgeUnusedCategoryAndRefs($tx, $familyId, $categoryId);
+        });
+
+        Auth::auditLog(
+            $familyId,
+            $ctx->userId,
+            $ctx->actorRole(),
+            'CATEGORY_DELETED',
+            'category',
+            (string) $categoryId,
+            ['name' => $catName]
+        );
+
+        return [
+            'entity' => 'category',
+            'id'     => $categoryId,
+            'name'   => $catName,
+        ];
+    }
+
+    /**
+     * Raderar en tom huvudkategori permanent. Blockerar med kod 409 om underkategorier finns kvar.
+     *
+     * @return array{entity: string, id: int, name: string}
+     */
+    public function deleteGroup(TenantContext $ctx, int $groupId): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        $stmt = $this->pdo->prepare('SELECT id, name FROM category_groups WHERE id = :id AND family_id = :fid LIMIT 1');
+        $stmt->execute([':id' => $groupId, ':fid' => $familyId]);
+        $grp = $stmt->fetch();
+
+        if (!is_array($grp)) {
+            throw new RuntimeException('Huvudkategorin hittades inte.', 404);
+        }
+
+        $grpName = (string) $grp['name'];
+        $cntStmt = $this->pdo->prepare(
+            'SELECT COUNT(*) FROM categories WHERE family_id = :fid AND category_group_id = :gid'
+        );
+        $cntStmt->execute([':fid' => $familyId, ':gid' => $groupId]);
+        if ((int) $cntStmt->fetchColumn() > 0) {
+            throw new RuntimeException('Ta bort eller flytta alla underkategorier i gruppen innan huvudkategorin raderas.', 409);
+        }
+
+        Database::transaction(static function (PDO $tx) use ($familyId, $groupId): void {
+            $tx->prepare('DELETE FROM category_groups WHERE id = :id AND family_id = :fid')
+                ->execute([':id' => $groupId, ':fid' => $familyId]);
+        });
+
+        Auth::auditLog(
+            $familyId,
+            $ctx->userId,
+            $ctx->actorRole(),
+            'CATEGORY_GROUP_DELETED',
+            'category_group',
+            (string) $groupId,
+            ['name' => $grpName]
+        );
+
+        return [
+            'entity' => 'group',
+            'id'     => $groupId,
+            'name'   => $grpName,
+        ];
+    }
+
+    /**
+     * Rullar tillbaka oanvända delar av den svenska standardmallen (13/43) utan att röra
+     * kategorier som har transaktioner, splittar, regler eller aktiva budgetbelopp.
+     *
+     * @return array{
+     *   deleted_categories_count: int,
+     *   deleted_groups_count: int,
+     *   kept_in_use_count: int,
+     *   kept_category_names: list<string>
+     * }
+     */
+    public function rollbackStandardTemplate(TenantContext $ctx): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        $template = self::swedishDefaultTemplate();
+
+        $templateGroupNames = [];
+        $templateCatNames = [];
+        foreach ($template as $groupDef) {
+            $templateGroupNames[mb_strtolower(trim($groupDef['name']), 'UTF-8')] = true;
+            foreach ($groupDef['categories'] as $catName) {
+                $templateCatNames[mb_strtolower(trim($catName), 'UTF-8')] = true;
+            }
+        }
+
+        $stats = Database::transaction(function (PDO $tx) use ($familyId, $templateGroupNames, $templateCatNames): array {
+            $deletedCategories = 0;
+            $deletedGroups = 0;
+            $keptInUse = 0;
+            $keptNames = [];
+
+            $usageMap = $this->loadCategoryUsageMap($familyId, $tx);
+
+            $catStmt = $tx->prepare('SELECT id, name FROM categories WHERE family_id = :fid ORDER BY id ASC');
+            $catStmt->execute([':fid' => $familyId]);
+            foreach ($catStmt->fetchAll() as $row) {
+                $cid = (int) $row['id'];
+                $name = (string) $row['name'];
+                $norm = mb_strtolower(trim($name), 'UTF-8');
+                if (!isset($templateCatNames[$norm])) {
+                    continue;
+                }
+
+                $u = $usageMap[$cid] ?? ['transactions' => 0, 'splits' => 0, 'rules' => 0, 'budget_lines' => 0];
+                if (($u['transactions'] + $u['splits'] + $u['rules'] + $u['budget_lines']) > 0) {
+                    $keptInUse++;
+                    $keptNames[] = $name;
+                    continue;
+                }
+
+                $this->purgeUnusedCategoryAndRefs($tx, $familyId, $cid);
+                $deletedCategories++;
+            }
+
+            $cntStmt = $tx->prepare(
+                'SELECT COUNT(*) FROM categories WHERE family_id = :fid AND category_group_id = :gid'
+            );
+            $delGrpStmt = $tx->prepare(
+                'DELETE FROM category_groups WHERE id = :id AND family_id = :fid'
+            );
+
+            $grpStmt = $tx->prepare('SELECT id, name FROM category_groups WHERE family_id = :fid ORDER BY id ASC');
+            $grpStmt->execute([':fid' => $familyId]);
+            foreach ($grpStmt->fetchAll() as $gRow) {
+                $gid = (int) $gRow['id'];
+                $gNorm = mb_strtolower(trim((string) $gRow['name']), 'UTF-8');
+                if (!isset($templateGroupNames[$gNorm])) {
+                    continue;
+                }
+
+                $cntStmt->execute([':fid' => $familyId, ':gid' => $gid]);
+                if ((int) $cntStmt->fetchColumn() === 0) {
+                    $delGrpStmt->execute([':id' => $gid, ':fid' => $familyId]);
+                    $deletedGroups += $delGrpStmt->rowCount();
+                }
+            }
+
+            return [
+                'deleted_categories_count' => $deletedCategories,
+                'deleted_groups_count'     => $deletedGroups,
+                'kept_in_use_count'        => $keptInUse,
+                'kept_category_names'      => $keptNames,
+            ];
+        });
+
+        Auth::auditLog(
+            $familyId,
+            $ctx->userId,
+            $ctx->actorRole(),
+            'CATEGORY_TEMPLATE_ROLLED_BACK',
+            'category_group',
+            null,
+            $stats
+        );
+
+        return $stats;
     }
 
     /**
@@ -548,5 +748,128 @@ final class CategoryService
             return $trimmed;
         }
         return '#0F766E';
+    }
+
+    /**
+     * Hämtar antal kopplingar per underkategori (transaktioner, splittar, regler, budgetbelopp != 0).
+     *
+     * @return array<int, array{transactions: int, splits: int, rules: int, budget_lines: int}>
+     */
+    private function loadCategoryUsageMap(int $familyId, ?PDO $db = null): array
+    {
+        $conn = $db ?? $this->pdo;
+        $map = [];
+
+        $queries = [
+            'transactions' => 'SELECT category_id AS cid, COUNT(*) AS cnt FROM bank_transactions WHERE family_id = :fid AND category_id IS NOT NULL GROUP BY category_id',
+            'splits'       => 'SELECT category_id AS cid, COUNT(*) AS cnt FROM transaction_splits WHERE family_id = :fid GROUP BY category_id',
+            'rules'        => 'SELECT target_category_id AS cid, COUNT(*) AS cnt FROM categorization_rules WHERE family_id = :fid GROUP BY target_category_id',
+            'budget_lines' => 'SELECT category_id AS cid, COUNT(*) AS cnt FROM budget_lines WHERE family_id = :fid AND (amount_sek + 0) <> 0 GROUP BY category_id',
+        ];
+
+        foreach ($queries as $field => $sql) {
+            try {
+                $stmt = $conn->prepare($sql);
+                $stmt->execute([':fid' => $familyId]);
+                foreach ($stmt->fetchAll() as $r) {
+                    $cid = (int) $r['cid'];
+                    if (!isset($map[$cid])) {
+                        $map[$cid] = ['transactions' => 0, 'splits' => 0, 'rules' => 0, 'budget_lines' => 0];
+                    }
+                    $map[$cid][$field] = (int) $r['cnt'];
+                }
+            } catch (\Throwable) {
+                // Om någon tabell saknas i minimalt testschema fortsätt säkert
+            }
+        }
+
+        return $map;
+    }
+
+    /**
+     * @return array<int, int>
+     */
+    private function loadGroupCategoryCounts(int $familyId): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT category_group_id, COUNT(*) AS cnt FROM categories WHERE family_id = :fid GROUP BY category_group_id'
+        );
+        $stmt->execute([':fid' => $familyId]);
+        $map = [];
+        foreach ($stmt->fetchAll() as $r) {
+            $map[(int) $r['category_group_id']] = (int) $r['cnt'];
+        }
+        return $map;
+    }
+
+    /**
+     * @return array{transactions: int, splits: int, rules: int, budget_lines: int}
+     */
+    private function countCategoryUsage(PDO $db, int $familyId, int $categoryId): array
+    {
+        $count = static function (string $sql) use ($db, $familyId, $categoryId): int {
+            try {
+                $st = $db->prepare($sql);
+                $st->execute([':fid' => $familyId, ':cid' => $categoryId]);
+                return (int) $st->fetchColumn();
+            } catch (\Throwable) {
+                return 0;
+            }
+        };
+
+        return [
+            'transactions' => $count('SELECT COUNT(*) FROM bank_transactions WHERE family_id = :fid AND category_id = :cid'),
+            'splits'       => $count('SELECT COUNT(*) FROM transaction_splits WHERE family_id = :fid AND category_id = :cid'),
+            'rules'        => $count('SELECT COUNT(*) FROM categorization_rules WHERE family_id = :fid AND target_category_id = :cid'),
+            'budget_lines' => $count('SELECT COUNT(*) FROM budget_lines WHERE family_id = :fid AND category_id = :cid AND (amount_sek + 0) <> 0'),
+        ];
+    }
+
+    /**
+     * @param array{transactions: int, splits: int, rules: int, budget_lines: int} $usage
+     */
+    private function formatUsageBlockMessage(string $catName, array $usage): string
+    {
+        $parts = [];
+        if ($usage['transactions'] > 0) {
+            $parts[] = $usage['transactions'] . ' transaktion' . ($usage['transactions'] === 1 ? '' : 'er');
+        }
+        if ($usage['splits'] > 0) {
+            $parts[] = $usage['splits'] . ' splitt' . ($usage['splits'] === 1 ? '' : 'ar');
+        }
+        if ($usage['rules'] > 0) {
+            $parts[] = $usage['rules'] . ' regel' . ($usage['rules'] === 1 ? '' : 'r');
+        }
+        if ($usage['budget_lines'] > 0) {
+            $parts[] = $usage['budget_lines'] . ' aktiva budgetbelopp';
+        }
+
+        return sprintf(
+            'Kategorin "%s" kan inte raderas eftersom den har %s. Inaktivera den istället.',
+            $catName,
+            implode(', ', $parts)
+        );
+    }
+
+    private function purgeUnusedCategoryAndRefs(PDO $tx, int $familyId, int $categoryId): void
+    {
+        try {
+            $tx->prepare(
+                'DELETE FROM budget_lines WHERE family_id = :fid AND category_id = :cid AND (amount_sek + 0) = 0'
+            )->execute([':fid' => $familyId, ':cid' => $categoryId]);
+        } catch (\Throwable) {
+            // Ignorera om tabellen saknas
+        }
+
+        try {
+            $tx->prepare(
+                'DELETE FROM ai_categorization_suggestions WHERE family_id = :fid AND suggested_category_id = :cid'
+            )->execute([':fid' => $familyId, ':cid' => $categoryId]);
+        } catch (\Throwable) {
+            // Ignorera om tabellen saknas
+        }
+
+        $tx->prepare('DELETE FROM categories WHERE id = :id AND family_id = :fid')
+            ->execute([':id' => $categoryId, ':fid' => $familyId]);
     }
 }
