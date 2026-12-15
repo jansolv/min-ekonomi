@@ -33,7 +33,9 @@ require_once dirname(__DIR__) . '/src/bootstrap.php';
 
 use MinEkonomi\Core\Config;
 use MinEkonomi\Core\CryptoService;
+use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
+use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\Budget\BudgetAndForecastEngine;
 use MinEkonomi\Services\Budget\CategoryService;
 use MinEkonomi\Services\Import\ExcelSeedImporter;
@@ -361,6 +363,251 @@ $totalOutflowAndSaving = DecimalMath::add(
 $assert($calc['summary']['expense']['annual_budget_sek'] === '854303.00', 'Engine UTGIFTER helår = 854 303,00 kr');
 $assert($calc['summary']['saving']['annual_budget_sek'] === '120000.00', 'Engine SPARANDE helår = 120 000,00 kr');
 $assert($totalOutflowAndSaving === '974303.00', 'Engine UTGIFTER + SPARANDE helår = 974 303,00 kr');
+
+// -----------------------------------------------------------------------------
+// 6. Databastest (SQLite in-memory + PRAGMA foreign_keys = ON):
+//    - Normalisering av stavningsvarianter ("Studiellån" -> "Studielån")
+//    - Import av Budgetuträkning 2026 ny.xlsx (inkl. omkörning utan dubbelräkning)
+//      följt av Ekonomiuppföljning v4.xlsm (sammanslagna kategorier + global dubblettspärr)
+//    - Verifiering av 0 dubbletter av underkategorier och exakta budgetsummor (1 038 500 / 974 303 kr)
+//    - Reset-funktionen (blockeras vid transaktion i bank_transactions / transaction_splits,
+//      rensar i korrekt FK-ordning när transaktioner saknas, tenant-isolerad)
+// -----------------------------------------------------------------------------
+$diagramTypoParsed = ExcelSeedImporter::parseBudgetDiagramSheet([
+    4 => ['A' => 'Studiellån', 'B' => 'Studielån CSN'],
+]);
+$assert(
+    ($diagramTypoParsed['map']['studielån csn'] ?? '') === 'Studielån',
+    'Budget Diagram normaliserar stavningsvarianten "Studiellån" -> "Studielån"'
+);
+
+if (!in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+    $assert(false, 'PDO SQLite-drivrutin krävs för databastester i verify_phase1_2.php');
+} else {
+    $pdo = createInMemorySeedTestDb();
+    Database::setConnection($pdo);
+    $dbImporter = new ExcelSeedImporter($pdo);
+
+    $ctxFamily1 = new TenantContext(
+        userId: 1,
+        email: 'admin@familj1.se',
+        displayName: 'Familjeadmin 1',
+        isSystemAdmin: false,
+        activeFamilyId: 1,
+        activeFamilyName: 'Familj 1',
+        familyRole: 'FAMILY_ADMIN',
+        idleTimeoutMinutes: 120,
+        csrfToken: 'test-csrf-token'
+    );
+
+    // Seed kontrollfamilj (family_id = 2) för att verifiera tenant-isolering vid reset
+    $pdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, color_hex, sort_order, is_active)
+                VALUES (900, 2, 'Familj2-grupp', 'EXPENSE', '#0F766E', 10, 1)");
+    $pdo->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order, is_active)
+                VALUES (901, 2, 900, 'Familj2-kategori', 10, 1)");
+
+    // 6A. Importera Budgetuträkning 2026 ny.xlsx (inkl. "Studiellån" + alla 2026-målkategorier)
+    $tmpBudgetDb1 = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'minekonomi_db_budget1_' . bin2hex(random_bytes(6)) . '.xlsx';
+    createFull2026BudgetForDbTestXlsx($tmpBudgetDb1);
+    $budgetReceipt1 = $dbImporter->importFromTempFile(
+        $ctxFamily1,
+        $tmpBudgetDb1,
+        'Budgetuträkning 2026 ny.xlsx',
+        ExcelSeedImporter::MODE_BUDGET
+    );
+    $assert(!is_file($tmpBudgetDb1), 'DB-test: Budgetuträkning 2026 ny.xlsx raderades omedelbart');
+    $assert($budgetReceipt1['stats']['income_annual_total_sek'] === '1038500.00', 'DB-test: Budgetimport 1 intäkter = 1 038 500,00 kr');
+    $assert($budgetReceipt1['stats']['expense_annual_total_sek'] === '974303.00', 'DB-test: Budgetimport 1 utgifter = 974 303,00 kr');
+
+    // Kör om Budgetuträkning 2026 ny.xlsx en andra gång för att verifiera att budgetrader ersätts (ingen ackumulering)
+    $tmpBudgetDb2 = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'minekonomi_db_budget2_' . bin2hex(random_bytes(6)) . '.xlsx';
+    createFull2026BudgetForDbTestXlsx($tmpBudgetDb2);
+    $dbImporter->importFromTempFile(
+        $ctxFamily1,
+        $tmpBudgetDb2,
+        'Budgetuträkning 2026 ny.xlsx',
+        ExcelSeedImporter::MODE_BUDGET
+    );
+
+    // 6B. Importera Ekonomiuppföljning v4.xlsm (Hjälp data) EFTER Budgetuträkning 2026 ny.xlsx
+    $tmpRulesDb = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'minekonomi_db_rules_' . bin2hex(random_bytes(6)) . '.xlsx';
+    createMergedLegacyRulesXlsx($tmpRulesDb);
+    $rulesReceipt = $dbImporter->importFromTempFile(
+        $ctxFamily1,
+        $tmpRulesDb,
+        'Ekonomiuppföljning v4.xlsm',
+        ExcelSeedImporter::MODE_RULES
+    );
+    $assert(!is_file($tmpRulesDb), 'DB-test: Ekonomiuppföljning v4.xlsm raderades omedelbart');
+    $assert(($rulesReceipt['stats']['rules_aliased'] ?? 0) >= 14, 'DB-test: Alla 14 sammanslagna/omdöpta regelkategorier mappades till befintliga 2026-kategorier');
+
+    // Verifiera 0 dubbletter av huvudkategorier och att "Studiellån" normaliserades till "Studielån"
+    $groupRows = $pdo->query('SELECT id, name, flow_type FROM category_groups WHERE family_id = 1')->fetchAll();
+    $seenGroups = [];
+    $duplicateGroups = [];
+    $hasTypoStudielan = false;
+    $hasCorrectStudielan = false;
+    foreach ($groupRows as $gr) {
+        $norm = mb_strtolower(trim((string) $gr['name']), 'UTF-8');
+        if ($norm === 'studiellån') {
+            $hasTypoStudielan = true;
+        }
+        if ($norm === 'studielån') {
+            $hasCorrectStudielan = true;
+        }
+        if (isset($seenGroups[$norm])) {
+            $duplicateGroups[] = (string) $gr['name'];
+        }
+        $seenGroups[$norm] = true;
+    }
+    $assert($duplicateGroups === [], 'DB-test: 0 dubbletter av huvudkategorier efter Budget + Regler');
+    $assert(!$hasTypoStudielan && $hasCorrectStudielan, 'DB-test: Endast "Studielån" finns (aldrig "Studiellån")');
+
+    // Verifiera 0 dubbletter av underkategorier globalt över hela familjen
+    $catRows = $pdo->query('SELECT id, category_group_id, name FROM categories WHERE family_id = 1')->fetchAll();
+    $seenCats = [];
+    $duplicateCats = [];
+    $catNameById = [];
+    foreach ($catRows as $cr) {
+        $cid = (int) $cr['id'];
+        $cname = (string) $cr['name'];
+        $catNameById[$cid] = $cname;
+        $norm = mb_strtolower(trim($cname), 'UTF-8');
+        if (isset($seenCats[$norm])) {
+            $duplicateCats[] = $cname;
+        }
+        $seenCats[$norm] = $cid;
+    }
+    $assert($duplicateCats === [], 'DB-test: 0 dubbletter av underkategorier efter Budgetuträkning 2026 + Ekonomiuppföljning v4');
+    $assert(isset($seenCats['mat']) && !isset($seenCats['hus - el']), 'DB-test: "Mat" återanvändes globalt och äldre "Hus - el" skapades inte när "Huset, drift" fanns');
+
+    // Verifiera att reglerna mappades till exakt rätt 2026-budgetkategorier
+    $ruleRows = $pdo->query('SELECT pattern, target_category_id FROM categorization_rules WHERE family_id = 1')->fetchAll();
+    $ruleTargetByPattern = [];
+    foreach ($ruleRows as $rr) {
+        $ruleTargetByPattern[(string) $rr['pattern']] = $catNameById[(int) $rr['target_category_id']] ?? '';
+    }
+    $expectedRuleMappings = [
+        'LeasePlan'        => 'Bil, leasing',
+        'Transportstyrelsen' => 'Bil, skatt',
+        'Mekonomen Janne'  => 'Bil, service & rep.',
+        'Mekonomen Åsa'    => 'Bil, service & rep.',
+        'Ellevio'          => 'Huset, drift',
+        'Sopor Kommun'     => 'Huset, drift',
+        'VA-verket'        => 'Huset, drift',
+        'Folksam Hus'      => 'Huset, drift',
+        'SBAB Bolån'       => 'Huset, lån',
+        'Telia Bredband'   => 'Tele & Media',
+        'Synsam'           => 'Glasögon och Linser',
+        'Trygg-Hansa'      => 'Försäkringar, övrigt',
+        'Åhléns Present'   => 'Presenter & Julklappar',
+        'Stadium Hobby'    => 'Fritid',
+        'ICA Maxi'         => 'Mat',
+    ];
+    $allMappedOk = true;
+    foreach ($expectedRuleMappings as $pat => $expectedCat) {
+        if (($ruleTargetByPattern[$pat] ?? null) !== $expectedCat) {
+            $allMappedOk = false;
+            echo "  [DEBUG] Regel '{$pat}' mappades till '" . ($ruleTargetByPattern[$pat] ?? 'SAKNAS') . "', förväntade '{$expectedCat}'\n";
+        }
+    }
+    $assert($allMappedOk, 'DB-test: Samtliga 14 sammanslagna kategorinamn + befintlig "Mat" mappade regler till exakta 2026-kategorier');
+
+    // Verifiera exakta budgetsummor direkt från databasens budget_lines (efter 2x budgetimport + 1x regelimport)
+    $dbLineStmt = $pdo->query(
+        'SELECT g.flow_type, bl.amount_sek
+         FROM budget_lines bl
+         INNER JOIN budget_versions bv ON bv.id = bl.budget_version_id
+         INNER JOIN categories c ON c.id = bl.category_id
+         INNER JOIN category_groups g ON g.id = c.category_group_id
+         WHERE bl.family_id = 1 AND bv.budget_year = 2026 AND bv.version_no = 1'
+    );
+    $dbIncomeTotal = '0.00';
+    $dbExpenseAndSavingTotal = '0.00';
+    foreach ($dbLineStmt->fetchAll() as $row) {
+        $amt = DecimalMath::normalize((string) $row['amount_sek'], 2);
+        if ((string) $row['flow_type'] === 'INCOME') {
+            $dbIncomeTotal = DecimalMath::add($dbIncomeTotal, $amt, 2);
+        } else {
+            $dbExpenseAndSavingTotal = DecimalMath::add($dbExpenseAndSavingTotal, $amt, 2);
+        }
+    }
+    $assert($dbIncomeTotal === '1038500.00', 'DB-test: Exakt årsbudget intäkter i DB = 1 038 500,00 kr (0 ackumulering)');
+    $assert($dbExpenseAndSavingTotal === '974303.00', 'DB-test: Exakt årsbudget utgifter & sparande i DB = 974 303,00 kr (0 ackumulering)');
+
+    // 6C. Test av reset-funktionen: måste blockeras om transaktion finns i bank_transactions
+    $anyCatId = (int) $catRows[0]['id'];
+    $pdo->prepare(
+        "INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, row_hash, category_id)
+         VALUES (500, 1, 10, '2026-01-15', 'ICA Maxi', '-450.00', 'hash_test_1', :cid)"
+    )->execute([':cid' => $anyCatId]);
+
+    $blockedByTx = false;
+    $blockedMessage = '';
+    try {
+        $dbImporter->resetSeedData($ctxFamily1);
+    } catch (RuntimeException $e) {
+        $blockedByTx = true;
+        $blockedMessage = $e->getMessage();
+    }
+    $assert(
+        $blockedByTx && $blockedMessage === 'Kan inte rensa kategoriregistret eftersom det redan finns kopplade transaktioner.',
+        'DB-test: Reset blockerades med exakt felmeddelande när banktransaktion finns'
+    );
+    $assert((int) $pdo->query('SELECT COUNT(*) FROM categories WHERE family_id = 1')->fetchColumn() > 0, 'DB-test: Inga kategorier raderades när reset blockerades');
+
+    // Testa även spärr vid transaction_splits (utan kvarvarande bank_transactions krävs ej i praktiken, men verifiera med split kopplad)
+    $pdo->prepare(
+        "INSERT INTO transaction_splits (id, family_id, bank_transaction_id, category_id, amount_sek)
+         VALUES (600, 1, 500, :cid, '-200.00')"
+    )->execute([':cid' => $anyCatId]);
+    $blockedBySplit = false;
+    try {
+        $dbImporter->resetSeedData($ctxFamily1);
+    } catch (RuntimeException $e) {
+        $blockedBySplit = str_contains($e->getMessage(), 'kopplade transaktioner');
+    }
+    $assert($blockedBySplit, 'DB-test: Reset blockerades även när transaction_splits finns');
+
+    // Ta bort testtransaktionen och verifiera att reset nu rensar alla 5 tabeller i korrekt FK-ordning
+    $pdo->exec('DELETE FROM transaction_splits WHERE family_id = 1');
+    $pdo->exec('DELETE FROM bank_transactions WHERE family_id = 1');
+
+    $resetStats = $dbImporter->resetSeedData($ctxFamily1);
+    $assert($resetStats['deleted_budget_lines'] > 0, 'DB-test: Reset raderade budget_lines (' . $resetStats['deleted_budget_lines'] . ' st)');
+    $assert($resetStats['deleted_budget_versions'] === 1, 'DB-test: Reset raderade budget_versions (1 st)');
+    $assert($resetStats['deleted_rules'] >= 15, 'DB-test: Reset raderade categorization_rules (' . $resetStats['deleted_rules'] . ' st)');
+    $assert($resetStats['deleted_categories'] > 0, 'DB-test: Reset raderade categories (' . $resetStats['deleted_categories'] . ' st)');
+    $assert($resetStats['deleted_groups'] > 0, 'DB-test: Reset raderade category_groups (' . $resetStats['deleted_groups'] . ' st)');
+
+    $remainingSum = (int) $pdo->query('SELECT COUNT(*) FROM budget_lines WHERE family_id = 1')->fetchColumn()
+        + (int) $pdo->query('SELECT COUNT(*) FROM budget_versions WHERE family_id = 1')->fetchColumn()
+        + (int) $pdo->query('SELECT COUNT(*) FROM categorization_rules WHERE family_id = 1')->fetchColumn()
+        + (int) $pdo->query('SELECT COUNT(*) FROM categories WHERE family_id = 1')->fetchColumn()
+        + (int) $pdo->query('SELECT COUNT(*) FROM category_groups WHERE family_id = 1')->fetchColumn();
+    $assert($remainingSum === 0, 'DB-test: 0 rader kvar i alla 5 seed-tabeller för Familj 1 efter reset');
+
+    // Verifiera multi-tenant-isolering: Familj 2 ska vara helt orörd
+    $fam2Cats = (int) $pdo->query('SELECT COUNT(*) FROM categories WHERE family_id = 2')->fetchColumn();
+    $fam2Groups = (int) $pdo->query('SELECT COUNT(*) FROM category_groups WHERE family_id = 2')->fetchColumn();
+    $assert($fam2Cats === 1 && $fam2Groups === 1, 'DB-test: Multi-tenant-isolering OK — Familj 2 helt orörd av Familj 1:s reset');
+
+    // 6D. Verifiera fallback efter reset: om endast Ekonomiuppföljning v4.xlsm importeras utan 2026-budget
+    //     skapas de äldre underkategorierna utan budgetrader så reglerna ändå fungerar
+    $tmpRulesOnly = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'minekonomi_db_rules_only_' . bin2hex(random_bytes(6)) . '.xlsx';
+    createMergedLegacyRulesXlsx($tmpRulesOnly);
+    $rulesOnlyReceipt = $dbImporter->importFromTempFile(
+        $ctxFamily1,
+        $tmpRulesOnly,
+        'Ekonomiuppföljning v4.xlsm',
+        ExcelSeedImporter::MODE_RULES
+    );
+    $assert(($rulesOnlyReceipt['stats']['rules_aliased'] ?? -1) === 0, 'DB-test: Utan 2026-budget skapas inga alias-mappningar till saknade kategorier');
+    $legacyCatCount = (int) $pdo->query("SELECT COUNT(*) FROM categories WHERE family_id = 1 AND name = 'Hus - el'")->fetchColumn();
+    $assert($legacyCatCount === 1, 'DB-test: Utan 2026-budget skapas "Hus - el" som egen underkategori utan budgetrader');
+
+    Database::setConnection(null);
+}
 
 echo "\nResultat Fas 1.2: {$passed} godkända, {$failed} misslyckade.\n";
 exit($failed > 0 ? 1 : 0);
@@ -758,5 +1005,380 @@ function createRealisticBudgetWorkbookXlsx(string $path): void
 </worksheet>';
 
     $zip->addFromString('xl/worksheets/sheet7.xml', $sheet7);
+    $zip->close();
+}
+
+/**
+ * Skapar en in-memory SQLite-databas med PRAGMA foreign_keys = ON och relevanta tabeller
+ * från database/schema.sql för end-to-end-test av ExcelSeedImporter och resetSeedData().
+ */
+function createInMemorySeedTestDb(): PDO
+{
+    $pdo = new PDO('sqlite::memory:', null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $pdo->exec('PRAGMA foreign_keys = ON');
+
+    $pdo->exec('CREATE TABLE families (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL
+    )');
+    $pdo->exec('CREATE TABLE users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT NOT NULL
+    )');
+    $pdo->exec('CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        institution TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
+    )');
+    $pdo->exec("CREATE TABLE import_batches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NULL,
+        source_type TEXT NOT NULL,
+        original_filename TEXT NOT NULL,
+        file_hash_sha256 TEXT NULL,
+        status TEXT NOT NULL DEFAULT 'STAGING',
+        total_rows INTEGER NOT NULL DEFAULT 0,
+        inserted_new INTEGER NOT NULL DEFAULT 0,
+        skipped_duplicates INTEGER NOT NULL DEFAULT 0,
+        summary_json TEXT NULL,
+        uploaded_by_user_id INTEGER NOT NULL,
+        committed_at TEXT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )");
+    $pdo->exec('CREATE TABLE audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NULL,
+        user_id INTEGER NULL,
+        actor_role TEXT NOT NULL,
+        action TEXT NOT NULL,
+        entity_type TEXT NULL,
+        entity_id TEXT NULL,
+        metadata_json TEXT NULL,
+        ip_address TEXT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )');
+    $pdo->exec("CREATE TABLE category_groups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        flow_type TEXT NOT NULL,
+        color_hex TEXT NOT NULL DEFAULT '#0F766E',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        UNIQUE (family_id, name),
+        FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
+    )");
+    $pdo->exec('CREATE TABLE categories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        category_group_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        UNIQUE (family_id, category_group_id, name),
+        FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
+        FOREIGN KEY (category_group_id) REFERENCES category_groups(id) ON DELETE RESTRICT
+    )');
+    $pdo->exec('CREATE TABLE budget_versions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        budget_year INTEGER NOT NULL,
+        version_no INTEGER NOT NULL DEFAULT 1,
+        effective_from_month INTEGER NOT NULL DEFAULT 1,
+        label TEXT NOT NULL,
+        created_by_user_id INTEGER NULL,
+        UNIQUE (family_id, budget_year, version_no),
+        FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
+    )');
+    $pdo->exec("CREATE TABLE budget_lines (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        budget_version_id INTEGER NOT NULL,
+        category_id INTEGER NOT NULL,
+        month_no INTEGER NOT NULL,
+        amount_sek TEXT NOT NULL DEFAULT '0.00',
+        UNIQUE (family_id, budget_version_id, category_id, month_no),
+        FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
+        FOREIGN KEY (budget_version_id) REFERENCES budget_versions(id) ON DELETE CASCADE,
+        FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE CASCADE
+    )");
+    $pdo->exec("CREATE TABLE categorization_rules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 100,
+        match_type TEXT NOT NULL DEFAULT 'CONTAINS',
+        pattern TEXT NOT NULL,
+        target_category_id INTEGER NOT NULL,
+        always_review INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
+        FOREIGN KEY (target_category_id) REFERENCES categories(id) ON DELETE CASCADE
+    )");
+    $pdo->exec('CREATE TABLE bank_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        booking_date TEXT NOT NULL,
+        description_clean TEXT NOT NULL,
+        amount_sek TEXT NOT NULL,
+        row_hash TEXT NOT NULL,
+        category_id INTEGER NULL,
+        FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
+        FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE RESTRICT,
+        FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE SET NULL
+    )');
+    $pdo->exec('CREATE TABLE transaction_splits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        bank_transaction_id INTEGER NOT NULL,
+        category_id INTEGER NOT NULL,
+        amount_sek TEXT NOT NULL,
+        FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
+        FOREIGN KEY (bank_transaction_id) REFERENCES bank_transactions(id) ON DELETE CASCADE,
+        FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE RESTRICT
+    )');
+
+    $pdo->exec("INSERT INTO families (id, name) VALUES (1, 'Familj 1'), (2, 'Familj 2')");
+    $pdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@familj1.se')");
+    $pdo->exec("INSERT INTO accounts (id, family_id, institution, display_name) VALUES (10, 1, 'Skandiabanken', 'Allkonto')");
+
+    return $pdo;
+}
+
+/**
+ * Skapar en 2026-budgetfil för DB-test med:
+ * - Exakt 1 038 500 kr intäkter och 974 303 kr utgifter & sparande
+ * - Stavningsvarianten "Studiellån" i Budget Diagram (ska normaliseras till "Studielån")
+ * - Samtliga sammanslagna 2026-kategorinamn som regelfilen ska mappa mot.
+ */
+function createFull2026BudgetForDbTestXlsx(string $path): void
+{
+    $zip = new ZipArchive();
+    if ($zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+        throw new RuntimeException('Kunde inte skapa full 2026-budget test-.xlsx');
+    }
+
+    $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet4.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>');
+
+    $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>');
+
+    $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Avstämning" sheetId="1" r:id="rId1"/>
+    <sheet name="Budget Diagram" sheetId="2" r:id="rId2"/>
+    <sheet name="Budget inkomster" sheetId="3" r:id="rId3"/>
+    <sheet name="Budget utgifter" sheetId="4" r:id="rId4"/>
+  </sheets>
+</workbook>');
+
+    $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet4.xml"/>
+</Relationships>');
+
+    // sheet1: Avstämning (C1 = 2026)
+    $zip->addFromString('xl/worksheets/sheet1.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Budgetår</t></is></c><c r="C1"><v>2026</v></c></row>
+  </sheetData>
+</worksheet>');
+
+    // sheet2: Budget Diagram (med medveten stavningsvariant "Studiellån"!)
+    $zip->addFromString('xl/worksheets/sheet2.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="3"><c r="A3" t="inlineStr"><is><t>Utgifter</t></is></c></row>
+    <row r="4"><c r="A4" t="inlineStr"><is><t>Bilkostnader</t></is></c><c r="B4" t="inlineStr"><is><t>Bil, leasing</t></is></c></row>
+    <row r="5"><c r="B5" t="inlineStr"><is><t>Bil, skatt</t></is></c></row>
+    <row r="6"><c r="B6" t="inlineStr"><is><t>Bil, service &amp; rep.</t></is></c></row>
+    <row r="7"><c r="A7" t="inlineStr"><is><t>Huset</t></is></c><c r="B7" t="inlineStr"><is><t>Huset, drift</t></is></c></row>
+    <row r="8"><c r="B8" t="inlineStr"><is><t>Huset, lån</t></is></c></row>
+    <row r="9"><c r="A9" t="inlineStr"><is><t>Löpande utgifter</t></is></c><c r="B9" t="inlineStr"><is><t>Tele &amp; Media</t></is></c></row>
+    <row r="10"><c r="B10" t="inlineStr"><is><t>Glasögon och Linser</t></is></c></row>
+    <row r="11"><c r="B11" t="inlineStr"><is><t>Försäkringar, övrigt</t></is></c></row>
+    <row r="12"><c r="B12" t="inlineStr"><is><t>Presenter &amp; Julklappar</t></is></c></row>
+    <row r="13"><c r="B13" t="inlineStr"><is><t>Fritid</t></is></c></row>
+    <row r="14"><c r="B14" t="inlineStr"><is><t>Mat</t></is></c></row>
+    <row r="15"><c r="A15" t="inlineStr"><is><t>Studiellån</t></is></c><c r="B15" t="inlineStr"><is><t>Studielån CSN</t></is></c></row>
+    <row r="16"><c r="A16" t="inlineStr"><is><t>Sparande</t></is></c><c r="B16" t="inlineStr"><is><t>Sparande, långsiktigt</t></is></c></row>
+    <row r="17"><c r="B17" t="inlineStr"><is><t>SUMMA</t></is></c></row>
+  </sheetData>
+</worksheet>');
+
+    // sheet3: Budget inkomster = exakt 1 038 500 kr
+    $zip->addFromString('xl/worksheets/sheet3.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>Inkomster</t></is></c></row>
+    <row r="3">
+      <c r="A3" t="inlineStr"><is><t>Lön Janne</t></is></c>
+      <c r="D3"><v>52000</v></c><c r="E3"><v>52000</v></c><c r="F3"><v>52000</v></c>
+      <c r="G3"><v>52000</v></c><c r="H3"><v>52000</v></c><c r="I3"><v>52000</v></c>
+      <c r="J3"><v>52000</v></c><c r="K3"><v>52000</v></c><c r="L3"><v>52000</v></c>
+      <c r="M3"><v>52000</v></c><c r="N3"><v>52000</v></c><c r="O3"><v>52000</v></c>
+    </row>
+    <row r="4">
+      <c r="A4" t="inlineStr"><is><t>Lön Åsa</t></is></c>
+      <c r="D4"><v>33500</v></c><c r="E4"><v>33500</v></c><c r="F4"><v>33500</v></c>
+      <c r="G4"><v>33500</v></c><c r="H4"><v>33500</v></c><c r="I4"><v>33500</v></c>
+      <c r="J4"><v>33500</v></c><c r="K4"><v>33500</v></c><c r="L4"><v>33500</v></c>
+      <c r="M4"><v>33500</v></c><c r="N4"><v>33500</v></c><c r="O4"><v>33500</v></c>
+    </row>
+    <row r="5"><c r="A5" t="inlineStr"><is><t>Studiebidrag</t></is></c></row>
+    <row r="6"><c r="A6" t="inlineStr"><is><t>Semestertillägg</t></is></c><c r="D6"><v>2500</v></c><c r="L6"><v>10000</v></c></row>
+    <row r="7"><c r="A7" t="inlineStr"><is><t>Bonus</t></is></c></row>
+    <row r="8"><c r="A8" t="inlineStr"><is><t>Skatteåterbäring</t></is></c></row>
+    <row r="9"><c r="A9" t="inlineStr"><is><t>Summa</t></is></c></row>
+  </sheetData>
+</worksheet>');
+
+    // sheet4: Budget utgifter = exakt 974 303 kr
+    $monthCols = ['D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O'];
+    $buildRow = static function (int $r, string $cat, string $val, ?string $decOverride = null) use ($monthCols): string {
+        $escapedCat = htmlspecialchars($cat, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        $cells = "<c r=\"A{$r}\" t=\"inlineStr\"><is><t>{$escapedCat}</t></is></c><c r=\"B{$r}\" t=\"inlineStr\"><is><t>Summa:</t></is></c>";
+        foreach ($monthCols as $idx => $col) {
+            $v = ($idx === 11 && $decOverride !== null) ? $decOverride : $val;
+            $cells .= "<c r=\"{$col}{$r}\"><v>{$v}</v></c>";
+        }
+        return "<row r=\"{$r}\">{$cells}</row>\n";
+    };
+
+    $rowsXml = ''
+        . $buildRow(4, 'Bil, leasing', '5000')             //  60 000
+        . $buildRow(6, 'Bil, skatt', '500')                //   6 000
+        . $buildRow(8, 'Bil, service & rep.', '1000')      //  12 000
+        . $buildRow(10, 'Huset, drift', '4000')            //  48 000
+        . $buildRow(12, 'Huset, lån', '15000')             // 180 000
+        . $buildRow(14, 'Tele & Media', '1500')            //  18 000
+        . $buildRow(16, 'Glasögon och Linser', '250')      //   3 000
+        . $buildRow(18, 'Försäkringar, övrigt', '1000')    //  12 000
+        . $buildRow(20, 'Presenter & Julklappar', '1000')  //  12 000
+        . $buildRow(22, 'Fritid', '2000')                  //  24 000
+        . $buildRow(24, 'Studielån CSN', '1000')           //  12 000
+        . $buildRow(26, 'Sparande, långsiktigt', '10000')  // 120 000
+        . $buildRow(28, 'Mat', '40000', '27303');          // 467 303  => Totalt 974 303 kr
+
+    $zip->addFromString('xl/worksheets/sheet4.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>Utgifter</t></is></c></row>
+    ' . $rowsXml . '
+    <row r="30"><c r="A30" t="inlineStr"><is><t>Summa</t></is></c><c r="D30"><v>999999</v></c></row>
+  </sheetData>
+</worksheet>');
+
+    $zip->close();
+}
+
+/**
+ * Skapar en Ekonomiuppföljning v4.xlsm ("Hjälp data") för DB-test med:
+ * - Alla 14 äldre kategorinamn som i 2026-budgeten slagits ihop / bytt namn
+ * - Befintlig kategori "Mat" placerad under en ANNAN huvudkategori ("Mat & Hushåll") för att testa global unikhet
+ * - Extra kategori "Nfj - el" under "Norrfjärd"
+ * - Regler som pekar på samtliga kategorier ovan.
+ */
+function createMergedLegacyRulesXlsx(string $path): void
+{
+    $zip = new ZipArchive();
+    if ($zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+        throw new RuntimeException('Kunde inte skapa legacy-regler test-.xlsx');
+    }
+
+    $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>');
+
+    $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>');
+
+    $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Hjälp data" sheetId="1" r:id="rId1"/>
+  </sheets>
+</workbook>');
+
+    $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>');
+
+    $dataRows = [
+        ['Jannes bil leasing',       'Bil',                      'LeasePlan',          'Jannes bil leasing'],
+        ['Jannes bil skatt',         'Bil',                      'Transportstyrelsen', 'Jannes bil skatt'],
+        ['Jannes bil övrigt',        'Bil',                      'Mekonomen Janne',    'Jannes bil övrigt'],
+        ['Åsa bil övrigt',           'Bil',                      'Mekonomen Åsa',      'Åsa bil övrigt'],
+        ['Hus - el',                 'Hus kostnader',            'Ellevio',            'Hus - el'],
+        ['Hus - sopor',              'Hus kostnader',            'Sopor Kommun',       'Hus - sopor'],
+        ['Hus - vatten och avlopp',  'Hus kostnader',            'VA-verket',          'Hus - vatten och avlopp'],
+        ['Hus - försäkring',         'Hus kostnader',            'Folksam Hus',        'Hus - försäkring'],
+        ['Lån - hus',                'Hus kostnader',            'SBAB Bolån',         'Lån - hus'],
+        ['Tele Bredband Media',      'Övriga utgifter',          'Telia Bredband',     'Tele Bredband Media'],
+        ['Glasögon',                 'Övriga utgifter',          'Synsam',             'Glasögon'],
+        ['Försäkringar',             'Övriga utgifter',          'Trygg-Hansa',        'Försäkringar'],
+        ['Presenter och julklappar', 'Presenter och julklappar', 'Åhléns Present',     'Presenter och julklappar'],
+        ['Fritid och hobby',         'Övriga utgifter',          'Stadium Hobby',      'Fritid och hobby'],
+        ['Mat',                      'Mat & Hushåll',            'ICA Maxi',           'Mat'],
+        ['Nfj - el',                 'Norrfjärd',                'Fortum',             'Nfj - el'],
+    ];
+
+    $rowsXml = '<row r="2">
+      <c r="E2" t="inlineStr"><is><t>Kategorier</t></is></c>
+      <c r="F2" t="inlineStr"><is><t>Huvud kategori</t></is></c>
+      <c r="H2" t="inlineStr"><is><t>Innehåller</t></is></c>
+      <c r="I2" t="inlineStr"><is><t>Kategori</t></is></c>
+    </row>';
+
+    $r = 3;
+    foreach ($dataRows as [$sub, $grp, $pat, $ruleCat]) {
+        $eSub = htmlspecialchars($sub, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        $eGrp = htmlspecialchars($grp, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        $ePat = htmlspecialchars($pat, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        $eRC = htmlspecialchars($ruleCat, ENT_XML1 | ENT_QUOTES, 'UTF-8');
+        $rowsXml .= "
+    <row r=\"{$r}\">
+      <c r=\"E{$r}\" t=\"inlineStr\"><is><t>{$eSub}</t></is></c>
+      <c r=\"F{$r}\" t=\"inlineStr\"><is><t>{$eGrp}</t></is></c>
+      <c r=\"H{$r}\" t=\"inlineStr\"><is><t>{$ePat}</t></is></c>
+      <c r=\"I{$r}\" t=\"inlineStr\"><is><t>{$eRC}</t></is></c>
+    </row>";
+        $r++;
+    }
+
+    $zip->addFromString('xl/worksheets/sheet1.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>' . $rowsXml . '</sheetData>
+</worksheet>');
+
     $zip->close();
 }

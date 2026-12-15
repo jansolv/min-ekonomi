@@ -37,6 +37,7 @@ window.MinEkonomiAdmin = (() => {
     seedBatches: [],
     lastSeedReceipt: null,
     lastCleanupResult: null,
+    lastResetResult: null,
     accountModal: null, // null | { mode: 'create' | 'edit', account: obj|null }
     snapshotModal: null, // null | { accountId: int, loading: bool, data: obj|null }
     categoryModal: null, // null | { type: 'group' | 'category', mode: 'create' | 'edit', item: obj|null, groupId: int|null }
@@ -356,6 +357,7 @@ window.MinEkonomiAdmin = (() => {
   function renderExcelSeedTab() {
     const receipt = state.lastSeedReceipt;
     const cleanupOnly = state.lastCleanupResult;
+    const resetResult = state.lastResetResult;
 
     let receiptHtml = '';
     if (receipt) {
@@ -445,7 +447,7 @@ window.MinEkonomiAdmin = (() => {
             <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
               <div class="text-slate-500">Kategoriregler</div>
               <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.rules_upserted ?? 0}</div>
-              <div class="text-[11px] text-slate-600 tabular-nums">+${s.rules_created ?? 0} nya · ${s.rules_updated ?? 0} uppdaterade</div>
+              <div class="text-[11px] text-slate-600 tabular-nums">+${s.rules_created ?? 0} nya · ${s.rules_updated ?? 0} uppdaterade${(s.rules_aliased || 0) > 0 ? ` · ${s.rules_aliased} sammanslagna` : ''}</div>
             </div>
             <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
               <div class="text-slate-500">Budgetceller</div>
@@ -460,6 +462,22 @@ window.MinEkonomiAdmin = (() => {
         </div>
       `;
     }
+
+    const resetBanner = resetResult
+      ? `
+        <div class="rounded-xl border border-rose-200 bg-rose-50 p-4 text-xs text-rose-950">
+          <div class="font-semibold text-rose-900">Kategorier, regler &amp; budgetar har rensats</div>
+          <p class="mt-1 tabular-nums">
+            Borttagna budgetceller: <strong>${resetResult.deleted_budget_lines ?? 0}</strong> ·
+            Budgetversioner: <strong>${resetResult.deleted_budget_versions ?? 0}</strong> ·
+            Kategoriregler: <strong>${resetResult.deleted_rules ?? 0}</strong> ·
+            Underkategorier: <strong>${resetResult.deleted_categories ?? 0}</strong> ·
+            Huvudkategorier: <strong>${resetResult.deleted_groups ?? 0}</strong>
+          </p>
+          <p class="mt-1 text-rose-800">Familjen är nu nollställd inför en ren Excel Seed-import (rekommenderad ordning: 1. <code>Budgetuträkning 2026 ny.xlsx</code>, 2. <code>Ekonomiuppföljning v4.xlsm</code>).</p>
+        </div>
+      `
+      : '';
 
     const cleanupBanner = cleanupOnly
       ? `
@@ -503,14 +521,20 @@ window.MinEkonomiAdmin = (() => {
     return `
       <div class="space-y-5">
         <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50/60 px-4 py-3 text-xs text-teal-950">
-          <div>
+          <div class="min-w-0 flex-1">
             <strong>Dataminimering &amp; exakt kolumnläsning:</strong> Uppladdade Excel-filer parsas via exakt kolumnbokstav (<code>ZipArchive</code> + <code>SimpleXML</code>) och <strong>raderas omedelbart</strong> efter slutförd/avbruten import. Inga konton (kolumn A–C) eller transaktioner importeras.
           </div>
-          <button type="button" id="cleanup-misimported-btn" class="shrink-0 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100">
-            Rensa oanvända felimporterade kategorier
-          </button>
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <button type="button" id="cleanup-misimported-btn" class="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100">
+              Rensa oanvända felimporterade kategorier
+            </button>
+            <button type="button" id="reset-seed-data-btn" class="rounded-lg border border-rose-700 bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700">
+              Rensa kategorier, regler &amp; budgetar
+            </button>
+          </div>
         </div>
 
+        ${resetBanner}
         ${cleanupBanner}
         ${receiptHtml}
 
@@ -1181,7 +1205,39 @@ window.MinEkonomiAdmin = (() => {
       }
     });
 
-    // Excel Seed-import & Rensning av felimporterade kontokategorier
+    // Excel Seed-import, Rensning av felimporterade kontokategorier & Totalrensning av seed-data
+    container.querySelector('#reset-seed-data-btn')?.addEventListener('click', async (e) => {
+      if (
+        !window.confirm(
+          'VARNING: Detta raderar ALLA huvudkategorier, underkategorier, kategoriregler, budgetversioner och budgetrader för familjen.\n\nÅtgärden kan inte ångras (men blockeras automatiskt om familjen redan har bokförda transaktioner).\n\nVill du fortsätta och nollställa inför en ren ny-seedning?'
+        )
+      ) {
+        return;
+      }
+      const btn = e.currentTarget;
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Rensar…';
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/import/reset-seed.php', {
+          method: 'POST',
+          body: {},
+        });
+        state.lastResetResult = res.data.reset;
+        state.lastSeedReceipt = null;
+        state.lastCleanupResult = null;
+        window.MinEkonomiApp.toast(
+          res.data.message || 'Kategorier, regler och budgetar har rensats.',
+          'success'
+        );
+        render(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte rensa kategoriregistret.', 'error');
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+
     container.querySelector('#cleanup-misimported-btn')?.addEventListener('click', async (e) => {
       if (
         !window.confirm(
@@ -1226,6 +1282,7 @@ window.MinEkonomiAdmin = (() => {
           }
           const res = await window.MinEkonomiApp.apiUpload('/api/import/excel-seed.php', fd);
           state.lastSeedReceipt = res.data;
+          state.lastResetResult = null;
           window.MinEkonomiApp.toast('Excel Seed-import klar och källfilen har raderats.', 'success');
           form.reset();
           await loadTabData(container);

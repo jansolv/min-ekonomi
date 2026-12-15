@@ -58,6 +58,19 @@ if (str_contains($contentType, 'application/json')) {
         Response::ok(['cleanup' => $cleanup]);
     }
 
+    if ($action === 'reset_seed') {
+        $importer = new ExcelSeedImporter();
+        try {
+            $reset = $importer->resetSeedData($ctx);
+            Response::ok([
+                'reset'   => $reset,
+                'message' => 'Kategorier, kategoriregler och budgetar har rensats för familjen.',
+            ]);
+        } catch (RuntimeException $e) {
+            Response::error($e->getMessage(), 409, 'SEED_RESET_BLOCKED');
+        }
+    }
+
     Response::error('Okänd åtgärd för Excel Seed-endpointen.', 400, 'INVALID_ACTION');
 }
 

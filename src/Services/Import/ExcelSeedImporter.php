@@ -63,6 +63,33 @@ final class ExcelSeedImporter
         'vattenfall',
     ];
 
+    /** Kända stavningsvarianter för huvudkategorier (normaliserad nyckel => kanoniskt namn) */
+    private const GROUP_NAME_ALIASES = [
+        'studiellån' => 'Studielån',
+    ];
+
+    /**
+     * Sammanslagna eller omdöpta kategorinamn mellan äldre regelfil ("Ekonomiuppföljning v4.xlsm" / "Hjälp data")
+     * och 2026-budgeten ("Budgetuträkning 2026 ny.xlsx").
+     * Mappas automatiskt till mål-kategorin om den redan finns i familjen.
+     */
+    private const LEGACY_CATEGORY_ALIASES = [
+        'jannes bil leasing'       => 'Bil, leasing',
+        'jannes bil skatt'         => 'Bil, skatt',
+        'jannes bil övrigt'        => 'Bil, service & rep.',
+        'åsa bil övrigt'           => 'Bil, service & rep.',
+        'hus - el'                 => 'Huset, drift',
+        'hus - sopor'              => 'Huset, drift',
+        'hus - vatten och avlopp'  => 'Huset, drift',
+        'hus - försäkring'         => 'Huset, drift',
+        'lån - hus'                => 'Huset, lån',
+        'tele bredband media'      => 'Tele & Media',
+        'glasögon'                 => 'Glasögon och Linser',
+        'försäkringar'             => 'Försäkringar, övrigt',
+        'presenter och julklappar' => 'Presenter & Julklappar',
+        'fritid och hobby'         => 'Fritid',
+    ];
+
     /** Strikt månadsmappning för "Budget utgifter" och "Budget inkomster": kolumn D (mån 1) till O (mån 12) */
     private const BUDGET_MONTH_COLUMNS = [
         'D' => 1,
@@ -324,7 +351,7 @@ final class ExcelSeedImporter
                      inserted_new = :inserted,
                      skipped_duplicates = :updated,
                      summary_json = :summary,
-                     committed_at = NOW()
+                     committed_at = CURRENT_TIMESTAMP
                  WHERE id = :id AND family_id = :fid"
             )->execute([
                 ':total'    => $totalRows,
@@ -375,6 +402,96 @@ final class ExcelSeedImporter
     }
 
     /**
+     * Rensar familjens samtliga seed-data i strikt FK-ordning i en databastransaktion:
+     *   1. budget_lines (för familjens budget_versions)
+     *   2. budget_versions
+     *   3. categorization_rules
+     *   4. categories
+     *   5. category_groups
+     *
+     * Säkerhetsspärr: Blockerar totalrensningen om familjen redan har bokförda rader i
+     * bank_transactions eller transaction_splits.
+     *
+     * @return array{
+     *   deleted_budget_lines: int,
+     *   deleted_budget_versions: int,
+     *   deleted_rules: int,
+     *   deleted_categories: int,
+     *   deleted_groups: int
+     * }
+     */
+    public function resetSeedData(TenantContext $ctx): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        $pdo = $this->pdo ?? Database::connection();
+
+        $result = $this->runInTransaction($pdo, static function (PDO $tx) use ($familyId): array {
+            $txStmt = $tx->prepare('SELECT COUNT(*) FROM bank_transactions WHERE family_id = :fid');
+            $txStmt->execute([':fid' => $familyId]);
+            $txCount = (int) $txStmt->fetchColumn();
+
+            $splitStmt = $tx->prepare('SELECT COUNT(*) FROM transaction_splits WHERE family_id = :fid');
+            $splitStmt->execute([':fid' => $familyId]);
+            $splitCount = (int) $splitStmt->fetchColumn();
+
+            if ($txCount > 0 || $splitCount > 0) {
+                throw new RuntimeException(
+                    'Kan inte rensa kategoriregistret eftersom det redan finns kopplade transaktioner.'
+                );
+            }
+
+            // 1. budget_lines (för familjens budget_versions)
+            $delBudgetLines = $tx->prepare(
+                'DELETE FROM budget_lines
+                 WHERE family_id = :fid
+                   AND budget_version_id IN (SELECT id FROM budget_versions WHERE family_id = :fid2)'
+            );
+            $delBudgetLines->execute([':fid' => $familyId, ':fid2' => $familyId]);
+            $deletedBudgetLines = $delBudgetLines->rowCount();
+
+            // 2. budget_versions
+            $delBudgetVersions = $tx->prepare('DELETE FROM budget_versions WHERE family_id = :fid');
+            $delBudgetVersions->execute([':fid' => $familyId]);
+            $deletedBudgetVersions = $delBudgetVersions->rowCount();
+
+            // 3. categorization_rules
+            $delRules = $tx->prepare('DELETE FROM categorization_rules WHERE family_id = :fid');
+            $delRules->execute([':fid' => $familyId]);
+            $deletedRules = $delRules->rowCount();
+
+            // 4. categories
+            $delCategories = $tx->prepare('DELETE FROM categories WHERE family_id = :fid');
+            $delCategories->execute([':fid' => $familyId]);
+            $deletedCategories = $delCategories->rowCount();
+
+            // 5. category_groups
+            $delGroups = $tx->prepare('DELETE FROM category_groups WHERE family_id = :fid');
+            $delGroups->execute([':fid' => $familyId]);
+            $deletedGroups = $delGroups->rowCount();
+
+            return [
+                'deleted_budget_lines'    => $deletedBudgetLines,
+                'deleted_budget_versions' => $deletedBudgetVersions,
+                'deleted_rules'           => $deletedRules,
+                'deleted_categories'      => $deletedCategories,
+                'deleted_groups'          => $deletedGroups,
+            ];
+        });
+
+        Auth::auditLog(
+            $familyId,
+            $ctx->userId,
+            $ctx->actorRole(),
+            'EXCEL_SEED_DATA_RESET',
+            'category_group',
+            null,
+            $result
+        );
+
+        return $result;
+    }
+
+    /**
      * Säker rensning av felimporterade kontokategorier för verifierad familj.
      * Raderar ENDAST kategorier vars namn eller föräldragrupp matchar kända kontonamn eller familjens accounts.display_name
      * OCH som helt saknar kopplade banktransaktioner, splittar eller budgetrader med belopp != 0.
@@ -393,7 +510,7 @@ final class ExcelSeedImporter
         $familyId = $ctx->requireFamilyId();
         $pdo = $this->pdo ?? Database::connection();
 
-        $result = Database::transaction(static function (PDO $tx) use ($familyId, $extraAccountNames): array {
+        $result = $this->runInTransaction($pdo, static function (PDO $tx) use ($familyId, $extraAccountNames): array {
             $accStmt = $tx->prepare('SELECT display_name, institution FROM accounts WHERE family_id = :fid');
             $accStmt->execute([':fid' => $familyId]);
 
@@ -585,10 +702,10 @@ final class ExcelSeedImporter
                 continue;
             }
 
-            $pairKey = self::normalizeKey($mainGroup) . '::' . self::normalizeKey($subCat);
-            if (!isset($seenCatPairs[$pairKey])) {
-                $seenCatPairs[$pairKey] = true;
-                $cleanGroup = mb_substr($mainGroup, 0, 100);
+            $subKey = self::normalizeKey($subCat);
+            if (!isset($seenCatPairs[$subKey])) {
+                $seenCatPairs[$subKey] = true;
+                $cleanGroup = self::canonicalizeGroupName($mainGroup);
                 $cleanSub = mb_substr($subCat, 0, 100);
 
                 $categories[] = [
@@ -681,7 +798,7 @@ final class ExcelSeedImporter
             }
 
             if ($colA !== '' && !self::isHeaderLiteral($colA) && mb_strtolower($colA, 'UTF-8') !== 'utgifter') {
-                $currentGroup = mb_substr($colA, 0, 100);
+                $currentGroup = self::canonicalizeGroupName($colA);
             }
 
             if ($colB !== '' && $currentGroup !== '' && !self::isHeaderLiteral($colB)) {
@@ -742,7 +859,9 @@ final class ExcelSeedImporter
         ) use (&$entries, &$annualGrandTotal, $diagramMap): void {
             $cleanCat = mb_substr(self::cleanLabel($categoryName), 0, 100);
             $normCat = self::normalizeKey($cleanCat);
-            $diagramGroup = $diagramMap[$normCat] ?? null;
+            $diagramGroup = isset($diagramMap[$normCat])
+                ? self::canonicalizeGroupName($diagramMap[$normCat])
+                : null;
             $fallbackGroup = self::inferExpenseGroupFallback($cleanCat);
             $resolvedGroup = $diagramGroup ?? $fallbackGroup;
             $flowType = self::inferGroupFlowType($resolvedGroup);
@@ -996,6 +1115,58 @@ final class ExcelSeedImporter
     }
 
     /**
+     * Normaliserar kända stavningsvarianter för huvudkategorier (t.ex. "Studiellån" -> "Studielån").
+     */
+    public static function canonicalizeGroupName(string $groupName): string
+    {
+        $clean = mb_substr(self::cleanLabel($groupName), 0, 100);
+        $norm = self::normalizeKey($clean);
+        return self::GROUP_NAME_ALIASES[$norm] ?? $clean;
+    }
+
+    /**
+     * Returnerar motsvarande 2026-budgetkategori för ett äldre kategorinamn från Ekonomiuppföljning v4.xlsm,
+     * eller null om ingen sammanslagningsmappning finns.
+     */
+    public static function resolveLegacyCategoryAlias(string $categoryName): ?string
+    {
+        $norm = self::normalizeKey($categoryName);
+        return self::LEGACY_CATEGORY_ALIASES[$norm] ?? null;
+    }
+
+    /**
+     * Kör callback i transaktion på angiven PDO-anslutning (stödjer både injicerad test-PDO och Database::connection()).
+     *
+     * @template T
+     * @param callable(PDO): T $callback
+     * @return T
+     */
+    private function runInTransaction(PDO $pdo, callable $callback): mixed
+    {
+        if ($this->pdo === null) {
+            return Database::transaction($callback);
+        }
+
+        $started = !$pdo->inTransaction();
+        if ($started) {
+            $pdo->beginTransaction();
+        }
+
+        try {
+            $result = $callback($pdo);
+            if ($started) {
+                $pdo->commit();
+            }
+            return $result;
+        } catch (Throwable $e) {
+            if ($started && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
      * @param array<string, mixed> $parsed
      * @return array<string, mixed>
      */
@@ -1003,7 +1174,7 @@ final class ExcelSeedImporter
     {
         $familyId = $ctx->requireFamilyId();
 
-        return Database::transaction(static function (PDO $tx) use ($familyId, $ctx, $parsed): array {
+        return $this->runInTransaction($pdo, static function (PDO $tx) use ($familyId, $ctx, $parsed): array {
             $groupsCreated = 0;
             $groupsExistingMatched = [];
             $categoriesCreated = 0;
@@ -1011,6 +1182,7 @@ final class ExcelSeedImporter
             $categoriesUpserted = 0;
             $rulesCreated = 0;
             $rulesUpdated = 0;
+            $rulesAliased = 0;
             $budgetYearsImported = [];
             $budgetRowsPerYear = [];
             $budgetLinesPerYear = [];
@@ -1021,34 +1193,45 @@ final class ExcelSeedImporter
                 $parsed['budget_data']['skipped_rows'] ?? []
             );
 
-            // Ladda befintliga huvudkategorier för familjen (inkl. ev. arkiverade så vi kan återaktivera)
-            $groupCache = []; // norm(name) => ['id' => int, 'name' => string, 'is_active' => int]
-            $groupNameById = [];
-            $gStmt = $tx->prepare('SELECT id, name, is_active FROM category_groups WHERE family_id = :fid');
+            // Ladda befintliga huvudkategorier för hela familjen (inkl. ev. arkiverade så vi kan återaktivera)
+            $groupCache = []; // norm(canonical(name)) => ['id' => int, 'name' => string, 'is_active' => int]
+            $groupById = [];  // id => ['id' => int, 'name' => string, 'is_active' => int]
+            $gStmt = $tx->prepare(
+                'SELECT id, name, is_active FROM category_groups WHERE family_id = :fid ORDER BY is_active DESC, id ASC'
+            );
             $gStmt->execute([':fid' => $familyId]);
             foreach ($gStmt->fetchAll() as $g) {
                 $gid = (int) $g['id'];
                 $gName = (string) $g['name'];
-                $groupCache[self::normalizeKey($gName)] = [
+                $normKey = self::normalizeKey(self::canonicalizeGroupName($gName));
+                $entry = [
                     'id'        => $gid,
                     'name'      => $gName,
                     'is_active' => (int) $g['is_active'],
                 ];
-                $groupNameById[$gid] = $gName;
+                if (!isset($groupCache[$normKey])) {
+                    $groupCache[$normKey] = $entry;
+                }
+                $groupById[$gid] = $entry;
             }
 
-            // Ladda befintliga underkategorier för familjen
-            $catByLower = []; // norm(name) => ['id' => int, 'group_id' => int, 'is_active' => int]
-            $catByGroupAndLower = []; // group_id . '::' . norm(name) => ['id' => int, 'is_active' => int]
-            $cStmt = $tx->prepare('SELECT id, category_group_id, name, is_active FROM categories WHERE family_id = :fid');
+            // Ladda befintliga underkategorier globalt över hela familjen (aldrig dubbletter över huvudkategorier)
+            $catByLower = []; // norm(name) => ['id' => int, 'group_id' => int, 'name' => string, 'is_active' => int]
+            $cStmt = $tx->prepare(
+                'SELECT id, category_group_id, name, is_active FROM categories WHERE family_id = :fid ORDER BY is_active DESC, id ASC'
+            );
             $cStmt->execute([':fid' => $familyId]);
             foreach ($cStmt->fetchAll() as $c) {
-                $normName = self::normalizeKey((string) $c['name']);
-                $gid = (int) $c['category_group_id'];
-                $cid = (int) $c['id'];
-                $isActive = (int) $c['is_active'];
-                $catByLower[$normName] = ['id' => $cid, 'group_id' => $gid, 'is_active' => $isActive];
-                $catByGroupAndLower[$gid . '::' . $normName] = ['id' => $cid, 'is_active' => $isActive];
+                $cName = (string) $c['name'];
+                $normName = self::normalizeKey($cName);
+                if (!isset($catByLower[$normName])) {
+                    $catByLower[$normName] = [
+                        'id'        => (int) $c['id'],
+                        'group_id'  => (int) $c['category_group_id'],
+                        'name'      => $cName,
+                        'is_active' => (int) $c['is_active'],
+                    ];
+                }
             }
 
             $maxSortStmt = $tx->prepare('SELECT COALESCE(MAX(sort_order), 0) FROM category_groups WHERE family_id = :fid');
@@ -1056,17 +1239,29 @@ final class ExcelSeedImporter
             $maxGroupSort = (int) $maxSortStmt->fetchColumn();
             $paletteIdx = count($groupCache);
 
-            $upsertGroup = $tx->prepare(
+            $findGroupGlobal = $tx->prepare(
+                'SELECT id, name, is_active
+                 FROM category_groups
+                 WHERE family_id = :fid AND LOWER(TRIM(name)) = LOWER(TRIM(:name))
+                 ORDER BY is_active DESC, id ASC
+                 LIMIT 1'
+            );
+            $insertGroup = $tx->prepare(
                 'INSERT INTO category_groups (family_id, name, flow_type, color_hex, sort_order, is_active)
-                 VALUES (:fid, :name, :flow, :color, :sort, 1)
-                 ON DUPLICATE KEY UPDATE is_active = 1, id = LAST_INSERT_ID(id)'
+                 VALUES (:fid, :name, :flow, :color, :sort, 1)'
             );
             $reactivateGroup = $tx->prepare('UPDATE category_groups SET is_active = 1 WHERE id = :id AND family_id = :fid');
 
-            $upsertCategory = $tx->prepare(
+            $findCategoryGlobal = $tx->prepare(
+                'SELECT id, category_group_id, name, is_active
+                 FROM categories
+                 WHERE family_id = :fid AND LOWER(TRIM(name)) = LOWER(TRIM(:name))
+                 ORDER BY is_active DESC, id ASC
+                 LIMIT 1'
+            );
+            $insertCategory = $tx->prepare(
                 'INSERT INTO categories (family_id, category_group_id, name, sort_order, is_active)
-                 VALUES (:fid, :gid, :name, :sort, 1)
-                 ON DUPLICATE KEY UPDATE is_active = 1, id = LAST_INSERT_ID(id)'
+                 VALUES (:fid, :gid, :name, :sort, 1)'
             );
             $reactivateCategory = $tx->prepare('UPDATE categories SET is_active = 1 WHERE id = :id AND family_id = :fid');
 
@@ -1074,15 +1269,16 @@ final class ExcelSeedImporter
                 $tx,
                 $familyId,
                 &$groupCache,
-                &$groupNameById,
+                &$groupById,
                 &$maxGroupSort,
                 &$paletteIdx,
                 &$groupsCreated,
                 &$groupsExistingMatched,
-                $upsertGroup,
+                $findGroupGlobal,
+                $insertGroup,
                 $reactivateGroup
             ): int {
-                $cleanGroup = self::cleanLabel($groupName);
+                $cleanGroup = self::canonicalizeGroupName($groupName);
                 $normGroup = self::normalizeKey($cleanGroup);
 
                 if (isset($groupCache[$normGroup])) {
@@ -1090,7 +1286,26 @@ final class ExcelSeedImporter
                     if ($groupCache[$normGroup]['is_active'] !== 1) {
                         $reactivateGroup->execute([':id' => $gid, ':fid' => $familyId]);
                         $groupCache[$normGroup]['is_active'] = 1;
+                        if (isset($groupById[$gid])) {
+                            $groupById[$gid]['is_active'] = 1;
+                        }
                     }
+                    $groupsExistingMatched[$gid] = true;
+                    return $gid;
+                }
+
+                // Extra global DB-kontroll på (family_id, LOWER(TRIM(name))) innan INSERT
+                $findGroupGlobal->execute([':fid' => $familyId, ':name' => $cleanGroup]);
+                $dbGroup = $findGroupGlobal->fetch();
+                if (is_array($dbGroup)) {
+                    $gid = (int) $dbGroup['id'];
+                    $dbName = (string) $dbGroup['name'];
+                    if ((int) $dbGroup['is_active'] !== 1) {
+                        $reactivateGroup->execute([':id' => $gid, ':fid' => $familyId]);
+                    }
+                    $entry = ['id' => $gid, 'name' => $dbName, 'is_active' => 1];
+                    $groupCache[$normGroup] = $entry;
+                    $groupById[$gid] = $entry;
                     $groupsExistingMatched[$gid] = true;
                     return $gid;
                 }
@@ -1099,7 +1314,7 @@ final class ExcelSeedImporter
                 $color = self::NORDIC_PALETTE[$paletteIdx % count(self::NORDIC_PALETTE)];
                 $paletteIdx++;
 
-                $upsertGroup->execute([
+                $insertGroup->execute([
                     ':fid'   => $familyId,
                     ':name'  => $cleanGroup,
                     ':flow'  => $flowType,
@@ -1107,71 +1322,222 @@ final class ExcelSeedImporter
                     ':sort'  => $maxGroupSort,
                 ]);
                 $gid = (int) $tx->lastInsertId();
-                if ($upsertGroup->rowCount() === 1) {
-                    $groupsCreated++;
-                } else {
-                    $groupsExistingMatched[$gid] = true;
-                }
+                $groupsCreated++;
 
-                $groupCache[$normGroup] = ['id' => $gid, 'name' => $cleanGroup, 'is_active' => 1];
-                $groupNameById[$gid] = $cleanGroup;
+                $entry = ['id' => $gid, 'name' => $cleanGroup, 'is_active' => 1];
+                $groupCache[$normGroup] = $entry;
+                $groupById[$gid] = $entry;
                 return $gid;
+            };
+
+            $reuseExistingCategory = static function (array &$catEntry) use (
+                $familyId,
+                &$groupCache,
+                &$groupById,
+                &$categoriesExistingMatched,
+                &$categoriesUpserted,
+                $reactivateCategory,
+                $reactivateGroup
+            ): int {
+                $cid = (int) $catEntry['id'];
+                if ((int) $catEntry['is_active'] !== 1) {
+                    $reactivateCategory->execute([':id' => $cid, ':fid' => $familyId]);
+                    $catEntry['is_active'] = 1;
+                }
+                $parentGid = (int) $catEntry['group_id'];
+                if (isset($groupById[$parentGid]) && (int) $groupById[$parentGid]['is_active'] !== 1) {
+                    $reactivateGroup->execute([':id' => $parentGid, ':fid' => $familyId]);
+                    $groupById[$parentGid]['is_active'] = 1;
+                    $pNorm = self::normalizeKey(self::canonicalizeGroupName($groupById[$parentGid]['name']));
+                    if (isset($groupCache[$pNorm])) {
+                        $groupCache[$pNorm]['is_active'] = 1;
+                    }
+                }
+                $categoriesExistingMatched[$cid] = true;
+                $categoriesUpserted++;
+                return $cid;
             };
 
             $ensureCategoryUnderGroup = static function (string $groupName, string $catName, string $flowType) use (
                 $tx,
                 $familyId,
                 $ensureGroup,
+                $reuseExistingCategory,
                 &$catByLower,
-                &$catByGroupAndLower,
                 &$categoriesCreated,
-                &$categoriesExistingMatched,
                 &$categoriesUpserted,
-                $upsertCategory,
-                $reactivateCategory
+                $findCategoryGlobal,
+                $insertCategory
             ): int {
-                $groupId = $ensureGroup($groupName, $flowType);
-                $cleanCat = self::cleanLabel($catName);
+                $cleanCat = mb_substr(self::cleanLabel($catName), 0, 100);
                 $normCat = self::normalizeKey($cleanCat);
-                $compositeKey = $groupId . '::' . $normCat;
 
-                if (isset($catByGroupAndLower[$compositeKey])) {
-                    $cid = $catByGroupAndLower[$compositeKey]['id'];
-                    if ($catByGroupAndLower[$compositeKey]['is_active'] !== 1) {
-                        $reactivateCategory->execute([':id' => $cid, ':fid' => $familyId]);
-                        $catByGroupAndLower[$compositeKey]['is_active'] = 1;
-                    }
-                    $categoriesExistingMatched[$cid] = true;
-                    $categoriesUpserted++;
-                    return $cid;
+                // Global unikhet per familj: återanvänd alltid befintlig underkategori oavsett huvudkategori
+                if (isset($catByLower[$normCat])) {
+                    return $reuseExistingCategory($catByLower[$normCat]);
                 }
 
-                $upsertCategory->execute([
+                // Extra global DB-kontroll på (family_id, LOWER(TRIM(name))) innan huvudkategori/underkategori skapas
+                $findCategoryGlobal->execute([':fid' => $familyId, ':name' => $cleanCat]);
+                $dbCat = $findCategoryGlobal->fetch();
+                if (is_array($dbCat)) {
+                    $catByLower[$normCat] = [
+                        'id'        => (int) $dbCat['id'],
+                        'group_id'  => (int) $dbCat['category_group_id'],
+                        'name'      => (string) $dbCat['name'],
+                        'is_active' => (int) $dbCat['is_active'],
+                    ];
+                    return $reuseExistingCategory($catByLower[$normCat]);
+                }
+
+                $groupId = $ensureGroup($groupName, $flowType);
+
+                $insertCategory->execute([
                     ':fid'  => $familyId,
                     ':gid'  => $groupId,
                     ':name' => $cleanCat,
-                    ':sort' => (count($catByGroupAndLower) + 1) * 10,
+                    ':sort' => (count($catByLower) + 1) * 10,
                 ]);
                 $cid = (int) $tx->lastInsertId();
-                if ($upsertCategory->rowCount() === 1) {
-                    $categoriesCreated++;
-                } else {
-                    $categoriesExistingMatched[$cid] = true;
-                }
+                $categoriesCreated++;
 
-                $catByGroupAndLower[$compositeKey] = ['id' => $cid, 'is_active' => 1];
-                $catByLower[$normCat] = ['id' => $cid, 'group_id' => $groupId, 'is_active' => 1];
+                $catByLower[$normCat] = [
+                    'id'        => $cid,
+                    'group_id'  => $groupId,
+                    'name'      => $cleanCat,
+                    'is_active' => 1,
+                ];
                 $categoriesUpserted++;
 
                 return $cid;
             };
 
-            // 1. Kategorier från Hjälp data (strikt kolumn E & F)
+            // 1. Månadsbudgetar från Budget inkomster & Budget utgifter (ersätter budget_lines för importerat år)
+            $findVersion = $tx->prepare(
+                'SELECT id FROM budget_versions WHERE family_id = :fid AND budget_year = :yr AND version_no = 1 LIMIT 1'
+            );
+            $insertVersion = $tx->prepare(
+                "INSERT INTO budget_versions (family_id, budget_year, version_no, effective_from_month, label, created_by_user_id)
+                 VALUES (:fid, :yr, 1, 1, 'Ursprunglig budget (Excel Seed)', :uid)"
+            );
+            $deleteVersionLines = $tx->prepare(
+                'DELETE FROM budget_lines WHERE family_id = :fid AND budget_version_id = :vid'
+            );
+            $insertLine = $tx->prepare(
+                'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
+                 VALUES (:fid, :vid, :cid, :month, :amt)'
+            );
+            $updateLine = $tx->prepare(
+                'UPDATE budget_lines
+                 SET amount_sek = :amt
+                 WHERE family_id = :fid AND budget_version_id = :vid AND category_id = :cid AND month_no = :month'
+            );
+
+            $mergedLonRemoved = false;
+            $hasDetailedSalaryRows = (bool) ($parsed['budget_data']['has_detailed_salary_rows'] ?? false);
+            $importedVersionIds = [];
+
+            foreach ($parsed['budget_data']['years'] as $year => $entries) {
+                $yearInt = (int) $year;
+                $findVersion->execute([':fid' => $familyId, ':yr' => $yearInt]);
+                $vRow = $findVersion->fetch();
+
+                if (is_array($vRow)) {
+                    $versionId = (int) $vRow['id'];
+                } else {
+                    $insertVersion->execute([
+                        ':fid' => $familyId,
+                        ':yr'  => $yearInt,
+                        ':uid' => $ctx->userId,
+                    ]);
+                    $versionId = (int) $tx->lastInsertId();
+                }
+
+                // Ersätt budgetrader för målversionen (ingen ackumulering/dubbelräkning vid omkörning)
+                $deleteVersionLines->execute([
+                    ':fid' => $familyId,
+                    ':vid' => $versionId,
+                ]);
+
+                $importedVersionIds[] = $versionId;
+                $rowsThisYear = 0;
+                $linesThisYear = 0;
+                $writtenLineKeys = [];
+
+                foreach ($entries as $entry) {
+                    $normCat = self::normalizeKey($entry['category']);
+
+                    // Prioriterad huvudkategorilösning för utgifter:
+                    // 1. Budget Diagram (diagram_group, kanoniserad t.ex. Studiellån -> Studielån)
+                    // 2. Befintlig kategori i databasen med samma namn (skiftlägesokänsligt)
+                    // 3. Prefix-/nyckelordsfallback (fallback_group)
+                    if (($entry['kind'] ?? 'EXPENSE') === 'INCOME') {
+                        $resolvedGroup = 'Intäkter';
+                        $resolvedFlow = 'INCOME';
+                    } elseif (!empty($entry['diagram_group'])) {
+                        $resolvedGroup = self::canonicalizeGroupName((string) $entry['diagram_group']);
+                        $resolvedFlow = self::inferGroupFlowType($resolvedGroup);
+                    } elseif (isset($catByLower[$normCat], $groupById[$catByLower[$normCat]['group_id']])) {
+                        $resolvedGroup = $groupById[$catByLower[$normCat]['group_id']]['name'];
+                        $resolvedFlow = self::inferGroupFlowType($resolvedGroup);
+                    } else {
+                        $resolvedGroup = self::canonicalizeGroupName((string) ($entry['fallback_group'] ?? 'Löpande utgifter'));
+                        $resolvedFlow = self::inferGroupFlowType($resolvedGroup);
+                    }
+
+                    $catId = $ensureCategoryUnderGroup($resolvedGroup, $entry['category'], $resolvedFlow);
+                    $rowsThisYear++;
+
+                    foreach ($entry['months'] as $monthNo => $amountSek) {
+                        $monthInt = (int) $monthNo;
+                        $normalizedAmt = DecimalMath::normalize($amountSek, 2);
+                        $lineKey = $versionId . ':' . $catId . ':' . $monthInt;
+
+                        if (isset($writtenLineKeys[$lineKey])) {
+                            $updateLine->execute([
+                                ':fid'   => $familyId,
+                                ':vid'   => $versionId,
+                                ':cid'   => $catId,
+                                ':month' => $monthInt,
+                                ':amt'   => $normalizedAmt,
+                            ]);
+                        } else {
+                            $insertLine->execute([
+                                ':fid'   => $familyId,
+                                ':vid'   => $versionId,
+                                ':cid'   => $catId,
+                                ':month' => $monthInt,
+                                ':amt'   => $normalizedAmt,
+                            ]);
+                            $writtenLineKeys[$lineKey] = true;
+                        }
+                        $linesThisYear++;
+                        $budgetLinesUpserted++;
+                    }
+                }
+
+                $budgetYearsImported[] = $yearInt;
+                $budgetRowsPerYear[(string) $yearInt] = $rowsThisYear;
+                $budgetLinesPerYear[(string) $yearInt] = $linesThisYear;
+            }
+
+            // 2. Kategorier från Hjälp data (strikt kolumn E & F)
             foreach ($parsed['rules_data']['categories'] as $catDef) {
+                // Om äldre kategorinamn slagits ihop med en befintlig 2026-budgetkategori i familjen:
+                // återanvänd den befintliga kategorin utan att skapa dubblett eller extra huvudkategori.
+                $aliasTarget = self::resolveLegacyCategoryAlias($catDef['category']);
+                if ($aliasTarget !== null) {
+                    $normAlias = self::normalizeKey($aliasTarget);
+                    if (isset($catByLower[$normAlias])) {
+                        $reuseExistingCategory($catByLower[$normAlias]);
+                        continue;
+                    }
+                }
+
                 $ensureCategoryUnderGroup($catDef['group'], $catDef['category'], $catDef['flow_type']);
             }
 
-            // 2. Prioriterade regler från Hjälp data (strikt kolumn H & I)
+            // 3. Prioriterade regler från Hjälp data (strikt kolumn H & I)
             $findRule = $tx->prepare(
                 "SELECT id FROM categorization_rules
                  WHERE family_id = :fid AND match_type = 'CONTAINS'
@@ -1193,7 +1559,36 @@ final class ExcelSeedImporter
 
             foreach ($parsed['rules_data']['rules'] as $rule) {
                 $normTarget = self::normalizeKey($rule['category']);
-                $matched = $catByLower[$normTarget] ?? null;
+                $matched = null;
+
+                // 3a. Mappa äldre/sammanslagna kategorinamn till motsvarande befintlig kategori i familjen
+                $aliasTarget = self::resolveLegacyCategoryAlias($rule['category']);
+                if ($aliasTarget !== null) {
+                    $normAlias = self::normalizeKey($aliasTarget);
+                    if (isset($catByLower[$normAlias])) {
+                        $matched = $catByLower[$normAlias];
+                        $rulesAliased++;
+                    }
+                }
+
+                // 3b. Exakt match (skiftlägesokänsligt) i hela familjens kategoriregister
+                if ($matched === null && isset($catByLower[$normTarget])) {
+                    $matched = $catByLower[$normTarget];
+                }
+
+                // 3c. Om äldre kategorinamn saknar motsvarande sammanslagen kategori i familjen:
+                //     skapa underkategorin utan budgetrader så att regeln kan kopplas.
+                if ($matched === null && $aliasTarget !== null) {
+                    $fallbackGroup = $rule['group'] ?? self::inferExpenseGroupFallback($rule['category']);
+                    $fallbackFlow = self::inferGroupFlowType($fallbackGroup);
+                    $createdCatId = $ensureCategoryUnderGroup($fallbackGroup, $rule['category'], $fallbackFlow);
+                    $matched = $catByLower[$normTarget] ?? [
+                        'id'        => $createdCatId,
+                        'group_id'  => 0,
+                        'name'      => $rule['category'],
+                        'is_active' => 1,
+                    ];
+                }
 
                 if ($matched === null) {
                     $skippedRows[] = [
@@ -1234,93 +1629,12 @@ final class ExcelSeedImporter
                 }
             }
 
-            // 3. Månadsbudgetar från Budget inkomster & Budget utgifter (med prioriterad huvudkategorilösning)
-            $findVersion = $tx->prepare(
-                'SELECT id FROM budget_versions WHERE family_id = :fid AND budget_year = :yr AND version_no = 1 LIMIT 1'
-            );
-            $insertVersion = $tx->prepare(
-                "INSERT INTO budget_versions (family_id, budget_year, version_no, effective_from_month, label, created_by_user_id)
-                 VALUES (:fid, :yr, 1, 1, 'Ursprunglig budget (Excel Seed)', :uid)"
-            );
-            $upsertLine = $tx->prepare(
-                'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
-                 VALUES (:fid, :vid, :cid, :month, :amt)
-                 ON DUPLICATE KEY UPDATE amount_sek = VALUES(amount_sek)'
-            );
-
-            $mergedLonRemoved = false;
-            $hasDetailedSalaryRows = (bool) ($parsed['budget_data']['has_detailed_salary_rows'] ?? false);
-            $importedVersionIds = [];
-
-            foreach ($parsed['budget_data']['years'] as $year => $entries) {
-                $yearInt = (int) $year;
-                $findVersion->execute([':fid' => $familyId, ':yr' => $yearInt]);
-                $vRow = $findVersion->fetch();
-
-                if (is_array($vRow)) {
-                    $versionId = (int) $vRow['id'];
-                } else {
-                    $insertVersion->execute([
-                        ':fid' => $familyId,
-                        ':yr'  => $yearInt,
-                        ':uid' => $ctx->userId,
-                    ]);
-                    $versionId = (int) $tx->lastInsertId();
-                }
-
-                $importedVersionIds[] = $versionId;
-                $rowsThisYear = 0;
-                $linesThisYear = 0;
-
-                foreach ($entries as $entry) {
-                    $normCat = self::normalizeKey($entry['category']);
-
-                    // Prioriterad huvudkategorilösning för utgifter:
-                    // 1. Budget Diagram (diagram_group)
-                    // 2. Befintlig kategori i databasen med samma namn (skiftlägesokänsligt)
-                    // 3. Prefix-/nyckelordsfallback (fallback_group)
-                    if (($entry['kind'] ?? 'EXPENSE') === 'INCOME') {
-                        $resolvedGroup = 'Intäkter';
-                        $resolvedFlow = 'INCOME';
-                    } elseif (!empty($entry['diagram_group'])) {
-                        $resolvedGroup = (string) $entry['diagram_group'];
-                        $resolvedFlow = self::inferGroupFlowType($resolvedGroup);
-                    } elseif (isset($catByLower[$normCat], $groupNameById[$catByLower[$normCat]['group_id']])) {
-                        $resolvedGroup = $groupNameById[$catByLower[$normCat]['group_id']];
-                        $resolvedFlow = self::inferGroupFlowType($resolvedGroup);
-                    } else {
-                        $resolvedGroup = (string) ($entry['fallback_group'] ?? 'Löpande utgifter');
-                        $resolvedFlow = self::inferGroupFlowType($resolvedGroup);
-                    }
-
-                    $catId = $ensureCategoryUnderGroup($resolvedGroup, $entry['category'], $resolvedFlow);
-                    $rowsThisYear++;
-
-                    foreach ($entry['months'] as $monthNo => $amountSek) {
-                        $upsertLine->execute([
-                            ':fid'   => $familyId,
-                            ':vid'   => $versionId,
-                            ':cid'   => $catId,
-                            ':month' => (int) $monthNo,
-                            ':amt'   => DecimalMath::normalize($amountSek, 2),
-                        ]);
-                        $linesThisYear++;
-                        $budgetLinesUpserted++;
-                    }
-                }
-
-                $budgetYearsImported[] = $yearInt;
-                $budgetRowsPerYear[(string) $yearInt] = $rowsThisYear;
-                $budgetLinesPerYear[(string) $yearInt] = $linesThisYear;
-            }
-
             // Radera tidigare ihopslagen "Lön"-kategori under "Intäkter" (samt dess budget_lines) om den saknar kopplade transaktioner
             if ($hasDetailedSalaryRows && isset($groupCache['intäkter'])) {
                 $intakterGroupId = (int) $groupCache['intäkter']['id'];
-                $lonKey = $intakterGroupId . '::lön';
 
-                if (isset($catByGroupAndLower[$lonKey])) {
-                    $lonCatId = (int) $catByGroupAndLower[$lonKey]['id'];
+                if (isset($catByLower['lön']) && (int) $catByLower['lön']['group_id'] === $intakterGroupId) {
+                    $lonCatId = (int) $catByLower['lön']['id'];
 
                     $txCntStmt = $tx->prepare('SELECT COUNT(*) FROM bank_transactions WHERE family_id = :fid AND category_id = :cid');
                     $txCntStmt->execute([':fid' => $familyId, ':cid' => $lonCatId]);
@@ -1333,6 +1647,7 @@ final class ExcelSeedImporter
                     if ($txCount === 0 && $splitCount === 0) {
                         $tx->prepare('DELETE FROM categories WHERE family_id = :fid AND id = :cid')
                             ->execute([':fid' => $familyId, ':cid' => $lonCatId]);
+                        unset($catByLower['lön']);
                         $mergedLonRemoved = true;
                     } elseif ($importedVersionIds !== []) {
                         $vPlaceholders = implode(',', array_fill(0, count($importedVersionIds), '?'));
@@ -1368,6 +1683,7 @@ final class ExcelSeedImporter
                 'categories_total'         => $totalCatsAfter,
                 'rules_created'            => $rulesCreated,
                 'rules_updated'            => $rulesUpdated,
+                'rules_aliased'            => $rulesAliased,
                 'rules_upserted'           => $rulesCreated + $rulesUpdated,
                 'income_categories_count'  => (int) ($parsed['budget_data']['income_categories_count'] ?? 0),
                 'expense_categories_count' => (int) ($parsed['budget_data']['expense_categories_count'] ?? 0),
