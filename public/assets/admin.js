@@ -369,9 +369,19 @@ window.MinEkonomiAdmin = (() => {
               ${yearKeys
                 .map(
                   (yr) =>
-                    `<span class="inline-flex items-center rounded-md border border-emerald-200 bg-white px-2.5 py-1 font-medium text-slate-800 tabular-nums">${esc(yr)}: ${rowsPerYear[yr]} rader (${linesPerYear[yr] || 0} celler)</span>`
+                    `<span class="inline-flex items-center rounded-md border border-emerald-200 bg-white px-2.5 py-1 font-medium text-slate-800 tabular-nums">${esc(yr)}: ${rowsPerYear[yr]} kategorier (${linesPerYear[yr] || 0} månadsceller)</span>`
                 )
                 .join('')}
+              ${
+                (s.income_categories_count || 0) > 0
+                  ? `<span class="inline-flex items-center rounded-md border border-emerald-200 bg-white px-2.5 py-1 font-medium text-emerald-800 tabular-nums">Intäkter: ${s.income_categories_count} kat · ${formatKr(s.income_annual_total_sek, 0)}</span>`
+                  : ''
+              }
+              ${
+                (s.expense_categories_count || 0) > 0
+                  ? `<span class="inline-flex items-center rounded-md border border-emerald-200 bg-white px-2.5 py-1 font-medium text-slate-800 tabular-nums">Utgifter &amp; sparande: ${s.expense_categories_count} kat · ${formatKr(s.expense_annual_total_sek, 0)}</span>`
+                  : ''
+              }
             </div>`
           : '';
 
@@ -523,17 +533,17 @@ window.MinEkonomiAdmin = (() => {
             </button>
           </form>
 
-          <!-- Kort 2: Budgetar 2025-2026 -->
+          <!-- Kort 2: Budgetar 2026 -->
           <form id="excel-seed-budget-form" class="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
             <div>
-              <span class="inline-flex rounded bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">Steg 2 · "Inmatning budget" (A–P) &amp; "Budget inkomster" (A, D–O)</span>
-              <h3 class="mt-2 text-base font-semibold text-slate-900">Månadsbudgetar (2025–2026)</h3>
-              <p class="mt-1 text-xs text-slate-500">Ladda upp <code>Budgetuträkning 2026 ny.xlsx</code>. Hämtar kostnader/sparande från <em>Inmatning budget</em> (även 0-kr-rader) samt detaljerade löner/intäkter från <em>Budget inkomster</em> utan dubbelräkning mot samlingsraden <code>Lön</code>.</p>
+              <span class="inline-flex rounded bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">Steg 2 · "Budget utgifter", "Budget inkomster" &amp; "Budget Diagram"</span>
+              <h3 class="mt-2 text-base font-semibold text-slate-900">Månadsbudget (årsbudget Jan–Dec)</h3>
+              <p class="mt-1 text-xs text-slate-500">Ladda upp <code>Budgetuträkning 2026 ny.xlsx</code>. Hämtar samtliga utgifts- och sparkategorier från <em>Budget utgifter</em> (inkl. 0-kr-rader), detaljerade löner/intäkter från <em>Budget inkomster</em> samt huvudkategorier från <em>Budget Diagram</em> (fliken <em>Inmatning budget</em> ignoreras).</p>
             </div>
             <input type="hidden" name="mode" value="BUDGET">
             <input type="file" name="file" accept=".xlsx,.xlsm" required class="block w-full rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3 text-xs text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-teal-700 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-teal-800">
             <button type="submit" class="w-full rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
-              Importera månadsbudgetar
+              Importera månadsbudget
             </button>
           </form>
         </div>

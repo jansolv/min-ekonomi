@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.2)
+# Implementeringsplan: Min Ekonomi (v1.3)
 
-> **Version:** v1.2 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.3 | **Senast uppdaterad:** 2026-12-15
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation v1.0** och **Arkitekturspecifikation v1.0**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -53,7 +53,7 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
   * [x] Kategorihantering (`CategoryService.php`, `/api/categories/index.php`): Huvud- och underkategorier med `flow_type` samt svensk standardmall (13 huvudkategorier & 43 underkategorier), plus familjemedlemmar & inbjudningar (`/api/family/members.php`).
 
-  * [x] **Excel Seed Importer (`XlsxReader.php`, `ExcelSeedImporter.php`, `/api/import/excel-seed.php`):** Ren PHP `.xlsx`/`.xlsm`-parser (`ZipArchive` + `SimpleXML`) som importerar kategoriträd och prioriterade kategoriregler från `Ekonomiuppföljning v4.xlsm` (fliken `Hjälp data`, inkl. `always_review = 1` för Ellevio/Fortum) samt månadsbudgetar (2025–2026) från `Budgetuträkning 2026 ny.xlsx` (fliken `Inmatning budget`) med omedelbar radering av källfil i `try ... finally`.
+  * [x] **Excel Seed Importer (`XlsxReader.php`, `ExcelSeedImporter.php`, `/api/import/excel-seed.php`):** Ren PHP `.xlsx`/`.xlsm`-parser (`ZipArchive` + `SimpleXML`) som importerar kategoriträd och prioriterade kategoriregler från `Ekonomiuppföljning v4.xlsm` (fliken `Hjälp data`, inkl. `always_review = 1` för Ellevio/Fortum) samt komplett månadsbudget från `Budgetuträkning 2026 ny.xlsx` (flikarna `Budget utgifter`, `Budget inkomster`, `Budget Diagram` och `Avstämning!C1`, inkl. `0 kr`-kategorier och kontrollerade årssummor) med omedelbar radering av källfil i `try ... finally`.
 
   * [x] **Budget & Prognos (`/budget`, `BudgetAndForecastEngine.php`, `/api/budget/{index,revisions}.php`, `budget.js`, `admin.js`):** 12-månaders matris med sticky kolumner, tangentbordsnavigering, snabbverktyg (*Samma alla månader*, *Fördela kvartalsvis*, *Kopiera föregående år*), löpande budgetrevidering (`effective_from_month` med jämförelse mot v1) samt deterministisk helårsprognos (`bcmath`, 0 AI-tokens) och CLI-verifiering (`tests/verify_phase1_2.php`).
 
@@ -120,3 +120,4 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | v1.0 | 2026-12-15 | Ursprunglig implementeringsplan och RTM (Fas 1.1–2.2) samt leveransmarkering av Fas 1.1. |
 | v1.1 | 2026-12-15 | Lade till `VERSION` och `AppVersion.php` under Fas 1.1 samt införde standardiserad dokumentversionshantering. |
 | v1.2 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.2 (Konton, Kategorier, Excel Seed, Familjemedlemmar, Budget & Prognos) som levererade. |
+| v1.3 | 2026-12-15 | Uppdaterade Fas 1.2 Excel Seed Importer-beskrivningen till att spegla läsning från `Budget utgifter`, `Budget inkomster`, `Budget Diagram` och `Avstämning!C1` istället för `Inmatning budget`. |

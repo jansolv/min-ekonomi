@@ -104,15 +104,16 @@ if ($head !== 'PK') {
 }
 
 $mode = strtoupper(trim((string) ($_POST['mode'] ?? ExcelSeedImporter::MODE_AUTO)));
-$fallbackYear = isset($_POST['budget_year']) && ctype_digit((string) $_POST['budget_year'])
-    ? (int) $_POST['budget_year']
+$rawYear = $_POST['target_year'] ?? $_POST['budget_year'] ?? null;
+$targetYear = ($rawYear !== null && ctype_digit((string) $rawYear))
+    ? (int) $rawYear
     : null;
 $cleanupMisimported = ($_POST['cleanup_misimported'] ?? '1') !== '0';
 
 $importer = new ExcelSeedImporter();
 
 try {
-    $receipt = $importer->importFromTempFile($ctx, $tmpPath, $originalName, $mode, $fallbackYear, $cleanupMisimported);
+    $receipt = $importer->importFromTempFile($ctx, $tmpPath, $originalName, $mode, $targetYear, $cleanupMisimported);
     Response::ok($receipt, [], 201);
 } catch (RuntimeException|InvalidArgumentException $e) {
     if (is_file($tmpPath)) {

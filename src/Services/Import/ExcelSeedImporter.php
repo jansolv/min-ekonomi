@@ -15,17 +15,15 @@ use RuntimeException;
 use Throwable;
 
 /**
- * Engångsimport av kategoriträd, prioriterade kategoriregler (Ekonomiuppföljning v4.xlsm, fliken "Hjälp data")
- * samt månadsbudgetar 2025–2026 (Budgetuträkning 2026 ny.xlsx, fliken "Inmatning budget").
- *
- * Låst kolumnmappning (läser strikt via Excel-cellens kolumnbokstav r="E10"):
- * - Hjälp data (rad 2 = rubriker, data fr.o.m. rad 3):
- *     * A–C ignoreras helt (Kontonummer, Kontonamn, Bank — aldrig kategorier!)
- *     * E = Underkategori (Kategorier), F = Huvudkategori (Huvud kategori)
- *     * H = Innehåller (pattern), I = Kategori (matchas mot underkategori i kolumn E/DB)
- * - Inmatning budget (rad 1 = rubriker, data fr.o.m. rad 2):
- *     * A = Typ, B = Huvudkategori, C = Kategori, D = År (4-siffrigt heltal), E–P = Januari (1)..December (12)
- *     * Hoppar ALDRIG över rader bara för att månadsbeloppen är 0 kr.
+ * Engångsimport av:
+ * 1. Kategoriträd & prioriterade regler från Ekonomiuppföljning v4.xlsm → fliken "Hjälp data"
+ *    (rad 2 = rubriker, data fr.o.m. rad 3; kolumn A–C ignoreras, E=Underkategori, F=Huvudkategori, H=Innehåller, I=Kategori).
+ * 2. Komplett årsbudget från Budgetuträkning 2026 ny.xlsx → flikarna:
+ *    - "Budget Diagram" (valfri huvudkategorimappning under Utgifter: kolumn A=Huvudkategori, B=Underkategori)
+ *    - "Budget utgifter" (rad 3+, kolumn A=kategoriblock, B="Summa:" eller radsumma som fallback, D–O=Jan–Dec)
+ *    - "Budget inkomster" (rad 3+ tills tom A eller "Summa", kolumn A=underkategori under Intäkter, D–O=Jan–Dec)
+ *    - "Avstämning" (cell C1 för budgetår, fallback filnamn / 2026).
+ *    Fliken "Inmatning budget" är ofullständig och används INTE.
  *
  * Säkerhetskrav:
  * - Importerar ALDRIG historiska transaktioner från Excel-filerna.
@@ -65,24 +63,8 @@ final class ExcelSeedImporter
         'vattenfall',
     ];
 
-    /** Strikt månadsmappning för Inmatning budget: kolumn E (mån 1) till P (mån 12), oberoende av rubriktext i rad 1 */
+    /** Strikt månadsmappning för "Budget utgifter" och "Budget inkomster": kolumn D (mån 1) till O (mån 12) */
     private const BUDGET_MONTH_COLUMNS = [
-        'E' => 1,
-        'F' => 2,
-        'G' => 3,
-        'H' => 4,
-        'I' => 5,
-        'J' => 6,
-        'K' => 7,
-        'L' => 8,
-        'M' => 9,
-        'N' => 10,
-        'O' => 11,
-        'P' => 12,
-    ];
-
-    /** Strikt månadsmappning för Budget inkomster: kolumn D (mån 1) till O (mån 12) */
-    private const INCOME_BUDGET_MONTH_COLUMNS = [
         'D' => 1,
         'E' => 2,
         'F' => 3,
@@ -117,7 +99,7 @@ final class ExcelSeedImporter
     public function parseAndCleanupFile(
         string $tmpFilePath,
         string $mode = self::MODE_AUTO,
-        ?int $fallbackBudgetYear = null,
+        ?int $targetYear = null,
         string $originalFilename = ''
     ): array {
         $resolvedMode = strtoupper(trim($mode));
@@ -139,18 +121,25 @@ final class ExcelSeedImporter
                 'rows_scanned'           => 0,
             ];
             $budgetData = [
-                'years'                     => [],
-                'skipped_rows'              => [],
-                'rows_scanned'              => 0,
-                'has_detailed_salary_rows'  => false,
-                'income_entries_count'      => 0,
+                'budget_year'              => null,
+                'years'                    => [],
+                'diagram_group_map'        => [],
+                'income_categories_count'  => 0,
+                'expense_categories_count' => 0,
+                'income_annual_total_sek'  => '0.00',
+                'expense_annual_total_sek' => '0.00',
+                'has_detailed_salary_rows' => false,
+                'skipped_rows'             => [],
+                'rows_scanned'             => 0,
             ];
 
             $helpSheet = $reader->findSheetName('Hjälp data')
                 ?? $reader->findSheetName('Hjälpdata');
 
-            $budgetSheet = $reader->findSheetName('Inmatning budget');
+            $expenseSheet = $reader->findSheetName('Budget utgifter');
             $incomeSheet = $reader->findSheetName('Budget inkomster');
+            $diagramSheet = $reader->findSheetName('Budget Diagram');
+            $reconcileSheet = $reader->findSheetName('Avstämning');
 
             if ($resolvedMode === self::MODE_RULES || ($resolvedMode === self::MODE_AUTO && $helpSheet !== null)) {
                 if ($helpSheet === null) {
@@ -165,24 +154,47 @@ final class ExcelSeedImporter
                 $rowsScanned += $rulesData['rows_scanned'];
             }
 
-            if ($resolvedMode === self::MODE_BUDGET || ($resolvedMode === self::MODE_AUTO && ($budgetSheet !== null || $incomeSheet !== null))) {
-                if ($budgetSheet === null && $incomeSheet === null) {
-                    throw new RuntimeException('Kunde inte hitta fliken "Inmatning budget" eller "Budget inkomster" i uppladdad Excel-fil.');
+            if (
+                $resolvedMode === self::MODE_BUDGET
+                || ($resolvedMode === self::MODE_AUTO && ($expenseSheet !== null || $incomeSheet !== null))
+            ) {
+                if ($expenseSheet === null && $incomeSheet === null) {
+                    throw new RuntimeException(
+                        'Kunde inte hitta fliken "Budget utgifter" eller "Budget inkomster" i uppladdad Excel-fil.'
+                    );
                 }
 
-                if ($budgetSheet !== null) {
-                    $rowsByCol = $reader->readSheetRowsByColumnLetter($budgetSheet);
-                    $parsedBudget = self::parseBudgetInputSheet($rowsByCol, $budgetSheet);
-                    $budgetData['years'] = $parsedBudget['years'];
-                    $budgetData['skipped_rows'] = array_merge($budgetData['skipped_rows'], $parsedBudget['skipped_rows']);
-                    $budgetData['rows_scanned'] += $parsedBudget['rows_scanned'];
+                // 1. Identifiera budgetår: explicit target_year → Avstämning!C1 → filnamn → fallback 2026
+                $avstamningYear = null;
+                if ($reconcileSheet !== null) {
+                    $recRows = $reader->readSheetRowsByColumnLetter($reconcileSheet);
+                    $avstamningYear = self::extractYearFromCell((string) ($recRows[1]['C'] ?? ''));
+                }
+                $resolvedYear = $targetYear
+                    ?? $avstamningYear
+                    ?? self::inferYearFromFilename($originalFilename)
+                    ?? 2026;
+
+                $budgetData['budget_year'] = $resolvedYear;
+
+                // 2. Läs huvudkategorimappning från Budget Diagram (om fliken finns)
+                $diagramMap = [];
+                if ($diagramSheet !== null) {
+                    $diagramRows = $reader->readSheetRowsByColumnLetter($diagramSheet);
+                    $diagramParsed = self::parseBudgetDiagramSheet($diagramRows);
+                    $diagramMap = $diagramParsed['map'];
+                    $budgetData['diagram_group_map'] = $diagramMap;
                     $sheetsRead[] = [
-                        'sheet_name'   => $budgetSheet,
-                        'rows_scanned' => $parsedBudget['rows_scanned'],
+                        'sheet_name'   => $diagramSheet,
+                        'rows_scanned' => $diagramParsed['rows_scanned'],
                     ];
-                    $rowsScanned += $parsedBudget['rows_scanned'];
+                    $rowsScanned += $diagramParsed['rows_scanned'];
+                    $budgetData['rows_scanned'] += $diagramParsed['rows_scanned'];
                 }
 
+                $yearEntries = [];
+
+                // 3. Läs samtliga intäktskategorier från Budget inkomster (rad 3+, kolumn A & D–O)
                 if ($incomeSheet !== null) {
                     $incomeRowsByCol = $reader->readSheetRowsByColumnLetter($incomeSheet);
                     $parsedIncome = self::parseBudgetIncomeSheet($incomeRowsByCol, $incomeSheet);
@@ -193,16 +205,35 @@ final class ExcelSeedImporter
                     $rowsScanned += $parsedIncome['rows_scanned'];
                     $budgetData['rows_scanned'] += $parsedIncome['rows_scanned'];
                     $budgetData['has_detailed_salary_rows'] = $parsedIncome['has_detailed_salary_rows'];
-                    $budgetData['income_entries_count'] = count($parsedIncome['entries']);
+                    $budgetData['income_categories_count'] = count($parsedIncome['entries']);
+                    $budgetData['income_annual_total_sek'] = $parsedIncome['annual_total_sek'];
 
-                    if ($parsedIncome['entries'] !== []) {
-                        $targetYears = array_keys($budgetData['years']);
-                        if ($targetYears === []) {
-                            $targetYears = [$fallbackBudgetYear ?? self::inferYearFromFilename($originalFilename) ?? (int) date('Y')];
-                        }
-
-                        $budgetData = self::mergeDetailedIncomeEntries($budgetData, $parsedIncome['entries'], $targetYears, $parsedIncome['has_detailed_salary_rows']);
+                    foreach ($parsedIncome['entries'] as $entry) {
+                        $yearEntries[] = $entry;
                     }
+                }
+
+                // 4. Läs samtliga utgifts- och sparkategorier från Budget utgifter (rad 3+, kolumn A/B & D–O)
+                if ($expenseSheet !== null) {
+                    $expenseRowsByCol = $reader->readSheetRowsByColumnLetter($expenseSheet);
+                    $parsedExpenses = self::parseBudgetExpensesSheet($expenseRowsByCol, $diagramMap, $expenseSheet);
+                    $sheetsRead[] = [
+                        'sheet_name'   => $expenseSheet,
+                        'rows_scanned' => $parsedExpenses['rows_scanned'],
+                    ];
+                    $rowsScanned += $parsedExpenses['rows_scanned'];
+                    $budgetData['rows_scanned'] += $parsedExpenses['rows_scanned'];
+                    $budgetData['expense_categories_count'] = count($parsedExpenses['entries']);
+                    $budgetData['expense_annual_total_sek'] = $parsedExpenses['annual_total_sek'];
+                    $budgetData['skipped_rows'] = array_merge($budgetData['skipped_rows'], $parsedExpenses['skipped_rows']);
+
+                    foreach ($parsedExpenses['entries'] as $entry) {
+                        $yearEntries[] = $entry;
+                    }
+                }
+
+                if ($yearEntries !== []) {
+                    $budgetData['years'][$resolvedYear] = $yearEntries;
                 }
             }
 
@@ -212,7 +243,7 @@ final class ExcelSeedImporter
                 && $budgetData['years'] === []
             ) {
                 throw new RuntimeException(
-                    'Inga igenkända kategorier, regler eller budgetrader hittades. Kontrollera att filen innehåller fliken "Hjälp data" eller "Inmatning budget".'
+                    'Inga igenkända kategorier, regler eller budgetrader hittades. Kontrollera att filen innehåller "Hjälp data", "Budget utgifter" eller "Budget inkomster".'
                 );
             }
 
@@ -243,7 +274,7 @@ final class ExcelSeedImporter
         string $tmpFilePath,
         string $originalFilename,
         string $mode = self::MODE_AUTO,
-        ?int $fallbackBudgetYear = null,
+        ?int $targetYear = null,
         bool $cleanupMisimported = true
     ): array {
         $familyId = $ctx->requireFamilyId();
@@ -268,7 +299,7 @@ final class ExcelSeedImporter
 
         try {
             // parseAndCleanupFile garanterar @unlink($tmpFilePath) i finally!
-            $parsed = $this->parseAndCleanupFile($tmpFilePath, $mode, $fallbackBudgetYear, $safeFilename);
+            $parsed = $this->parseAndCleanupFile($tmpFilePath, $mode, $targetYear, $safeFilename);
 
             $cleanupStats = null;
             if ($cleanupMisimported) {
@@ -620,107 +651,186 @@ final class ExcelSeedImporter
     }
 
     /**
-     * Låst parser för Budgetuträkning 2026 ny.xlsx → fliken "Inmatning budget".
-     * - Rad 1 = rubriker (förlitar sig INTE på rubriktext i P1), data fr.o.m. rad 2
-     * - Kolumn A = Typ (Intäkt, Kostnad, Sparande, etc.)
-     * - Kolumn B = Huvudkategori
-     * - Kolumn C = Kategori (underkategori)
-     * - Kolumn D = År (giltigt 4-siffrigt heltal, t.ex. 2025 eller 2026)
-     * - Kolumn E–P = Januari (1) till December (12)
-     * - Hoppar ALDRIG över en giltig rad bara för att Jan–Dec är 0 kr.
+     * Läser huvudkategorimappningen under "Utgifter" i fliken "Budget Diagram" (fr.o.m. rad 4 tills SUMMA i kolumn B).
+     * - Kolumn A (när ifylld) sätter aktuell Huvudkategori (t.ex. Bilkostnader, Huset, Löpande utgifter, Studielån, Sparande).
+     * - Kolumn B mappas (skiftlägesokänsligt) till aktuell Huvudkategori.
      *
      * @param array<int, array<string, string>> $rowsByCol
-     * @return array{
-     *   years: array<int, list<array{row: int, type: string, group: string, flow_type: string, category: string, months: array<int, string>}>>,
-     *   skipped_rows: list<array<string, mixed>>,
-     *   rows_scanned: int
-     * }
+     * @return array{map: array<string, string>, rows_scanned: int}
      */
-    public static function parseBudgetInputSheet(array $rowsByCol, string $sheetLabel = 'Inmatning budget'): array
+    public static function parseBudgetDiagramSheet(array $rowsByCol): array
     {
-        $years = [];
-        $skippedRows = [];
+        $map = [];
+        $currentGroup = '';
         $rowsScanned = 0;
 
         foreach ($rowsByCol as $rowNum => $row) {
-            if ($rowNum < 2) {
+            if ($rowNum < 4) {
                 continue;
             }
             $rowsScanned++;
 
-            $typeCol = self::cleanLabel((string) ($row['A'] ?? ''));
-            $groupCol = self::cleanLabel((string) ($row['B'] ?? ''));
-            $catCol = self::cleanLabel((string) ($row['C'] ?? ''));
-            $yearRaw = trim((string) ($row['D'] ?? ''));
+            $colA = self::cleanLabel((string) ($row['A'] ?? ''));
+            $colB = self::cleanLabel((string) ($row['B'] ?? ''));
 
-            // Helt tom datarad i A–D: hoppa tyst om inga meningsfulla kolumner finns
-            if ($typeCol === '' && $groupCol === '' && $catCol === '' && $yearRaw === '') {
-                continue;
+            if ($colB !== '' && preg_match('/^summa\b/iu', $colB) === 1) {
+                break;
+            }
+            if ($colA !== '' && preg_match('/^(summa|totalt)\b/iu', $colA) === 1) {
+                break;
             }
 
-            if (self::isHeaderLiteral($groupCol) || self::isHeaderLiteral($catCol)) {
-                continue;
+            if ($colA !== '' && !self::isHeaderLiteral($colA) && mb_strtolower($colA, 'UTF-8') !== 'utgifter') {
+                $currentGroup = mb_substr($colA, 0, 100);
             }
 
-            // Validera att både Kategori (kolumn C) och giltigt 4-siffrigt årtal (kolumn D) finns
-            if ($catCol === '') {
-                $skippedRows[] = [
-                    'sheet'  => $sheetLabel,
-                    'row'    => $rowNum,
-                    'type'   => 'budget',
-                    'value'  => $groupCol !== '' ? $groupCol : ($typeCol !== '' ? $typeCol : "Rad {$rowNum}"),
-                    'reason' => 'Saknar underkategori i kolumn C',
-                ];
-                continue;
+            if ($colB !== '' && $currentGroup !== '' && !self::isHeaderLiteral($colB)) {
+                $map[self::normalizeKey($colB)] = $currentGroup;
             }
-
-            if (preg_match('/^(20\d{2})(?:\.0+)?$/', $yearRaw, $ym) !== 1) {
-                $skippedRows[] = [
-                    'sheet'  => $sheetLabel,
-                    'row'    => $rowNum,
-                    'type'   => 'budget',
-                    'value'  => ($groupCol !== '' ? "{$groupCol} / " : '') . $catCol . ($yearRaw !== '' ? " (År: {$yearRaw})" : ''),
-                    'reason' => 'Saknar giltigt 4-siffrigt årtal i kolumn D',
-                ];
-                continue;
-            }
-
-            $year = (int) $ym[1];
-            $resolvedGroup = $groupCol !== '' ? $groupCol : 'Övrigt';
-
-            // Läs alltid samtliga 12 månader E (1) .. P (12) — även om beloppen är 0 kr
-            $months = [];
-            for ($m = 1; $m <= 12; $m++) {
-                $months[$m] = '0.00';
-            }
-
-            foreach (self::BUDGET_MONTH_COLUMNS as $colLetter => $monthNo) {
-                $rawVal = trim((string) ($row[$colLetter] ?? ''));
-                if ($rawVal === '' || $rawVal === '-' || $rawVal === '−') {
-                    continue;
-                }
-                $months[$monthNo] = self::parseExcelMoneyValue($rawVal);
-            }
-
-            $cleanGroup = mb_substr($resolvedGroup, 0, 100);
-            $cleanCat = mb_substr($catCol, 0, 100);
-
-            $years[$year][] = [
-                'row'       => $rowNum,
-                'type'      => $typeCol,
-                'group'     => $cleanGroup,
-                'flow_type' => self::inferGroupFlowType($cleanGroup, $typeCol),
-                'category'  => $cleanCat,
-                'months'    => $months,
-            ];
         }
 
-        ksort($years);
+        return [
+            'map'          => $map,
+            'rows_scanned' => $rowsScanned,
+        ];
+    }
+
+    /**
+     * Läser samtliga utgifts- och sparkategorier från fliken "Budget utgifter" (fr.o.m. rad 3, kolumn D–O = Jan–Dec):
+     * - Icke-tom kolumn A som inte börjar med "(" och inte är Summa/Totalt startar ett nytt kategoriblock.
+     * - När kolumn B (trimmad, skiftlägesokänsligt, med/utan kolon) är "summa" läses blockets 12 månadsbelopp från D–O.
+     * - Om ett block saknar Summa:-rad används summan av blockets enskilda rader som fallback.
+     * - Importerar ALLA kategorier, inklusive de med 0 kr i alla 12 månader.
+     *
+     * @param array<int, array<string, string>> $rowsByCol
+     * @param array<string, string> $diagramMap norm(subcategory) => mainGroup
+     * @return array{
+     *   entries: list<array{
+     *     row: int,
+     *     kind: string,
+     *     category: string,
+     *     diagram_group: ?string,
+     *     fallback_group: string,
+     *     group: string,
+     *     flow_type: string,
+     *     months: array<int, string>,
+     *     annual_total_sek: string
+     *   }>,
+     *   annual_total_sek: string,
+     *   skipped_rows: list<array<string, mixed>>,
+     *   rows_scanned: int
+     * }
+     */
+    public static function parseBudgetExpensesSheet(
+        array $rowsByCol,
+        array $diagramMap = [],
+        string $sheetLabel = 'Budget utgifter'
+    ): array {
+        $entries = [];
+        $skippedRows = [];
+        $rowsScanned = 0;
+        $annualGrandTotal = '0.00';
+
+        $currentCategory = null;
+        $currentStartRow = 0;
+        $pendingRowSums = self::zeroMonths();
+
+        $finalizeBlock = static function (
+            string $categoryName,
+            int $startRow,
+            array $months
+        ) use (&$entries, &$annualGrandTotal, $diagramMap): void {
+            $cleanCat = mb_substr(self::cleanLabel($categoryName), 0, 100);
+            $normCat = self::normalizeKey($cleanCat);
+            $diagramGroup = $diagramMap[$normCat] ?? null;
+            $fallbackGroup = self::inferExpenseGroupFallback($cleanCat);
+            $resolvedGroup = $diagramGroup ?? $fallbackGroup;
+            $flowType = self::inferGroupFlowType($resolvedGroup);
+
+            $rowAnnual = '0.00';
+            for ($m = 1; $m <= 12; $m++) {
+                $rowAnnual = DecimalMath::add($rowAnnual, $months[$m] ?? '0.00', 2);
+            }
+            $annualGrandTotal = DecimalMath::add($annualGrandTotal, $rowAnnual, 2);
+
+            $entries[] = [
+                'row'              => $startRow,
+                'kind'             => 'EXPENSE',
+                'category'         => $cleanCat,
+                'diagram_group'    => $diagramGroup,
+                'fallback_group'   => $fallbackGroup,
+                'group'            => $resolvedGroup,
+                'flow_type'        => $flowType,
+                'months'           => $months,
+                'annual_total_sek' => $rowAnnual,
+            ];
+        };
+
+        foreach ($rowsByCol as $rowNum => $row) {
+            if ($rowNum < 3) {
+                continue;
+            }
+            $rowsScanned++;
+
+            $colA = self::cleanLabel((string) ($row['A'] ?? ''));
+            $colB = self::cleanLabel((string) ($row['B'] ?? ''));
+            $colBNorm = rtrim(mb_strtolower($colB, 'UTF-8'), ": \t");
+
+            // Ignorera totalsummor i kolumn A ("Summa", "Summa utgifter", "Totalt" m.fl.)
+            if ($colA !== '' && preg_match('/^(summa|totalt|total)\b/iu', $colA) === 1) {
+                if ($currentCategory !== null) {
+                    $finalizeBlock($currentCategory, $currentStartRow, $pendingRowSums);
+                    $currentCategory = null;
+                    $pendingRowSums = self::zeroMonths();
+                }
+                continue;
+            }
+
+            // Nytt kategoriblock när kolumn A är ifylld och INTE börjar med "(" (t.ex. "(inkl försäkr + service)")
+            if ($colA !== '' && !str_starts_with($colA, '(') && !self::isHeaderLiteral($colA)) {
+                if ($currentCategory !== null) {
+                    // Föregående block saknade Summa:-rad -> använd summering av dess enskilda rader som fallback
+                    $finalizeBlock($currentCategory, $currentStartRow, $pendingRowSums);
+                }
+                $currentCategory = $colA;
+                $currentStartRow = $rowNum;
+                $pendingRowSums = self::zeroMonths();
+            }
+
+            if ($currentCategory === null) {
+                continue;
+            }
+
+            $rowMonths = self::readBudgetMonthsFromRow($row);
+
+            if ($colBNorm === 'summa') {
+                // Blockets definitiva Summa:-rad i kolumn D–O
+                $finalizeBlock($currentCategory, $currentStartRow, $rowMonths);
+                $currentCategory = null;
+                $pendingRowSums = self::zeroMonths();
+            } elseif (preg_match('/^(totalt|summa\s+utgifter|total\s+utgift)/iu', $colB) === 1) {
+                // Övergripande totalsumma på arknivå -> avsluta ev. öppet block med fallback-summa och ignorera raden
+                $finalizeBlock($currentCategory, $currentStartRow, $pendingRowSums);
+                $currentCategory = null;
+                $pendingRowSums = self::zeroMonths();
+            } else {
+                // Ackumulera enskilda rader som fallback utifall blocket saknar Summa:-rad
+                for ($m = 1; $m <= 12; $m++) {
+                    $pendingRowSums[$m] = DecimalMath::add($pendingRowSums[$m], $rowMonths[$m], 2);
+                }
+            }
+        }
+
+        // Om sista blocket i arket saknade Summa:-rad, spara fallback-summan
+        if ($currentCategory !== null) {
+            $finalizeBlock($currentCategory, $currentStartRow, $pendingRowSums);
+        }
 
         return [
-            'years'        => $years,
-            'skipped_rows' => $skippedRows,
-            'rows_scanned' => $rowsScanned,
+            'entries'          => $entries,
+            'annual_total_sek' => $annualGrandTotal,
+            'skipped_rows'     => $skippedRows,
+            'rows_scanned'     => $rowsScanned,
         ];
     }
 
@@ -734,7 +844,18 @@ final class ExcelSeedImporter
      *
      * @param array<int, array<string, string>> $rowsByCol
      * @return array{
-     *   entries: list<array{row: int, type: string, group: string, flow_type: string, category: string, months: array<int, string>}>,
+     *   entries: list<array{
+     *     row: int,
+     *     kind: string,
+     *     category: string,
+     *     diagram_group: ?string,
+     *     fallback_group: string,
+     *     group: string,
+     *     flow_type: string,
+     *     months: array<int, string>,
+     *     annual_total_sek: string
+     *   }>,
+     *   annual_total_sek: string,
      *   has_detailed_salary_rows: bool,
      *   rows_scanned: int
      * }
@@ -744,10 +865,12 @@ final class ExcelSeedImporter
         $entries = [];
         $hasDetailedSalaryRows = false;
         $rowsScanned = 0;
+        $annualGrandTotal = '0.00';
 
         if ($rowsByCol === []) {
             return [
                 'entries'                  => [],
+                'annual_total_sek'         => '0.00',
                 'has_detailed_salary_rows' => false,
                 'rows_scanned'             => 0,
             ];
@@ -769,94 +892,68 @@ final class ExcelSeedImporter
                 $hasDetailedSalaryRows = true;
             }
 
-            $months = [];
+            $months = self::readBudgetMonthsFromRow($row);
+            $rowAnnual = '0.00';
             for ($m = 1; $m <= 12; $m++) {
-                $months[$m] = '0.00';
+                $rowAnnual = DecimalMath::add($rowAnnual, $months[$m], 2);
             }
-
-            foreach (self::INCOME_BUDGET_MONTH_COLUMNS as $colLetter => $monthNo) {
-                $rawVal = trim((string) ($row[$colLetter] ?? ''));
-                if ($rawVal === '' || $rawVal === '-' || $rawVal === '−') {
-                    continue;
-                }
-                $months[$monthNo] = self::parseExcelMoneyValue($rawVal);
-            }
+            $annualGrandTotal = DecimalMath::add($annualGrandTotal, $rowAnnual, 2);
 
             $entries[] = [
-                'row'       => $rowNum,
-                'type'      => 'Intäkt',
-                'group'     => 'Intäkter',
-                'flow_type' => 'INCOME',
-                'category'  => mb_substr($catCol, 0, 100),
-                'months'    => $months,
+                'row'              => $rowNum,
+                'kind'             => 'INCOME',
+                'category'         => mb_substr($catCol, 0, 100),
+                'diagram_group'    => 'Intäkter',
+                'fallback_group'   => 'Intäkter',
+                'group'            => 'Intäkter',
+                'flow_type'        => 'INCOME',
+                'months'           => $months,
+                'annual_total_sek' => $rowAnnual,
             ];
         }
 
         return [
             'entries'                  => $entries,
+            'annual_total_sek'         => $annualGrandTotal,
             'has_detailed_salary_rows' => $hasDetailedSalaryRows,
             'rows_scanned'             => $rowsScanned,
         ];
     }
 
     /**
-     * Slår samman detaljerade intäktsrader från "Budget inkomster" med "Inmatning budget" per år
-     * och hoppar över den ihopslagna samlingsraden Intäkter / Lön för att förhindra dubbelräkning.
-     *
-     * @param array<string, mixed> $budgetData
-     * @param list<array{row: int, type: string, group: string, flow_type: string, category: string, months: array<int, string>}> $incomeEntries
-     * @param list<int> $targetYears
-     * @return array<string, mixed>
+     * Fallback-mappning av utgifts-/sparkategori till huvudkategori när varken Budget Diagram eller DB har match:
+     * - Bil... -> Bilkostnader
+     * - Huset.../Hus... -> Huset
+     * - Norrfjärd... -> Norrfjärd
+     * - Sparande... / Jämna Födelsedagar -> Sparande
+     * - Studielån... -> Studielån
+     * - Övriga -> Löpande utgifter
      */
-    private static function mergeDetailedIncomeEntries(
-        array $budgetData,
-        array $incomeEntries,
-        array $targetYears,
-        bool $hasDetailedSalaryRows
-    ): array {
-        $incomeKeys = [];
-        foreach ($incomeEntries as $inc) {
-            $incomeKeys[self::normalizeKey($inc['category'])] = true;
+    public static function inferExpenseGroupFallback(string $categoryName): string
+    {
+        $lower = mb_strtolower(self::cleanLabel($categoryName), 'UTF-8');
+
+        if (preg_match('/^bil(?!jett)/u', $lower) === 1) {
+            return 'Bilkostnader';
+        }
+        if (preg_match('/^hus(?!djur)/u', $lower) === 1) {
+            return 'Huset';
+        }
+        if (preg_match('/^norrfjärd|^nfj\b/u', $lower) === 1) {
+            return 'Norrfjärd';
+        }
+        if (preg_match('/^sparande|jämna\s+födelsedagar/u', $lower) === 1) {
+            return 'Sparande';
+        }
+        if (preg_match('/^studielån/u', $lower) === 1) {
+            return 'Studielån';
         }
 
-        foreach ($targetYears as $year) {
-            $yearInt = (int) $year;
-            $existing = $budgetData['years'][$yearInt] ?? [];
-            $filtered = [];
-
-            foreach ($existing as $entry) {
-                $normGroup = self::normalizeKey((string) $entry['group']);
-                $normCat = self::normalizeKey((string) $entry['category']);
-
-                // Hoppa över ihopslagen "Intäkter / Lön" när detaljerade lönerader finns i Budget inkomster
-                if ($hasDetailedSalaryRows && $normGroup === 'intäkter' && $normCat === 'lön') {
-                    $budgetData['skipped_rows'][] = [
-                        'sheet'  => 'Inmatning budget',
-                        'row'    => $entry['row'] ?? 0,
-                        'type'   => 'budget',
-                        'value'  => "{$entry['group']} / {$entry['category']} ({$yearInt})",
-                        'reason' => 'Ersatt av detaljerade lönerader från fliken Budget inkomster (undviker dubbelräkning)',
-                    ];
-                    continue;
-                }
-
-                // Om samma underkategori under Intäkter finns i Budget inkomster, låt Budget inkomster gälla
-                if ($normGroup === 'intäkter' && isset($incomeKeys[$normCat])) {
-                    continue;
-                }
-
-                $filtered[] = $entry;
-            }
-
-            $budgetData['years'][$yearInt] = array_merge($incomeEntries, $filtered);
-        }
-
-        ksort($budgetData['years']);
-        return $budgetData;
+        return 'Löpande utgifter';
     }
 
     /**
-     * Härleder flow_type för huvudkategori utifrån huvudkategorinamn och kolumn A (Typ):
+     * Härleder flow_type för huvudkategori:
      * Intäkt/Intäkter -> INCOME, Sparande -> SAVING, Överföring -> INTERNAL_TRANSFER,
      * Tjänsteutgifter -> REIMBURSABLE, annars EXPENSE.
      */
@@ -895,8 +992,7 @@ final class ExcelSeedImporter
     public static function cleanLabel(string $text): string
     {
         $noNbsp = str_replace("\u{00A0}", ' ', $text);
-        $collapsed = preg_replace('/\s+/u', ' ', trim($noNbsp)) ?? trim($noNbsp);
-        return $collapsed;
+        return preg_replace('/\s+/u', ' ', trim($noNbsp)) ?? trim($noNbsp);
     }
 
     /**
@@ -926,14 +1022,19 @@ final class ExcelSeedImporter
             );
 
             // Ladda befintliga huvudkategorier för familjen (inkl. ev. arkiverade så vi kan återaktivera)
-            $groupCache = []; // norm(name) => ['id' => int, 'is_active' => int]
+            $groupCache = []; // norm(name) => ['id' => int, 'name' => string, 'is_active' => int]
+            $groupNameById = [];
             $gStmt = $tx->prepare('SELECT id, name, is_active FROM category_groups WHERE family_id = :fid');
             $gStmt->execute([':fid' => $familyId]);
             foreach ($gStmt->fetchAll() as $g) {
-                $groupCache[self::normalizeKey((string) $g['name'])] = [
-                    'id'        => (int) $g['id'],
+                $gid = (int) $g['id'];
+                $gName = (string) $g['name'];
+                $groupCache[self::normalizeKey($gName)] = [
+                    'id'        => $gid,
+                    'name'      => $gName,
                     'is_active' => (int) $g['is_active'],
                 ];
+                $groupNameById[$gid] = $gName;
             }
 
             // Ladda befintliga underkategorier för familjen
@@ -973,6 +1074,7 @@ final class ExcelSeedImporter
                 $tx,
                 $familyId,
                 &$groupCache,
+                &$groupNameById,
                 &$maxGroupSort,
                 &$paletteIdx,
                 &$groupsCreated,
@@ -1005,14 +1107,14 @@ final class ExcelSeedImporter
                     ':sort'  => $maxGroupSort,
                 ]);
                 $gid = (int) $tx->lastInsertId();
-                $rowCount = $upsertGroup->rowCount();
-                if ($rowCount === 1) {
+                if ($upsertGroup->rowCount() === 1) {
                     $groupsCreated++;
                 } else {
                     $groupsExistingMatched[$gid] = true;
                 }
 
-                $groupCache[$normGroup] = ['id' => $gid, 'is_active' => 1];
+                $groupCache[$normGroup] = ['id' => $gid, 'name' => $cleanGroup, 'is_active' => 1];
+                $groupNameById[$gid] = $cleanGroup;
                 return $gid;
             };
 
@@ -1132,7 +1234,7 @@ final class ExcelSeedImporter
                 }
             }
 
-            // 3. Månadsbudgetar från Inmatning budget & Budget inkomster (inkl. 0-kr-rader)
+            // 3. Månadsbudgetar från Budget inkomster & Budget utgifter (med prioriterad huvudkategorilösning)
             $findVersion = $tx->prepare(
                 'SELECT id FROM budget_versions WHERE family_id = :fid AND budget_year = :yr AND version_no = 1 LIMIT 1'
             );
@@ -1171,7 +1273,27 @@ final class ExcelSeedImporter
                 $linesThisYear = 0;
 
                 foreach ($entries as $entry) {
-                    $catId = $ensureCategoryUnderGroup($entry['group'], $entry['category'], $entry['flow_type']);
+                    $normCat = self::normalizeKey($entry['category']);
+
+                    // Prioriterad huvudkategorilösning för utgifter:
+                    // 1. Budget Diagram (diagram_group)
+                    // 2. Befintlig kategori i databasen med samma namn (skiftlägesokänsligt)
+                    // 3. Prefix-/nyckelordsfallback (fallback_group)
+                    if (($entry['kind'] ?? 'EXPENSE') === 'INCOME') {
+                        $resolvedGroup = 'Intäkter';
+                        $resolvedFlow = 'INCOME';
+                    } elseif (!empty($entry['diagram_group'])) {
+                        $resolvedGroup = (string) $entry['diagram_group'];
+                        $resolvedFlow = self::inferGroupFlowType($resolvedGroup);
+                    } elseif (isset($catByLower[$normCat], $groupNameById[$catByLower[$normCat]['group_id']])) {
+                        $resolvedGroup = $groupNameById[$catByLower[$normCat]['group_id']];
+                        $resolvedFlow = self::inferGroupFlowType($resolvedGroup);
+                    } else {
+                        $resolvedGroup = (string) ($entry['fallback_group'] ?? 'Löpande utgifter');
+                        $resolvedFlow = self::inferGroupFlowType($resolvedGroup);
+                    }
+
+                    $catId = $ensureCategoryUnderGroup($resolvedGroup, $entry['category'], $resolvedFlow);
                     $rowsThisYear++;
 
                     foreach ($entry['months'] as $monthNo => $amountSek) {
@@ -1192,8 +1314,7 @@ final class ExcelSeedImporter
                 $budgetLinesPerYear[(string) $yearInt] = $linesThisYear;
             }
 
-            // Rensa automatiskt samlingskategorin "Lön" under "Intäkter" (samt dess budget_lines) om detaljerade
-            // lönerader importerats från Budget inkomster och "Lön" saknar kopplade transaktioner
+            // Radera tidigare ihopslagen "Lön"-kategori under "Intäkter" (samt dess budget_lines) om den saknar kopplade transaktioner
             if ($hasDetailedSalaryRows && isset($groupCache['intäkter'])) {
                 $intakterGroupId = (int) $groupCache['intäkter']['id'];
                 $lonKey = $intakterGroupId . '::lön';
@@ -1210,12 +1331,10 @@ final class ExcelSeedImporter
                     $splitCount = (int) $spCntStmt->fetchColumn();
 
                     if ($txCount === 0 && $splitCount === 0) {
-                        // ON DELETE CASCADE rensar även budget_lines för "Lön"
                         $tx->prepare('DELETE FROM categories WHERE family_id = :fid AND id = :cid')
                             ->execute([':fid' => $familyId, ':cid' => $lonCatId]);
                         $mergedLonRemoved = true;
                     } elseif ($importedVersionIds !== []) {
-                        // Behåll historisk kategori om den har transaktioner, men rensa budget_lines för importerade år
                         $vPlaceholders = implode(',', array_fill(0, count($importedVersionIds), '?'));
                         $delLines = $tx->prepare(
                             "DELETE FROM budget_lines WHERE family_id = ? AND category_id = ? AND budget_version_id IN ({$vPlaceholders})"
@@ -1225,7 +1344,6 @@ final class ExcelSeedImporter
                 }
             }
 
-            // Räkna totalt antal aktiva huvud- och underkategorier i familjen efter importen
             $totGroupsStmt = $tx->prepare('SELECT COUNT(*) FROM category_groups WHERE family_id = :fid AND is_active = 1');
             $totGroupsStmt->execute([':fid' => $familyId]);
             $totalGroupsAfter = (int) $totGroupsStmt->fetchColumn();
@@ -1237,31 +1355,64 @@ final class ExcelSeedImporter
             $skippedSlice = array_slice($skippedRows, 0, 100);
 
             return [
-                'sheet_name'            => $parsed['sheet_name'],
-                'sheets_read'           => $parsed['sheets_read'],
-                'rows_scanned'          => $parsed['rows_scanned'],
-                'groups_created'        => $groupsCreated,
-                'groups_existing'       => count($groupsExistingMatched),
-                'groups_total'          => $totalGroupsAfter,
-                'categories_created'    => $categoriesCreated,
-                'categories_existing'   => count($categoriesExistingMatched),
-                'categories_upserted'   => $categoriesUpserted,
-                'categories_total'      => $totalCatsAfter,
-                'rules_created'         => $rulesCreated,
-                'rules_updated'         => $rulesUpdated,
-                'rules_upserted'        => $rulesCreated + $rulesUpdated,
-                'budget_years_imported' => $budgetYearsImported,
-                'budget_rows_per_year'  => $budgetRowsPerYear,
-                'budget_lines_per_year' => $budgetLinesPerYear,
-                'budget_lines_upserted' => $budgetLinesUpserted,
-                'income_entries_count'  => (int) ($parsed['budget_data']['income_entries_count'] ?? 0),
-                'merged_lon_removed'    => $mergedLonRemoved,
-                'skipped_rows'          => $skippedSlice,
-                'skipped_count'         => count($skippedRows),
-                'unmatched_rows'        => $skippedSlice,
-                'unmatched_count'       => count($skippedRows),
+                'sheet_name'               => $parsed['sheet_name'],
+                'sheets_read'              => $parsed['sheets_read'],
+                'rows_scanned'             => $parsed['rows_scanned'],
+                'budget_year'              => $parsed['budget_data']['budget_year'],
+                'groups_created'           => $groupsCreated,
+                'groups_existing'          => count($groupsExistingMatched),
+                'groups_total'             => $totalGroupsAfter,
+                'categories_created'       => $categoriesCreated,
+                'categories_existing'      => count($categoriesExistingMatched),
+                'categories_upserted'      => $categoriesUpserted,
+                'categories_total'         => $totalCatsAfter,
+                'rules_created'            => $rulesCreated,
+                'rules_updated'            => $rulesUpdated,
+                'rules_upserted'           => $rulesCreated + $rulesUpdated,
+                'income_categories_count'  => (int) ($parsed['budget_data']['income_categories_count'] ?? 0),
+                'expense_categories_count' => (int) ($parsed['budget_data']['expense_categories_count'] ?? 0),
+                'income_annual_total_sek'  => (string) ($parsed['budget_data']['income_annual_total_sek'] ?? '0.00'),
+                'expense_annual_total_sek' => (string) ($parsed['budget_data']['expense_annual_total_sek'] ?? '0.00'),
+                'budget_years_imported'    => $budgetYearsImported,
+                'budget_rows_per_year'     => $budgetRowsPerYear,
+                'budget_lines_per_year'    => $budgetLinesPerYear,
+                'budget_lines_upserted'    => $budgetLinesUpserted,
+                'merged_lon_removed'       => $mergedLonRemoved,
+                'skipped_rows'             => $skippedSlice,
+                'skipped_count'            => count($skippedRows),
+                'unmatched_rows'           => $skippedSlice,
+                'unmatched_count'          => count($skippedRows),
             ];
         });
+    }
+
+    /**
+     * @param array<string, string> $row
+     * @return array<int, string>
+     */
+    private static function readBudgetMonthsFromRow(array $row): array
+    {
+        $months = self::zeroMonths();
+        foreach (self::BUDGET_MONTH_COLUMNS as $colLetter => $monthNo) {
+            $rawVal = trim((string) ($row[$colLetter] ?? ''));
+            if ($rawVal === '' || $rawVal === '-' || $rawVal === '−') {
+                continue;
+            }
+            $months[$monthNo] = self::parseExcelMoneyValue($rawVal);
+        }
+        return $months;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private static function zeroMonths(): array
+    {
+        $months = [];
+        for ($m = 1; $m <= 12; $m++) {
+            $months[$m] = '0.00';
+        }
+        return $months;
     }
 
     private static function parseExcelMoneyValue(string $rawVal): string
@@ -1277,6 +1428,26 @@ final class ExcelSeedImporter
         } catch (InvalidArgumentException) {
             return '0.00';
         }
+    }
+
+    private static function extractYearFromCell(string $rawVal): ?int
+    {
+        $trimmed = trim($rawVal);
+        if ($trimmed === '') {
+            return null;
+        }
+        if (preg_match('/\b(20\d{2})(?:\.0+)?\b/', $trimmed, $m) === 1) {
+            return (int) $m[1];
+        }
+        return null;
+    }
+
+    private static function inferYearFromFilename(string $filename): ?int
+    {
+        if (preg_match('/\b(202[0-9]|203[0-9])\b/', $filename, $m) === 1) {
+            return (int) $m[1];
+        }
+        return null;
     }
 
     private static function normalizeKey(string $text): string
@@ -1298,6 +1469,8 @@ final class ExcelSeedImporter
             'bank',
             'typ',
             'år',
+            'utgifter',
+            'inkomster',
         ], true);
     }
 }

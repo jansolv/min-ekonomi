@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.5)
+# Användarguide: Min Ekonomi (v1.6)
 
-> **Version:** v1.5 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.6 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -43,10 +43,12 @@
   - Bygg familjens två-nivåers kategoriträd (Huvudkategorier med flödestyp + Underkategorier), eller klicka på **Ladda svensk standardmall (13 / 43)** för att komma igång på ett klick.
 - **Engångsimport från Excel (`FAMILY_ADMIN` under `/admin` → *Excel Seed-import*):**
   1. Ladda upp `Ekonomiuppföljning v4.xlsm` (fliken *Hjälp data*, rad 2 rubriker, data fr.o.m. rad 3): kolumn **A–C** (konton) ignoreras helt; kolumn **E** (*Underkategori*) och **F** (*Huvudkategori*) importerar samtliga 13 huvudkategorier och 43 underkategorier, medan kolumn **H** (*Innehåller*) och **I** (*Kategori*) importerar de 232 prioriterade reglerna (där *Ellevio* och *Fortum* flaggas automatiskt med `always_review = 1`).
-  2. Ladda upp `Budgetuträkning 2026 ny.xlsx` (flikarna *Inmatning budget* och *Budget inkomster*):
-     - *Inmatning budget* (rad 2+): **A** (*Typ*), **B** (*Huvudkategori*), **C** (*Kategori*), **D** (*År* 2025/2026) samt **E–P** (*Januari–December*, inkl. formelceller och rader med `0 kr`).
-     - *Budget inkomster* (rad 3+ tills tom rad eller `Summa`): **A** (*Underkategori* under `Intäkter`, t.ex. *Lön Janne*, *Lön Åsa*, *Studiebidrag*, *Semestertillägg*, *Bonus*, *Skatteåterbäring*) samt **D–O** (*Jan–Dec*). Samlingsraden `Intäkter / Lön` i *Inmatning budget* hoppas då automatiskt över (och rensas om den saknar transaktioner) för att undvika dubbelräkning.
-  3. Importkvittot visar vilken flik som lästes, antal skannade datarader, nya respektive befintliga huvud- och underkategorier, antal regler, budgetrader per år samt eventuella överhoppade rader (radnummer + anledning). Vid behov kan du klicka på **Rensa oanvända felimporterade kategorier** (eller låta automatisk rensning vara ikryssad) för att säkert ta bort oanvända kontonamn.
+  2. Ladda upp `Budgetuträkning 2026 ny.xlsx` (flikarna *Budget utgifter*, *Budget inkomster*, *Budget Diagram* och *Avstämning*; den ofullständiga fliken *Inmatning budget* ignoreras helt):
+     - *Budget Diagram* (fr.o.m. rad 4 under `Utgifter` tills `SUMMA` i kolumn B): används för att mappa underkategorier (kolumn **B**) till rätt huvudkategori (kolumn **A**). Saknas en kategori i *Budget Diagram* matchas befintlig kategori i databasen och annars används prefix-/nyckelordsfallback (`Bil...` → `Bilkostnader`, `Huset...`/`Hus...` → `Huset`, `Norrfjärd...` → `Norrfjärd`, `Sparande...` / `Jämna Födelsedagar` → `Sparande`, `Studielån...` → `Studielån`, övriga → `Löpande utgifter`).
+     - *Budget utgifter* (rad 3+, kolumn **D–O** = *Jan–Dec*): läser samtliga kategoriblock (även `0 kr`-kategorier som *Bil, bränsle*, *SL-kort*, *Sparande, kortsiktigt* och *Jämna Födelsedagar*) via blockets `Summa:`-rad (eller summerar blockets delrader som fallback). Parentesrader i kolumn **A** (t.ex. `(inkl försäkr + service)`) ignoreras som undertexter.
+     - *Budget inkomster* (rad 3+ tills tom rad eller `Summa`): kolumn **A** (*Underkategori* under `Intäkter`, t.ex. *Lön Janne*, *Lön Åsa*, *Studiebidrag*, *Semestertillägg*, *Bonus*, *Skatteåterbäring*) samt **D–O** (*Jan–Dec*, inkl. `0 kr`-rader). Eventuell tidigare samlingsrad `Intäkter / Lön` (samt dess budgetrader) rensas automatiskt om den saknar kopplade transaktioner.
+     - *Avstämning* (cell **C1**, eller filnamn / `target_year`, fallback `2026`): avgör vilket budgetår som importeras.
+  3. Importkvittot visar vilka flikar som lästes, antal skannade datarader, nya respektive befintliga huvud- och underkategorier, antal regler, antal importerade intäkts- och utgiftskategorier samt kontrollerade årssummor (t.ex. `1 038 500 kr` intäkter och `974 303 kr` utgifter & sparande) och eventuella överhoppade rader. Vid behov kan du klicka på **Rensa oanvända felimporterade kategorier** (eller låta automatisk rensning vara ikryssad) för att säkert ta bort oanvända kontonamn.
   4. Uppladdade källfiler raderas automatiskt och omedelbart efter importen; inga banktransaktioner importeras från Excel.
 - **Arbeta i 12-månaders budgetmatrisen (`/budget` — redigering `FAMILY_ADMIN`, läsning `FAMILY_MEMBER`):**
   - Navigera mellan celler med piltangenter, `Tab` och `Enter`; ändringar sparas automatiskt när du lämnar cellen.
@@ -101,3 +103,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.3 | 2026-12-15 | Dokumenterade låst kolumnmappning för Excel Seed (`Hjälp data` E/F & H/I, `Inmatning budget` A–P), utökat importkvitto per år samt säker rensning av oanvända felimporterade kontokategorier. |
 | v1.4 | 2026-12-15 | Uppdaterade Excel Seed-guiden med stöd för formelceller, 0-kr-rader samt utökad importdiagnostik (läst flik, skannade rader, nya/befintliga kategorier och överhoppade rader). |
 | v1.5 | 2026-12-15 | Dokumenterade import av detaljerade intäktskategorier från fliken `Budget inkomster` (kolumn A, D–O) samt automatisk deduplicering/rensning av samlingsraden `Intäkter / Lön`. |
+| v1.6 | 2026-12-15 | Uppdaterade Excel Seed-guiden till att läsa `Budgetuträkning 2026 ny.xlsx` från `Budget utgifter`, `Budget inkomster`, `Budget Diagram` och `Avstämning!C1` (istället för `Inmatning budget`) samt visa kontrollerade årssummor i importkvittot. |

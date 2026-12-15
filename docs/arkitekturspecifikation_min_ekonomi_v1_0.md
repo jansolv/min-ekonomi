@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.5)
+# Arkitekturspecifikation: Min Ekonomi (v1.6)
 
-> **Version:** v1.5 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.6 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -142,7 +142,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
     /accounts/                # index (CRUD 6 kontoklasser), snapshots (saldosnapshots & kontrollpunkter)
     /categories/              # index (CRUD huvud-/underkategorier & svensk standardmall 13/43)
     /family/                  # members (familjemedlemmar & inbjudningar)
-    /import/                  # excel-seed (engångsimport .xlsx/.xlsm via exakt kolumnbokstav r="E10", omedelbar unlink & säker rensning av kontokategorier)
+    /import/                  # excel-seed (engångsimport .xlsx/.xlsm: Hjälp data E/F+H/I samt Budget utgifter, Budget inkomster, Budget Diagram & Avstämning!C1 + valfritt target_year, omedelbar unlink & säker rensning)
     /budget/                  # index (matris & helårsprognos), revisions (v2+ & kopiera föregående år)
   /assets/                    # styles.css, app.js, sysadmin.js, budget.js, admin.js (utökas i Fas 1.3–1.5)
 /src/
@@ -192,3 +192,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.3 | 2026-12-15 | Skärpte `XlsxReader`/`ExcelSeedImporter` till strikt kolumnbokstavsmappning (`r`-attribut), låsta kolumner för `Hjälp data` (E/F, H/I) och `Inmatning budget` (A–P) samt säker rensningsåtgärd i `/api/import/excel-seed.php`. |
 | v1.4 | 2026-12-15 | Utökade `XlsxReader` för samtliga XML-celltyper (`s`, `str`, `inlineStr`, `b`, `n`/`<f>+<v>`), Strict/Transitional OOXML och normalisering av `xl/worksheets/sheet*.xml`-sökvägar; inkluderade 0-kr-rader i `Inmatning budget`, återaktivering av arkiverade kategorier och utökad importdiagnostik. |
 | v1.5 | 2026-12-15 | Lade till stöd i `ExcelSeedImporter` för fliken `Budget inkomster` (rad 3+, kolumn A & D–O) och automatisk borttagning/deduplicering av samlingsraden `Intäkter / Lön` för att undvika dubbelräkning. |
+| v1.6 | 2026-12-15 | Bytte budgetkällan i `ExcelSeedImporter` från ofullständiga `Inmatning budget` till `Budget utgifter` (block + `Summa:`/fallback, D–O), `Budget inkomster` (A, D–O), `Budget Diagram` (huvudkategorier) och `Avstämning!C1` (+ valfritt `target_year` i `/api/import/excel-seed.php`) med kontrollerade årssummor i importkvittot. |
