@@ -51,12 +51,14 @@ Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för *
 ### 2.1 Applikationskryptering (`CryptoService.php`)
 Bankkontonummer, clearingnummer, kortnummer och lånenummer lagras **aldrig** i klartext i databasen:
 1. **Nycklar utanför webbroten (`/config/.env.php`, `chmod 600`):**
-   * `APP_ENC_KEYS = [1 => '<256-bit hex>']` och `APP_ENC_ACTIVE_KEY_VERSION = 1` (stödjer nyckelrotation).
-   * `APP_BIDX_KEY = '<256-bit hex>'` (separat nyckel för Blind Index).
+   * `security.APP_ENC_ACTIVE_KEY_ID = 'v1'` (aktivt strängbaserat nyckel-ID vid nykryptering; byts till t.ex. `'v2'` vid nyckelrotation).
+   * `security.APP_ENC_KEYS = ['v1' => 'base64:<32-bytes-base64>']` (karta med aktiva och historiska huvudnycklar för nyckelrotation).
+   * `security.APP_BIDX_KEY = 'base64:<32-bytes-base64>'` (separat nyckel för Blind Index).
+   * **Nyckelavkodning & validering:** `CryptoService.php` avkodar `base64:`-prefixet med strikt validering (`base64_decode($encoded, true)`) och verifierar att det avkodade binärvärdet är **exakt 32 bytes (256 bitar)** innan det används i `hash_hkdf`, `openssl_encrypt` och `hash_hmac` (samt stöder 64-teckens hex via `hex2bin` som fallback med samma 32-byteskrav). Ogiltig längd eller felaktig kodning kastar undantag direkt.
 2. **Per-tenant nyckelhärledning & AAD:**
    * `tenantKey = hash_hkdf('sha256', $masterKey, 32, 'family-enc:' . $familyId)`
    * `openssl_encrypt($plaintext, 'aes-256-gcm', $tenantKey, OPENSSL_RAW_DATA, $iv, $tag, "family:$familyId:account")`
-   * Lagras som `v1:<base64(iv || tag || ciphertext)>`. AAD binder chiffertexten kryptografiskt till rätt `family_id`.
+   * Lagras i formatet `<key_id>:<base64(iv || tag || ciphertext)>` (t.ex. `v1:...`), där `<key_id>` hämtas från `security.APP_ENC_ACTIVE_KEY_ID` vid kryptering och används för uppslag i `security.APP_ENC_KEYS` vid dekryptering. AAD binder chiffertexten kryptografiskt till rätt `family_id`.
 3. **Blind Index för importmatchning:**
    * Kontonummer normaliseras (endast siffror, utan mellanslag/bindestreck/clearingprefix) och hashas med:
      `account_number_bidx = hash_hmac('sha256', "$familyId:$institution:$normalized", $bidxKey)`
