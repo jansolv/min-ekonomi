@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.9)
+# Arkitekturspecifikation: Min Ekonomi (v1.10)
 
-> **Version:** v1.9 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.10 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -143,10 +143,10 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
     /categories/              # index (CRUD huvud-/underkategorier & svensk standardmall 13/43)
     /family/                  # members (familjemedlemmar & inbjudningar)
     /import/                  # excel-seed, reset-seed, bank (Skandiabanken/Generisk CSV/XLSX/text-PDF + kolumninspektion), quarantine (rätta/importera eller avfärda), rollback (POST FAMILY_ADMIN + CSRF)
-    /transactions/            # index (lista/filter + manuell pipeline-omkörning), review (VERIFIED/MANUAL + skapa regel), split (CRUD transaction_splits med bcmath-validering), update (is_extraordinary + note)
+    /transactions/            # index (lista/filter + manuell pipeline-omkörning), recategorize (regelomkörning + dry_run + valfri AI), review (VERIFIED/MANUAL + skapa regel), split (CRUD transaction_splits med bcmath-validering), update (is_extraordinary + note)
     /rules/                   # index (CRUD categorization_rules inkl. kontextuella villkor)
     /budget/                  # index (matris & helårsprognos), revisions (v2+ & kopiera föregående år)
-  /assets/                    # styles.css, app.js, sysadmin.js, budget.js, transactions.js, import.js, admin.js
+  /assets/                    # styles.css, app.js, sysadmin.js, budget.js, recategorize-modal.js, transactions.js, import.js, admin.js
 /src/
   bootstrap.php
   /Core/                      # Config, AppVersion, Database, Auth, TenantContext, TenantGuard, CryptoService, PiiScrubber, Response, Mailer, DecimalMath
@@ -199,3 +199,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.7 | 2026-12-15 | Lade till skyddad reset-endpoint `POST /api/import/reset-seed.php` (`ExcelSeedImporter::resetSeedData()` i FK-ordning med transaktionsspärr) samt global dubblettspärr på `(family_id, LOWER(TRIM(name)))`, normalisering av `Studiellån` → `Studielån`, ersättning av `budget_lines` per målversion/år och alias-mappning av sammanslagna kategorinamn. |
 | v1.8 | 2026-12-15 | Dokumenterade Fas 1.3-moduler (`BankRowNormalizer`, `SkandiabankenImporter`, `GenericBankCsvImporter`, `BankImportService`, `TransferMatcher`, `CategorizationPipeline`, `SplitService`, `TransactionService`, `RuleService`, `MindStudioClient`, `AiUsageLogger`), endpoints under `/api/{import,transactions,rules}/*` samt `tests/verify_phase1_3.php`. |
 | v1.9 | 2026-12-15 | Härdade `XlsxReader`, `SkandiabankenImporter`, `GenericBankCsvImporter` och `BankRowNormalizer` för Skandiabankens exporterade `.xlsx`-format (`x:`-prefixat SpreadsheetML-namespace, saknad `sharedStrings.xml`, `t="str"`-celler, `/xl/worksheets/sheet1.xml`-relationer, rubrikrad 4 med `Bokf. datum`, kontonummer från rad 1 via Blind Index samt både svenska och råa XML-decimaler). |
+| v1.10 | 2026-12-15 | Lade till omkörning av kategoriseringsregler på befintliga transaktioner via `CategorizationPipeline::reprocessTransactions()` (stöd för `include_manual`, `account_id`, `date_from`/`date_to`, `rule_id`, `dry_run`, `run_ai = false` som standard och strikt skydd av `transaction_splits`), endpointen `POST /api/transactions/recategorize.php` samt delade frontend-modalen `recategorize-modal.js`. |

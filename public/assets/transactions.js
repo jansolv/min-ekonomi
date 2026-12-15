@@ -31,6 +31,7 @@ window.MinEkonomiTransactions = (() => {
     extraModal: null, // { tx }
     splitModal: null, // { tx, rows: [{category_id, amount_sek, note, is_extraordinary, extraordinary_note}] }
     ruleModal: null,  // { tx }
+    lastRecategorizeResult: null,
     container: null,
   };
 
@@ -183,6 +184,9 @@ window.MinEkonomiTransactions = (() => {
     ];
 
     const selectedCount = state.selectedIds.size;
+    const recatBanner = window.MinEkonomiRecategorizeModal
+      ? window.MinEkonomiRecategorizeModal.renderResultBanner(state.lastRecategorizeResult, 'dismiss-tx-recat-banner')
+      : '';
 
     container.innerHTML = `
       <div class="space-y-4">
@@ -209,19 +213,25 @@ window.MinEkonomiTransactions = (() => {
             }).join('')}
           </div>
 
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             ${selectedCount > 0 ? `
               <button type="button" id="batch-approve-btn"
                 class="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700">
                 ✓ Godkänn markerade (${selectedCount})
               </button>
             ` : ''}
+            <button type="button" id="tx-recategorize-btn"
+              class="rounded-lg border border-teal-300 bg-teal-50 px-3 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100">
+              Kör om regler
+            </button>
             <button type="button" id="rerun-pipeline-btn"
               class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
               Kör regler &amp; AI på okategoriserade
             </button>
           </div>
         </div>
+
+        ${recatBanner}
 
         <!-- Sök- och filterrad -->
         <form id="tx-filter-form" class="grid grid-cols-12 gap-2.5 rounded-xl border border-slate-200 bg-white p-3.5">
@@ -614,6 +624,14 @@ window.MinEkonomiTransactions = (() => {
                 Kräv alltid manuell granskning (always_review — t.ex. tvetydig leverantör som Ellevio/Fortum)
               </label>
 
+              <label class="flex items-start gap-2 rounded-lg border border-teal-200 bg-teal-50/60 p-2.5 text-xs font-medium text-teal-950">
+                <input type="checkbox" id="rule-apply-existing-input" checked class="mt-0.5 rounded border-slate-300 text-teal-700 focus:ring-teal-600">
+                <span>
+                  Applicera den nya regeln direkt på befintliga liknande transaktioner
+                  <span class="block text-[11px] font-normal text-teal-800">Körs direkt med 0 kr AI-kostnad på ej låsta transaktioner.</span>
+                </span>
+              </label>
+
               <div class="flex justify-end gap-2 pt-2">
                 <button type="button" data-close-modal="1" class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
                 <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">Spara regel</button>
@@ -696,6 +714,26 @@ window.MinEkonomiTransactions = (() => {
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Kunde inte godkänna markerade.', 'error');
       }
+    });
+
+    document.getElementById('tx-recategorize-btn')?.addEventListener('click', () => {
+      window.MinEkonomiRecategorizeModal?.open({
+        accounts: state.accounts,
+        defaultFilters: {
+          account_id: state.filters.account_id,
+          date_from: state.filters.date_from,
+          date_to: state.filters.date_to,
+        },
+        onComplete: (result) => {
+          state.lastRecategorizeResult = result;
+          loadData();
+        },
+      });
+    });
+
+    document.getElementById('dismiss-tx-recat-banner')?.addEventListener('click', () => {
+      state.lastRecategorizeResult = null;
+      render();
     });
 
     document.getElementById('rerun-pipeline-btn')?.addEventListener('click', async () => {
@@ -911,6 +949,7 @@ window.MinEkonomiTransactions = (() => {
     document.getElementById('tx-create-rule-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
+        const applyExisting = Boolean(document.getElementById('rule-apply-existing-input')?.checked);
         const payload = {
           pattern: document.getElementById('rule-pattern-input')?.value || '',
           match_type: document.getElementById('rule-matchtype-input')?.value || 'CONTAINS',
@@ -920,12 +959,35 @@ window.MinEkonomiTransactions = (() => {
           priority: Number(document.getElementById('rule-prio-input')?.value || 100),
           always_review: Boolean(document.getElementById('rule-always-review-input')?.checked),
         };
-        await window.MinEkonomiApp.apiFetch('/api/rules/index.php', {
+        const createdRes = await window.MinEkonomiApp.apiFetch('/api/rules/index.php', {
           method: 'POST',
           body: payload,
         });
         state.ruleModal = null;
+        const createdRuleId = createdRes.data?.rule?.id;
+
+        if (applyExisting && createdRuleId) {
+          const recatRes = await window.MinEkonomiApp.apiFetch('/api/transactions/recategorize.php', {
+            method: 'POST',
+            body: {
+              rule_id: createdRuleId,
+              include_manual: false,
+              run_ai: false,
+              dry_run: false,
+            },
+          });
+          state.lastRecategorizeResult = recatRes.data || null;
+          const updCount = recatRes.data?.updated_by_rule_count ?? 0;
+          window.MinEkonomiApp.toast(
+            `Regel skapad och applicerad på ${updCount} befintliga transaktioner.`,
+            'success'
+          );
+          loadData();
+          return;
+        }
+
         window.MinEkonomiApp.toast('Kategoriseringsregel skapad.', 'success');
+        render();
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Kunde inte skapa regel.', 'error');
       }

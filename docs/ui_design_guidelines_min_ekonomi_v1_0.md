@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.3)
+# UI Design Guidelines: Min Ekonomi (v1.4)
 
-> **Version:** v1.3 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.4 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -101,7 +101,8 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
   * `Tvetydig` (amber badge) — för leverantörer med `always_review = 1` (t.ex. *Ellevio/Fortum* i överlappsspannet).
   * `⚡ Extraordinär` (lila badge) — hover visar `extraordinary_note`.
   * `✂ Splittad (3)` (teal konturbadge) — klick expanderar delraderna direkt under huvudraden.
-* **Snabbåtgärder i Granskningskön (1-klicksflöde):** Varje rad har kompakta ikonknappar på högerkanten: **✓ Godkänn**, **✎ Byt kategori** (sökbar dropdown), **⚡ Extraordinär**, **✂ Splitta** (modal med live-kontroll att *Återstår att fördela = 0,00 kr*) samt **+ Skapa regel** (förfyller nyckelord + föreslaget beloppsintervall).
+* **Snabbåtgärder i Granskningskön (1-klicksflöde):** Varje rad har kompakta ikonknappar på högerkanten: **✓ Godkänn**, **✎ Byt kategori** (sökbar dropdown), **⚡ Extraordinär**, **✂ Splitta** (modal med live-kontroll att *Återstår att fördela = 0,00 kr*) samt **+ Skapa regel** (förfyller nyckelord + föreslaget beloppsintervall samt förbockad direktapplicering på befintliga ej låsta transaktioner).
+* **Regelomkörning (`recategorize-modal.js`):** Tillgänglig via **Kör om regler** i `/transactions` och **Kör om regler på transaktioner** under `/admin` → *Kategoriseringsregler*. Kompakta filter för konto, datumintervall, valfritt `VERIFIED`/`MANUAL`-inkluderande, valfri AI-körning (`0 kr AI-kostnad när avbockad`), inline **Förhandsgranska (Dry-run)** samt sammanfattande resultatbanner efter körning.
 
 ### 5.4 Budgetmatris & Revidering (`/budget`)
 * **12-månaders matris:** Låst vänsterkolumn (`sticky left-0`) med *Huvudkategori / Underkategori*, 12 smala månadskolumner (`Jan`–`Dec`) samt låsta högerkolumner (`Helår`, `Snitt/mån`, `Prognos`).
@@ -155,3 +156,4 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 | v1.1 | 2026-12-15 | Dokumenterade diskret visning av applikationsversion (`text-xs text-slate-400 tabular-nums`) i sidomeny, inloggningsvy och `/sysadmin` samt införde ändringshistorik. |
 | v1.2 | 2026-12-15 | Uppdaterade avsnitt 5.4 med `Prognos`-kolumn, summeringsrader, revideringslinje samt flikindelad `/admin`-vy (Fas 1.2). |
 | v1.3 | 2026-12-15 | Lade till fliken *Kategoriseringsregler* under `/admin` i avsnitt 5.4 samt verifierade UI-komponenter för `/transactions` (`transactions.js`) och `/import` (`import.js`) i Fas 1.3. |
+| v1.4 | 2026-12-15 | Dokumenterade delad modal för regelomkörning (`recategorize-modal.js`) med Dry-run-förhandsgranskning och resultatbanner i `/transactions` och `/admin` samt direktapplicering i **+ Skapa regel**. |

@@ -44,6 +44,7 @@ window.MinEkonomiAdmin = (() => {
     rules: [],
     ruleSearch: '',
     ruleModal: null, // null | { mode: 'create' | 'edit', rule: obj|null }
+    lastRecategorizeResult: null,
   };
 
   function esc(val) {
@@ -1378,6 +1379,21 @@ window.MinEkonomiAdmin = (() => {
       render(container);
     });
 
+    container.querySelector('#admin-recategorize-btn')?.addEventListener('click', () => {
+      window.MinEkonomiRecategorizeModal?.open({
+        accounts: state.accounts,
+        onComplete: (result) => {
+          state.lastRecategorizeResult = result;
+          loadTabData(container);
+        },
+      });
+    });
+
+    container.querySelector('#dismiss-admin-recat-banner')?.addEventListener('click', () => {
+      state.lastRecategorizeResult = null;
+      render(container);
+    });
+
     container.querySelectorAll('[data-edit-rule]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const rid = Number(btn.getAttribute('data-edit-rule'));
@@ -1452,6 +1468,10 @@ window.MinEkonomiAdmin = (() => {
   }
 
   function renderRulesTab() {
+    const recatBanner = window.MinEkonomiRecategorizeModal
+      ? window.MinEkonomiRecategorizeModal.renderResultBanner(state.lastRecategorizeResult, 'dismiss-admin-recat-banner')
+      : '';
+
     return `
       <div class="space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
@@ -1460,10 +1480,17 @@ window.MinEkonomiAdmin = (() => {
               class="w-72 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:border-teal-600 focus:outline-none">
             <button type="submit" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">Sök</button>
           </form>
-          <button type="button" id="add-rule-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
-            + Ny kategoriseringsregel
-          </button>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" id="admin-recategorize-btn" class="rounded-lg border border-teal-300 bg-teal-50 px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100">
+              Kör om regler på transaktioner
+            </button>
+            <button type="button" id="add-rule-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
+              + Ny kategoriseringsregel
+            </button>
+          </div>
         </div>
+
+        ${recatBanner}
 
         <div class="overflow-hidden rounded-xl border border-slate-200 bg-white">
           ${state.rules.length === 0 ? `

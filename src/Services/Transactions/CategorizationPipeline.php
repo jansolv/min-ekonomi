@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MinEkonomi\Services\Transactions;
 
+use InvalidArgumentException;
 use MinEkonomi\Core\Auth;
 use MinEkonomi\Core\Config;
 use MinEkonomi\Core\Database;
@@ -12,6 +13,7 @@ use MinEkonomi\Core\PiiScrubber;
 use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\AI\MindStudioClient;
 use PDO;
+use PDOStatement;
 
 /**
  * 4-stegs Hybrid Kategoriseringspipeline (FR-5.1):
@@ -145,88 +147,17 @@ final class CategorizationPipeline
         }
 
         // Steg 3: Batchad AI-kategorisering
-        $aiAuto = 0;
-        $aiPending = count($ambiguousStaticHits);
-        $aiSkipped = false;
-
-        if ($useAi && $aiCandidates !== []) {
-            $client = $this->aiClient ?? new MindStudioClient($this->pdo);
-            if (!$client->isConfigured()) {
-                $aiSkipped = true;
-            } else {
-                $categories = $this->loadCategoriesForAi($familyId);
-                $examples = $this->loadAnonymizedExamples($familyId);
-                $batchSize = Config::isLoaded()
-                    ? max(1, min(50, (int) Config::get('mindstudio.categorize_batch_size', 30)))
-                    : 30;
-
-                $validCatIds = [];
-                foreach ($categories as $c) {
-                    $validCatIds[(int) $c['id']] = true;
-                }
-
-                $insertSuggestion = $this->pdo->prepare(
-                    'INSERT INTO ai_categorization_suggestions (
-                        family_id, bank_transaction_id, suggested_category_id,
-                        confidence_pct, reason, model_name, status, decided_by_user_id, decided_at
-                     ) VALUES (
-                        :fid, :tx_id, :cat_id,
-                        :conf, :reason, :model, :status, :dec_uid, :dec_at
-                     )'
-                );
-
-                $txById = [];
-                foreach ($aiCandidates as $cand) {
-                    $txById[(int) $cand['id']] = $cand;
-                }
-
-                foreach (array_chunk($aiCandidates, $batchSize) as $chunk) {
-                    $aiRes = $client->categorizeBatch($ctx, $chunk, $categories, $examples);
-                    $modelName = (string) ($aiRes['model_name'] ?? 'mindstudio');
-
-                    foreach ($aiRes['suggestions'] as $sugg) {
-                        $txId = (int) $sugg['bank_transaction_id'];
-                        $catId = (int) $sugg['category_id'];
-                        $conf = (int) $sugg['confidence_pct'];
-                        $reason = (string) $sugg['reason'];
-
-                        if (!isset($txById[$txId], $validCatIds[$catId])) {
-                            continue;
-                        }
-
-                        $txRow = $txById[$txId];
-                        $matchesAlwaysReview = $this->findFirstMatchingRule($txRow, $alwaysReviewPatterns) !== null;
-                        $isAutoApproved = $conf >= self::AI_AUTO_CONFIDENCE_THRESHOLD && !$matchesAlwaysReview;
-
-                        $insertSuggestion->execute([
-                            ':fid'     => $familyId,
-                            ':tx_id'   => $txId,
-                            ':cat_id'  => $catId,
-                            ':conf'    => $conf,
-                            ':reason'  => $reason !== '' ? $reason : null,
-                            ':model'   => $modelName,
-                            ':status'  => $isAutoApproved ? 'ACCEPTED' : 'PENDING',
-                            ':dec_uid' => $isAutoApproved ? $ctx->userId : null,
-                            ':dec_at'  => $isAutoApproved ? date('Y-m-d H:i:s') : null,
-                        ]);
-
-                        $updateTx->execute([
-                            ':cid' => $catId,
-                            ':src' => $isAutoApproved ? 'AI_AUTO' : 'AI_PENDING',
-                            ':rev' => $isAutoApproved ? 'APPROVED' : 'NEEDS_REVIEW',
-                            ':id'  => $txId,
-                            ':fid' => $familyId,
-                        ]);
-
-                        if ($isAutoApproved) {
-                            $aiAuto++;
-                        } else {
-                            $aiPending++;
-                        }
-                    }
-                }
-            }
-        }
+        $aiResult = $this->runAiCategorizationForCandidates(
+            $ctx,
+            $familyId,
+            $useAi ? $aiCandidates : [],
+            $alwaysReviewPatterns,
+            $updateTx,
+            false
+        );
+        $aiAuto = $aiResult['ai_auto'];
+        $aiPending = count($ambiguousStaticHits) + $aiResult['ai_pending'];
+        $aiSkipped = $aiResult['ai_skipped'];
 
         $unassigned = max(0, count($aiCandidates) - ($aiAuto + ($aiPending - count($ambiguousStaticHits))));
 
@@ -256,6 +187,455 @@ final class CategorizationPipeline
             'unassigned'      => $unassigned,
             'ai_skipped'      => $aiSkipped,
         ];
+    }
+
+    /**
+     * Kör om familjens aktiva kategoriseringsregler (och valfritt AI-kategorisering)
+     * på befintliga transaktioner när regler har skapats, ändrats eller tagits bort.
+     *
+     * @param array<string, mixed> $options
+     *   - include_manual: bool (default false; skyddar annars MANUAL/VERIFIED)
+     *   - account_id: ?int
+     *   - date_from: ?string (YYYY-MM-DD)
+     *   - date_to: ?string (YYYY-MM-DD)
+     *   - rule_id: ?int (kör enbart en specifik regel utan att nollställa övriga)
+     *   - dry_run: bool (default false)
+     *   - run_ai: bool (default false; 0 kr AI-kostnad när false)
+     *   - run_transfer_matcher: bool (default false)
+     *   - ctx: ?TenantContext
+     * @return array<string, mixed>
+     */
+    public function reprocessTransactions(int $familyId, array $options = []): array
+    {
+        if ($familyId <= 0) {
+            throw new InvalidArgumentException('Ogiltigt familje-ID.');
+        }
+
+        $includeManual = !empty($options['include_manual']);
+        $dryRun = !empty($options['dry_run']);
+        $runAi = !empty($options['run_ai']);
+        $runTransferMatcher = !empty($options['run_transfer_matcher']);
+
+        $accountId = isset($options['account_id']) && $options['account_id'] !== '' && $options['account_id'] !== null
+            ? (int) $options['account_id']
+            : null;
+        if ($accountId !== null && $accountId <= 0) {
+            $accountId = null;
+        }
+        if ($accountId !== null) {
+            $accCheck = $this->pdo->prepare('SELECT id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
+            $accCheck->execute([':aid' => $accountId, ':fid' => $familyId]);
+            if ($accCheck->fetch() === false) {
+                throw new InvalidArgumentException('Valt konto tillhör inte din familj.');
+            }
+        }
+
+        $dateFrom = $this->parseOptionalDate($options['date_from'] ?? null, 'från-datum');
+        $dateTo = $this->parseOptionalDate($options['date_to'] ?? null, 'till-datum');
+        if ($dateFrom !== null && $dateTo !== null && $dateFrom > $dateTo) {
+            throw new InvalidArgumentException('Från-datum får inte vara senare än till-datum.');
+        }
+
+        $ruleId = isset($options['rule_id']) && $options['rule_id'] !== '' && $options['rule_id'] !== null
+            ? (int) $options['rule_id']
+            : null;
+        if ($ruleId !== null && $ruleId <= 0) {
+            $ruleId = null;
+        }
+
+        $ctx = $options['ctx'] instanceof TenantContext ? $options['ctx'] : null;
+        if ($ctx !== null && $ctx->requireFamilyId() !== $familyId) {
+            throw new InvalidArgumentException('TenantContext matchar inte angivet family_id.');
+        }
+
+        $transfersLinkedCount = 0;
+        if (!$dryRun && $runTransferMatcher) {
+            $ctx ??= $this->resolveContextForFamily($familyId, $options);
+            $transferRes = (new TransferMatcher($this->pdo))->matchForFamily($ctx);
+            $transfersLinkedCount = (int) ($transferRes['linked_pairs'] ?? 0);
+        }
+
+        $isSingleRuleMode = $ruleId !== null;
+        if ($isSingleRuleMode) {
+            $rStmt = $this->pdo->prepare(
+                'SELECT id, priority, match_type, pattern, account_id, min_amount, max_amount,
+                        month_mask, target_category_id, always_review
+                 FROM categorization_rules
+                 WHERE family_id = :fid AND id = :rid AND is_active = 1
+                 LIMIT 1'
+            );
+            $rStmt->execute([':fid' => $familyId, ':rid' => $ruleId]);
+            $singleRule = $rStmt->fetch();
+            if (!is_array($singleRule)) {
+                throw new InvalidArgumentException('Vald kategoriseringsregel hittades inte eller är inaktiv.');
+            }
+            $rules = [$singleRule];
+            $alwaysReviewPatterns = array_values(array_filter(
+                $this->loadActiveRules($familyId),
+                static fn (array $r): bool => (int) $r['always_review'] === 1
+            ));
+        } else {
+            $rules = $this->loadActiveRules($familyId);
+            $alwaysReviewPatterns = array_values(array_filter(
+                $rules,
+                static fn (array $r): bool => (int) $r['always_review'] === 1
+            ));
+        }
+
+        $transactions = $this->loadReprocessCandidateTransactions($familyId, $accountId, $dateFrom, $dateTo);
+
+        $scannedCount = 0;
+        $updatedByRuleCount = 0;
+        $flaggedAlwaysReviewCount = 0;
+        $resetUnmatchedCount = 0;
+        $aiCategorizedCount = 0;
+        $skippedLockedOrSplitCount = 0;
+        $unchangedCount = 0;
+        $aiSkipped = false;
+
+        $ruleUpdates = [];
+        $unmatchedResets = [];
+        $aiCandidates = [];
+
+        foreach ($transactions as $tx) {
+            $txId = (int) $tx['id'];
+            $source = (string) ($tx['categorization_source'] ?? 'UNASSIGNED');
+            $reviewStatus = (string) ($tx['review_status'] ?? 'NEEDS_REVIEW');
+
+            // Bevara alltid interna överföringar
+            if ((int) $tx['is_internal_transfer'] === 1 || $source === 'TRANSFER') {
+                continue;
+            }
+
+            // Skydda alltid splittade transaktioner (oavsett include_manual)
+            if ((int) $tx['is_split'] === 1 || (int) ($tx['has_splits'] ?? 0) === 1) {
+                $skippedLockedOrSplitCount++;
+                continue;
+            }
+
+            // Skydda manuellt kategoriserade eller manuellt godkända transaktioner om inte include_manual = true
+            $isManuallyLocked = ($source === 'MANUAL')
+                || ($source === 'AI_PENDING' && $reviewStatus === 'APPROVED')
+                || in_array($reviewStatus, ['VERIFIED', 'MANUAL'], true);
+            if ($isManuallyLocked && !$includeManual) {
+                $skippedLockedOrSplitCount++;
+                continue;
+            }
+
+            $scannedCount++;
+            $matchedRule = $this->findBestMatchingRuleForReprocess($tx, $rules);
+            $currentCatId = $tx['category_id'] !== null ? (int) $tx['category_id'] : null;
+
+            if ($matchedRule !== null) {
+                $targetCatId = (int) $matchedRule['target_category_id'];
+                $isAlwaysReview = (int) $matchedRule['always_review'] === 1;
+                $newSource = $isAlwaysReview ? 'AI_PENDING' : 'AUTO_RULE';
+                $newReview = $isAlwaysReview ? 'NEEDS_REVIEW' : 'APPROVED';
+                $hasSuggestions = (int) ($tx['has_ai_suggestions'] ?? 0) === 1;
+
+                $changed = ($currentCatId !== $targetCatId)
+                    || ($source !== $newSource)
+                    || ($reviewStatus !== $newReview)
+                    || $hasSuggestions;
+
+                if ($changed) {
+                    $ruleUpdates[] = [
+                        'tx_id'         => $txId,
+                        'rule_id'       => (int) $matchedRule['id'],
+                        'category_id'   => $targetCatId,
+                        'source'        => $newSource,
+                        'review_status' => $newReview,
+                    ];
+                    $updatedByRuleCount++;
+                    if ($isAlwaysReview) {
+                        $flaggedAlwaysReviewCount++;
+                    }
+                } else {
+                    $unchangedCount++;
+                }
+                continue;
+            }
+
+            // Ingen regel matchade
+            if ($isSingleRuleMode) {
+                $unchangedCount++;
+                continue;
+            }
+
+            $hasSuggestions = (int) ($tx['has_ai_suggestions'] ?? 0) === 1;
+            $shouldReset = ($source === 'AUTO_RULE')
+                || ($includeManual && $source !== 'AI_AUTO' && ($currentCatId !== null || $source === 'MANUAL'))
+                || ($source === 'AI_PENDING' && $reviewStatus === 'NEEDS_REVIEW' && $currentCatId !== null && !$hasSuggestions);
+
+            if ($shouldReset) {
+                $unmatchedResets[] = $txId;
+                $resetUnmatchedCount++;
+                $aiCandidates[] = $tx;
+            } elseif ($source === 'UNASSIGNED' || ($source === 'AI_PENDING' && $currentCatId === null)) {
+                $aiCandidates[] = $tx;
+                $unchangedCount++;
+            } else {
+                $unchangedCount++;
+            }
+        }
+
+        $updateTx = $this->pdo->prepare(
+            'UPDATE bank_transactions
+             SET category_id = :cid,
+                 categorization_source = :src,
+                 review_status = :rev
+             WHERE id = :id AND family_id = :fid'
+        );
+
+        if (!$dryRun && ($ruleUpdates !== [] || $unmatchedResets !== [])) {
+            $deleteSuggestions = $this->pdo->prepare(
+                'DELETE FROM ai_categorization_suggestions WHERE family_id = :fid AND bank_transaction_id = :tx_id'
+            );
+            $bumpHit = $this->pdo->prepare(
+                'UPDATE categorization_rules SET hit_count = hit_count + 1 WHERE id = :id AND family_id = :fid'
+            );
+
+            Database::transaction(function () use (
+                $ruleUpdates,
+                $unmatchedResets,
+                $updateTx,
+                $deleteSuggestions,
+                $bumpHit,
+                $familyId
+            ): void {
+                foreach ($ruleUpdates as $upd) {
+                    $updateTx->execute([
+                        ':cid' => $upd['category_id'],
+                        ':src' => $upd['source'],
+                        ':rev' => $upd['review_status'],
+                        ':id'  => $upd['tx_id'],
+                        ':fid' => $familyId,
+                    ]);
+                    $deleteSuggestions->execute([
+                        ':fid'   => $familyId,
+                        ':tx_id' => $upd['tx_id'],
+                    ]);
+                    $bumpHit->execute([
+                        ':id'  => $upd['rule_id'],
+                        ':fid' => $familyId,
+                    ]);
+                }
+
+                foreach ($unmatchedResets as $resetTxId) {
+                    $updateTx->execute([
+                        ':cid' => null,
+                        ':src' => 'AI_PENDING',
+                        ':rev' => 'NEEDS_REVIEW',
+                        ':id'  => $resetTxId,
+                        ':fid' => $familyId,
+                    ]);
+                }
+            });
+        }
+
+        if (!$dryRun && $runAi && $aiCandidates !== []) {
+            $ctx ??= $this->resolveContextForFamily($familyId, $options);
+            $aiResult = $this->runAiCategorizationForCandidates(
+                $ctx,
+                $familyId,
+                $aiCandidates,
+                $alwaysReviewPatterns,
+                $updateTx,
+                true
+            );
+            $aiCategorizedCount = $aiResult['ai_auto'] + $aiResult['ai_pending'];
+            $aiSkipped = $aiResult['ai_skipped'];
+        }
+
+        $stats = [
+            'dry_run'                      => $dryRun,
+            'scanned_count'                => $scannedCount,
+            'updated_by_rule_count'        => $updatedByRuleCount,
+            'flagged_always_review_count'  => $flaggedAlwaysReviewCount,
+            'reset_unmatched_count'        => $resetUnmatchedCount,
+            'ai_categorized_count'         => $aiCategorizedCount,
+            'skipped_locked_or_split_count'=> $skippedLockedOrSplitCount,
+            'unchanged_count'              => $unchangedCount,
+            'transfers_linked_count'       => $transfersLinkedCount,
+            'ai_candidates_count'          => count($aiCandidates),
+            'ai_skipped'                   => $aiSkipped,
+        ];
+
+        if (!$dryRun) {
+            Auth::auditLog(
+                $familyId,
+                $ctx?->userId,
+                $ctx?->actorRole() ?? 'SYSTEM',
+                'TRANSACTIONS_REPROCESSED',
+                'bank_transaction',
+                $ruleId !== null ? (string) $ruleId : null,
+                $stats
+            );
+        }
+
+        return $stats;
+    }
+
+    /**
+     * Delat steg 3: Batchad AI-kategorisering med MindStudioClient, PiiScrubber och AiUsageLogger.
+     *
+     * @param list<array<string, mixed>> $aiCandidates
+     * @param list<array<string, mixed>> $alwaysReviewPatterns
+     * @return array{ai_auto: int, ai_pending: int, ai_skipped: bool}
+     */
+    private function runAiCategorizationForCandidates(
+        TenantContext $ctx,
+        int $familyId,
+        array $aiCandidates,
+        array $alwaysReviewPatterns,
+        PDOStatement $updateTx,
+        bool $deleteExistingSuggestions
+    ): array {
+        $aiAuto = 0;
+        $aiPending = 0;
+        $aiSkipped = false;
+
+        if ($aiCandidates === []) {
+            return ['ai_auto' => 0, 'ai_pending' => 0, 'ai_skipped' => false];
+        }
+
+        $client = $this->aiClient ?? new MindStudioClient($this->pdo);
+        if (!$client->isConfigured()) {
+            return ['ai_auto' => 0, 'ai_pending' => 0, 'ai_skipped' => true];
+        }
+
+        $categories = $this->loadCategoriesForAi($familyId);
+        $examples = $this->loadAnonymizedExamples($familyId);
+        $batchSize = Config::isLoaded()
+            ? max(1, min(50, (int) Config::get('mindstudio.categorize_batch_size', 30)))
+            : 30;
+
+        $validCatIds = [];
+        foreach ($categories as $c) {
+            $validCatIds[(int) $c['id']] = true;
+        }
+
+        $deleteSuggestion = $deleteExistingSuggestions
+            ? $this->pdo->prepare('DELETE FROM ai_categorization_suggestions WHERE family_id = :fid AND bank_transaction_id = :tx_id')
+            : null;
+        $insertSuggestion = $this->pdo->prepare(
+            'INSERT INTO ai_categorization_suggestions (
+                family_id, bank_transaction_id, suggested_category_id,
+                confidence_pct, reason, model_name, status, decided_by_user_id, decided_at
+             ) VALUES (
+                :fid, :tx_id, :cat_id,
+                :conf, :reason, :model, :status, :dec_uid, :dec_at
+             )'
+        );
+
+        $txById = [];
+        foreach ($aiCandidates as $cand) {
+            $txById[(int) $cand['id']] = $cand;
+        }
+
+        foreach (array_chunk($aiCandidates, $batchSize) as $chunk) {
+            $aiRes = $client->categorizeBatch($ctx, $chunk, $categories, $examples);
+            $modelName = (string) ($aiRes['model_name'] ?? 'mindstudio');
+
+            foreach ($aiRes['suggestions'] as $sugg) {
+                $txId = (int) $sugg['bank_transaction_id'];
+                $catId = (int) $sugg['category_id'];
+                $conf = (int) $sugg['confidence_pct'];
+                $reason = (string) $sugg['reason'];
+
+                if (!isset($txById[$txId], $validCatIds[$catId])) {
+                    continue;
+                }
+
+                $txRow = $txById[$txId];
+                $matchesAlwaysReview = $this->findFirstMatchingRule($txRow, $alwaysReviewPatterns) !== null;
+                $isAutoApproved = $conf >= self::AI_AUTO_CONFIDENCE_THRESHOLD && !$matchesAlwaysReview;
+
+                if ($deleteSuggestion !== null) {
+                    $deleteSuggestion->execute([
+                        ':fid'   => $familyId,
+                        ':tx_id' => $txId,
+                    ]);
+                }
+
+                $insertSuggestion->execute([
+                    ':fid'     => $familyId,
+                    ':tx_id'   => $txId,
+                    ':cat_id'  => $catId,
+                    ':conf'    => $conf,
+                    ':reason'  => $reason !== '' ? $reason : null,
+                    ':model'   => $modelName,
+                    ':status'  => $isAutoApproved ? 'ACCEPTED' : 'PENDING',
+                    ':dec_uid' => $isAutoApproved ? $ctx->userId : null,
+                    ':dec_at'  => $isAutoApproved ? date('Y-m-d H:i:s') : null,
+                ]);
+
+                $updateTx->execute([
+                    ':cid' => $catId,
+                    ':src' => $isAutoApproved ? 'AI_AUTO' : 'AI_PENDING',
+                    ':rev' => $isAutoApproved ? 'APPROVED' : 'NEEDS_REVIEW',
+                    ':id'  => $txId,
+                    ':fid' => $familyId,
+                ]);
+
+                if ($isAutoApproved) {
+                    $aiAuto++;
+                } else {
+                    $aiPending++;
+                }
+            }
+        }
+
+        return [
+            'ai_auto'    => $aiAuto,
+            'ai_pending' => $aiPending,
+            'ai_skipped' => $aiSkipped,
+        ];
+    }
+
+    /**
+     * Utvärderar regler i prioritetsordning för omkörning.
+     * Statiska regler med always_review = 1 sparas som fallback så en efterföljande kontextuell regel kan vinna.
+     *
+     * @param array<string, mixed> $tx
+     * @param list<array<string, mixed>> $rules
+     * @return array<string, mixed>|null
+     */
+    private function findBestMatchingRuleForReprocess(array $tx, array $rules): ?array
+    {
+        $fallbackAlwaysReview = null;
+        $cursor = $rules;
+
+        while ($cursor !== []) {
+            $match = $this->findFirstMatchingRule($tx, $cursor);
+            if ($match === null) {
+                break;
+            }
+
+            $isAlwaysReview = (int) $match['always_review'] === 1;
+            if (!$isAlwaysReview || $this->isContextualRule($match)) {
+                return $match;
+            }
+
+            if ($fallbackAlwaysReview === null) {
+                $fallbackAlwaysReview = $match;
+            }
+
+            $matchedId = (int) $match['id'];
+            $idx = null;
+            foreach ($cursor as $k => $r) {
+                if ((int) $r['id'] === $matchedId) {
+                    $idx = $k;
+                    break;
+                }
+            }
+            if ($idx === null) {
+                break;
+            }
+            $cursor = array_slice($cursor, $idx + 1);
+        }
+
+        return $fallbackAlwaysReview;
     }
 
     /**
@@ -399,6 +779,127 @@ final class CategorizationPipeline
         $stmt = $this->pdo->prepare($sql);
         $stmt->execute($params);
         return $stmt->fetchAll();
+    }
+
+    /**
+     * Hämtar transaktioner för regelomkörning inkl. kontroll av transaction_splits och AI-förslag.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function loadReprocessCandidateTransactions(
+        int $familyId,
+        ?int $accountId,
+        ?string $dateFrom,
+        ?string $dateTo
+    ): array {
+        $where = ["bt.family_id = :fid", "bt.review_status <> 'QUARANTINE'"];
+        $params = [':fid' => $familyId];
+
+        if ($accountId !== null) {
+            $where[] = 'bt.account_id = :aid';
+            $params[':aid'] = $accountId;
+        }
+        if ($dateFrom !== null) {
+            $where[] = 'bt.booking_date >= :dfrom';
+            $params[':dfrom'] = $dateFrom;
+        }
+        if ($dateTo !== null) {
+            $where[] = 'bt.booking_date <= :dto';
+            $params[':dto'] = $dateTo;
+        }
+
+        $whereSql = implode(' AND ', $where);
+        $sql = "SELECT bt.id, bt.account_id, bt.booking_date, bt.description_clean, bt.amount_sek,
+                       bt.category_id, bt.categorization_source, bt.review_status,
+                       bt.is_internal_transfer, bt.is_split,
+                       a.display_name AS account_display_name,
+                       EXISTS (
+                           SELECT 1 FROM transaction_splits ts
+                           WHERE ts.family_id = bt.family_id AND ts.bank_transaction_id = bt.id
+                       ) AS has_splits,
+                       EXISTS (
+                           SELECT 1 FROM ai_categorization_suggestions s
+                           WHERE s.family_id = bt.family_id AND s.bank_transaction_id = bt.id
+                       ) AS has_ai_suggestions
+                FROM bank_transactions bt
+                INNER JOIN accounts a ON a.id = bt.account_id AND a.family_id = bt.family_id
+                WHERE {$whereSql}
+                ORDER BY bt.booking_date ASC, bt.id ASC";
+
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute($params);
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * @param array<string, mixed> $options
+     */
+    private function resolveContextForFamily(int $familyId, array $options): TenantContext
+    {
+        if (isset($options['ctx']) && $options['ctx'] instanceof TenantContext) {
+            return $options['ctx'];
+        }
+
+        $userId = 1;
+        $email = 'system@minekonomi.local';
+        $displayName = 'System';
+        $role = TenantContext::ROLE_FAMILY_ADMIN;
+
+        try {
+            $stmt = $this->pdo->prepare(
+                "SELECT fm.user_id, u.email, u.display_name, fm.role
+                 FROM family_memberships fm
+                 INNER JOIN users u ON u.id = fm.user_id
+                 WHERE fm.family_id = :fid
+                 ORDER BY CASE WHEN fm.role = 'FAMILY_ADMIN' THEN 0 ELSE 1 END, fm.id ASC
+                 LIMIT 1"
+            );
+            $stmt->execute([':fid' => $familyId]);
+            $row = $stmt->fetch();
+            if (is_array($row)) {
+                $userId = (int) $row['user_id'];
+                $email = (string) ($row['email'] ?? $email);
+                $displayName = (string) ($row['display_name'] ?? $displayName);
+                $role = (string) ($row['role'] ?? $role);
+            }
+        } catch (\Throwable) {
+            try {
+                $uRow = $this->pdo->query('SELECT id, email FROM users ORDER BY id ASC LIMIT 1')->fetch();
+                if (is_array($uRow)) {
+                    $userId = (int) $uRow['id'];
+                    $email = (string) ($uRow['email'] ?? $email);
+                }
+            } catch (\Throwable) {
+                // Använd standardfallback för isolerade tester
+            }
+        }
+
+        return new TenantContext(
+            userId: $userId,
+            email: $email,
+            displayName: $displayName,
+            isSystemAdmin: false,
+            activeFamilyId: $familyId,
+            activeFamilyName: null,
+            familyRole: $role,
+            idleTimeoutMinutes: 120,
+            csrfToken: ''
+        );
+    }
+
+    private function parseOptionalDate(mixed $val, string $label): ?string
+    {
+        if ($val === null) {
+            return null;
+        }
+        $str = trim((string) $val);
+        if ($str === '') {
+            return null;
+        }
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $str) !== 1) {
+            throw new InvalidArgumentException(sprintf('Ogiltigt %s (förväntar ÅÅÅÅ-MM-DD).', $label));
+        }
+        return $str;
     }
 
     /**

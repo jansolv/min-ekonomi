@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.8)
+# Användarguide: Min Ekonomi (v1.9)
 
-> **Version:** v1.8 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.9 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -83,7 +83,11 @@
   1. **Interna överföringar (`⇄`):** Överföringar mellan familjens egna konton och kreditkortsbetalningar inom ±3 bankdagar kopplas automatiskt och exkluderas från budgetutfallet.
   2. **Statiska & kontextuella regler (`Regel`):** Prioriterade nyckelordsregler samt kontextuella regler med beloppsintervall, konto och/eller månadsmask (t.ex. för att skilja *Ellevio* mellan *Hus - el* och *Nfj - el*).
   3. **Batchad AI-kategorisering (`AI XX %`):** Okategoriserade rader (tvättade från kontonummer via `PiiScrubber`) skickas i batch om max 30 st. Håll muspekaren över `AI XX %`-badgen för att läsa AI:ns korta motivering. Poster med konfidens `< 85 %` eller flaggan `Tvetydig` (`always_review = 1`) hamnar i **Att granska**.
-  4. **Snabbåtgärder per rad:** Klicka på **✓** (1-klicksgodkännande), **✎** (sökbar kategoriväljare), **⚡** (markera som extraordinär med anteckning), **✂** (splitta) eller **+** (skapa regel direkt av transaktionen). Du kan även kryssa i flera rader och klicka på **Godkänn markerade**.
+  4. **Snabbåtgärder per rad:** Klicka på **✓** (1-klicksgodkännande), **✎** (sökbar kategoriväljare), **⚡** (markera som extraordinär med anteckning), **✂** (splitta) eller **+** (skapa regel direkt av transaktionen; kryssrutan *Applicera den nya regeln direkt på befintliga liknande transaktioner* är förbockad så regeln slår igenom direkt utan AI-kostnad). Du kan även kryssa i flera rader och klicka på **Godkänn markerade**.
+- **Köra om kategoriseringsregler på befintliga transaktioner (`/transactions` & `/admin` — `FAMILY_ADMIN`, `FAMILY_MEMBER` i `/transactions`, endast `FAMILY_ADMIN` i `/admin`):**
+  - Klicka på **Kör om regler** i verktygsfältet under `/transactions` eller **Kör om regler på transaktioner** under `/admin` → *Kategoriseringsregler*.
+  - I modalen kan du välja konto och datumintervall, kryssa i om även manuellt godkända transaktioner (`VERIFIED`/`MANUAL`) ska ingå, samt välja om AI-kategorisering ska köras på rader som saknar regelträff (`0 kr AI-kostnad när avbockad`). Splittade transaktioner och interna överföringar skyddas alltid.
+  - Klicka på **Förhandsgranska (Dry-run)** för att se exakt hur många transaktioner som skulle uppdateras, flaggas för granskning eller nollställas innan du klickar på **Kör om regler nu**.
 - **Splittade transaktioner (`✂ Splittad (N)`):**
   - Klicka på **✂** för att dela upp ett kvitto/transaktion i två eller flera delrader med olika kategorier och egen `⚡ Extraordinär`-flagga. Live-räknaren visar *Återstår att fördela* och aktiverar **Spara splittar** först när differensen är exakt `0,00 kr`. Klicka på `✂ Splittad (N)`-badgen i tabellen för att expandera delraderna direkt under huvudraden.
 - **Extraordinära poster (`⚡ Extraordinär`):**
@@ -133,3 +137,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.6 | 2026-12-15 | Uppdaterade Excel Seed-guiden till att läsa `Budgetuträkning 2026 ny.xlsx` från `Budget utgifter`, `Budget inkomster`, `Budget Diagram` och `Avstämning!C1` (istället för `Inmatning budget`) samt visa kontrollerade årssummor i importkvittot. |
 | v1.7 | 2026-12-15 | Dokumenterade ny-seedning via knappen **Rensa kategorier, regler & budgetar** (inkl. transaktionsspärr), rekommenderad seed-ordning (1. budgetfil, 2. regelfil), global dubblettspärr, normalisering av `Studiellån` → `Studielån` samt automatisk mappning av sammanslagna kategorinamn. |
 | v1.8 | 2026-12-15 | Fyllde i Avsnitt 5 (Bankimport, Karantän & Rollback) och Avsnitt 6 (Transaktioner, Granskningskö, 4-stegs Hybrid Kategorisering, Splittar, Extraordinära poster & Regeladmin) för Fas 1.3. |
+| v1.9 | 2026-12-15 | Dokumenterade omkörning av kategoriseringsregler (`Kör om regler` med Dry-run, kontofilter, datumintervall, skydd för splittade/manuella rader och valfri AI-körning) i `/transactions` och `/admin` samt direktapplicering vid **+ Skapa regel**. |

@@ -393,6 +393,134 @@ $assert(
     'GenericBankCsvImporter hittade rubrikrad 4 och föreslog samtliga 4 kolumner i Skandiabankens .xlsx'
 );
 
+// =============================================================================
+// 6. Omkörning av kategoriseringsregler (CategorizationPipeline::reprocessTransactions)
+// =============================================================================
+$reprocessAiCallCount = 0;
+$reprocessAiClient = new MindStudioClient($pdo, static function () use (&$reprocessAiCallCount): array {
+    $reprocessAiCallCount++;
+    return ['model' => 'gpt-4o-mini', 'usage' => ['tokensIn' => 10, 'tokensOut' => 5, 'costUsd' => '0.000100'], 'result' => ['suggestions' => []]];
+});
+$reprocessPipeline = new CategorizationPipeline($pdo, $reprocessAiClient);
+
+// Skapa ny regel för Bistro Kvarnen (-> Mat 101) samt en always_review-regel (-> Hus - el 103)
+$ruleService->createRule($ctx, ['priority' => 5, 'match_type' => 'CONTAINS', 'pattern' => 'Bistro Kvarnen', 'target_category_id' => 101]);
+$ruleService->createRule($ctx, ['priority' => 6, 'match_type' => 'CONTAINS', 'pattern' => 'Tvetydig Leverantör', 'target_category_id' => 103, 'always_review' => true]);
+
+$pdo->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, intra_day_seq, row_hash, category_id, categorization_source, review_status)
+            VALUES
+            (9020, 1, 10, '2026-12-09', 'Gammal Regelbutik AB', '-199.00', 1, 'hash_t_9020', 101, 'AUTO_RULE', 'APPROVED'),
+            (9021, 1, 10, '2026-12-09', 'Bistro Kvarnen City', '-250.00', 1, 'hash_t_9021', 102, 'AUTO_RULE', 'APPROVED'),
+            (9022, 1, 10, '2026-12-09', 'Bistro Kvarnen Manuell', '-300.00', 1, 'hash_t_9022', 102, 'MANUAL', 'APPROVED'),
+            (9023, 1, 10, '2026-12-09', 'Bistro Kvarnen Godkänd AI', '-310.00', 1, 'hash_t_9023', 102, 'AI_PENDING', 'APPROVED'),
+            (9024, 1, 10, '2026-12-09', 'Tvetydig Leverantör AB', '-420.00', 1, 'hash_t_9024', 101, 'AUTO_RULE', 'APPROVED')");
+
+$reprocessRes1 = $reprocessPipeline->reprocessTransactions(1, [
+    'include_manual' => false,
+    'run_ai'         => false,
+    'ctx'            => $ctx,
+]);
+
+$assert($reprocessAiCallCount === 0, 'Omkörning med run_ai = false gjorde exakt 0 AI-anrop');
+$assert(
+    $reprocessRes1['updated_by_rule_count'] >= 3
+    && $reprocessRes1['flagged_always_review_count'] >= 1
+    && $reprocessRes1['reset_unmatched_count'] >= 1
+    && $reprocessRes1['skipped_locked_or_split_count'] >= 3
+    && $reprocessRes1['ai_categorized_count'] === 0,
+    'reprocessTransactions returnerade korrekt statistik för uppdaterade, always_review, nollställda och skyddade rader'
+);
+
+$tx9010After = $pdo->query('SELECT category_id, categorization_source, review_status FROM bank_transactions WHERE id = 9010')->fetch();
+$tx9010SuggCount = (int) $pdo->query('SELECT COUNT(*) FROM ai_categorization_suggestions WHERE bank_transaction_id = 9010')->fetchColumn();
+$assert(
+    (int) $tx9010After['category_id'] === 101
+    && $tx9010After['categorization_source'] === 'AUTO_RULE'
+    && $tx9010After['review_status'] === 'APPROVED'
+    && $tx9010SuggCount === 0,
+    'Ny regel skrev över tidigare AI_AUTO (9010) och rensade gammalt AI-förslag'
+);
+
+$tx9021After = $pdo->query('SELECT category_id, categorization_source FROM bank_transactions WHERE id = 9021')->fetch();
+$assert((int) $tx9021After['category_id'] === 101 && $tx9021After['categorization_source'] === 'AUTO_RULE', 'Ny/uppdaterad regel skrev över tidigare AUTO_RULE (9021)');
+
+$tx9020After = $pdo->query('SELECT category_id, categorization_source, review_status FROM bank_transactions WHERE id = 9020')->fetch();
+$assert(
+    $tx9020After['category_id'] === null
+    && $tx9020After['categorization_source'] === 'AI_PENDING'
+    && $tx9020After['review_status'] === 'NEEDS_REVIEW',
+    'Tidigare AUTO_RULE utan regelträff (9020) nollställdes till category_id = NULL / AI_PENDING / NEEDS_REVIEW'
+);
+
+$tx9024After = $pdo->query('SELECT category_id, categorization_source, review_status FROM bank_transactions WHERE id = 9024')->fetch();
+$assert(
+    (int) $tx9024After['category_id'] === 103
+    && $tx9024After['categorization_source'] === 'AI_PENDING'
+    && $tx9024After['review_status'] === 'NEEDS_REVIEW',
+    'Regel med always_review = 1 satte AI_PENDING / NEEDS_REVIEW vid regelomkörning'
+);
+
+$tx9022Protected = $pdo->query('SELECT category_id, categorization_source FROM bank_transactions WHERE id = 9022')->fetch();
+$tx9023Protected = $pdo->query('SELECT category_id, categorization_source FROM bank_transactions WHERE id = 9023')->fetch();
+$assert(
+    (int) $tx9022Protected['category_id'] === 102 && $tx9022Protected['categorization_source'] === 'MANUAL'
+    && (int) $tx9023Protected['category_id'] === 102 && $tx9023Protected['categorization_source'] === 'AI_PENDING',
+    'Manuellt kategoriserad (9022) och mänskligt godkänd (9023) transaktion skyddades när include_manual = false'
+);
+
+// Dry-run med include_manual = true ska räkna ändringar utan att skriva till DB
+$dryRunRes = $reprocessPipeline->reprocessTransactions(1, [
+    'include_manual' => true,
+    'dry_run'        => true,
+    'run_ai'         => false,
+    'ctx'            => $ctx,
+]);
+$tx9022AfterDry = (int) $pdo->query('SELECT category_id FROM bank_transactions WHERE id = 9022')->fetchColumn();
+$assert(
+    $dryRunRes['dry_run'] === true && $dryRunRes['updated_by_rule_count'] >= 2 && $tx9022AfterDry === 102 && $reprocessAiCallCount === 0,
+    'Dry-run beräknade uppdateringar utan att ändra databasen'
+);
+
+// Skarp körning med include_manual = true ska uppdatera MANUAL/godkända men fortfarande skydda splittade rader
+$reprocessManualRes = $reprocessPipeline->reprocessTransactions(1, [
+    'include_manual' => true,
+    'dry_run'        => false,
+    'run_ai'         => false,
+    'ctx'            => $ctx,
+]);
+$tx9022AfterManual = $pdo->query('SELECT category_id, categorization_source FROM bank_transactions WHERE id = 9022')->fetch();
+$tx9023AfterManual = $pdo->query('SELECT category_id, categorization_source FROM bank_transactions WHERE id = 9023')->fetch();
+$splitAfterManual = $pdo->query("SELECT category_id, is_split FROM bank_transactions WHERE id = {$icaId}")->fetch();
+$assert(
+    (int) $tx9022AfterManual['category_id'] === 101 && $tx9022AfterManual['categorization_source'] === 'AUTO_RULE'
+    && (int) $tx9023AfterManual['category_id'] === 101 && $tx9023AfterManual['categorization_source'] === 'AUTO_RULE'
+    && $splitAfterManual['category_id'] === null && (int) $splitAfterManual['is_split'] === 1
+    && $reprocessManualRes['skipped_locked_or_split_count'] >= 1,
+    'include_manual = true uppdaterade manuella poster (9022, 9023) medan splittad transaktion fortfarande skyddades'
+);
+
+// Enskild regel (rule_id) får inte nollställa orelaterade AUTO_RULE-transaktioner
+$specialRule = $ruleService->createRule($ctx, ['priority' => 7, 'match_type' => 'CONTAINS', 'pattern' => 'Specialbutik', 'target_category_id' => 106]);
+$pdo->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, intra_day_seq, row_hash, category_id, categorization_source, review_status)
+            VALUES
+            (9025, 1, 10, '2026-12-10', 'Ej Matchad Annan', '-99.00', 1, 'hash_t_9025', 102, 'AUTO_RULE', 'APPROVED'),
+            (9026, 1, 10, '2026-12-10', 'Specialbutik Uppsala', '-149.00', 1, 'hash_t_9026', NULL, 'UNASSIGNED', 'NEEDS_REVIEW')");
+$singleRuleRes = $reprocessPipeline->reprocessTransactions(1, [
+    'rule_id' => (int) $specialRule['id'],
+    'run_ai'  => false,
+    'ctx'     => $ctx,
+]);
+$tx9025AfterSingle = (int) $pdo->query('SELECT category_id FROM bank_transactions WHERE id = 9025')->fetchColumn();
+$tx9026AfterSingle = $pdo->query('SELECT category_id, categorization_source FROM bank_transactions WHERE id = 9026')->fetch();
+$assert(
+    $singleRuleRes['updated_by_rule_count'] === 1
+    && $singleRuleRes['reset_unmatched_count'] === 0
+    && $tx9025AfterSingle === 102
+    && (int) $tx9026AfterSingle['category_id'] === 106
+    && $tx9026AfterSingle['categorization_source'] === 'AUTO_RULE',
+    'rule_id-läge applicerade endast den valda regeln (9026) utan att nollställa övriga AUTO_RULE-rader (9025)'
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.3: {$passed} godkända, {$failed} misslyckade.\n";
