@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.8)
+# Arkitekturspecifikation: Min Ekonomi (v1.9)
 
-> **Version:** v1.8 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.9 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -198,3 +198,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.6 | 2026-12-15 | Bytte budgetkällan i `ExcelSeedImporter` från ofullständiga `Inmatning budget` till `Budget utgifter` (block + `Summa:`/fallback, D–O), `Budget inkomster` (A, D–O), `Budget Diagram` (huvudkategorier) och `Avstämning!C1` (+ valfritt `target_year` i `/api/import/excel-seed.php`) med kontrollerade årssummor i importkvittot. |
 | v1.7 | 2026-12-15 | Lade till skyddad reset-endpoint `POST /api/import/reset-seed.php` (`ExcelSeedImporter::resetSeedData()` i FK-ordning med transaktionsspärr) samt global dubblettspärr på `(family_id, LOWER(TRIM(name)))`, normalisering av `Studiellån` → `Studielån`, ersättning av `budget_lines` per målversion/år och alias-mappning av sammanslagna kategorinamn. |
 | v1.8 | 2026-12-15 | Dokumenterade Fas 1.3-moduler (`BankRowNormalizer`, `SkandiabankenImporter`, `GenericBankCsvImporter`, `BankImportService`, `TransferMatcher`, `CategorizationPipeline`, `SplitService`, `TransactionService`, `RuleService`, `MindStudioClient`, `AiUsageLogger`), endpoints under `/api/{import,transactions,rules}/*` samt `tests/verify_phase1_3.php`. |
+| v1.9 | 2026-12-15 | Härdade `XlsxReader`, `SkandiabankenImporter`, `GenericBankCsvImporter` och `BankRowNormalizer` för Skandiabankens exporterade `.xlsx`-format (`x:`-prefixat SpreadsheetML-namespace, saknad `sharedStrings.xml`, `t="str"`-celler, `/xl/worksheets/sheet1.xml`-relationer, rubrikrad 4 med `Bokf. datum`, kontonummer från rad 1 via Blind Index samt både svenska och råa XML-decimaler). |

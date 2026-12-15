@@ -331,6 +331,68 @@ $assert($findCatActual($ovExclude, 102) === '0.00', 'BudgetAndForecastEngine exk
 $assert($findCatActual($ovInclude, 102) === '150.50', 'BudgetAndForecastEngine inkluderar extraordinär split i include-läge');
 $assert($findCatActual($ovOnly, 102) === '150.50', 'BudgetAndForecastEngine visar enbart extraordinär split (150,50 kr) i only-läge');
 
+// =============================================================================
+// 5. Skandiabanken riktigt .xlsx-format (x:-prefix, saknad sharedStrings, t="str", /xl/..., rad 4 + rad 1 Kontonummer)
+// =============================================================================
+$realSkandiaAcctNum = '9150-443.374-4';
+$realSkandiaBidx = $crypto->computeBlindIndex(1, 'Skandiabanken', $realSkandiaAcctNum);
+$pdo->prepare(
+    "INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_enc, account_number_bidx, account_number_masked, is_active)
+     VALUES (14, 1, 'LIQUID_BANK', 'Skandiabanken', 'Skandia Lönekonto', :enc, :bidx, '****-4', 1)"
+)->execute([
+    ':enc'  => $crypto->encryptAccountNumber(1, $realSkandiaAcctNum),
+    ':bidx' => $realSkandiaBidx,
+]);
+
+$realXlsxPath = $tmpDir . '/test_skandia_real_' . bin2hex(random_bytes(4)) . '.xlsx';
+createSkandiaRealFormatXlsx($realXlsxPath);
+$receiptRealXlsx = $importService->importFromTempFile($ctx, $realXlsxPath, 'skandia_transaktioner.xlsx', 'AUTO', null, ['run_pipeline' => false]);
+
+$assert(!is_file($realXlsxPath), 'Skandiabanken riktigt .xlsx källfil raderades omedelbart (@unlink)');
+$assert($receiptRealXlsx['account_id'] === 14 && $receiptRealXlsx['auto_detected_account'] === true, 'Blind Index matchade Kontonummer (9150-443.374-4) från rad 1 i .xlsx till konto id 14');
+$assert(
+    $receiptRealXlsx['source_type'] === 'SKANDIABANKEN_XLSX'
+    && $receiptRealXlsx['inserted_new'] === 2
+    && $receiptRealXlsx['quarantined_rows'] === 0,
+    'Skandiabanken .xlsx (x:-prefix, t="str", rad 4 Bokf. datum) importerade 2 transaktioner utan karantänfel'
+);
+
+$realRows = $pdo->query(
+    "SELECT booking_date, description_clean, amount_sek, running_balance_sek, raw_row_json
+     FROM bank_transactions
+     WHERE family_id = 1 AND account_id = 14
+     ORDER BY booking_date ASC, id ASC"
+)->fetchAll();
+$assert(
+    count($realRows) === 2
+    && $realRows[0]['booking_date'] === '2026-12-12'
+    && $realRows[0]['amount_sek'] === '-18.92'
+    && $realRows[0]['running_balance_sek'] === '71479.63'
+    && !str_contains((string) $realRows[0]['raw_row_json'], '9150-443.374-4')
+    && str_contains((string) $realRows[0]['raw_row_json'], '[KONTONR-MASKERAT]'),
+    'Rad 5 parsade rått XML-belopp (-18.92) och saldo (71479.63) samt PII-maskerade kontonummer i raw_row_json'
+);
+$assert(
+    isset($realRows[1])
+    && $realRows[1]['booking_date'] === '2026-12-13'
+    && $realRows[1]['amount_sek'] === '-1234.50'
+    && $realRows[1]['running_balance_sek'] === '70245.13',
+    'Rad 6 parsade svenskt decimalformat (-1 234,50) och saldo (70245.13) korrekt'
+);
+
+$inspectXlsxPath = $tmpDir . '/test_skandia_inspect_' . bin2hex(random_bytes(4)) . '.xlsx';
+createSkandiaRealFormatXlsx($inspectXlsxPath);
+$inspReal = $genericImporter->inspectHeadersAndSample($inspectXlsxPath, 'skandia_transaktioner.xlsx', 1, 'SKANDIABANKEN_BANK');
+@unlink($inspectXlsxPath);
+$assert(
+    $inspReal['headers'] === ['Bokf. datum', 'Beskrivning', 'Belopp', 'Saldo']
+    && ($inspReal['suggested_mapping']['booking_date'] ?? null) === 'Bokf. datum'
+    && ($inspReal['suggested_mapping']['description'] ?? null) === 'Beskrivning'
+    && ($inspReal['suggested_mapping']['amount_sek'] ?? null) === 'Belopp'
+    && ($inspReal['suggested_mapping']['running_balance_sek'] ?? null) === 'Saldo',
+    'GenericBankCsvImporter hittade rubrikrad 4 och föreslog samtliga 4 kolumner i Skandiabankens .xlsx'
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.3: {$passed} godkända, {$failed} misslyckade.\n";
@@ -526,11 +588,34 @@ function createSkandiaXlsx(string $path): void
 {
     $zip = new ZipArchive();
     $zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE);
-    $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>');
+    $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>');
     $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
     $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Kreditkort" sheetId="1" r:id="rId1"/></sheets></workbook>');
     $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>');
     $zip->addFromString('xl/worksheets/sheet1.xml', '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Köpdatum</t></is></c><c r="B1" t="inlineStr"><is><t>Inköpsställe</t></is></c><c r="C1" t="inlineStr"><is><t>Belopp</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>2026-12-11</t></is></c><c r="B2" t="inlineStr"><is><t>SJ AB</t></is></c><c r="C2" t="inlineStr"><is><t>-1 250,00</t></is></c></row></sheetData></worksheet>');
+    $zip->close();
+}
+
+function createSkandiaRealFormatXlsx(string $path): void
+{
+    $zip = new ZipArchive();
+    $zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+    $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>');
+    $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
+    $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?><x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheets><x:sheet name="Transaktioner" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></x:sheets></x:workbook>');
+    $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet1.xml"/></Relationships>');
+    $sheetXml = '<?xml version="1.0" encoding="UTF-8"?>'
+        . '<x:worksheet xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        . '<x:sheetData>'
+        . '<x:row r="1"><x:c r="A1" t="str"><x:v>Kontonummer</x:v></x:c><x:c r="B1" t="str"><x:v>9150-443.374-4</x:v></x:c></x:row>'
+        . '<x:row r="2"><x:c r="A2" t="str"><x:v>Period</x:v></x:c><x:c r="B2" t="str"><x:v>2026-12-01 - 2026-12-15</x:v></x:c></x:row>'
+        . '<x:row r="3"/>'
+        . '<x:row r="4"><x:c r="A4" t="str"><x:v>Bokf. datum</x:v></x:c><x:c r="B4" t="str"><x:v>Beskrivning</x:v></x:c><x:c r="C4" t="str"><x:v>Belopp</x:v></x:c><x:c r="D4" t="str"><x:v>Saldo</x:v></x:c></x:row>'
+        . '<x:row r="5"><x:c r="A5" t="str"><x:v>2026-12-12</x:v></x:c><x:c r="B5" t="str"><x:v>Pressbyrån 9150-443.374-4</x:v></x:c><x:c r="C5"><x:v>-18.92</x:v></x:c><x:c r="D5"><x:v>71479.63</x:v></x:c></x:row>'
+        . '<x:row r="6"><x:c r="A6" t="str"><x:v>2026-12-13</x:v></x:c><x:c r="B6" t="str"><x:v>ICA Kvantum</x:v></x:c><x:c r="C6" t="str"><x:v>-1 234,50</x:v></x:c><x:c r="D6"><x:v>70245.13</x:v></x:c></x:row>'
+        . '</x:sheetData>'
+        . '</x:worksheet>';
+    $zip->addFromString('xl/worksheets/sheet1.xml', $sheetXml);
     $zip->close();
 }
 

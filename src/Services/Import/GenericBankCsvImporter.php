@@ -28,6 +28,10 @@ final class GenericBankCsvImporter
         'bokföringsdag'    => 'booking_date',
         'bokföringsdatum'  => 'booking_date',
         'bokf.dag'         => 'booking_date',
+        'bokf. datum'      => 'booking_date',
+        'bokf.datum'       => 'booking_date',
+        'bokf datum'       => 'booking_date',
+        'bokf. dag'        => 'booking_date',
         'transaktionsdag'  => 'booking_date',
         'transaktionsdatum'=> 'booking_date',
         'datum'            => 'booking_date',
@@ -312,6 +316,12 @@ final class GenericBankCsvImporter
     private function readRawTabularRows(string $filePath, string $originalFilename): array
     {
         $ext = strtolower(pathinfo($originalFilename, PATHINFO_EXTENSION));
+        if ($ext === '') {
+            $head = @file_get_contents($filePath, false, null, 0, 4);
+            if ($head !== false && str_starts_with($head, 'PK')) {
+                $ext = 'xlsx';
+            }
+        }
         if ($ext === 'xlsx' || $ext === 'xlsm') {
             $reader = new XlsxReader($filePath);
             $sheets = $reader->getSheetNames();

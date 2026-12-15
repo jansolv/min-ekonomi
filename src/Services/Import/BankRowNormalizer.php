@@ -156,11 +156,16 @@ final class BankRowNormalizer
             return null;
         }
 
-        // Ta bort valutasuffix och vanliga mellanslag
+        // Normalisera tankstreck (en-dash) till ASCII-minustecken och ta bort valutasuffix
+        $val = str_replace("\u{2013}", '-', $val);
         $val = preg_replace('/\s*(?:SEK|kr)\s*$/iu', '', $val) ?? $val;
         $val = trim($val);
         if ($val === '') {
             return null;
+        }
+
+        if (preg_match('/^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$/', $val) === 1) {
+            $val = sprintf('%.10F', (float) $val);
         }
 
         try {

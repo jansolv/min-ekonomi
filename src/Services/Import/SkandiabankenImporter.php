@@ -19,6 +19,10 @@ final class SkandiabankenImporter
         'bokföringsdag'   => 'booking_date',
         'bokf.dag'        => 'booking_date',
         'bokf dag'        => 'booking_date',
+        'bokf. datum'     => 'booking_date',
+        'bokf.datum'      => 'booking_date',
+        'bokf datum'      => 'booking_date',
+        'bokf. dag'       => 'booking_date',
         'bokföringsdatum' => 'booking_date',
         'datum'           => 'booking_date',
         'köpdatum'        => 'booking_date',
@@ -93,13 +97,13 @@ final class SkandiabankenImporter
 
         $rows = [];
         foreach ($sheetNames as $name) {
-            $candidate = $reader->readSheetRows($name);
-            if (count($candidate) > count($rows)) {
-                $rows = $candidate;
+            $byLetter = $reader->readSheetRowsByColumnLetter($name);
+            if (count($byLetter) > count($rows)) {
+                $rows = $this->convertLetterRowsToIndexed($byLetter);
             }
         }
 
-        return $this->parseTabularRows($rows, 'SKANDIABANKEN_XLSX', $familyId);
+        return $this->parseTabularRows($rows, 'SKANDIABANKEN_XLSX', $familyId, true);
     }
 
     /**
@@ -108,31 +112,74 @@ final class SkandiabankenImporter
     private function parseCsv(string $filePath, ?int $familyId): array
     {
         $parsed = BankRowNormalizer::parseCsvFile($filePath);
-        return $this->parseTabularRows($parsed['rows'], 'SKANDIABANKEN_CSV', $familyId);
+        return $this->parseTabularRows($parsed['rows'], 'SKANDIABANKEN_CSV', $familyId, false);
+    }
+
+    /**
+     * Konverterar [rowNum => ['A' => '...', 'B' => '...']] till [rowNum => list<string>] med bevarat Excel-radnummer.
+     *
+     * @param array<int, array<string, string>> $byLetter
+     * @return array<int, list<string>>
+     */
+    private function convertLetterRowsToIndexed(array $byLetter): array
+    {
+        $result = [];
+        foreach ($byLetter as $rowNum => $rowMap) {
+            $maxIdx = -1;
+            $indexed = [];
+            foreach ($rowMap as $colLetter => $val) {
+                $idx = XlsxReader::columnLetterToIndex($colLetter);
+                $indexed[$idx] = $val;
+                if ($idx > $maxIdx) {
+                    $maxIdx = $idx;
+                }
+            }
+            if ($maxIdx >= 0) {
+                $dense = [];
+                for ($c = 0; $c <= $maxIdx; $c++) {
+                    $dense[$c] = $indexed[$c] ?? '';
+                }
+                $result[(int) $rowNum] = $dense;
+            }
+        }
+        return $result;
     }
 
     /**
      * Gemensam parser för tabulära rader (XLSX och CSV).
      *
-     * @param list<list<string>> $rows
+     * @param array<int, list<string>> $rows
      * @return array<string, mixed>
      */
-    private function parseTabularRows(array $rows, string $sourceType, ?int $familyId): array
+    private function parseTabularRows(array $rows, string $sourceType, ?int $familyId, bool $oneBasedKeys = false): array
     {
         if ($rows === []) {
             throw new RuntimeException('Filen innehåller inga rader.');
         }
 
+        $indexedRows = [];
+        if ($oneBasedKeys) {
+            $indexedRows = $rows;
+        } else {
+            $idx = 1;
+            foreach ($rows as $r) {
+                $indexedRows[$idx++] = $r;
+            }
+        }
+
         $aliases = $this->loadAliases($familyId);
         $detectedAccount = null;
-        $headerRowIdx = null;
+        $headerRowNumber = null;
         $colMap = [];
         $headerLabels = [];
 
-        // Sök bland de första 20 raderna efter kontonummer och rubrikrad
-        $scanLimit = min(20, count($rows));
-        for ($i = 0; $i < $scanLimit; $i++) {
-            $row = $rows[$i];
+        // Sök bland de första 15 raderna efter kontonummer (t.ex. rad 1) och rubrikrad (t.ex. rad 4)
+        $scanned = 0;
+        foreach ($indexedRows as $rowNum => $row) {
+            if ($scanned >= 15) {
+                break;
+            }
+            $scanned++;
 
             if ($detectedAccount === null) {
                 $detectedAccount = $this->detectAccountNumberInRow($row);
@@ -149,17 +196,17 @@ final class SkandiabankenImporter
                 }
             }
 
-            if (isset($candidateMap['booking_date'], $candidateMap['amount_sek']) && isset($candidateMap['description'])) {
-                $headerRowIdx = $i;
+            if (isset($candidateMap['booking_date'], $candidateMap['description'], $candidateMap['amount_sek'])) {
+                $headerRowNumber = (int) $rowNum;
                 $colMap = $candidateMap;
                 $headerLabels = $row;
                 break;
             }
         }
 
-        if ($headerRowIdx === null) {
+        if ($headerRowNumber === null) {
             throw new RuntimeException(
-                'Kunde inte hitta Skandiabankens kolumnrubriker (förväntar t.ex. Bokföringsdag/Datum, Beskrivning/Inköpsställe och Belopp).'
+                'Kunde inte hitta Skandiabankens kolumnrubriker (förväntar t.ex. Bokf. datum/Bokföringsdag/Datum, Beskrivning/Text/Inköpsställe och Belopp).'
             );
         }
 
@@ -173,9 +220,11 @@ final class SkandiabankenImporter
         }
 
         $parsedRows = [];
-        $rowCount = count($rows);
-        for ($i = $headerRowIdx + 1; $i < $rowCount; $i++) {
-            $row = $rows[$i];
+        foreach ($indexedRows as $rowNum => $row) {
+            if ((int) $rowNum <= $headerRowNumber) {
+                continue;
+            }
+
             $assoc = $this->buildAssocRawRow($headerLabels, $row);
 
             $rawDate = (string) ($row[$colMap['booking_date']] ?? '');
@@ -184,9 +233,13 @@ final class SkandiabankenImporter
             $rawAmount = (string) ($row[$colMap['amount_sek']] ?? '');
             $rawBalance = isset($colMap['running_balance_sek']) ? (string) ($row[$colMap['running_balance_sek']] ?? '') : '';
 
-            // Hoppa över eventuella summeringsrader längst ned
+            // Hoppa över eventuella summeringsrader eller helt tomma datarader
             $descNorm = mb_strtolower(trim($rawDesc), 'UTF-8');
-            if ($rawDate === '' && ($descNorm === 'summa' || $descNorm === 'totalt' || $rawAmount === '')) {
+            $dateNorm = mb_strtolower(trim($rawDate), 'UTF-8');
+            if (
+                ($rawDate === '' && ($descNorm === 'summa' || $descNorm === 'totalt' || $rawAmount === ''))
+                || in_array($dateNorm, ['summa', 'totalt'], true)
+            ) {
                 continue;
             }
 
@@ -208,7 +261,7 @@ final class SkandiabankenImporter
             }
 
             $parsedRows[] = [
-                'row_index'           => $i + 1,
+                'row_index'           => (int) $rowNum,
                 'valid'               => $errors === [],
                 'booking_date'        => $bookingDate,
                 'value_date'          => $valueDate,
@@ -347,20 +400,66 @@ final class SkandiabankenImporter
     }
 
     /**
-     * Försöker hitta kontonummer eller maskat kortnummer i metadata-rader (t.ex. "Kontonummer: 9159-123.456-4").
+     * Försöker hitta kontonummer eller maskat kortnummer i metadata-rader
+     * (t.ex. A1="Kontonummer", B1="9150-443.374-4" eller "Kontonummer: 9159-123.456-4").
      *
      * @param list<string> $row
      */
     private function detectAccountNumberInRow(array $row): ?string
     {
-        $joined = implode(' ', $row);
-        if (preg_match('/(?:kontonr|kontonummer|konto|kortnummer|kort)\s*[:\-]?\s*([0-9][0-9\s.\-]{5,22}[0-9])/iu', $joined, $m) === 1) {
-            return trim($m[1]);
+        $cells = array_values($row);
+        $count = count($cells);
+
+        // 1. Cellpar: kolumn A = "Kontonummer" / "Kontonr" och kolumn B = "9150-443.374-4"
+        for ($idx = 0; $idx < $count - 1; $idx++) {
+            $labelNorm = BankRowNormalizer::normalizeHeader(rtrim((string) $cells[$idx], ':- '));
+            if (in_array($labelNorm, ['kontonummer', 'kontonr', 'konto', 'kortnummer', 'kortnr'], true)) {
+                $nextVal = trim((string) $cells[$idx + 1]);
+                if ($nextVal !== '' && preg_match('/[0-9][0-9\s.\-]{4,24}[0-9]/', $nextVal, $m) === 1) {
+                    return trim($m[0]);
+                }
+            }
         }
-        // Svenskt clearing+kontonummer fristående i tidig metarad (t.ex. 9159-123.456-4 eller 9159 123 456 4)
-        if (preg_match('/\b(\d{4}[\s\-]\d{2,4}[\s.\-]?\d{3,4}(?:[\s.\-]?\d{1,4})?)\b/', $joined, $m) === 1) {
-            return trim($m[1]);
+
+        // 2. Enskild cell med etikett + värde (t.ex. "Kontonummer: 9159-123.456-4")
+        foreach ($cells as $cell) {
+            $cellStr = trim((string) $cell);
+            if ($cellStr === '') {
+                continue;
+            }
+            if (preg_match('/(?:kontonr|kontonummer|konto|kortnummer|kort)\s*[:\-]?\s*([0-9][0-9\s.\-]{5,22}[0-9])/iu', $cellStr, $m) === 1) {
+                return trim($m[1]);
+            }
         }
+
+        // 3. Hoppa över rader som börjar med Period/Datum/Från/Till innan fristående mönster kollas
+        foreach ($cells as $cell) {
+            $trimmed = trim((string) $cell);
+            if ($trimmed !== '') {
+                $firstLower = mb_strtolower($trimmed, 'UTF-8');
+                if (
+                    str_starts_with($firstLower, 'period')
+                    || str_starts_with($firstLower, 'datum')
+                    || str_starts_with($firstLower, 'från')
+                    || str_starts_with($firstLower, 'till')
+                ) {
+                    return null;
+                }
+                break;
+            }
+        }
+
+        // 4. Svenskt clearing+kontonummer fristående i tidig metarad (undvik ISO-datum 2026-12-01)
+        foreach ($cells as $cell) {
+            $cellStr = trim((string) $cell);
+            if ($cellStr === '' || preg_match('/^\d{4}-\d{2}-\d{2}/', $cellStr) === 1) {
+                continue;
+            }
+            if (preg_match('/\b(\d{4}[\s\-]\d{2,4}[\s.\-]?\d{3,4}(?:[\s.\-]?\d{1,4})?)\b/', $cellStr, $m) === 1) {
+                return trim($m[1]);
+            }
+        }
+
         return null;
     }
 

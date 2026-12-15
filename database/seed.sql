@@ -56,6 +56,7 @@ VALUES
     -- Skandiabanken Bankkonto (.xlsx / .csv)
     (NULL, 'global:SKANDIABANKEN_BANK:bokforingsdag',       'SKANDIABANKEN_BANK',        'Bokföringsdag',          'booking_date',        1),
     (NULL, 'global:SKANDIABANKEN_BANK:bokf_dag',            'SKANDIABANKEN_BANK',        'Bokf.dag',               'booking_date',        1),
+    (NULL, 'global:SKANDIABANKEN_BANK:bokf_datum',          'SKANDIABANKEN_BANK',        'Bokf. datum',            'booking_date',        1),
     (NULL, 'global:SKANDIABANKEN_BANK:bokforingsdatum',     'SKANDIABANKEN_BANK',        'Bokföringsdatum',        'booking_date',        1),
     (NULL, 'global:SKANDIABANKEN_BANK:valutadag',           'SKANDIABANKEN_BANK',        'Valutadag',              'value_date',          1),
     (NULL, 'global:SKANDIABANKEN_BANK:beskrivning',         'SKANDIABANKEN_BANK',        'Beskrivning',            'description',         1),
