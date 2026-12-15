@@ -1,0 +1,145 @@
+# Arkitekturspecifikation: Min Ekonomi (v1.0)
+
+## 1. Arkitekturöversikt & Teknikstack
+Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
+
+* **Driftmiljö:** Miss Hosting cPanel (Apache/LiteSpeed, PHP 8.2+, MySQL 8.0 / MariaDB 10.6+, Cron, SMTP).
+* **Backend:** Ren **PHP 8.2+ med 0 `vendor/`-beroenden** (inbyggd `openssl`, `hash_hkdf`, `hash_hmac`, `bcmath`, `ZipArchive`, `SimpleXML`, `zlib`, `curl`, `PDO`).
+* **Frontend:** HTML5, **Tailwind CSS** (Nordisk Fintech-stil, `tabular-nums`, svensk tal-/datumformatering), Vanilla JS (SPA med rotrelativa sökvägar) och **ApexCharts.js**. Optimerad för PC (≥ 1280px) i Fas 1; separat mobilvy i Fas 2.
+* **AI-lager:** MindStudio API v2 (cURL) för tre avgränsade uppgifter i Fas 1: (1) batchad transaktionskategorisering, (2) multimodal OCR/Vision för skärmdumpar och ostrukturerade PDF:er samt (3) interaktiv ekonomi- och portföljchatt.
+
+```text
+┌────────────────────────────────────────────────────────────────────────────┐
+│  FRONTEND (PC-först ≥ 1280px, Fas 2 Mobilvy)                               │
+│  HTML5 · Tailwind CSS · Vanilla JS (SPA) · ApexCharts.js · Slide-Over Chat │
+└─────────────────────────────────────┬──────────────────────────────────────┘
+                                      │ HTTPS + X-CSRF-Token + Session Cookie
+                                      ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│  BACKEND (Miss Hosting — Ren PHP 8.2+, 0 vendor/)                          │
+│                                                                            │
+│  [Auth & RBAC]          Magic Link (Kontrollkod) · 3 Roller · Audit Log    │
+│  [TenantGuard]          Låser family_id ur verifierad PHP-session          │
+│  [CryptoService]        AES-256-GCM (HKDF per tenant) + HMAC Blind Index   │
+│  [PiiScrubber]          Maskar kontonr/kortnr ur raw_row_json & AI-anrop   │
+│                                                                            │
+│  ┌─ INGESTION PIPELINE ──────────────┐  ┌─ DOMÄNMOTORER (Zero AI Math) ──┐ │
+│  │ • ExcelSeedImporter (.xlsx/.xlsm) │  │ • BudgetAndForecastEngine      │ │
+│  │ • SkandiabankenImporter           │  │ • CategorizationPipeline       │ │
+│  │ • GenericBankCsvImporter          │  │ • TransferMatcher              │ │
+│  │ • AvanzaImporter + AccountGate    │  │ • NetWorth & BalanceEngine     │ │
+│  │ • VisionOcrStagingAdapter (AI)    │  │ • CorporateActionEngine (GAV)  │ │
+│  │ • TempFileJanitor (omedelbar del) │  │ • ReconciliationEngine         │ │
+│  └───────────────────────────────────┘  └────────────────────────────────┘ │
+└──────────────────┬───────────────────────────────────┬─────────────────────┘
+                   ▼                                   ▼
+┌────────────────────────────────────┐  ┌────────────────────────────────────┐
+│  MySQL 8.0+ / MariaDB (InnoDB)     │  │  EXTERNA TJÄNSTER                  │
+│  • Multi-tenant (family_id)        │  │  • MindStudio API v2               │
+│  • Krypterade kontonummer          │  │    - Batch-kategorisering          │
+│  • Global marknadsdata (delad)     │  │    - Vision/OCR (Skärmdump/PDF)    │
+│  • /storage/backups (ren PHP cron) │  │    - Ekonomi- & Portföljchatt      │
+└────────────────────────────────────┘  │  • Google Sheets / Yahoo / FT      │
+                                        │    - Daglig kurssynk & FX-kurser   │
+                                        └────────────────────────────────────┘
+```
+
+---
+
+## 2. Säkerhets-, Krypterings- & Multi-Tenant-arkitektur
+
+### 2.1 Applikationskryptering (`CryptoService.php`)
+Bankkontonummer, clearingnummer, kortnummer och lånenummer lagras **aldrig** i klartext i databasen:
+1. **Nycklar utanför webbroten (`/config/.env.php`, `chmod 600`):**
+   * `APP_ENC_KEYS = [1 => '<256-bit hex>']` och `APP_ENC_ACTIVE_KEY_VERSION = 1` (stödjer nyckelrotation).
+   * `APP_BIDX_KEY = '<256-bit hex>'` (separat nyckel för Blind Index).
+2. **Per-tenant nyckelhärledning & AAD:**
+   * `tenantKey = hash_hkdf('sha256', $masterKey, 32, 'family-enc:' . $familyId)`
+   * `openssl_encrypt($plaintext, 'aes-256-gcm', $tenantKey, OPENSSL_RAW_DATA, $iv, $tag, "family:$familyId:account")`
+   * Lagras som `v1:<base64(iv || tag || ciphertext)>`. AAD binder chiffertexten kryptografiskt till rätt `family_id`.
+3. **Blind Index för importmatchning:**
+   * Kontonummer normaliseras (endast siffror, utan mellanslag/bindestreck/clearingprefix) och hashas med:
+     `account_number_bidx = hash_hmac('sha256', "$familyId:$institution:$normalized", $bidxKey)`
+   * Vid CSV/Excel-import matchar backend kontot mot `accounts.account_number_bidx` och `ignored_external_accounts.account_number_bidx` via index — helt utan att dekryptera andra konton.
+4. **PII-tvätt (`PiiScrubber.php`) & Filradering:**
+   * Rådata (`raw_row_json`), felloggar och AI-payloads tvättas alltid från kontonummer och kortnummer före lagring eller överföring.
+   * Uppladdade källfiler sparas tillfälligt i `/storage/tmp_uploads/<uuid>.tmp` (skyddat med `.htaccess Require all denied`) och raderas omedelbart via `try ... finally { @unlink($tmpPath); }` (eller vid godkännande/avbryt i staging). En nattlig städ-cron raderar övergivna filer äldre än 24 timmar.
+
+### 2.2 Multi-Tenant & 3-nivåers RBAC (`TenantGuard.php`, `Auth.php`)
+* **Session & Tenant-kontext:** Efter Magic Link-inloggning lagras `user_id`, `is_system_admin`, `active_family_id` och `family_role` i serverns privata PHP-session (`/storage/sessions`, `chmod 700`).
+* **Tvingande `family_id`:** Alla repositories tar emot ett `TenantContext`-objekt (skapat från sessionen, aldrig från klientens request-parametrar) och kräver `WHERE family_id = :family_id` i varje SQL-fråga.
+* **Rollavgränsning:**
+  * `SYSTEM_ADMIN` använder separata `/api/sysadmin/*`-endpoints för tenant-hantering, globala mallar och aggregerad AI-kostnad per familj.
+  * `FAMILY_ADMIN` och `FAMILY_MEMBER` arbetar uteslutande inom sin egen `active_family_id`.
+
+---
+
+## 3. Databasmodell (Multi-Tenant MySQL, InnoDB, `utf8mb4`)
+
+Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) och **Tenant-isolerade tabeller** (samtliga har `family_id INT UNSIGNED NOT NULL` med FK till `families.id` och sammansatta index som inleds med `family_id`).
+
+### 3.1 Tabellöversikt (31 kärntabeller i Fas 1)
+
+| Domän | Tabeller | Centrala fält & ansvar |
+| :--- | :--- | :--- |
+| **1. Tenant, Auth & RBAC** *(7)* | `families`, `users`, `family_memberships`, `invitations`, `login_tokens`, `user_sessions`, `audit_logs` | `users.is_system_admin`, `family_memberships.role ENUM('FAMILY_ADMIN','FAMILY_MEMBER')`, inbjudningstokens (SHA-256), Magic Link med kontrollkod, sessionslogg och revisionsspår. |
+| **2. Konton, Skulder & Filter** *(4)* | `accounts`, `ignored_external_accounts`, `account_balance_snapshots`, `reconciliation_checkpoints` | `accounts`: `account_category` (`LIQUID_BANK`, `CREDIT_CARD`, `INVESTMENT`, `RECEIVABLE`, `LIABILITY`, `MANUAL_ASSET`), `institution`, `display_name`, `account_number_enc`, `account_number_bidx`, `account_number_masked`, `is_active`. `ignored_external_accounts`: `family_id`, `institution`, `account_number_bidx`, `label_masked` (pensionsfilter). |
+| **3. Kategorier & Budget** *(4)* | `category_groups`, `categories`, `budget_versions`, `budget_lines` | `category_groups` (`flow_type`: `INCOME`, `EXPENSE`, `SAVING`, `INTERNAL_TRANSFER`, `REIMBURSABLE`, `DEBT_AMORTIZATION`); `categories`; `budget_versions` (`budget_year`, `version_no`, `effective_from_month`); `budget_lines` (`budget_version_id`, `category_id`, `month_no`, `amount_sek`). |
+| **4. Banktransaktioner & Regler** *(5)* | `bank_transactions`, `transaction_splits`, `categorization_rules`, `ai_categorization_suggestions`, `transfer_links` | `bank_transactions`: `account_id`, `import_batch_id`, `booking_date`, `description_clean`, `amount_sek`, `running_balance_sek`, `intra_day_seq`, `row_hash CHAR(64)`, `category_id`, `is_extraordinary`, `extraordinary_note`, `is_internal_transfer`, `review_status`, `raw_row_json` (PII-tvättad). `categorization_rules`: `priority`, `match_type`, `pattern`, `account_id`, `min_amount`, `max_amount`, `month_mask`, `target_category_id`, `always_review`. |
+| **5. Import & Staging** *(3)* | `import_batches`, `import_staging_rows`, `column_header_aliases` | Hanterar CSV, Excel, PDF, Excel Seed och AI-extraherade skärmdumpar; räknar `inserted_new`, `skipped_duplicates`, `skipped_ignored_accounts`, `quarantined_rows` och stödjer one-click rollback. |
+| **6. Investeringar (Familj)** *(5)* | `family_assets`, `investment_transactions`, `position_snapshots`, `investment_performance_snapshots`, `transaction_type_mappings` | Okalens 20-beteendens modell (`parent_asset_id`, `canonical_behavior_code`, `row_hash`, `raw_row_json`) isolerad per `family_id` och kopplad till familjens inkluderade `accounts.id`. |
+| **7. Global Marknadsdata & AI** *(6)* | `global_assets`, `daily_prices`, `fx_rates`, `ai_usage_logs`, `chat_sessions`, `chat_messages` | `global_assets`, `daily_prices` och `fx_rates` delas mellan alla familjer (1 kurssynk per ISIN/ticker). `ai_usage_logs` spårar kostnad i USD & SEK per `family_id`, `user_id` och `workflow_type`. |
+
+*(I Fas 2 tillkommer Okalens tabeller för djupanalys och nyheter: `reports`, `report_files`, `asset_news`, `asset_news_links`, `weekly_newsletters` — samtliga med `family_id`.)*
+
+---
+
+## 4. Kärnmoduler & Dataflöden
+
+### 4.1 Avanza Pre-Import Account Gate (`AvanzaAccountGate.php`)
+1. Filen (`transaktioner.csv` eller `positioner.csv`) skannas i minnet efter unika kontonummer.
+2. Varje kontonummer hashas till `account_number_bidx` (Blind Index).
+3. Konton som finns i `ignored_external_accounts` (t.ex. privata pensionskonton) filtreras bort direkt i minnet — inga rader skrivs till DB.
+4. Om okända konton hittas pausas importen och UI visar en dialog där `FAMILY_ADMIN` väljer *Lägg till som familjekonto* eller *Ignorera permanent*.
+5. Godkända familjekonton körs genom `AvanzaCsvImporter` + `CorporateActionEngine` (deduplicering, `FX=1.0`-karantän, GAV-beräkning, statusuppdatering).
+
+### 4.2 Hybrid 4-stegs Kategoriseringspipeline (`CategorizationPipeline.php`)
+1. **Steg 1 — Intern överföring (`TransferMatcher`):** Matchar uttag/insättning mellan familjens konton (t.ex. Allkonto → Kreditkort eller Allkonto → Avanza) inom 0–3 bankdagar → `is_internal_transfer = 1`.
+2. **Steg 2 — Statiska textregler:** Evaluerar familjens prioriterade regler i `categorization_rules` utan beloppsvillkor.
+3. **Steg 3 — Kontextuella mönsterregler:** Evaluerar regler med `account_id`, `min_amount`/`max_amount` eller `month_mask`. För kända tvetydiga leverantörer (t.ex. *Ellevio* och *Fortum* i överlappszonen mellan *Hus - el* och *Nfj - el*) markeras `always_review = 1`.
+4. **Steg 4 — Batchad AI-klassificering:** Okategoriserade/tvetydiga rader (utan kontonummer) skickas i grupper om upp till 30 transaktioner till MindStudio (snabb/billig modell) med familjens kategoriträd och anonymiserade historiska exempel. Resultatet (`category_id`, `confidence_pct`, `reason`) sparas i `ai_categorization_suggestions` och presenteras i granskningskön.
+
+### 4.3 Budgetrevidering & Helårsprognos (`BudgetAndForecastEngine.php`)
+* För varje månad $m \in \{1..12\}$ väljs budgetbeloppet från den högsta `budget_versions.version_no` där `effective_from_month <= m`.
+* Extraordinära poster (`is_extraordinary = 1`) exkluderas i standardvyn för *Budget vs. Utfall* och *Helårsprognos*, men inkluderas alltid i faktiska kontosaldon och kassaflöde.
+* Alla summor, avvikelser, sparkvoter och prognoser beräknas med `bcmath` (0 AI-tokens).
+
+### 4.4 Katalogstruktur på Miss Hosting
+```text
+/config/
+  .env.php                    # DB, MindStudio, SMTP, APP_ENC_KEYS, APP_BIDX_KEY (chmod 600)
+  .env.example.php
+/cron/
+  backup_db.php               # Veckovis ren PHP/PDO .sql.gz backup (12 veckor)
+  cleanup_tmp_uploads.php     # Nattlig städning av temporära filer > 24h
+/public/                      # Webbrot
+  .htaccess                   # SPA-routing + riktig 404 för saknade /api/ och /assets/
+  index.html
+  /api/                       # REST-endpoints (auth, sysadmin, dashboard, budget, transactions, import, investments, chat)
+  /assets/                    # Tailwind CSS, app.js, dashboard.js, budget.js, transactions.js, investments.js, chat.js, charts.js
+/src/
+  bootstrap.php
+  /Core/                      # Config, Database, Auth, TenantGuard, CryptoService, PiiScrubber, Response, Mailer, DecimalMath
+  /Services/
+    /Budget/                  # BudgetAndForecastEngine, CategoryService
+    /Transactions/            # CategorizationPipeline, TransferMatcher, SplitService
+    /Import/                  # ExcelSeedImporter, SkandiabankenImporter, GenericBankCsvImporter, AvanzaImporter, AvanzaAccountGate, CorporateActionEngine, VisionOcrStagingAdapter
+    /Investments/             # PortfolioOverviewService, PriceSyncService
+    /Chat/                    # ChatContextBuilder, ChatService
+    /AI/                      # MindStudioClient, AiUsageLogger
+/storage/                     # Samtliga undermappar skyddade med .htaccess Require all denied
+  /backups/
+  /logs/
+  /sessions/                  # chmod 700
+  /tmp_uploads/               # Temporära uppladdningar (raderas omedelbart efter import)
+```

@@ -1,0 +1,38 @@
+# Hemligheter och miljökonfiguration (får ALDRIG committas)
+config/.env.php
+.env
+.env.*
+!.env.example
+!config/.env.example.php
+
+# Runtime-data, sessioner, loggar och databasbackuper
+storage/backups/*
+!storage/backups/.gitkeep
+!storage/backups/.htaccess
+storage/logs/*
+!storage/logs/.gitkeep
+!storage/logs/.htaccess
+storage/sessions/*
+!storage/sessions/.gitkeep
+!storage/sessions/.htaccess
+storage/tmp_uploads/*
+!storage/tmp_uploads/.gitkeep
+!storage/tmp_uploads/.htaccess
+
+# Känsliga bank-, budget- och mäklarfiler (lokal testdata / Excel-original)
+*.xlsx
+*.xlsm
+*.xls
+*.csv
+*.pdf
+*.sql.gz
+
+# Undantag om du skapar anonymiserade testfixturer
+!tests/fixtures/**
+
+# OS & editor-filer
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

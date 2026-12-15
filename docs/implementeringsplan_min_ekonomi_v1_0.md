@@ -1,0 +1,110 @@
+# Implementeringsplan: Min Ekonomi (v1.0)
+
+Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation v1.0** och **Arkitekturspecifikation v1.0**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
+
+## 1. Kravspårbarhetsmatris (RTM)
+
+| Krav-ID | Kortbeskrivning | Målfas | 
+| ----- | ----- | ----- | 
+| **FR-1.1 – FR-1.4** | Multi-tenant, inbjudning av `SYSTEM_ADMIN`, 3-nivåers RBAC, Magic Link & sessionslogg | **Fas 1.1** | 
+| **FR-2.1 – FR-2.4** | 6 kontoklasser (inkl. fordringar/skulder), AES-256-GCM + Blind Index, avslutade konton | **Fas 1.1 & 1.2** | 
+| **FR-3.1 – FR-3.4** | Tvånivå-kategorier, månadsbudget, budgetrevidering & deterministisk helårsprognos | **Fas 1.2** | 
+| **FR-4.1** | Engångsimport av 232 kategoriregler & 2025–2026-budgetar från befintliga Excel-filer | **Fas 1.2** | 
+| **FR-4.2 & FR-4.5** | Skandiabanken CSV/Excel, generisk bankadapter, `Row_Hash`, karantän, rollback & filradering | **Fas 1.3** | 
+| **FR-5.1 – FR-5.3** | 4-stegs hybrid kategorisering (regler + AI), granskningskö, extraordinära poster & splittar | **Fas 1.3** | 
+| **FR-4.3 & FR-6.1** | Avanza Pre-Import Account Gate (pensionsfilter), Avanza CSV, 20-beteendens GAV & kurssynk | **Fas 1.4** | 
+| **FR-4.4** | AI Vision/OCR-staging för skärmdumpar & ostrukturerade PDF:er | **Fas 1.5** | 
+| **FR-6.2 & FR-7.1–7.2** | PC-dashboard (KPI:er, Budget vs. Utfall, Balans), 3-nivåers drill-down & AI-chatt | **Fas 1.5** | 
+| **FR-6.3** | Avancerad investerings-AI (6-sektions rapportanalys, PDF-export, nyhetssvep, veckobrev) | **Fas 2.1** | 
+| **FR-7.3** | Komprimerad mobilversion (4-fliks PWA-vy) | **Fas 2.2** | 
+| **NFR-1 – NFR-6** | Kryptering, TenantGuard, Zero AI Math, 0 `vendor/`, kostnadslogg & ren PHP-backup | **Alla faser** | 
+
+## 2. Detaljerad Fasplan
+
+### Fas 1.1: Infrastruktur, Multi-Tenant Databas, Kryptering & RBAC
+
+**Mål:** Etablera en säker, driftklar grund på Miss Hosting med komplett databasschema, kryptering, inloggning och PC-skal.
+
+* **Leveranser:**
+
+  * Katalogstruktur på Miss Hosting (`/config/.env.php`, `/storage/{sessions,tmp_uploads,logs,backups}`, `/public/.htaccess` med 404-skydd).
+
+  * Komplett `database/schema.sql` (31 tabeller med `family_id NOT NULL` och sammansatta index) + `database/seed.sql` (23 Avanza-mappningar, standardbankmallar).
+
+  * `CryptoService.php` (AES-256-GCM med per-tenant HKDF + HMAC-SHA256 Blind Index) och `PiiScrubber.php`.
+
+  * `Auth.php` (Cross-Device Magic Link med kontrollkod, konfigurerbar timeout, `user_sessions`), `TenantGuard.php` och 3-nivåers RBAC (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`).
+
+  * `SYSTEM_ADMIN`-panel för att skapa nya familjer och skicka inbjudningar.
+
+  * Veckovis ren PHP/PDO-backup (`/cron/backup_db.php`) och nattlig temporärfilsstädning (`/cron/cleanup_tmp_uploads.php`).
+
+  * PC-optimerat navigationsskal i Tailwind CSS (Nordisk Fintech-stil).
+
+### Fas 1.2: Konton, Kategorier, Excel Seed & Budgetmotor
+
+**Mål:** Skapa komplett balansräkningsregister, importera familjens befintliga regler och budgetar samt driftsätta budget- och prognosvyn.
+
+* **Leveranser:**
+
+  * Kontoregister (`/api/accounts/*`) med stöd för alla 6 kontoklasser (`LIQUID_BANK`, `CREDIT_CARD`, `INVESTMENT`, `RECEIVABLE`, `LIABILITY`, `MANUAL_ASSET`), krypterade kontonummer, maskad visning och arkivering.
+
+  * Kategorihantering (`/api/categories/*`): Huvud- och underkategorier med `flow_type`.
+
+  * **Excel Seed Importer (`ExcelSeedImporter.php`):** Ren PHP `.xlsx`/`.xlsm`-parser som importerar kategoriträd och de 232 prioriterade kategorireglerna från `Ekonomiuppföljning v4.xlsm` samt månadsbudgetar (2025–2026) från `Budgetuträkning 2026 ny.xlsx`.
+
+  * **Budget & Prognos (`/budget`):** Månadsmatris (jan–dec), snabbverktyg, stöd för löpande budgetrevidering (`effective_from_month`) samt deterministisk helårsprognos (`BudgetAndForecastEngine.php`).
+
+### Fas 1.3: Transaktionsimport & 4-stegs Hybrid Kategorisering
+
+**Mål:** Möjliggöra ren, dubblettfri import av banktransaktioner med snabb hybrid kategorisering, splittar och extraordinära poster.
+
+* **Leveranser:**
+
+  * `SkandiabankenImporter.php` (`.xlsx` och `.csv` för bankkonton och kreditkort) + `GenericBankCsvImporter.php` med `column_header_aliases`.
+
+  * `Intra_Day_Sequence` + SHA-256 `Row_Hash`-deduplicering, karantänkö, batchhistorik med one-click rollback samt omedelbar `unlink()`-radering av källfiler.
+
+  * `TransferMatcher.php` (automatisk matchning av interna överföringar och kreditkortsbetalningar).
+
+  * `CategorizationPipeline.php`: Statiska regler → Kontextuella belopps-/kontoregler (t.ex. Ellevio/Fortum) → Batchad AI-kategorisering via `MindStudioClient.php` + `AiUsageLogger.php`.
+
+  * **Transaktionsvy & Granskningskö (`/transactions`):** Sök/filter, snabbgranskning av AI-förslag (1-klicks godkännande + *"Skapa regel"*), inline-kategorisering, split-modal (`transaction_splits`) samt toggle för extraordinära poster (`is_extraordinary`).
+
+### Fas 1.4: Investeringsmodul (Okalen-kärna) & Avanza Pensionsfilter
+
+**Mål:** Lyfta in Okalens deterministiska investeringsmotor anpassad för multi-tenant och familjens Avanza-konton utan att blanda in privata pensionskonton.
+
+* **Leveranser:**
+
+  * `AvanzaAccountGate.php` + UI-dialog för att permanent ignorera privata pensionskonton (`ignored_external_accounts`) eller koppla nya familjekonton vid uppladdning.
+
+  * `AvanzaCsvImporter.php` (`transaktioner.csv`), `AvanzaPositionsImporter.php` (`positioner.csv`) och `CorporateActionEngine.php` (20-beteendens GAV, splits, nyemissioner, inlösen, `FX=1.0`-karantän).
+
+  * Delad global marknadsdatasynk (`global_assets`, `daily_prices`, `fx_rates`, `PriceSyncService.php` + Google Sheets/Yahoo/FT NAV-skript).
+
+  * **Investeringsvy (`/investments`):** Kontomatris för familjens Avanza-konton, innehavstabell (`Parent_Asset_ID`-hopslagning), avkastningsgraf mot OMXSPI samt drill-down till enskilt värdepapper.
+
+### Fas 1.5: PC-Dashboard, 3-nivåers Drill-down, OCR-staging & AI-Chatt
+
+**Mål:** Knyta ihop hela familjeekonomin på en blixtsnabb PC-landningssida med full drill-down, bild-/PDF-import och AI-chatt.
+
+* **Leveranser:**
+
+  * **PC-Dashboard (`/`):** Global kontrollrad (period, *Exkl./Inkl. extraordinära*, *Inkl. fastigheter/bolån*), 5 KPI-kort, Budget vs. Utfall & Helårsprognos per huvudkategori, Balans- & Kontostatus med likviditets-/nettoförmögenhetskurva samt Åtgärdskort.
+
+  * **3-nivåers Drill-down:** Klick från huvudkategori → underkategorier → filtrerade transaktioner med direktredigering.
+
+  * **OCR/Vision-staging (`VisionOcrStagingAdapter.php`):** Uppladdning av skärmdumpar (PNG/JPG/WebP) och ostrukturerade PDF:er → MindStudio Vision → granskningsvy → sparande + omedelbar filradering.
+
+  * **AI-Chatt (`ChatContextBuilder.php`, `ChatService.php`):** Slide-over-drawer + `/chat` med familjens budget-, likviditets-, skuld- och portföljkontext, 3-läges modellväljare, 8-meddelandens fönster, upp till 4 inline ApexCharts per svar samt live AI-kostnadsvy i `/admin`.
+
+### Fas 2.1: Avancerad Investerings-AI (v2.0 — Valbar utbyggnad från Okalen)
+
+* 6-sektions kvartalsrapportanalys (`ReportIngestionService`, `ReportTextExtractor`, `ReportAnalysisService`) + pure-PHP PDF 1.4-export (`SimpleSwedishPdfWriter`).
+
+* Dagligt nyhetssvep (`DailyNewsSweepService`) och fredags-veckobrev (`WeeklyNewsletterService`) anpassat per `family_id`.
+
+### Fas 2.2: Mobilversion (v2.0 — PWA-anpassad)
+
+* Komprimerad 4-fliks mobilvy (*Översikt*, *Granska*, *Ladda upp*, *Chatt*) med fokus på månadsstatus mot budget, aktuella kontosaldon, snabb AI-kategorisering och skärmdumpsuppladdning direkt från telefonen.

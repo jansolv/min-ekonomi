@@ -1,0 +1,142 @@
+# UI Design Guidelines: Min Ekonomi (v1.0)
+
+## 1. Designprinciper (Nordisk Fintech)
+Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
+* **Klarhet framför dekoration:** Ljusa arbetsytor, subtila linjer och generös kontrast. Inga tunga skuggor, skrikiga gradienter eller onödiga ramar.
+* **PC-först (≥ 1280px) i Fas 1:** Designad för breda datatabeller, 12-månaders budgetmatriser och snabb tangentbords-/musinteraktion utan horisontell scroll i primära vyer.
+* **Tydlig ekonomisk semantik:** Användaren ska på en halv sekund kunna skilja på *budgetutfall*, *extraordinära poster*, *interna överföringar*, *AI-förslag* och *verifierade fakta*.
+* **Sekretess i gränssnittet:** Fullständiga kontonummer visas aldrig i normala vyer — endast visningsnamn och maskat suffix (t.ex. `Allkonto (****-4)`).
+
+---
+
+## 2. Färgpalett & Semantiska Färgtokens (Tailwind CSS)
+
+### Basfärger (Ljust tema som standard)
+| Roll | Tailwind-token | Hex | Användning |
+| :--- | :--- | :--- | :--- |
+| **Sidbakgrund** | `slate-50` | `#F8FAFC` | Huvudyta bakom kort och tabeller |
+| **Kort & Paneler** | `white` | `#FFFFFF` | KPI-kort, tabellkort, modaler, slide-over |
+| **Kontur / Avdelare** | `slate-200` | `#E2E8F0` | 1px-ramar, tabellrader, subtila skiljelinjer |
+| **Primär text** | `slate-900` | `#0F172A` | Rubriker, belopp, nyckeltal |
+| **Sekundär text** | `slate-600` | `#475569` | Etiketter, datum, tabellhuvuden |
+| **Dämpad text** | `slate-400` | `#94A3B8` | Maskade suffix, interna överföringar, platshållare |
+| **Primär accent** | `teal-700` / `teal-600` | `#0F766E` | Primära CTA-knappar, aktiv navigering, fokusringar |
+| **Sekundär accent (AI)** | `indigo-600` / `indigo-50` | `#4F46E5` | AI-chatt, AI-förslagsbadges, OCR-staging |
+| **System Admin-accent** | `slate-900` + `amber-500` | `#0F172A` | Tydlig visuell markering i toppbaren när `SYSTEM_ADMIN`-panelen är aktiv |
+
+### Semantisk färgkodning för ekonomi
+I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är en inkomst eller en utgift:
+* **Gynnsam avvikelse (`emerald-600` / `emerald-50`):** Inkomst *över* budget, utgift *under* budget, positiv nettoavkastning eller avstämt konto (grön prick).
+* **Ogynnsam avvikelse (`rose-600` / `rose-50`):** Inkomst *under* budget, utgift *över* budget eller negativ avkastning.
+* **Varning / Åtgärd krävs (`amber-600` / `amber-50`):** Nära budgettak (t.ex. 90–100 % förbrukat), avstämning saknas (gul prick), karantänrader eller tvetydig leverantör (t.ex. *Ellevio/Fortum*).
+* **Extraordinär post (`violet-700` / `violet-50`):** Märkning för `is_extraordinary` (ikon ⚡ + lila pill-badge) så att extraordinära poster aldrig förväxlas med vanlig budgetavvikelse.
+* **Intern överföring / Utlägg (`slate-500` / `slate-100`):** Neutral, dämpad stil med `⇄`-ikon så att överföringar mellan egna konton visuellt skiljs från konsumtion.
+
+---
+
+## 3. Typografi & Svensk Talformatering
+* **Typsnitt:** `Inter` (eller systemets sans-serif-stack) för all UI-text.
+* **Siffror (obligatoriskt):** Alla belopp, procenttal, datum och kontosuffix ska använda `font-variant-numeric: tabular-nums` (Tailwind: `tabular-nums`) och vara **högerjusterade** i tabeller så att ental, tusental och kommatecken alltid linjerar lodrätt.
+* **Svenska formatregler:**
+  * **Valuta i översikter/KPI/budget:** Helkronor med hårt mellanslag som tusentalsavgränsare: `86 542 kr`, `−14 857 kr` (äkta minustecken `−`, inte bindestreck).
+  * **Valuta på transaktions- & investeringsnivå:** Två decimaler med kommatecken: `−544,13 kr`, `1 276,00 kr`.
+  * **Procent:** En decimal med tecken vid förändring/avvikelse: `+4,2 %`, `−1,8 %`.
+  * **Datum:** ISO-format i tabeller (`2026-12-04`) för snabb sortering och scanning; läsbart format i rubriker (`December 2026`, `Jan–Nov 2026`).
+* **Typografisk skala:**
+  * Sidtitel: `text-2xl font-semibold tracking-tight text-slate-900`
+  * Sektionsrubrik: `text-base font-semibold text-slate-800`
+  * KPI-värde: `text-2xl font-bold tabular-nums`
+  * Tabelltext (PC-kompakt): `text-sm` (`14px`), tabellhuvuden `text-xs font-medium uppercase tracking-wider text-slate-500`.
+
+---
+
+## 4. Layout, Navigation & Informationsarkitektur (PC-först)
+
+### Övergripande skal (≥ 1280px)
+* **Vänster sidomeny (fast bredd `224px`, hopfällbar till `64px` ikonläge):**
+  1. **Översikt** (`/`) — Landningssida Dashboard
+  2. **Transaktioner** (`/transactions`) — inkl. röd/amber badge med antal *Att granska*
+  3. **Budget & Prognos** (`/budget`)
+  4. **Investeringar** (`/investments`)
+  5. **Import & Avstämning** (`/import`) — inkl. badge vid karantänrader
+  6. **Inställningar** (`/admin`) — synlig för `FAMILY_ADMIN` (och delvis för `FAMILY_MEMBER` gällande egen profil/AI-kostnad)
+  7. *Avskild bottensektion (endast `SYSTEM_ADMIN`):* **Systemadmin** (`/sysadmin`) med tydlig mörk badge
+* **Toppbar (`56px` hög, sticky):**
+  * Vänster: Sidtitel + brödsmulor (*Breadcrumbs*) vid drill-down (t.ex. `Översikt › Hus kostnader › Hus - el`).
+  * Mitten/Höger: **Globala filterkontroller** (på relevanta vyer):
+    * Periodväljare (*Innevarande månad*, *Föregående månad*, *YTD*, *Helår*, *Eget intervall*)
+    * Segmented switch: `Exkl. extraordinära` (aktiv default) | `Inkl. extraordinära` | `Endast extraordinära`
+    * Toggle: `Inkl. fastigheter/bolån` (på/av)
+  * Längst till höger: Familjenamn, **AI-Chatt-knapp** (öppnar slide-over drawer) samt användarmeny/utloggning.
+* **Maxbredd för arbetsyta:** `max-w-[1600px] mx-auto px-6 py-5` — utnyttjar breda PC-skärmar fullt ut (särskilt viktigt för 12-månaders budgetmatrisen).
+
+---
+
+## 5. Kärnkomponenter & Interaktionsmönster
+
+### 5.1 Landningssida — PC-Dashboard (`/`)
+1. **KPI-rad (5 lika breda kort i `grid-cols-5 gap-4`):**
+   * *Nettoförmögenhet*, *Disponibel likviditet*, *Periodens resultat vs. budget*, *Helårsprognos resultat* samt *Investeringar & Sparande*.
+   * Varje kort har: Etikett (överst), huvudvärde (`tabular-nums`), en sekundär jämförelserad (t.ex. `+12 340 kr mot budget` eller `+6,4 % i år`) och en subtil sparkline eller statusprick.
+2. **Huvudyta (2-kolumnslayout, 8/4-split på widescreen):**
+   * **Vänster (8 kolumner):** *Budget vs. Utfall & Helårsprognos per huvudkategori* (horisontellt eller grupperat stapeldiagram i ApexCharts + klickbar tabell direkt under).
+   * **Höger (4 kolumner):**
+     * **Åtgärdskort** (överst om åtgärder finns): direktknappar till *Granska X AI-förslag*, *X karantänrader* och *Senaste importdatum per konto*.
+     * **Balans- & Kontostatus:** Kompakt grupperad lista (*Bank & Kreditkort*, *Investeringar*, *Fordringar*, *Bolån & Skulder*) med maskade suffix och grön/gul avstämningsprick.
+3. **Bottenrad (full bredd):** Trendkurva (ApexCharts area/line) med flikar för *Likviditet över tid* och *Nettoförmögenhet över tid*.
+
+### 5.2 3-nivåers Drill-down
+* **Nivå 1 (Dashboard):** Klick på en huvudkategori (t.ex. *Hus kostnader*) öppnar/expanderar Nivå 2.
+* **Nivå 2 (Underkategorivy / Slide-over eller delvy):** Visar alla underkategorier (t.ex. *Hus - el*, *Hus - sopor*, *Lån - hus*) med månad-för-månad-staplar (Budget vs. Utfall) och helårsprognos.
+* **Nivå 3 (Filtrerad transaktionslista):** Klick på en underkategori (eller specifik månad) filtrerar direkt till berörda transaktioner med kvarvarande brödsmula längst upp och möjlighet att redigera direkt på raden utan sidomladdning.
+
+### 5.3 Transaktionstabell, Granskningskö & Inline-åtgärder (`/transactions`)
+* **Flikar överst:** `Alla transaktioner` | `Att granska (antal)` | `Extraordinära` | `Interna överföringar`.
+* **Visuella statusbadges per rad:**
+  * `Regel` (subtil grå badge) — mappad av statisk/kontextuell regel (`AUTO_RULE`).
+  * `AI 94 %` (indigo badge med hover-tooltip som visar AI:ns korta motivering) — för `AI_PENDING` / `AI_AUTO`.
+  * `Tvetydig` (amber badge) — för leverantörer med `always_review = 1` (t.ex. *Ellevio/Fortum* i överlappsspannet).
+  * `⚡ Extraordinär` (lila badge) — hover visar `extraordinary_note`.
+  * `✂ Splittad (3)` (teal konturbadge) — klick expanderar delraderna direkt under huvudraden.
+* **Snabbåtgärder i Granskningskön (1-klicksflöde):** Varje rad har kompakta ikonknappar på högerkanten: **✓ Godkänn**, **✎ Byt kategori** (sökbar dropdown), **⚡ Extraordinär**, **✂ Splitta** (modal med live-kontroll att *Återstår att fördela = 0,00 kr*) samt **+ Skapa regel** (förfyller nyckelord + föreslaget beloppsintervall).
+
+### 5.4 Budgetmatris & Revidering (`/budget`)
+* **12-månaders matris:** Låst vänsterkolumn (`sticky left-0`) med *Huvudkategori / Underkategori*, 12 smala månadskolumner (`Jan`–`Dec`) samt låsta högerkolumner (`Helår`, `Snitt/mån`).
+* **Tangentbordsnavigering:** Piltangenter och `Tab`/`Enter` för att redigera celler som i Excel, plus radmeny med *Kopiera till alla månader* och *Fördela kvartalsvis*.
+* **Visuell indikation av budgetrevidering:** Vid aktiv revidering (t.ex. `v2` från 1 juli) visas en tunn vertikal streckad linje mellan `Jun` och `Jul` samt en diskret versionsbadge (`v2 fr.o.m. jul`). En toggle överst låter användaren växla mellan *Aktuell budget* och *Jämför med ursprunglig budget (v1)*.
+
+### 5.5 Import, Avanza Account Gate & OCR-Staging (`/import`)
+* **Drag-and-drop-zon:** Accepterar CSV, `.xlsx`/`.xlsm`, PDF och PNG/JPG/WebP med automatisk typdetektering.
+* **Avanza Pre-Import Account Gate (Modal):** Visas innan några rader skrivs när okända konton hittas. Varje okänt konto presenteras som ett kort med maskat kontonummer (`****8912`), antal rader i filen och två tydliga radio-/knappval:
+  * **[Lägg till som familjekonto]** (kräver visningsnamn + kontotyp)
+  * **[Ignorera permanent (t.ex. privat pension)]** (dämpad röd/grå ton, tydlig hjälptext om att inga rader lagras).
+* **OCR/Vision-staging:** Delad vy (vänster: tillfällig förhandsvisning av skärmdumpen/PDF:en; höger: redigerbar tabell med extraherade rader och konfidensindikator). En tydlig informationslist påminner om att källfilen raderas automatiskt så snart importen godkänns eller avbryts.
+* **Importkvitto & Rollback:** Efter import visas ett koncist kvitto (`Nya rader`, `Överhoppade dubbletter`, `Ignorerade konton`, `Karantän`) och i batchhistoriken finns en skyddad knapp **Rulla tillbaka batch** (med bekräftelsedialog).
+
+### 5.6 AI-Chatt (Slide-Over Drawer & `/chat`)
+* **Slide-over (`440px` bred på PC):** Glider in från höger ovanpå valfri vy så användaren kan ställa frågor om siffrorna hen tittar på, med knapp för att expandera till helskärm `/chat`.
+* **Kontroller i chatt-huvudet:** 3-läges modellväljare (`Auto` | `Enkel` | `Djupanalys`), ny chatt-knapp och diskret kostnadsindikator för sessionen.
+* **Diagram & Siffror i svar:** Stöd för upp till 4 inline ApexCharts-diagram per svar med samma färgpalett och `tabular-nums`-formatering som övriga appen.
+
+---
+
+## 6. Diagramstandard (ApexCharts.js)
+Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet blir enhetligt:
+* **Färgserie (huvudkategorier/konton):** Fast dämpad nordisk palett (`#0F766E` teal, `#2563EB` blå, `#D97706` bärnsten, `#7C3AED` violett, `#059669` smaragd, `#475569` skiffer, `#E11D48` ros).
+* **Rutnät & Axlar:** Enbart horisontella streckade stödlinjer (`slate-200`), inga Y-axelramar, svenska tusentalsformat på tooltips (`12 450 kr`).
+* **Budget vs. Utfall-staplar:** Budget visas som ljusgrå bakgrunds-/referensstapel (`slate-200`) eller tunn markörlinje; utfall färgas `emerald-500` (inom budget) eller `rose-500` (över budget).
+* **Tomma tillstånd (Empty States):** Om en period saknar data visas aldrig en trasig graf — istället en centrerad ikon, kort förklaring och direktknapp (t.ex. *"Importera transaktioner"*).
+
+---
+
+## 7. Förberedelse för Fas 2: Mobilvy (PWA)
+Även om Fas 1 är PC-optimerad säkerställer följande regler att mobilvyn i Fas 2 kan byggas ovanpå samma designsystem och REST-API:
+* **4 bottenflikar (under `768px`):** `Översikt` (komprimerade KPI-kort + månadens budgetstatus), `Granska` (kortbaserad 1-klicks-/svep-kö för AI-förslag), `Ladda upp` (direkt kamera/skärmdumpsuppladdning till OCR-staging) och `Chatt`.
+* **Inga tunga 12-månadersmatriser i mobilvy:** Budgetredigering, regeladministration, Avanza-pensionsfilter och systemadmin är medvetet PC-exklusiva vyer.
+
+---
+
+## 8. Tillgänglighet & Responsiv Kvalitet
+* **Kontrast:** Minst WCAG AA (`4.5:1`) på all brödtext och siffror; färg kombineras alltid med symbol eller text (`+` / `−`, `✓`, `⚡`, `⇄`) så färgblinda aldrig missar status.
+* **Tangentbordsstöd:** `Esc` stänger modaler/slide-over; `Tab`/`Enter` navigerar budgetmatris och granskningskö; tydliga `focus-visible:ring-2 focus-visible:ring-teal-600`-ramar.
+* **Laddningstillstånd:** Diskreta `animate-pulse` skeleton-block på KPI-kort och tabellrader under API-anrop (aldrig blockerande helskärms-spinnare).
