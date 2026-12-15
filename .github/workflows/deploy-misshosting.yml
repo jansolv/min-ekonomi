@@ -1,0 +1,54 @@
+name: Deploy Min Ekonomi till Miss Hosting
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch: # Tillåter manuell körning från GitHub-fliken Actions
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  lint-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Hämta kod från GitHub
+        uses: actions/checkout@v4
+
+      - name: Sätt upp PHP 8.2 för syntaxkontroll
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          tools: none
+
+      - name: Kontrollera PHP-syntax (php -l)
+        run: |
+          find . -path './.git' -prune -o -name '*.php' -print0 | xargs -0 -r -n1 php -l
+
+      - name: Synka till Miss Hosting via FTPS
+        uses: SamKirkland/FTP-Deploy-Action@v4.3.5
+        with:
+          server: ${{ secrets.FTP_SERVER }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          protocol: ftps
+          port: 21
+          server-dir: ./
+          dangerous-clean-slate: false
+          exclude: |
+            **/.git*
+            **/.git*/**
+            .agents/**
+            .github/**
+            docs/**
+            GEMINI.md
+            AGENTS.md
+            README.md
+            config/.env.php
+            storage/backups/**
+            storage/logs/**
+            storage/sessions/**
+            storage/tmp_uploads/**
