@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.1)
+# Implementeringsplan: Min Ekonomi (v1.2)
 
-> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.2 | **Senast uppdaterad:** 2026-12-15
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation v1.0** och **Arkitekturspecifikation v1.0**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -43,19 +43,19 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
   * [x] PC-optimerat navigationsskal i Tailwind CSS (Nordisk Fintech-stil, hopfällbar 224px/64px sidomeny, sticky toppbar, inloggnings-/inbjudningsvy, `/sysadmin` och platshållarvyer) samt verifieringsskript `tests/verify_phase1_1.php`.
 
-### Fas 1.2: Konton, Kategorier, Excel Seed & Budgetmotor
+### Fas 1.2: Konton, Kategorier, Excel Seed & Budgetmotor *(Levererad)*
 
 **Mål:** Skapa komplett balansräkningsregister, importera familjens befintliga regler och budgetar samt driftsätta budget- och prognosvyn.
 
 * **Leveranser:**
 
-  * Kontoregister (`/api/accounts/*`) med stöd för alla 6 kontoklasser (`LIQUID_BANK`, `CREDIT_CARD`, `INVESTMENT`, `RECEIVABLE`, `LIABILITY`, `MANUAL_ASSET`), krypterade kontonummer, maskad visning och arkivering.
+  * [x] Kontoregister (`AccountService.php`, `/api/accounts/{index,snapshots}.php`) med stöd för alla 6 kontoklasser (`LIQUID_BANK`, `CREDIT_CARD`, `INVESTMENT`, `RECEIVABLE`, `LIABILITY`, `MANUAL_ASSET`), AES-256-GCM-krypterade kontonummer, maskad visning, arkivering samt saldosnapshots och avstämningskontrollpunkter.
 
-  * Kategorihantering (`/api/categories/*`): Huvud- och underkategorier med `flow_type`.
+  * [x] Kategorihantering (`CategoryService.php`, `/api/categories/index.php`): Huvud- och underkategorier med `flow_type` samt svensk standardmall (13 huvudkategorier & 43 underkategorier), plus familjemedlemmar & inbjudningar (`/api/family/members.php`).
 
-  * **Excel Seed Importer (`ExcelSeedImporter.php`):** Ren PHP `.xlsx`/`.xlsm`-parser som importerar kategoriträd och de 232 prioriterade kategorireglerna från `Ekonomiuppföljning v4.xlsm` samt månadsbudgetar (2025–2026) från `Budgetuträkning 2026 ny.xlsx`.
+  * [x] **Excel Seed Importer (`XlsxReader.php`, `ExcelSeedImporter.php`, `/api/import/excel-seed.php`):** Ren PHP `.xlsx`/`.xlsm`-parser (`ZipArchive` + `SimpleXML`) som importerar kategoriträd och prioriterade kategoriregler från `Ekonomiuppföljning v4.xlsm` (fliken `Hjälp data`, inkl. `always_review = 1` för Ellevio/Fortum) samt månadsbudgetar (2025–2026) från `Budgetuträkning 2026 ny.xlsx` (fliken `Inmatning budget`) med omedelbar radering av källfil i `try ... finally`.
 
-  * **Budget & Prognos (`/budget`):** Månadsmatris (jan–dec), snabbverktyg, stöd för löpande budgetrevidering (`effective_from_month`) samt deterministisk helårsprognos (`BudgetAndForecastEngine.php`).
+  * [x] **Budget & Prognos (`/budget`, `BudgetAndForecastEngine.php`, `/api/budget/{index,revisions}.php`, `budget.js`, `admin.js`):** 12-månaders matris med sticky kolumner, tangentbordsnavigering, snabbverktyg (*Samma alla månader*, *Fördela kvartalsvis*, *Kopiera föregående år*), löpande budgetrevidering (`effective_from_month` med jämförelse mot v1) samt deterministisk helårsprognos (`bcmath`, 0 AI-tokens) och CLI-verifiering (`tests/verify_phase1_2.php`).
 
 ### Fas 1.3: Transaktionsimport & 4-stegs Hybrid Kategorisering
 
@@ -119,3 +119,4 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | :--- | :--- | :--- |
 | v1.0 | 2026-12-15 | Ursprunglig implementeringsplan och RTM (Fas 1.1–2.2) samt leveransmarkering av Fas 1.1. |
 | v1.1 | 2026-12-15 | Lade till `VERSION` och `AppVersion.php` under Fas 1.1 samt införde standardiserad dokumentversionshantering. |
+| v1.2 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.2 (Konton, Kategorier, Excel Seed, Familjemedlemmar, Budget & Prognos) som levererade. |

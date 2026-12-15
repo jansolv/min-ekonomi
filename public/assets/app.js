@@ -139,6 +139,37 @@ window.MinEkonomiApp = (() => {
     return payload;
   }
 
+  async function apiUpload(url, formData) {
+    const headers = { Accept: 'application/json' };
+    if (state.csrfToken) {
+      headers['X-CSRF-Token'] = state.csrfToken;
+    }
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers,
+      credentials: 'same-origin',
+      body: formData,
+    });
+
+    let payload = null;
+    try {
+      payload = await res.json();
+    } catch {
+      throw new Error(`Oväntat serversvar vid filuppladdning (HTTP ${res.status}).`);
+    }
+
+    if (!res.ok || !payload || payload.ok === false) {
+      const msg = payload?.error?.message || `Filuppladdning misslyckades (HTTP ${res.status}).`;
+      const error = new Error(msg);
+      error.code = payload?.error?.code || 'UPLOAD_FAILED';
+      error.status = res.status;
+      throw error;
+    }
+
+    return payload;
+  }
+
   function currentPath() {
     return window.location.pathname || '/';
   }
@@ -780,6 +811,14 @@ window.MinEkonomiApp = (() => {
       } else {
         window.MinEkonomiSysadmin.mount(pageContent);
       }
+    } else if (activePath === '/budget') {
+      if (!user.active_family_id) {
+        renderPlaceholderView(pageContent, currentNav);
+      } else {
+        window.MinEkonomiBudget.mount(pageContent);
+      }
+    } else if (activePath === '/admin') {
+      window.MinEkonomiAdmin.mount(pageContent);
     } else {
       renderPlaceholderView(pageContent, currentNav);
     }
@@ -926,9 +965,11 @@ window.MinEkonomiApp = (() => {
 
   return {
     apiFetch,
+    apiUpload,
     toast,
     escapeHtml,
     navigate,
     getAppVersion: () => state.appVersion,
+    getUser: () => state.user,
   };
 })();

@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.1)
+# Användarguide: Min Ekonomi (v1.2)
 
-> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.2 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -25,11 +25,33 @@
 ## 2. Ekonomiöversikt (Dashboard)
 - KPI-kort, globala filter (period, *Exkl./Inkl. extraordinära*, *Inkl. fastigheter/bolån*) och 3-nivåers drill-down. *(Fylls i vid Fas 1.5)*
 
-## 3. Konton, Skulder & Fordringar
-- Hantering av bankkonton, kreditkort, Avanza, fordringar/utlägg och bolån/skulder. *(Fylls i vid Fas 1.2)*
+## 3. Konton, Skulder & Fordringar (`/admin` → *Konton & Saldon*)
+- **Läsa konton (`FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - Under **Inställningar → Konton & Saldon** visas familjens samtliga konton grupperade i 6 kontoklasser: *Bankkonton & Likviditet*, *Kreditkort*, *Investeringar*, *Fordringar & Utlägg*, *Bolån & Skulder* samt *Manuella tillgångar*.
+  - Kontonummer visas aldrig i klartext — enbart visningsnamn och maskat suffix (t.ex. `Allkonto (****-4)`).
+- **Skapa, redigera och arkivera konton (`FAMILY_ADMIN`):**
+  1. Klicka på **+ Lägg till konto**, välj kontoklass, ange bank/institut, visningsnamn, eventuellt konto-/kort-/lånenummer (krypteras direkt med AES-256-GCM) samt ingående saldo och datum.
+  2. Använd **Inkludera i nettoförmögenhet** för att styra t.ex. manuella fastighetsvärderingar.
+  3. För avslutade konton: klicka på **Redigera** och avmarkera *Aktivt konto* — kontot arkiveras med all historik bevarad.
+- **Saldosnapshots & avstämningspunkter (`FAMILY_ADMIN`):**
+  - Klicka på **Saldo / Avstämning** på valfritt konto för att registrera ett aktuellt saldosnapshot (särskilt användbart för bolån, fordringar och manuella tillgångar) eller en avstämningskontrollpunkt som deterministiskt beräknar eventuell differens.
+- **Familjemedlemmar & inbjudningar (`FAMILY_ADMIN`):**
+  - Under **Inställningar → Familjemedlemmar** ser du alla medlemmar i din familj och kan bjuda in nya `FAMILY_MEMBER` eller `FAMILY_ADMIN` via e-post (länken gäller i 72 timmar) samt återkalla väntande inbjudningar.
 
-## 4. Budget & Helårsprognos
-- Import av befintliga budgetar/regler från Excel, månadsmatris och budgetrevidering under pågående år. *(Fylls i vid Fas 1.2)*
+## 4. Budget & Helårsprognos (`/budget` & `/admin`)
+- **Kategoriträd (`FAMILY_ADMIN` under `/admin` → *Kategorier*):**
+  - Bygg familjens två-nivåers kategoriträd (Huvudkategorier med flödestyp + Underkategorier), eller klicka på **Ladda svensk standardmall (13 / 43)** för att komma igång på ett klick.
+- **Engångsimport från Excel (`FAMILY_ADMIN` under `/admin` → *Excel Seed-import*):**
+  1. Ladda upp `Ekonomiuppföljning v4.xlsm` (fliken *Hjälp data*) för att importera kategoriträd och prioriterade nyckelordsregler. Tvetydiga leverantörer (t.ex. *Ellevio* och *Fortum*) flaggas automatiskt för granskning.
+  2. Ladda upp `Budgetuträkning 2026 ny.xlsx` (fliken *Inmatning budget*) för att importera månadsbudgetar (2025–2026) till `v1`.
+  3. Uppladdade källfiler raderas automatiskt och omedelbart efter importen; inga banktransaktioner importeras från Excel.
+- **Arbeta i 12-månaders budgetmatrisen (`/budget` — redigering `FAMILY_ADMIN`, läsning `FAMILY_MEMBER`):**
+  - Navigera mellan celler med piltangenter, `Tab` och `Enter`; ändringar sparas automatiskt när du lämnar cellen.
+  - Klicka på radmenyn (`⋯`) bredvid en underkategori för snabbverktygen **Samma alla månader (Jan–Dec)** eller **Fördela kvartalsvis (Jan/Apr/Jul/Okt)**.
+  - Klicka på **Kopiera [föregående år]** för att snabbt skapa ett nytt budgetår baserat på fjolårets effektiva budget.
+- **Löpande budgetrevidering & Helårsprognos (`FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - Klicka på **+ Skapa budgetrevidering** (`FAMILY_ADMIN`) och välj startmånad (t.ex. `Jul`) — historiska månader (`Jan–Jun`) förblir oförändrade medan framtida månader förifylls i den nya versionen (`v2`) och avgränsas visuellt med en vertikal streckad linje.
+  - Växla mellan **Aktuell budget** och **Jämför med ursprunglig (v1)** samt styr om extraordinära poster ska ingå i **Utfall YTD** och **Helårsprognos** (`Utfall YTD + återstående budget`). Längst ned visas summor för intäkter, utgifter, resultat, sparande och sparkvot (%).
 
 ## 5. Import av transaktioner & Avanza-pensionsfilter
 - Import från Skandiabanken (CSV/Excel), Avanza (`transaktioner.csv` / `positioner.csv` inkl. permanent ignorering av privata pensionskonton) samt skärmdumpar/PDF via OCR-staging. *(Fylls i vid Fas 1.3–1.5)*
@@ -72,3 +94,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | :--- | :--- | :--- |
 | v1.0 | 2026-12-15 | Grundstruktur samt dokumentation av Magic Link-inloggning, inbjudningar, sessionstimeout och Systemadmin (Fas 1.1). |
 | v1.1 | 2026-12-15 | Dokumenterade visning av applikationsversion i gränssnittet samt införde standardiserad dokumentversionshantering. |
+| v1.2 | 2026-12-15 | Fyllde i Avsnitt 3 (Konton, Skulder, Fordringar & Familjemedlemmar) och Avsnitt 4 (Kategorier, Excel Seed-import, Budgetmatris, Revidering & Helårsprognos) för Fas 1.2. |

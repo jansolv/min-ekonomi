@@ -1,0 +1,1175 @@
+'use strict';
+
+/**
+ * Min Ekonomi — Inställningar (/admin)
+ * Flikindelad vy för FAMILY_ADMIN (och läs-/profilvy för FAMILY_MEMBER):
+ *   1. Konton & Saldon (6 kontoklasser, AES-256-GCM-krypterade kontonr, snapshots & kontrollpunkter)
+ *   2. Kategorier (tvånivå-träd + svensk standardmall 13/43)
+ *   3. Excel Seed-import (Ekonomiuppföljning v4.xlsm & Budgetuträkning 2026 ny.xlsx)
+ *   4. Familjemedlemmar (medlemslista + inbjudningar)
+ *   5. Session & Säkerhet (inaktivitetstimeout 15–480 min)
+ */
+window.MinEkonomiAdmin = (() => {
+  const ACCOUNT_CLASS_META = [
+    { code: 'LIQUID_BANK', label: 'Bankkonton & Likviditet', hint: 'Lönekonton, Allkonto, banksparkonton' },
+    { code: 'CREDIT_CARD', label: 'Kreditkort', hint: 'Utestående skuld dras från disponibel likviditet' },
+    { code: 'INVESTMENT', label: 'Investeringar', hint: 'Avanza ISK, KF, AF, sparkonto' },
+    { code: 'RECEIVABLE', label: 'Fordringar & Utlägg', hint: 'Tjänstekort mot arbetsgivare, privata utlägg' },
+    { code: 'LIABILITY', label: 'Bolån & Skulder', hint: 'Huslån, fritidshuslån, CSN och övriga lån' },
+    { code: 'MANUAL_ASSET', label: 'Manuella tillgångar', hint: 'Uppskattade fastigheter / realtillgångar' },
+  ];
+
+  const FLOW_META = {
+    INCOME: { label: 'Inkomst', cls: 'bg-emerald-50 text-emerald-800 border-emerald-200' },
+    EXPENSE: { label: 'Utgift', cls: 'bg-slate-100 text-slate-700 border-slate-200' },
+    SAVING: { label: 'Sparande', cls: 'bg-teal-50 text-teal-800 border-teal-200' },
+    DEBT_AMORTIZATION: { label: 'Amortering', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+    REIMBURSABLE: { label: 'Utlägg/Fordran', cls: 'bg-violet-50 text-violet-800 border-violet-200' },
+    INTERNAL_TRANSFER: { label: 'Intern överföring', cls: 'bg-slate-100 text-slate-500 border-slate-200' },
+  };
+
+  const state = {
+    activeTab: 'accounts',
+    loading: false,
+    accounts: [],
+    categoriesTree: [],
+    membersData: null,
+    seedBatches: [],
+    lastSeedReceipt: null,
+    accountModal: null, // null | { mode: 'create' | 'edit', account: obj|null }
+    snapshotModal: null, // null | { accountId: int, loading: bool, data: obj|null }
+    categoryModal: null, // null | { type: 'group' | 'category', mode: 'create' | 'edit', item: obj|null, groupId: int|null }
+  };
+
+  function esc(val) {
+    return window.MinEkonomiApp.escapeHtml(val);
+  }
+
+  function formatKr(value, decimals = 2) {
+    const num = Number.parseFloat(String(value ?? '0'));
+    if (!Number.isFinite(num)) return decimals > 0 ? '0,00 kr' : '0 kr';
+    const isNeg = num < 0;
+    const abs = Math.abs(num);
+    const fixed = abs.toFixed(decimals);
+    const [intPart, decPart] = fixed.split('.');
+    const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '\u00A0');
+    const sign = isNeg ? '\u2212' : '';
+    return decimals > 0 ? `${sign}${grouped},${decPart} kr` : `${sign}${grouped} kr`;
+  }
+
+  function currentUser() {
+    return window.MinEkonomiApp.getUser();
+  }
+
+  function isFamilyAdmin() {
+    return currentUser()?.family_role === 'FAMILY_ADMIN';
+  }
+
+  function hasActiveFamily() {
+    return Boolean(currentUser()?.active_family_id);
+  }
+
+  async function loadTabData(container) {
+    if (!hasActiveFamily()) {
+      state.activeTab = 'session';
+      render(container);
+      return;
+    }
+
+    state.loading = true;
+    render(container);
+
+    try {
+      if (state.activeTab === 'accounts') {
+        const res = await window.MinEkonomiApp.apiFetch('/api/accounts/index.php?include_archived=1');
+        state.accounts = res.data.accounts || [];
+      } else if (state.activeTab === 'categories') {
+        const res = await window.MinEkonomiApp.apiFetch('/api/categories/index.php?include_inactive=1');
+        state.categoriesTree = res.data.groups || [];
+      } else if (state.activeTab === 'excel-seed') {
+        const res = await window.MinEkonomiApp.apiFetch('/api/import/excel-seed.php');
+        state.seedBatches = res.data.batches || [];
+      } else if (state.activeTab === 'members') {
+        const res = await window.MinEkonomiApp.apiFetch('/api/family/members.php');
+        state.membersData = res.data;
+      }
+    } catch (err) {
+      window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda inställningsdata.', 'error');
+    } finally {
+      state.loading = false;
+      render(container);
+    }
+  }
+
+  function render(container) {
+    const user = currentUser();
+    const admin = isFamilyAdmin();
+    const hasFam = hasActiveFamily();
+
+    const tabs = [
+      { id: 'accounts', label: 'Konton & Saldon', show: hasFam },
+      { id: 'categories', label: 'Kategorier', show: hasFam },
+      { id: 'excel-seed', label: 'Excel Seed-import', show: hasFam && admin },
+      { id: 'members', label: 'Familjemedlemmar', show: hasFam },
+      { id: 'session', label: 'Session & Säkerhet', show: true },
+    ].filter((t) => t.show);
+
+    if (!tabs.some((t) => t.id === state.activeTab)) {
+      state.activeTab = tabs[0].id;
+    }
+
+    const tabsHtml = tabs
+      .map(
+        (t) => `
+        <button
+          type="button"
+          data-admin-tab="${t.id}"
+          class="border-b-2 px-4 py-2.5 text-sm font-medium transition-colors ${
+            state.activeTab === t.id
+              ? 'border-teal-700 text-teal-800'
+              : 'border-transparent text-slate-600 hover:border-slate-300 hover:text-slate-900'
+          }"
+        >${esc(t.label)}</button>`
+      )
+      .join('');
+
+    let bodyHtml = '';
+    if (state.loading && state.activeTab !== 'session') {
+      bodyHtml = `<div class="rounded-xl border border-slate-200 bg-white p-8"><div class="animate-pulse space-y-3"><div class="h-4 w-1/3 rounded bg-slate-200"></div><div class="h-4 w-2/3 rounded bg-slate-100"></div></div></div>`;
+    } else if (state.activeTab === 'accounts') {
+      bodyHtml = renderAccountsTab(admin);
+    } else if (state.activeTab === 'categories') {
+      bodyHtml = renderCategoriesTab(admin);
+    } else if (state.activeTab === 'excel-seed') {
+      bodyHtml = renderExcelSeedTab();
+    } else if (state.activeTab === 'members') {
+      bodyHtml = renderMembersTab(admin);
+    } else {
+      bodyHtml = renderSessionTab(user);
+    }
+
+    container.innerHTML = `
+      <div class="space-y-5">
+        <div class="border-b border-slate-200 bg-white rounded-t-xl px-2 flex flex-wrap gap-1">
+          ${tabsHtml}
+        </div>
+        <div>${bodyHtml}</div>
+      </div>
+      ${renderAccountModal()}
+      ${renderSnapshotModal(admin)}
+      ${renderCategoryModal()}
+    `;
+
+    bindEvents(container);
+  }
+
+  function renderAccountsTab(admin) {
+    const groupedHtml = ACCOUNT_CLASS_META.map((cls) => {
+      const items = state.accounts.filter((a) => a.account_category === cls.code);
+      const rows =
+        items.length === 0
+          ? `<tr><td colspan="6" class="px-4 py-4 text-xs text-slate-400">Inga konton registrerade i denna klass.</td></tr>`
+          : items
+              .map((acc) => {
+                const checkDot =
+                  acc.latest_checkpoint_status === 'MATCHED'
+                    ? '<span class="inline-block h-2 w-2 rounded-full bg-emerald-500" title="Avstämt utan differens"></span>'
+                    : acc.latest_checkpoint_status === 'DISCREPANCY'
+                      ? '<span class="inline-block h-2 w-2 rounded-full bg-amber-500" title="Avstämningsdifferens finns"></span>'
+                      : '<span class="inline-block h-2 w-2 rounded-full bg-slate-300" title="Ej avstämt ännu"></span>';
+
+                return `
+                  <tr class="border-t border-slate-100 hover:bg-slate-50/80 ${!acc.is_active ? 'opacity-60' : ''}">
+                    <td class="px-4 py-3">
+                      <div class="flex items-center gap-2">
+                        ${checkDot}
+                        <span class="text-sm font-medium text-slate-900">${esc(acc.display_name)}</span>
+                        ${
+                          acc.account_number_masked
+                            ? `<span class="text-xs text-slate-400 tabular-nums">(${esc(acc.account_number_masked)})</span>`
+                            : ''
+                        }
+                      </div>
+                      <div class="text-xs text-slate-500 pl-4">${esc(acc.institution)}${!acc.include_in_net_worth ? ' · Exkl. nettoförmögenhet' : ''}</div>
+                    </td>
+                    <td class="px-4 py-3 text-right text-sm font-semibold tabular-nums text-slate-900">
+                      ${formatKr(acc.current_balance_sek, 2)}
+                    </td>
+                    <td class="px-4 py-3 text-right text-xs tabular-nums text-slate-500">
+                      ${esc(acc.balance_as_of_date || '—')}
+                    </td>
+                    <td class="px-4 py-3 text-right text-xs tabular-nums text-slate-500">
+                      ${acc.interest_rate_pct !== null ? `${esc(String(acc.interest_rate_pct).replace('.', ','))} %` : '—'}
+                    </td>
+                    <td class="px-4 py-3">
+                      ${
+                        acc.is_active
+                          ? '<span class="inline-flex rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-medium text-emerald-700">Aktiv</span>'
+                          : '<span class="inline-flex rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-600">Arkiverad</span>'
+                      }
+                    </td>
+                    <td class="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
+                      <button type="button" data-open-snapshots="${acc.id}" class="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">
+                        Saldo / Avstämning
+                      </button>
+                      ${
+                        admin
+                          ? `
+                        <button type="button" data-edit-account="${acc.id}" class="rounded-md border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-100">
+                          Redigera
+                        </button>`
+                          : ''
+                      }
+                    </td>
+                  </tr>
+                `;
+              })
+              .join('');
+
+      return `
+        <section class="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div class="flex items-center justify-between border-b border-slate-200 bg-slate-50/70 px-4 py-2.5">
+            <div>
+              <h3 class="text-sm font-semibold text-slate-800">${esc(cls.label)}</h3>
+              <p class="text-xs text-slate-500">${esc(cls.hint)}</p>
+            </div>
+            <span class="text-xs text-slate-500 tabular-nums">${items.length} st</span>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full border-collapse text-left">
+              <thead>
+                <tr class="text-[11px] font-medium uppercase tracking-wider text-slate-500 border-b border-slate-100">
+                  <th class="px-4 py-2">Konto</th>
+                  <th class="px-4 py-2 text-right">Aktuellt saldo</th>
+                  <th class="px-4 py-2 text-right">Per datum</th>
+                  <th class="px-4 py-2 text-right">Ränta</th>
+                  <th class="px-4 py-2">Status</th>
+                  <th class="px-4 py-2 text-right">Åtgärder</th>
+                </tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        </section>
+      `;
+    }).join('');
+
+    return `
+      <div class="space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-base font-semibold text-slate-900">Kontoregister (6 kontoklasser)</h2>
+            <p class="text-xs text-slate-500">Kontonummer, clearingnummer, kortnummer och lånenummer krypteras med AES-256-GCM och visas enbart som maskat suffix.</p>
+          </div>
+          ${
+            admin
+              ? `<button type="button" id="new-account-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">+ Lägg till konto</button>`
+              : ''
+          }
+        </div>
+        <div class="space-y-4">${groupedHtml}</div>
+      </div>
+    `;
+  }
+
+  function renderCategoriesTab(admin) {
+    const totalCats = state.categoriesTree.reduce((sum, g) => sum + (g.categories?.length || 0), 0);
+
+    const groupsHtml =
+      state.categoriesTree.length === 0
+        ? `
+          <div class="rounded-xl border border-slate-200 bg-white p-10 text-center">
+            <p class="text-sm font-semibold text-slate-800">Inga kategorier upplagda ännu</p>
+            <p class="mt-1 text-xs text-slate-500">Ladda den svenska standardmallen (13 huvudkategorier &amp; 43 underkategorier) eller importera ditt befintliga kategoriträd under fliken Excel Seed-import.</p>
+          </div>`
+        : state.categoriesTree
+            .map((g) => {
+              const meta = FLOW_META[g.flow_type] || FLOW_META.EXPENSE;
+              const cats = (g.categories || [])
+                .map(
+                  (c) => `
+                  <div class="flex items-center justify-between border-t border-slate-100 px-4 py-2 ${!c.is_active ? 'opacity-50' : ''}">
+                    <div class="flex items-center gap-2">
+                      <span class="text-sm text-slate-800">${esc(c.name)}</span>
+                      ${!c.is_active ? '<span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">Arkiverad</span>' : ''}
+                    </div>
+                    ${
+                      admin
+                        ? `<button type="button" data-edit-cat="${c.id}" data-group-id="${g.id}" class="text-xs font-medium text-teal-700 hover:text-teal-900">Redigera</button>`
+                        : ''
+                    }
+                  </div>`
+                )
+                .join('');
+
+              return `
+                <div class="rounded-xl border border-slate-200 bg-white overflow-hidden ${!g.is_active ? 'opacity-60' : ''}">
+                  <div class="flex items-center justify-between bg-slate-50 px-4 py-2.5 border-b border-slate-200">
+                    <div class="flex items-center gap-2.5 min-w-0">
+                      <span class="h-3 w-3 rounded-full shrink-0" style="background-color:${esc(g.color_hex)}"></span>
+                      <span class="text-sm font-semibold text-slate-900 truncate">${esc(g.name)}</span>
+                      <span class="inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${meta.cls}">${esc(meta.label)}</span>
+                    </div>
+                    ${
+                      admin
+                        ? `
+                      <div class="flex items-center gap-2 shrink-0">
+                        <button type="button" data-add-cat-to-group="${g.id}" class="rounded border border-teal-200 bg-teal-50 px-2 py-0.5 text-xs font-medium text-teal-800 hover:bg-teal-100">+ Underkategori</button>
+                        <button type="button" data-edit-group="${g.id}" class="rounded border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-50">Redigera</button>
+                      </div>`
+                        : ''
+                    }
+                  </div>
+                  <div>${cats || '<div class="px-4 py-3 text-xs text-slate-400">Inga underkategorier ännu.</div>'}</div>
+                </div>
+              `;
+            })
+            .join('');
+
+    return `
+      <div class="space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-base font-semibold text-slate-900">Kategoriträd (<span class="tabular-nums">${state.categoriesTree.length}</span> huvudkategorier · <span class="tabular-nums">${totalCats}</span> underkategorier)</h2>
+            <p class="text-xs text-slate-500">Tvånivå-hierarki med ekonomisk flödestyp (Inkomst, Utgift, Sparande, Amortering, Utlägg, Intern överföring).</p>
+          </div>
+          ${
+            admin
+              ? `
+            <div class="flex flex-wrap gap-2">
+              <button type="button" id="seed-template-btn" class="rounded-lg border border-teal-200 bg-teal-50 px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100">
+                Ladda svensk standardmall (13 / 43)
+              </button>
+              <button type="button" id="new-group-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
+                + Ny huvudkategori
+              </button>
+            </div>`
+              : ''
+          }
+        </div>
+        <div class="grid grid-cols-1 gap-4 lg:grid-cols-2">${groupsHtml}</div>
+      </div>
+    `;
+  }
+
+  function renderExcelSeedTab() {
+    const receipt = state.lastSeedReceipt;
+    const receiptHtml = receipt
+      ? `
+        <div class="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-950">
+          <div class="flex items-center justify-between">
+            <span class="font-semibold">Import slutförd — ${esc(receipt.filename)} (Batch #${receipt.batch_id})</span>
+            <span class="rounded-full bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-xs font-medium text-emerald-800">
+              ${receipt.source_deleted ? '✓ Källfil raderad omedelbart' : 'Källfil rensad'}
+            </span>
+          </div>
+          <div class="mt-2.5 grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+            <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
+              <div class="text-slate-500">Huvudkategorier</div>
+              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">+${receipt.stats.groups_created}</div>
+            </div>
+            <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
+              <div class="text-slate-500">Underkategorier</div>
+              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">+${receipt.stats.categories_created}</div>
+            </div>
+            <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
+              <div class="text-slate-500">Kategoriregler</div>
+              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${receipt.stats.rules_upserted} (${receipt.stats.rules_created} nya)</div>
+            </div>
+            <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
+              <div class="text-slate-500">Budgetceller</div>
+              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${receipt.stats.budget_lines_upserted}</div>
+            </div>
+          </div>
+        </div>
+      `
+      : '';
+
+    const batchRows =
+      state.seedBatches.length === 0
+        ? `<tr><td colspan="5" class="px-4 py-6 text-center text-xs text-slate-400">Ingen Excel Seed-import har körts ännu.</td></tr>`
+        : state.seedBatches
+            .map(
+              (b) => `
+              <tr class="border-t border-slate-100">
+                <td class="px-4 py-2.5 text-xs tabular-nums text-slate-500">#${b.id}</td>
+                <td class="px-4 py-2.5 text-sm font-medium text-slate-900">${esc(b.original_filename)}</td>
+                <td class="px-4 py-2.5">
+                  <span class="rounded-full px-2 py-0.5 text-[11px] font-medium border ${
+                    b.status === 'COMMITTED'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      : 'bg-rose-50 text-rose-700 border-rose-200'
+                  }">${esc(b.status)}</span>
+                </td>
+                <td class="px-4 py-2.5 text-right text-xs tabular-nums text-slate-700">${b.total_rows}</td>
+                <td class="px-4 py-2.5 text-right text-xs tabular-nums text-slate-500">${esc(String(b.created_at).slice(0, 16))}</td>
+              </tr>`
+            )
+            .join('');
+
+    return `
+      <div class="space-y-5">
+        <div class="rounded-xl border border-teal-200 bg-teal-50/60 px-4 py-3 text-xs text-teal-950">
+          <strong>Dataminimering &amp; säkerhet:</strong> Uppladdade Excel-filer parsas direkt i ren PHP (<code>ZipArchive</code> + <code>SimpleXML</code>) och <strong>raderas omedelbart från servern</strong> så snart importen slutförts eller avbrutits. Inga banktransaktioner importeras från Excel.
+        </div>
+
+        ${receiptHtml}
+
+        <div class="grid grid-cols-1 gap-5 lg:grid-cols-2">
+          <!-- Kort 1: Regler & Kategorier -->
+          <form id="excel-seed-rules-form" class="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+            <div>
+              <span class="inline-flex rounded bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">Steg 1 · Fliken "Hjälp data"</span>
+              <h3 class="mt-2 text-base font-semibold text-slate-900">Kategoriträd &amp; 232 regler</h3>
+              <p class="mt-1 text-xs text-slate-500">Ladda upp <code>Ekonomiuppföljning v4.xlsm</code>. Tvetydiga leverantörer (t.ex. Ellevio &amp; Fortum) markeras automatiskt med <code>always_review = 1</code>.</p>
+            </div>
+            <input type="hidden" name="mode" value="RULES">
+            <input type="file" name="file" accept=".xlsx,.xlsm" required class="block w-full rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3 text-xs text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-teal-700 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-teal-800">
+            <button type="submit" class="w-full rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
+              Importera kategorier &amp; regler
+            </button>
+          </form>
+
+          <!-- Kort 2: Budgetar 2025-2026 -->
+          <form id="excel-seed-budget-form" class="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+            <div>
+              <span class="inline-flex rounded bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">Steg 2 · Fliken "Inmatning budget"</span>
+              <h3 class="mt-2 text-base font-semibold text-slate-900">Månadsbudgetar (2025–2026)</h3>
+              <p class="mt-1 text-xs text-slate-500">Ladda upp <code>Budgetuträkning 2026 ny.xlsx</code>. Idempotent import till <code>v1</code> — kan köras om utan dubbletter.</p>
+            </div>
+            <input type="hidden" name="mode" value="BUDGET">
+            <div class="flex items-center gap-2">
+              <label for="seed-fallback-year" class="text-xs text-slate-600 shrink-0">Standardår (om ej angivet i fil):</label>
+              <input id="seed-fallback-year" type="number" name="budget_year" value="2026" min="2020" max="2035" class="w-24 rounded-md border border-slate-300 px-2.5 py-1 text-xs tabular-nums">
+            </div>
+            <input type="file" name="file" accept=".xlsx,.xlsm" required class="block w-full rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3 text-xs text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-teal-700 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-teal-800">
+            <button type="submit" class="w-full rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
+              Importera månadsbudgetar
+            </button>
+          </form>
+        </div>
+
+        <section class="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div class="border-b border-slate-200 px-5 py-3">
+            <h3 class="text-sm font-semibold text-slate-800">Historik: Excel Seed-importer</h3>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full border-collapse text-left">
+              <thead>
+                <tr class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                  <th class="px-4 py-2">Batch</th>
+                  <th class="px-4 py-2">Filnamn</th>
+                  <th class="px-4 py-2">Status</th>
+                  <th class="px-4 py-2 text-right">Poster</th>
+                  <th class="px-4 py-2 text-right">Tidpunkt</th>
+                </tr>
+              </thead>
+              <tbody>${batchRows}</tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+    `;
+  }
+
+  function renderMembersTab(admin) {
+    const members = state.membersData?.members || [];
+    const invitations = state.membersData?.invitations || [];
+
+    const memberRows = members
+      .map(
+        (m) => `
+        <tr class="border-t border-slate-100">
+          <td class="px-4 py-3 text-sm font-medium text-slate-900">${esc(m.display_name || '—')}</td>
+          <td class="px-4 py-3 text-sm text-slate-600">${esc(m.email)}</td>
+          <td class="px-4 py-3">
+            <span class="inline-flex rounded-md border px-2 py-0.5 text-xs font-medium ${
+              m.role === 'FAMILY_ADMIN'
+                ? 'bg-teal-50 text-teal-800 border-teal-200'
+                : 'bg-slate-100 text-slate-700 border-slate-200'
+            }">${m.role === 'FAMILY_ADMIN' ? 'Familjeadmin' : 'Familjemedlem'}</span>
+          </td>
+          <td class="px-4 py-3 text-right text-xs tabular-nums text-slate-500">${esc(String(m.last_login_at || 'Aldrig').slice(0, 16))}</td>
+        </tr>`
+      )
+      .join('');
+
+    const inviteSection = admin
+      ? `
+        <section class="rounded-xl border border-slate-200 bg-white p-5">
+          <h3 class="text-base font-semibold text-slate-900">Bjud in familjemedlem</h3>
+          <p class="mt-1 text-xs text-slate-500">Skickar en engångsinbjudan via e-post (giltig i 72 timmar) till din familj.</p>
+          <form id="family-invite-form" class="mt-4 flex flex-wrap gap-2.5">
+            <input type="email" name="email" required placeholder="namn@exempel.se" class="flex-1 min-w-[220px] rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-600 focus:outline-none">
+            <select name="role" class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-600 focus:outline-none">
+              <option value="FAMILY_MEMBER" selected>Familjemedlem</option>
+              <option value="FAMILY_ADMIN">Familjeadministratör</option>
+            </select>
+            <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-sm font-semibold text-white hover:bg-teal-800">Skicka inbjudan</button>
+          </form>
+        </section>
+
+        <section class="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div class="border-b border-slate-200 px-5 py-3">
+            <h3 class="text-sm font-semibold text-slate-800">Skickade inbjudningar</h3>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full border-collapse text-left">
+              <thead>
+                <tr class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                  <th class="px-4 py-2">E-post</th>
+                  <th class="px-4 py-2">Roll</th>
+                  <th class="px-4 py-2">Status</th>
+                  <th class="px-4 py-2 text-right">Giltig t.o.m.</th>
+                  <th class="px-4 py-2 text-right">Åtgärd</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${
+                  invitations.length === 0
+                    ? '<tr><td colspan="5" class="px-4 py-6 text-center text-xs text-slate-400">Inga inbjudningar skickade.</td></tr>'
+                    : invitations
+                        .map(
+                          (inv) => `
+                      <tr class="border-t border-slate-100">
+                        <td class="px-4 py-2.5 text-sm text-slate-800">${esc(inv.email)}</td>
+                        <td class="px-4 py-2.5 text-xs text-slate-600">${inv.role === 'FAMILY_ADMIN' ? 'Familjeadmin' : 'Familjemedlem'}</td>
+                        <td class="px-4 py-2.5 text-xs font-medium text-slate-700">${esc(inv.status)}</td>
+                        <td class="px-4 py-2.5 text-right text-xs tabular-nums text-slate-500">${esc(String(inv.expires_at).slice(0, 16))}</td>
+                        <td class="px-4 py-2.5 text-right">
+                          ${
+                            inv.status === 'PENDING'
+                              ? `<button type="button" data-revoke-family-invite="${inv.id}" class="rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-700 hover:bg-rose-100">Återkalla</button>`
+                              : '<span class="text-xs text-slate-400">—</span>'
+                          }
+                        </td>
+                      </tr>`
+                        )
+                        .join('')
+                }
+              </tbody>
+            </table>
+          </div>
+        </section>
+      `
+      : '';
+
+    return `
+      <div class="space-y-5">
+        <section class="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div class="border-b border-slate-200 px-5 py-3">
+            <h3 class="text-sm font-semibold text-slate-800">Familjemedlemmar (${members.length} st)</h3>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full border-collapse text-left">
+              <thead>
+                <tr class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                  <th class="px-4 py-2">Namn</th>
+                  <th class="px-4 py-2">E-post</th>
+                  <th class="px-4 py-2">Roll</th>
+                  <th class="px-4 py-2 text-right">Senaste inloggning</th>
+                </tr>
+              </thead>
+              <tbody>${memberRows}</tbody>
+            </table>
+          </div>
+        </section>
+        ${inviteSection}
+      </div>
+    `;
+  }
+
+  function renderSessionTab(user) {
+    return `
+      <section class="rounded-xl border border-slate-200 bg-white p-6 max-w-2xl">
+        <h2 class="text-base font-semibold text-slate-900">Säkerhet &amp; inaktivitetstimeout</h2>
+        <p class="mt-1 text-sm text-slate-500">Välj hur länge din inloggning hålls aktiv utan aktivitet (15–480 minuter).</p>
+        <form id="admin-timeout-form" class="mt-4 flex flex-wrap items-end gap-3">
+          <div>
+            <label for="admin-timeout-select" class="block text-xs font-medium uppercase tracking-wider text-slate-500">Sessionstimeout</label>
+            <select id="admin-timeout-select" name="idle_timeout_minutes" class="mt-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums text-slate-900 focus:border-teal-600 focus:outline-none">
+              ${[15, 30, 60, 120, 240, 480]
+                .map(
+                  (m) =>
+                    `<option value="${m}" ${user.idle_timeout_minutes === m ? 'selected' : ''}>${m} minuter${m === 120 ? ' (standard)' : ''}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+          <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">
+            Spara timeout
+          </button>
+        </form>
+      </section>
+    `;
+  }
+
+  function renderAccountModal() {
+    if (!state.accountModal) return '';
+    const isEdit = state.accountModal.mode === 'edit';
+    const acc = state.accountModal.account || {};
+
+    return `
+      <div id="account-modal-overlay" class="fixed inset-0 z-40 flex items-center justify-center drawer-backdrop p-4">
+        <div class="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div class="flex items-center justify-between">
+            <h3 class="text-base font-semibold text-slate-900">${isEdit ? 'Redigera konto' : 'Lägg till konto'}</h3>
+            <button type="button" data-close-modals class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700">✕</button>
+          </div>
+          <form id="account-form" class="mt-4 space-y-3.5">
+            <input type="hidden" name="id" value="${acc.id || ''}">
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Kontoklass</label>
+                <select name="account_category" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                  ${ACCOUNT_CLASS_META.map(
+                    (c) => `<option value="${c.code}" ${acc.account_category === c.code ? 'selected' : ''}>${esc(c.label)}</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Bank / Institut</label>
+                <input type="text" name="institution" required value="${esc(acc.institution || '')}" placeholder="t.ex. Skandiabanken, Avanza" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+              </div>
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-600">Visningsnamn</label>
+              <input type="text" name="display_name" required value="${esc(acc.display_name || '')}" placeholder="t.ex. Allkonto, Bolån Hus" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-600">Kontonummer / Kortnr / Lånenummer (krypteras med AES-256-GCM)</label>
+              <input type="text" name="account_number" autocomplete="off" placeholder="${
+                isEdit && acc.has_account_number
+                  ? `Krypterat (${acc.account_number_masked || '****'}) — lämna tomt för att behålla`
+                  : 't.ex. 9159-123.456-4 (valfritt)'
+              }" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums">
+            </div>
+
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Ingående saldo (kr)</label>
+                <input type="text" inputmode="decimal" name="opening_balance_sek" value="${esc(acc.opening_balance_sek ?? '0.00')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm tabular-nums">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Ingående datum</label>
+                <input type="date" name="opening_balance_date" value="${esc(acc.opening_balance_date || '')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Ränta (%)</label>
+                <input type="text" inputmode="decimal" name="interest_rate_pct" value="${esc(acc.interest_rate_pct ?? '')}" placeholder="t.ex. 3,45" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm tabular-nums">
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-5 pt-1">
+              <label class="inline-flex items-center gap-2 text-xs text-slate-700">
+                <input type="checkbox" name="include_in_net_worth" ${acc.include_in_net_worth !== false ? 'checked' : ''} class="rounded border-slate-300 text-teal-700 focus:ring-teal-600">
+                Inkludera i nettoförmögenhet
+              </label>
+              ${
+                isEdit
+                  ? `
+                <label class="inline-flex items-center gap-2 text-xs text-slate-700">
+                  <input type="checkbox" name="is_active" ${acc.is_active !== false ? 'checked' : ''} class="rounded border-slate-300 text-teal-700 focus:ring-teal-600">
+                  Aktivt konto (avmarkera för arkivering)
+                </label>`
+                  : ''
+              }
+            </div>
+
+            <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button type="button" data-close-modals class="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Avbryt</button>
+              <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
+                ${isEdit ? 'Spara ändringar' : 'Skapa konto'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSnapshotModal(admin) {
+    if (!state.snapshotModal) return '';
+    const sm = state.snapshotModal;
+    const acc = sm.data?.account;
+    const snapshots = sm.data?.snapshots || [];
+    const checkpoints = sm.data?.checkpoints || [];
+
+    return `
+      <div id="snapshot-modal-overlay" class="fixed inset-0 z-40 flex items-center justify-center drawer-backdrop p-4">
+        <div class="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div class="flex items-center justify-between">
+            <div>
+              <h3 class="text-base font-semibold text-slate-900">Saldosnapshots &amp; Avstämning</h3>
+              <p class="text-xs text-slate-500">${acc ? `${esc(acc.display_name)} (${esc(acc.institution)}) · Aktuellt: ${formatKr(acc.current_balance_sek, 2)}` : 'Laddar…'}</p>
+            </div>
+            <button type="button" data-close-modals class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700">✕</button>
+          </div>
+
+          ${
+            admin && acc
+              ? `
+            <form id="snapshot-form" class="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
+              <input type="hidden" name="account_id" value="${acc.id}">
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Typ</label>
+                  <select name="type" class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                    <option value="SNAPSHOT">Saldosnapshot</option>
+                    <option value="CHECKPOINT">Avstämningskontrollpunkt</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Datum</label>
+                  <input type="date" name="date" required value="${new Date().toISOString().slice(0, 10)}" class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs tabular-nums">
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Faktiskt saldo (kr)</label>
+                  <input type="text" inputmode="decimal" name="balance_sek" required placeholder="t.ex. 45 200,00" class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums">
+                </div>
+              </div>
+              <div class="flex gap-2">
+                <input type="text" name="note" placeholder="Anteckning (t.ex. Månadsslut december)" class="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                <button type="submit" class="rounded-md bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">Registrera</button>
+              </div>
+            </form>`
+              : ''
+          }
+
+          <div class="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Senaste saldosnapshots</h4>
+              <div class="rounded-lg border border-slate-200 divide-y divide-slate-100">
+                ${
+                  snapshots.length === 0
+                    ? '<div class="p-3 text-xs text-slate-400">Inga snapshots registrerade.</div>'
+                    : snapshots
+                        .slice(0, 8)
+                        .map(
+                          (s) => `
+                        <div class="flex items-center justify-between px-3 py-2 text-xs">
+                          <div>
+                            <div class="font-medium tabular-nums text-slate-800">${esc(s.snapshot_date)}</div>
+                            ${s.note ? `<div class="text-[11px] text-slate-400">${esc(s.note)}</div>` : ''}
+                          </div>
+                          <div class="font-semibold tabular-nums text-slate-900">${formatKr(s.balance_sek, 2)}</div>
+                        </div>`
+                        )
+                        .join('')
+                }
+              </div>
+            </div>
+
+            <div>
+              <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Avstämningspunkter</h4>
+              <div class="rounded-lg border border-slate-200 divide-y divide-slate-100">
+                ${
+                  checkpoints.length === 0
+                    ? '<div class="p-3 text-xs text-slate-400">Inga kontrollpunkter ännu.</div>'
+                    : checkpoints
+                        .slice(0, 8)
+                        .map(
+                          (cp) => `
+                        <div class="flex items-center justify-between px-3 py-2 text-xs">
+                          <div>
+                            <div class="font-medium tabular-nums text-slate-800">${esc(cp.checkpoint_date)}</div>
+                            <div class="text-[11px] ${cp.status === 'MATCHED' ? 'text-emerald-700' : 'text-amber-700'}">
+                              ${cp.status === 'MATCHED' ? '✓ Stämmer' : `Diff: ${formatKr(cp.difference_sek, 2)}`}
+                            </div>
+                          </div>
+                          <div class="font-semibold tabular-nums text-slate-900">${formatKr(cp.actual_balance_sek, 2)}</div>
+                        </div>`
+                        )
+                        .join('')
+                }
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderCategoryModal() {
+    if (!state.categoryModal) return '';
+    const cm = state.categoryModal;
+    const isGroup = cm.type === 'group';
+    const isEdit = cm.mode === 'edit';
+    const item = cm.item || {};
+
+    return `
+      <div id="category-modal-overlay" class="fixed inset-0 z-40 flex items-center justify-center drawer-backdrop p-4">
+        <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div class="flex items-center justify-between">
+            <h3 class="text-base font-semibold text-slate-900">
+              ${isEdit ? 'Redigera' : 'Ny'} ${isGroup ? 'huvudkategori' : 'underkategori'}
+            </h3>
+            <button type="button" data-close-modals class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700">✕</button>
+          </div>
+          <form id="category-form" class="mt-4 space-y-3.5">
+            <input type="hidden" name="entity" value="${cm.type}">
+            <input type="hidden" name="mode" value="${cm.mode}">
+            <input type="hidden" name="id" value="${item.id || ''}">
+
+            ${
+              !isGroup
+                ? `
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Huvudkategori</label>
+                <select name="category_group_id" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                  ${state.categoriesTree
+                    .map(
+                      (g) =>
+                        `<option value="${g.id}" ${(item.category_group_id || cm.groupId) === g.id ? 'selected' : ''}>${esc(g.name)}</option>`
+                    )
+                    .join('')}
+                </select>
+              </div>`
+                : ''
+            }
+
+            <div>
+              <label class="block text-xs font-medium text-slate-600">Namn</label>
+              <input type="text" name="name" required value="${esc(item.name || '')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+            </div>
+
+            ${
+              isGroup
+                ? `
+              <div class="grid grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Flödestyp</label>
+                  <select name="flow_type" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                    ${Object.entries(FLOW_META)
+                      .map(([code, m]) => `<option value="${code}" ${(item.flow_type || 'EXPENSE') === code ? 'selected' : ''}>${esc(m.label)}</option>`)
+                      .join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Färg</label>
+                  <select name="color_hex" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                    ${['#0F766E', '#2563EB', '#D97706', '#7C3AED', '#059669', '#475569', '#E11D48']
+                      .map((hex) => `<option value="${hex}" ${(item.color_hex || '#0F766E') === hex ? 'selected' : ''}>${hex}</option>`)
+                      .join('')}
+                  </select>
+                </div>
+              </div>`
+                : ''
+            }
+
+            ${
+              isEdit
+                ? `
+              <label class="inline-flex items-center gap-2 text-xs text-slate-700">
+                <input type="checkbox" name="is_active" ${item.is_active !== false ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
+                Aktiv (avmarkera för arkivering)
+              </label>`
+                : ''
+            }
+
+            <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button type="button" data-close-modals class="rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Avbryt</button>
+              <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">Spara</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindEvents(container) {
+    container.querySelectorAll('[data-admin-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.activeTab = btn.getAttribute('data-admin-tab');
+        loadTabData(container);
+      });
+    });
+
+    container.querySelectorAll('[data-close-modals]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.accountModal = null;
+        state.snapshotModal = null;
+        state.categoryModal = null;
+        render(container);
+      });
+    });
+
+    // Konton
+    container.querySelector('#new-account-btn')?.addEventListener('click', () => {
+      state.accountModal = { mode: 'create', account: null };
+      render(container);
+    });
+
+    container.querySelectorAll('[data-edit-account]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number.parseInt(btn.getAttribute('data-edit-account') || '0', 10);
+        const acc = state.accounts.find((a) => a.id === id);
+        if (acc) {
+          state.accountModal = { mode: 'edit', account: acc };
+          render(container);
+        }
+      });
+    });
+
+    container.querySelector('#account-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const isEdit = state.accountModal?.mode === 'edit';
+      const payload = {
+        account_category: String(fd.get('account_category') || ''),
+        institution: String(fd.get('institution') || '').trim(),
+        display_name: String(fd.get('display_name') || '').trim(),
+        account_number: String(fd.get('account_number') || '').trim(),
+        opening_balance_sek: String(fd.get('opening_balance_sek') || '0').trim(),
+        opening_balance_date: String(fd.get('opening_balance_date') || '').trim() || null,
+        interest_rate_pct: String(fd.get('interest_rate_pct') || '').trim() || null,
+        include_in_net_worth: e.target.querySelector('input[name="include_in_net_worth"]').checked,
+      };
+      if (isEdit) {
+        payload.id = Number.parseInt(String(fd.get('id') || '0'), 10);
+        payload.is_active = e.target.querySelector('input[name="is_active"]').checked;
+      }
+
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/accounts/index.php', {
+          method: isEdit ? 'PATCH' : 'POST',
+          body: payload,
+        });
+        state.accountModal = null;
+        window.MinEkonomiApp.toast(isEdit ? 'Kontot uppdaterades.' : 'Kontot skapades.', 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara konto.', 'error');
+      }
+    });
+
+    container.querySelectorAll('[data-open-snapshots]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const accountId = Number.parseInt(btn.getAttribute('data-open-snapshots') || '0', 10);
+        state.snapshotModal = { accountId, loading: true, data: null };
+        render(container);
+        try {
+          const res = await window.MinEkonomiApp.apiFetch(`/api/accounts/snapshots.php?account_id=${accountId}`);
+          state.snapshotModal = { accountId, loading: false, data: res.data };
+          render(container);
+        } catch (err) {
+          state.snapshotModal = null;
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte hämta kontohistorik.', 'error');
+          render(container);
+        }
+      });
+    });
+
+    container.querySelector('#snapshot-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const accountId = Number.parseInt(String(fd.get('account_id') || '0'), 10);
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/accounts/snapshots.php', {
+          method: 'POST',
+          body: {
+            account_id: accountId,
+            type: String(fd.get('type') || 'SNAPSHOT'),
+            date: String(fd.get('date') || ''),
+            balance_sek: String(fd.get('balance_sek') || '').trim(),
+            note: String(fd.get('note') || '').trim(),
+          },
+        });
+        window.MinEkonomiApp.toast('Saldo/kontrollpunkt registrerad.', 'success');
+        const res = await window.MinEkonomiApp.apiFetch(`/api/accounts/snapshots.php?account_id=${accountId}`);
+        state.snapshotModal = { accountId, loading: false, data: res.data };
+        const accRes = await window.MinEkonomiApp.apiFetch('/api/accounts/index.php?include_archived=1');
+        state.accounts = accRes.data.accounts || [];
+        render(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte registrera snapshot.', 'error');
+      }
+    });
+
+    // Kategorier
+    container.querySelector('#seed-template-btn')?.addEventListener('click', async () => {
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/categories/index.php', {
+          method: 'POST',
+          body: { action: 'seed_template' },
+        });
+        const s = res.data.stats;
+        window.MinEkonomiApp.toast(
+          `Standardmall laddad (+${s.groups_created} huvudkategorier, +${s.categories_created} underkategorier).`,
+          'success'
+        );
+        state.categoriesTree = res.data.groups || [];
+        render(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda standardmallen.', 'error');
+      }
+    });
+
+    container.querySelector('#new-group-btn')?.addEventListener('click', () => {
+      state.categoryModal = { type: 'group', mode: 'create', item: null, groupId: null };
+      render(container);
+    });
+
+    container.querySelectorAll('[data-edit-group]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const gid = Number.parseInt(btn.getAttribute('data-edit-group') || '0', 10);
+        const g = state.categoriesTree.find((x) => x.id === gid);
+        if (g) {
+          state.categoryModal = { type: 'group', mode: 'edit', item: g, groupId: gid };
+          render(container);
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-add-cat-to-group]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const gid = Number.parseInt(btn.getAttribute('data-add-cat-to-group') || '0', 10);
+        state.categoryModal = { type: 'category', mode: 'create', item: null, groupId: gid };
+        render(container);
+      });
+    });
+
+    container.querySelectorAll('[data-edit-cat]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cid = Number.parseInt(btn.getAttribute('data-edit-cat') || '0', 10);
+        const gid = Number.parseInt(btn.getAttribute('data-group-id') || '0', 10);
+        const g = state.categoriesTree.find((x) => x.id === gid);
+        const c = g?.categories?.find((x) => x.id === cid);
+        if (c) {
+          state.categoryModal = { type: 'category', mode: 'edit', item: c, groupId: gid };
+          render(container);
+        }
+      });
+    });
+
+    container.querySelector('#category-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const entity = String(fd.get('entity'));
+      const mode = String(fd.get('mode'));
+      const isEdit = mode === 'edit';
+
+      const body = {
+        name: String(fd.get('name') || '').trim(),
+      };
+      if (entity === 'group') {
+        body.flow_type = String(fd.get('flow_type') || 'EXPENSE');
+        body.color_hex = String(fd.get('color_hex') || '#0F766E');
+      } else {
+        body.category_group_id = Number.parseInt(String(fd.get('category_group_id') || '0'), 10);
+      }
+
+      if (isEdit) {
+        body.entity = entity;
+        body.id = Number.parseInt(String(fd.get('id') || '0'), 10);
+        body.is_active = e.target.querySelector('input[name="is_active"]').checked;
+      } else {
+        body.action = entity === 'group' ? 'create_group' : 'create_category';
+      }
+
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/categories/index.php', {
+          method: isEdit ? 'PATCH' : 'POST',
+          body,
+        });
+        state.categoryModal = null;
+        window.MinEkonomiApp.toast('Kategorin sparades.', 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara kategori.', 'error');
+      }
+    });
+
+    // Excel Seed-import
+    ['#excel-seed-rules-form', '#excel-seed-budget-form'].forEach((selector) => {
+      const form = container.querySelector(selector);
+      form?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const btn = form.querySelector('button[type="submit"]');
+        const origText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = 'Importerar & rensar källfil…';
+
+        try {
+          const fd = new FormData(form);
+          const res = await window.MinEkonomiApp.apiUpload('/api/import/excel-seed.php', fd);
+          state.lastSeedReceipt = res.data;
+          window.MinEkonomiApp.toast('Excel Seed-import klar och källfilen har raderats.', 'success');
+          form.reset();
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Excel Seed-import misslyckades.', 'error');
+        } finally {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+      });
+    });
+
+    // Familjemedlemmar
+    container.querySelector('#family-invite-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const email = String(fd.get('email') || '').trim();
+      const role = String(fd.get('role') || 'FAMILY_MEMBER');
+      const btn = e.target.querySelector('button[type="submit"]');
+      btn.disabled = true;
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/family/members.php', {
+          method: 'POST',
+          body: { email, role },
+        });
+        window.MinEkonomiApp.toast(`Inbjudan skickad till ${email}.`, 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte skicka inbjudan.', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    container.querySelectorAll('[data-revoke-family-invite]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number.parseInt(btn.getAttribute('data-revoke-family-invite') || '0', 10);
+        try {
+          await window.MinEkonomiApp.apiFetch('/api/family/members.php', {
+            method: 'DELETE',
+            body: { id },
+          });
+          window.MinEkonomiApp.toast('Inbjudan återkallades.', 'success');
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte återkalla inbjudan.', 'error');
+        }
+      });
+    });
+
+    // Sessionstimeout
+    container.querySelector('#admin-timeout-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const val = Number.parseInt(container.querySelector('#admin-timeout-select').value, 10);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/auth/session-settings.php', {
+          method: 'PATCH',
+          body: { idle_timeout_minutes: val },
+        });
+        const u = currentUser();
+        if (u) u.idle_timeout_minutes = res.data.idle_timeout_minutes;
+        window.MinEkonomiApp.toast(res.data.message, 'success');
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara timeout.', 'error');
+      }
+    });
+  }
+
+  return {
+    mount(container) {
+      state.accountModal = null;
+      state.snapshotModal = null;
+      state.categoryModal = null;
+      loadTabData(container);
+    },
+  };
+})();

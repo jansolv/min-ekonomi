@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.1)
+# Arkitekturspecifikation: Min Ekonomi (v1.2)
 
-> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.2 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -135,18 +135,24 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 /public/                      # Webbrot
   .htaccess                   # SPA-routing + riktig 404 för saknade /api/ och /assets/ + skydd av dolda filer
   index.html
-  /api/                       # REST-endpoints (health, auth/*, sysadmin/*; utökas i Fas 1.2–1.5)
+  /api/                       # REST-endpoints (health, auth/*, sysadmin/*, accounts/*, categories/*, family/*, import/*, budget/*)
     health.php
     /auth/                    # request-link, verify, me, logout, session-settings, accept-invite
     /sysadmin/                # families, invitations
-  /assets/                    # styles.css, app.js, sysadmin.js (utökas med dashboard/budget/transactions/investments/chat/charts)
+    /accounts/                # index (CRUD 6 kontoklasser), snapshots (saldosnapshots & kontrollpunkter)
+    /categories/              # index (CRUD huvud-/underkategorier & svensk standardmall 13/43)
+    /family/                  # members (familjemedlemmar & inbjudningar)
+    /import/                  # excel-seed (engångsimport .xlsx/.xlsm med omedelbar unlink)
+    /budget/                  # index (matris & helårsprognos), revisions (v2+ & kopiera föregående år)
+  /assets/                    # styles.css, app.js, sysadmin.js, budget.js, admin.js (utökas i Fas 1.3–1.5)
 /src/
   bootstrap.php
   /Core/                      # Config, AppVersion, Database, Auth, TenantContext, TenantGuard, CryptoService, PiiScrubber, Response, Mailer, DecimalMath
   /Services/
+    /Accounts/                # AccountService (6 kontoklasser, kryptering, snapshots & avstämning)
     /Budget/                  # BudgetAndForecastEngine, CategoryService
     /Transactions/            # CategorizationPipeline, TransferMatcher, SplitService
-    /Import/                  # ExcelSeedImporter, SkandiabankenImporter, GenericBankCsvImporter, AvanzaImporter, AvanzaAccountGate, CorporateActionEngine, VisionOcrStagingAdapter
+    /Import/                  # XlsxReader, ExcelSeedImporter, SkandiabankenImporter, GenericBankCsvImporter, AvanzaImporter, AvanzaAccountGate, CorporateActionEngine, VisionOcrStagingAdapter
     /Investments/             # PortfolioOverviewService, PriceSyncService
     /Chat/                    # ChatContextBuilder, ChatService
     /AI/                      # MindStudioClient, AiUsageLogger
@@ -156,7 +162,8 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
   /sessions/                  # chmod 700
   /tmp_uploads/               # Temporära uppladdningar (raderas omedelbart efter import)
 /tests/
-  verify_phase1_1.php         # CLI-verifiering av CryptoService, PiiScrubber, DecimalMath och TenantContext
+  verify_phase1_1.php         # CLI-verifiering av CryptoService, PiiScrubber, DecimalMath, AppVersion & TenantContext
+  verify_phase1_2.php         # CLI-verifiering av kontokryptering, standardmall, BudgetAndForecastEngine & ExcelSeedImporter
 ```
 
 ### 4.5 Cron-konvention på Miss Hosting (cPanel)
@@ -181,3 +188,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | :--- | :--- | :--- |
 | v1.0 | 2026-12-15 | Ursprunglig arkitekturspecifikation, uppdaterad med `base64:`-nyckelformat, 34-tabellers schema och Miss Hosting cPanel Cron-konvention (`cgi-fcgi`). |
 | v1.1 | 2026-12-15 | Införde applikationsversionshantering (`VERSION`, `AppVersion.php`, exponering i `/api/health.php` och `/api/auth/me.php`) samt standardiserad dokumentversionshantering. |
+| v1.2 | 2026-12-15 | Dokumenterade Fas 1.2-moduler och endpoints (`AccountService`, `CategoryService`, `XlsxReader`, `ExcelSeedImporter`, `BudgetAndForecastEngine`, `/api/{accounts,categories,family,import,budget}/*` samt `tests/verify_phase1_2.php`). |

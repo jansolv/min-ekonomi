@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.1)
+# UI Design Guidelines: Min Ekonomi (v1.2)
 
-> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.2 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -104,9 +104,10 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 * **Snabbåtgärder i Granskningskön (1-klicksflöde):** Varje rad har kompakta ikonknappar på högerkanten: **✓ Godkänn**, **✎ Byt kategori** (sökbar dropdown), **⚡ Extraordinär**, **✂ Splitta** (modal med live-kontroll att *Återstår att fördela = 0,00 kr*) samt **+ Skapa regel** (förfyller nyckelord + föreslaget beloppsintervall).
 
 ### 5.4 Budgetmatris & Revidering (`/budget`)
-* **12-månaders matris:** Låst vänsterkolumn (`sticky left-0`) med *Huvudkategori / Underkategori*, 12 smala månadskolumner (`Jan`–`Dec`) samt låsta högerkolumner (`Helår`, `Snitt/mån`).
-* **Tangentbordsnavigering:** Piltangenter och `Tab`/`Enter` för att redigera celler som i Excel, plus radmeny med *Kopiera till alla månader* och *Fördela kvartalsvis*.
-* **Visuell indikation av budgetrevidering:** Vid aktiv revidering (t.ex. `v2` från 1 juli) visas en tunn vertikal streckad linje mellan `Jun` och `Jul` samt en diskret versionsbadge (`v2 fr.o.m. jul`). En toggle överst låter användaren växla mellan *Aktuell budget* och *Jämför med ursprunglig budget (v1)*.
+* **12-månaders matris:** Låst vänsterkolumn (`sticky left-0`) med *Huvudkategori / Underkategori*, 12 smala månadskolumner (`Jan`–`Dec`) samt låsta högerkolumner (`Helår`, `Snitt/mån`, `Prognos`).
+* **Tangentbordsnavigering:** Piltangenter och `Tab`/`Enter` för att redigera celler som i Excel, plus radmeny (`⋯`) med *Samma alla månader* och *Fördela kvartalsvis* samt summeringsrader längst ned (*Totala intäkter*, *Totala utgifter*, *Budgeterat resultat*, *Sparande*, *Sparkvot*).
+* **Visuell indikation av budgetrevidering:** Vid aktiv revidering (t.ex. `v2` från 1 juli) visas en tunn vertikal streckad linje (`border-l-2 border-dashed border-teal-500`) mellan `Jun` och `Jul` samt en diskret versionsbadge (`v2 fr.o.m. jul`). En toggle överst låter användaren växla mellan *Aktuell budget* och *Jämför med ursprunglig budget (v1)*.
+* **Inställningar (`/admin`):** Flikindelad PC-vy för `FAMILY_ADMIN` (*Konton & Saldon*, *Kategorier*, *Excel Seed-import*, *Familjemedlemmar*, *Session & Säkerhet*), där konton grupperas efter de 6 kontoklasserna med maskade suffix och grön/gul avstämningsindikator.
 
 ### 5.5 Import, Avanza Account Gate & OCR-Staging (`/import`)
 * **Drag-and-drop-zon:** Accepterar CSV, `.xlsx`/`.xlsm`, PDF och PNG/JPG/WebP med automatisk typdetektering.
@@ -152,3 +153,4 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 | :--- | :--- | :--- |
 | v1.0 | 2026-12-15 | Ursprungliga UI Design Guidelines (Nordisk Fintech, Tailwind-tokens, PC-först layout och ApexCharts-standard). |
 | v1.1 | 2026-12-15 | Dokumenterade diskret visning av applikationsversion (`text-xs text-slate-400 tabular-nums`) i sidomeny, inloggningsvy och `/sysadmin` samt införde ändringshistorik. |
+| v1.2 | 2026-12-15 | Uppdaterade avsnitt 5.4 med `Prognos`-kolumn, summeringsrader, revideringslinje samt flikindelad `/admin`-vy (Fas 1.2). |
