@@ -700,12 +700,18 @@ final class CorporateActionEngine
                 $marketVal = DecimalMath::mul(DecimalMath::mul($qty, (string) $p['close_price'], 6), $pFx, 2);
             } elseif (isset($snapPrices[$aid . ':' . $rid])) {
                 $sp = $snapPrices[$aid . ':' . $rid];
-                if (DecimalMath::compare((string) $sp['market_value_sek'], '0', 2) > 0 && DecimalMath::compare((string) $sp['quantity'], $qty, 6) === 0) {
-                    $marketVal = DecimalMath::normalize((string) $sp['market_value_sek'], 2);
-                } else {
+                if (DecimalMath::compare((string) $sp['market_value_sek'], '0', 2) > 0) {
+                    if (DecimalMath::compare((string) $sp['quantity'], $qty, 6) === 0) {
+                        $marketVal = DecimalMath::normalize((string) $sp['market_value_sek'], 2);
+                    } elseif (DecimalMath::compare((string) $sp['quantity'], '0', 6) > 0) {
+                        $unitSek = DecimalMath::div((string) $sp['market_value_sek'], (string) $sp['quantity'], 6);
+                        $marketVal = DecimalMath::mul($qty, $unitSek, 2);
+                    }
+                } elseif (DecimalMath::compare((string) $sp['market_price_native'], '0', 6) > 0) {
                     $marketVal = DecimalMath::mul(DecimalMath::mul($qty, (string) $sp['market_price_native'], 6), (string) $sp['fx_rate'], 2);
                 }
-            } else {
+            }
+            if ($marketVal === null) {
                 $marketVal = $cost;
             }
 
@@ -849,17 +855,20 @@ final class CorporateActionEngine
              INNER JOIN (
                  SELECT global_asset_id, MAX(price_date) AS max_date
                  FROM daily_prices
+                 WHERE (close_price + 0) > 0
                  GROUP BY global_asset_id
              ) latest ON latest.global_asset_id = dp.global_asset_id AND latest.max_date = dp.price_date
+             WHERE (dp.close_price + 0) > 0
              ORDER BY dp.id DESC'
         )->fetchAll();
 
         $map = [];
         foreach ($rows as $r) {
             $gid = (int) $r['global_asset_id'];
-            if (!isset($map[$gid])) {
+            $price = DecimalMath::normalize((string) $r['close_price'], 6);
+            if (!isset($map[$gid]) && DecimalMath::compare($price, '0', 6) > 0) {
                 $map[$gid] = [
-                    'close_price' => DecimalMath::normalize((string) $r['close_price'], 6),
+                    'close_price' => $price,
                     'currency'    => (string) $r['currency'],
                 ];
             }

@@ -97,6 +97,8 @@ final class PriceSyncService
 
             $quote = null;
 
+            $assetType = strtoupper(trim((string) ($asset['asset_type'] ?? 'STOCK')));
+
             // 1. Google Sheets CSV (om konfigurerad i config/.env.php)
             if ($isin !== '' && isset($sheetMap[$isin])) {
                 $quote = $sheetMap[$isin];
@@ -104,8 +106,8 @@ final class PriceSyncService
                 $quote = $sheetMap[$ticker];
             }
 
-            // 2. Yahoo Finance (direkt symbol, annars ISIN-uppslag)
-            if ($quote === null && $this->isYahooEnabled()) {
+            // 2. Yahoo Finance (direkt symbol, annars ISIN-uppslag — primärt för aktier/ETF/index)
+            if ($quote === null && $this->isYahooEnabled() && $assetType !== 'FUND') {
                 $resolvedSymbol = $yahooSym !== '' ? $yahooSym : $this->resolveYahooSymbol($isin, $ticker);
                 if ($resolvedSymbol !== null && $resolvedSymbol !== '') {
                     if ($yahooSym === '') {
@@ -120,9 +122,20 @@ final class PriceSyncService
             if ($quote === null && $this->isFtEnabled() && ($ftSym !== '' || $isin !== '')) {
                 $targetFt = $ftSym !== '' ? $ftSym : ($isin . ':' . $defaultCcy);
                 $quote = $this->fetchFtNavQuote($targetFt, $defaultCcy);
+                if ($quote === null && $assetType === 'FUND' && $ftSym === '' && $isin !== '' && $defaultCcy !== 'SEK') {
+                    $quote = $this->fetchFtNavQuote($isin . ':SEK', 'SEK');
+                }
             }
 
-            if ($quote !== null) {
+            // 3b. Extra Yahoo-försök för fonder om FT NAV saknas
+            if ($quote === null && $assetType === 'FUND' && $this->isYahooEnabled()) {
+                $resolvedSymbol = $yahooSym !== '' ? $yahooSym : $this->resolveYahooSymbol($isin, $ticker);
+                if ($resolvedSymbol !== null && $resolvedSymbol !== '') {
+                    $quote = $this->fetchYahooChartQuote($resolvedSymbol, $defaultCcy);
+                }
+            }
+
+            if ($quote !== null && DecimalMath::compare((string) $quote['price'], '0', 6) > 0) {
                 $priceDate = $quote['date'] ?? $date;
                 $this->upsertDailyPrice($gid, $priceDate, $quote['price'], $quote['currency'], $quote['source']);
                 if ($priceDate !== $date) {
@@ -140,9 +153,9 @@ final class PriceSyncService
                 continue;
             }
 
-            // 4. Fallback till senaste kända daily_prices eller Avanza position_snapshots
+            // 4. Fallback till senaste kända giltiga daily_prices (> 0) eller Avanza position_snapshots
             $fallbackQuote = $this->findFallbackAssetPrice($gid);
-            if ($fallbackQuote !== null) {
+            if ($fallbackQuote !== null && DecimalMath::compare((string) $fallbackQuote['price'], '0', 6) > 0) {
                 $this->upsertDailyPrice($gid, $date, $fallbackQuote['price'], $fallbackQuote['currency'], 'FALLBACK_LAST_KNOWN');
                 $assetsFallback++;
                 $details[] = [
@@ -420,7 +433,10 @@ final class PriceSyncService
     {
         $stmt = $this->pdo->prepare(
             "SELECT id FROM daily_prices
-             WHERE global_asset_id = :gid AND price_date = :dt AND source NOT IN ('FALLBACK_LAST_KNOWN', 'AVANZA_SNAPSHOT')
+             WHERE global_asset_id = :gid
+               AND price_date = :dt
+               AND (close_price + 0) > 0
+               AND source NOT IN ('FALLBACK_LAST_KNOWN', 'AVANZA_SNAPSHOT', 'AVANZA_POSITION')
              LIMIT 1"
         );
         $stmt->execute([':gid' => $globalAssetId, ':dt' => $date]);
@@ -433,33 +449,55 @@ final class PriceSyncService
     private function findFallbackAssetPrice(int $globalAssetId): ?array
     {
         $stmt = $this->pdo->prepare(
-            'SELECT close_price, currency FROM daily_prices WHERE global_asset_id = :gid ORDER BY price_date DESC, id DESC LIMIT 1'
+            'SELECT close_price, currency
+             FROM daily_prices
+             WHERE global_asset_id = :gid AND (close_price + 0) > 0
+             ORDER BY price_date DESC, id DESC
+             LIMIT 1'
         );
         $stmt->execute([':gid' => $globalAssetId]);
         $row = $stmt->fetch();
         if (is_array($row)) {
-            return [
-                'price'    => DecimalMath::normalize((string) $row['close_price'], 6),
-                'currency' => (string) $row['currency'],
-            ];
+            $price = DecimalMath::normalize((string) $row['close_price'], 6);
+            if (DecimalMath::compare($price, '0', 6) > 0) {
+                return [
+                    'price'    => $price,
+                    'currency' => (string) $row['currency'],
+                ];
+            }
         }
 
-        // Sista fallback: senaste Avanza position_snapshots för tillgången
+        // Sista fallback: senaste Avanza position_snapshots för tillgången (antingen market_price_native eller market_value_sek / quantity)
         $snapStmt = $this->pdo->prepare(
-            'SELECT ps.market_price_native, fa.currency
+            'SELECT ps.quantity, ps.market_price_native, ps.market_value_sek, fa.currency
              FROM position_snapshots ps
              INNER JOIN family_assets fa ON fa.id = ps.family_asset_id
-             WHERE fa.global_asset_id = :gid AND CAST(ps.market_price_native AS DECIMAL(18,6)) > 0
+             WHERE fa.global_asset_id = :gid
+               AND ((ps.market_price_native + 0) > 0 OR ((ps.market_value_sek + 0) > 0 AND (ps.quantity + 0) > 0))
              ORDER BY ps.snapshot_date DESC, ps.id DESC
              LIMIT 1'
         );
         $snapStmt->execute([':gid' => $globalAssetId]);
         $sRow = $snapStmt->fetch();
         if (is_array($sRow)) {
-            return [
-                'price'    => DecimalMath::normalize((string) $sRow['market_price_native'], 6),
-                'currency' => (string) ($sRow['currency'] ?? 'SEK'),
-            ];
+            $mp = DecimalMath::normalize((string) ($sRow['market_price_native'] ?? '0'), 6);
+            if (DecimalMath::compare($mp, '0', 6) > 0) {
+                return [
+                    'price'    => $mp,
+                    'currency' => (string) ($sRow['currency'] ?? 'SEK'),
+                ];
+            }
+            $sQty = DecimalMath::normalize((string) ($sRow['quantity'] ?? '0'), 6);
+            $sMkt = DecimalMath::normalize((string) ($sRow['market_value_sek'] ?? '0'), 2);
+            if (DecimalMath::compare($sQty, '0', 6) > 0 && DecimalMath::compare($sMkt, '0', 2) > 0) {
+                $derived = DecimalMath::normalize(DecimalMath::div($sMkt, $sQty, 4), 6);
+                if (DecimalMath::compare($derived, '0', 6) > 0) {
+                    return [
+                        'price'    => $derived,
+                        'currency' => 'SEK',
+                    ];
+                }
+            }
         }
 
         return null;
@@ -467,6 +505,10 @@ final class PriceSyncService
 
     private function upsertDailyPrice(int $globalAssetId, string $date, string $price, string $currency, string $source): void
     {
+        if (DecimalMath::compare($price, '0', 6) <= 0) {
+            return;
+        }
+
         $find = $this->pdo->prepare(
             'SELECT id FROM daily_prices WHERE global_asset_id = :gid AND price_date = :dt LIMIT 1'
         );

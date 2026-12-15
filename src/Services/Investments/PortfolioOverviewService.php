@@ -382,6 +382,52 @@ final class PortfolioOverviewService
             $totalTaxes = DecimalMath::add($totalTaxes, (string) $st['taxes_sek'], 2);
         }
 
+        // Komplettera med rena position_snapshots-innehav för konton utan transaktionshistorik
+        foreach ($snapByAccRoot as $key => $sr) {
+            if (isset($calc['positions_by_account_asset'][$key])) {
+                continue;
+            }
+            $aid = (int) $sr['account_id'];
+            $srRoot = $rootMap[(int) $sr['family_asset_id']] ?? (int) $sr['family_asset_id'];
+            if ($srRoot !== $rootId) {
+                continue;
+            }
+            $qty = DecimalMath::normalize((string) $sr['quantity'], 6);
+            $gav = DecimalMath::normalize((string) $sr['avg_cost_sek'], 6);
+            $cost = DecimalMath::mul($qty, $gav, 2);
+
+            $val = $this->resolveMarketValuation(
+                $rootAsset,
+                $qty,
+                $cost,
+                $latestPrices,
+                $latestFx,
+                $sr
+            );
+            $latestValuation = $val;
+
+            $unreal = DecimalMath::compare($qty, '0', 6) > 0
+                ? DecimalMath::sub($val['market_value_sek'], $cost, 2)
+                : '0.00';
+
+            $perAccount[] = [
+                'account_id'            => $aid,
+                'display_name'          => (string) ($accounts[$aid]['display_name'] ?? 'Konto'),
+                'account_number_masked' => (string) ($accounts[$aid]['account_number_masked'] ?? ''),
+                'quantity'              => $qty,
+                'avg_cost_sek'          => DecimalMath::round($gav, 2),
+                'cost_basis_sek'        => $cost,
+                'market_value_sek'      => $val['market_value_sek'],
+                'unrealized_pnl_sek'    => $unreal,
+                'realized_pnl_sek'      => '0.00',
+                'dividends_sek'         => '0.00',
+            ];
+
+            $totalQty = DecimalMath::add($totalQty, $qty, 6);
+            $totalCost = DecimalMath::add($totalCost, $cost, 2);
+            $totalMarket = DecimalMath::add($totalMarket, $val['market_value_sek'], 2);
+        }
+
         $isActive = DecimalMath::compare($totalQty, '0', 6) > 0;
         $avgCostSek = $isActive ? DecimalMath::div($totalCost, $totalQty, 2) : '0.00';
         $totalUnreal = $isActive ? DecimalMath::sub($totalMarket, $totalCost, 2) : '0.00';
@@ -504,43 +550,85 @@ final class PortfolioOverviewService
         $assetCcy = strtoupper((string) ($asset['currency'] ?? 'SEK'));
         $isActive = DecimalMath::compare($qty, '0', 6) > 0;
 
-        if ($globalId !== null && isset($latestPrices[$globalId])) {
-            $p = $latestPrices[$globalId];
-            $pCcy = strtoupper((string) $p['currency']);
+        $dailyPrice = ($globalId !== null && isset($latestPrices[$globalId]) && DecimalMath::compare((string) $latestPrices[$globalId]['close_price'], '0', 6) > 0)
+            ? $latestPrices[$globalId]
+            : null;
+        $snapDate = is_array($snapRow) ? (string) ($snapRow['snapshot_date'] ?? '') : '';
+
+        // 1. Positiv marknadskurs i daily_prices om ingen position_snapshots finns eller datum >= snapshot_date
+        if ($dailyPrice !== null && ($snapDate === '' || (string) $dailyPrice['price_date'] >= $snapDate)) {
+            $pCcy = strtoupper((string) $dailyPrice['currency']);
             $fx = $pCcy === 'SEK' ? '1.000000' : ($latestFx[$pCcy] ?? ($latestFx[$assetCcy] ?? '1.000000'));
-            $priceSek = DecimalMath::mul((string) $p['close_price'], $fx, 2);
-            $mkt = $isActive ? DecimalMath::mul(DecimalMath::mul($qty, (string) $p['close_price'], 6), $fx, 2) : '0.00';
+            $priceSek = DecimalMath::mul((string) $dailyPrice['close_price'], $fx, 2);
+            $mkt = $isActive ? DecimalMath::mul(DecimalMath::mul($qty, (string) $dailyPrice['close_price'], 6), $fx, 2) : '0.00';
 
             return [
                 'market_value_sek' => $mkt,
-                'price_native'     => DecimalMath::round((string) $p['close_price'], 2),
+                'price_native'     => DecimalMath::round((string) $dailyPrice['close_price'], 2),
                 'price_sek'        => $priceSek,
-                'price_date'       => $p['price_date'],
-                'price_source'     => $p['source'],
+                'price_date'       => $dailyPrice['price_date'],
+                'price_source'     => $dailyPrice['source'],
             ];
         }
 
+        // 2. Senaste position_snapshots där marknadsvärde > 0 eller market_price_native > 0
         if (is_array($snapRow)) {
-            $priceNative = DecimalMath::normalize((string) $snapRow['market_price_native'], 6);
-            $fx = DecimalMath::normalize((string) $snapRow['fx_rate'], 6);
-            $priceSek = DecimalMath::mul($priceNative, $fx, 2);
-            $mkt = '0.00';
-            if ($isActive) {
-                if (DecimalMath::compare((string) $snapRow['market_value_sek'], '0', 2) > 0 && DecimalMath::compare((string) $snapRow['quantity'], $qty, 6) === 0) {
-                    $mkt = DecimalMath::normalize((string) $snapRow['market_value_sek'], 2);
-                } else {
-                    $mkt = DecimalMath::mul(DecimalMath::mul($qty, $priceNative, 6), $fx, 2);
+            $snapMkt = DecimalMath::normalize((string) ($snapRow['market_value_sek'] ?? '0'), 2);
+            $snapQty = DecimalMath::normalize((string) ($snapRow['quantity'] ?? '0'), 6);
+            $priceNative = DecimalMath::normalize((string) ($snapRow['market_price_native'] ?? '0'), 6);
+            $fx = DecimalMath::normalize((string) ($snapRow['fx_rate'] ?? '1.000000'), 6);
+
+            if (DecimalMath::compare($snapMkt, '0', 2) > 0) {
+                $unitPriceSek = DecimalMath::compare($snapQty, '0', 6) > 0
+                    ? DecimalMath::div($snapMkt, $snapQty, 6)
+                    : '0.000000';
+                $priceSek = DecimalMath::compare($unitPriceSek, '0', 6) > 0 ? DecimalMath::round($unitPriceSek, 2) : null;
+                $mkt = '0.00';
+                if ($isActive) {
+                    $mkt = DecimalMath::compare($snapQty, $qty, 6) === 0
+                        ? $snapMkt
+                        : DecimalMath::mul($qty, $unitPriceSek, 2);
                 }
+
+                return [
+                    'market_value_sek' => $mkt,
+                    'price_native'     => $priceSek,
+                    'price_sek'        => $priceSek,
+                    'price_date'       => $snapDate !== '' ? $snapDate : null,
+                    'price_source'     => 'AVANZA_POSITION',
+                ];
             }
+
+            if (DecimalMath::compare($priceNative, '0', 6) > 0) {
+                $priceSek = DecimalMath::mul($priceNative, $fx, 2);
+                $mkt = $isActive ? DecimalMath::mul(DecimalMath::mul($qty, $priceNative, 6), $fx, 2) : '0.00';
+                return [
+                    'market_value_sek' => $mkt,
+                    'price_native'     => DecimalMath::round($priceNative, 2),
+                    'price_sek'        => $priceSek,
+                    'price_date'       => $snapDate !== '' ? $snapDate : null,
+                    'price_source'     => 'AVANZA_SNAPSHOT',
+                ];
+            }
+        }
+
+        // 3. Äldre positiv kurs i daily_prices om snapshot saknade värde
+        if ($dailyPrice !== null) {
+            $pCcy = strtoupper((string) $dailyPrice['currency']);
+            $fx = $pCcy === 'SEK' ? '1.000000' : ($latestFx[$pCcy] ?? ($latestFx[$assetCcy] ?? '1.000000'));
+            $priceSek = DecimalMath::mul((string) $dailyPrice['close_price'], $fx, 2);
+            $mkt = $isActive ? DecimalMath::mul(DecimalMath::mul($qty, (string) $dailyPrice['close_price'], 6), $fx, 2) : '0.00';
+
             return [
                 'market_value_sek' => $mkt,
-                'price_native'     => DecimalMath::round($priceNative, 2),
+                'price_native'     => DecimalMath::round((string) $dailyPrice['close_price'], 2),
                 'price_sek'        => $priceSek,
-                'price_date'       => (string) $snapRow['snapshot_date'],
-                'price_source'     => 'AVANZA_SNAPSHOT',
+                'price_date'       => $dailyPrice['price_date'],
+                'price_source'     => $dailyPrice['source'],
             ];
         }
 
+        // 4. Fallback till anskaffningsvärde (t.ex. liten fondrest utan kurs/marknadsvärde)
         return [
             'market_value_sek' => $isActive ? $costBasisSek : '0.00',
             'price_native'     => null,
@@ -667,17 +755,20 @@ final class PortfolioOverviewService
              INNER JOIN (
                  SELECT global_asset_id, MAX(price_date) AS max_date
                  FROM daily_prices
+                 WHERE (close_price + 0) > 0
                  GROUP BY global_asset_id
              ) latest ON latest.global_asset_id = dp.global_asset_id AND latest.max_date = dp.price_date
+             WHERE (dp.close_price + 0) > 0
              ORDER BY dp.id DESC'
         )->fetchAll();
 
         $map = [];
         foreach ($rows as $r) {
             $gid = (int) $r['global_asset_id'];
-            if (!isset($map[$gid])) {
+            $price = DecimalMath::normalize((string) $r['close_price'], 6);
+            if (!isset($map[$gid]) && DecimalMath::compare($price, '0', 6) > 0) {
                 $map[$gid] = [
-                    'close_price' => DecimalMath::normalize((string) $r['close_price'], 6),
+                    'close_price' => $price,
                     'currency'    => (string) $r['currency'],
                     'price_date'  => (string) $r['price_date'],
                     'source'      => (string) $r['source'],

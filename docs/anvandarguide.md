@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.12)
+# Användarguide: Min Ekonomi (v1.13)
 
-> **Version:** v1.12 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.13 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -115,7 +115,8 @@
   - **Innehavstabellen** slår ihop historiska ISIN-byten och splits via `Parent_Asset_ID` och har reglaget **Visa avslutade innehav (`EXITED`)**.
 - **Värdepappersdetalj (`/investments/asset/{id}`) & Kurssynk:**
   - Klicka på valfri rad i innehavstabellen för att se GAV-utveckling, kurshistorik, fördelning per konto samt samtliga transaktioner och corporate actions.
-  - Klicka på **Synka kurser nu** (`FAMILY_ADMIN` / `SYSTEM_ADMIN`) för att manuellt hämta senaste kurser och valutakurser mot SEK. Daglig automatisk synk kan köras via `/cron/sync_prices.php`.
+  - Både aktier, fonder (`FUND`), ETF:er och certifikat stöds i `positioner.csv`; när en fil saknar egen `Kurs`-kolumn beräknas NAV-kursen automatiskt (`Marknadsvärde / Volym`) så att fonders marknadsvärde och senaste kurs visas direkt.
+  - Klicka på **Synka kurser nu** (`FAMILY_ADMIN` / `SYSTEM_ADMIN`) för att manuellt hämta senaste kurser (inkl. Financial Times NAV för fonder) och valutakurser mot SEK; misslyckad extern hämtning skriver aldrig över värdet med `0 kr`. Daglig automatisk synk kan köras via `/cron/sync_prices.php`.
 
 ## 8. AI-Chatt & Kostnadskontroll
 - Använda slide-over-chatten, välja modell-läge (*Auto / Enkel / Djupanalys*) och följa AI-kostnader. *(Fylls i vid Fas 1.5)*
@@ -160,3 +161,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.10 | 2026-12-15 | Fyllde i Avsnitt 7 (Avanza-import med Pre-Import Account Gate/pensionsfilter, FX=1.0-karantän, portföljvy `/investments`, detaljvy `/investments/asset/{id}` och kurssynk) för Fas 1.4. |
 | v1.11 | 2026-12-15 | Uppdaterade Avsnitt 7 för textbaserade Avanza-kontonamn i CSV (t.ex. `Bilspar`, `Mitt pensionsspar`) samt det tredje gate-valet **Koppla till befintligt konto**. |
 | v1.12 | 2026-12-15 | Dokumenterade Avsnitt 6 (skrivskyddad visning av Avanza-transaktioner vid filtrering på `INVESTMENT`-konto i `/transactions`) samt Avsnitt 7 (prioritetsregel mot dubbelräkning av manuella saldosnapshots + One-Click Rollback för Avanza-batcher). |
+| v1.13 | 2026-12-15 | Uppdaterade Avsnitt 7 med stöd för fonder (`FUND`) och automatisk NAV-beräkning från Avanza `positioner.csv` samt skydd mot `0 kr`-överskrivning vid kurssynk. |

@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.13)
+# Arkitekturspecifikation: Min Ekonomi (v1.14)
 
-> **Version:** v1.13 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.14 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -108,6 +108,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 5. Om okända konton eller kontonamn hittas pausas importen i `STAGING` och UI visar en dialog där `FAMILY_ADMIN` väljer **Koppla till befintligt konto** (`LINK_EXISTING_ACCOUNT`), **Skapa nytt familjekonto** (`ADD_FAMILY_ACCOUNT`) eller **Ignorera permanent** (`IGNORE_PERMANENT`).
 6. Godkända familjekonton körs genom `AvanzaCsvImporter` + `CorporateActionEngine` (med utökad täckning av Avanzas transaktionstyper inkl. `Prelskatt utdelning`, `Utbetalning aktielån`, `Värdepappersinsättning`, `Teckning likvid`, deduplicering, `FX=1.0`-karantän, GAV-beräkning från grunden och statusuppdatering).
 7. **Prioritetsregel mot dubbelräkning (`PortfolioOverviewService` / `AccountService`):** Har ett `INVESTMENT`-konto importerade `investment_transactions` eller `position_snapshots`, används enbart importerad portföljdata (`kontantsaldo` beräknat deterministiskt från `0.00` i `CorporateActionEngine`, plus innehavens marknadsvärde) — äldre manuella `account_balance_snapshots` och `opening_balance_sek` överskuggas alltid och används endast som fallback innan någon Avanza-import har körts. Samtliga Avanza-batcher stödjer även transaktionell rollback via `POST /api/import/rollback.php`.
+8. **Fonder (`Typ = FUND`), implicerad NAV & 0-kursspärr (`AvanzaPositionsImporter`, `PriceSyncService`, `PortfolioOverviewService`):** `positioner.csv` mappar `Typ`/`Marknad` (`FUND`, `STOCK`, `ETF`, `BOND`, `CERTIFICATE`) och trunkerar/rensar långa `Kortnamn`-värden säkert för fonder. Saknas `Kurs`-kolumn härleds NAV deterministiskt (`Marknadsvärde / Volym`) med `DecimalMath` och lagras som `AVANZA_POSITION` i `daily_prices`. Rader med `close_price <= 0` skrivs aldrig till och ignoreras alltid i värderingskedjan (`daily_prices > 0` om datum `>= snapshot_date` → `position_snapshots.market_value_sek` → äldre positiv kurs → anskaffningsvärde).
 
 ### 4.2 Hybrid 4-stegs Kategoriseringspipeline (`CategorizationPipeline.php`)
 1. **Steg 1 — Intern överföring (`TransferMatcher`):** Matchar uttag/insättning mellan familjens konton (t.ex. Allkonto → Kreditkort eller Allkonto → Avanza) inom 0–3 bankdagar → `is_internal_transfer = 1`.
@@ -208,3 +209,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.11 | 2026-12-15 | Dokumenterade Fas 1.4-moduler (`AvanzaAccountGate`, `AvanzaCsvImporter`, `AvanzaPositionsImporter`, `CorporateActionEngine`, `PriceSyncService`, `PortfolioOverviewService`), `/cron/sync_prices.php`, API-endpoints under `/api/import/{avanza,avanza-gate,ignored-accounts}.php` och `/api/investments/*`, `investments.js` samt `tests/verify_phase1_4.php`. |
 | v1.12 | 2026-12-15 | Utökade `CryptoService` (`buildAvanzaAccountBlindIndex`, `formatAvanzaAccountLabel`), `AvanzaAccountGate` och `AvanzaCsvImporter` för textbaserade Avanza-kontonamn i CSV, `LINK_EXISTING_ACCOUNT`-koppling via `column_header_aliases` (`AVANZA_ACCOUNT_ALIAS`) samt full täckning av Avanzas svenska transaktionstyper. |
 | v1.13 | 2026-12-15 | Införde prioritetsregel i `PortfolioOverviewService` och `AccountService` (samt ren `0.00`-initiering i `CorporateActionEngine`) som förhindrar dubbelräkning mellan manuella saldosnapshots och Avanza-import, stöd för Avanza-rollback i `BankImportService`/`rollback.php` samt skrivskyddat `INVESTMENT`-läge i `TransactionService`/`transactions.js`. |
+| v1.14 | 2026-12-15 | Säkrat fondimport (`Typ = FUND`) i `AvanzaPositionsImporter` med `Kortnamn`-skydd och implicerad NAV-beräkning (`AVANZA_POSITION`), FT NAV-prioritet för fonder i `PriceSyncService` samt strikt `close_price > 0`-spärr och fallback-kedja i `PortfolioOverviewService` och `CorporateActionEngine`. |

@@ -517,6 +517,94 @@ $assert(
     'Rollback av Avanza-batcher raderade transaktioner & snapshots och föll rent tillbaka på manuellt snapshot (100 000,00 kr)'
 );
 
+// =============================================================================
+// 6. Fonder (Typ = FUND) + implicerad NAV-beräkning från Avanza positioner.csv
+// =============================================================================
+$fundPosPath = $tmpDir . '/test_avanza_funds_' . bin2hex(random_bytes(4)) . '.csv';
+$fundPosCsv = "Kontonummer;Namn;Kortnamn;Volym;Marknadsvärde;GAV (SEK);GAV;Valuta;Land;ISIN;Marknad;Typ\n"
+    . "5555-6666;Tele2 B;TEL2 B;73;12107,05;150,00;150,00;SEK;SE;SE0005190238;XSTO;STOCK\n"
+    . "5555-6666;Spiltan Räntefond Sverige;Spiltan Räntefond Sverige;258,99065;39700,68;135,14;135,14;SEK;SE;SE0002152140;FUND;FUND\n";
+file_put_contents($fundPosPath, "\xEF\xBB\xBF" . $fundPosCsv);
+
+$fundPosReceipt = $posImporter->importFromTempFile($ctx, $fundPosPath, 'positioner_fonder.csv', '2026-12-15');
+$assert(
+    !is_file($fundPosPath) && $fundPosReceipt['status'] === 'COMMITTED' && $fundPosReceipt['inserted_new'] === 2,
+    'Avanza positioner.csv med både STOCK (Tele2 B) och FUND (Spiltan Räntefond Sverige) importerades utan SQL-fel'
+);
+
+$spiltanGlobal = $pdo->query("SELECT id, ticker, asset_type, exchange FROM global_assets WHERE isin = 'SE0002152140' LIMIT 1")->fetch();
+$spiltanDaily = $pdo->prepare("SELECT close_price, source FROM daily_prices WHERE global_asset_id = :gid AND price_date = '2026-12-15' LIMIT 1");
+$spiltanDaily->execute([':gid' => (int) ($spiltanGlobal['id'] ?? 0)]);
+$spiltanPriceRow = $spiltanDaily->fetch();
+
+$assert(
+    is_array($spiltanGlobal)
+    && $spiltanGlobal['asset_type'] === 'FUND'
+    && $spiltanGlobal['ticker'] === null
+    && $spiltanGlobal['exchange'] === 'FUND',
+    'Spiltan Räntefond Sverige fick asset_type = FUND och säker ticker = NULL (trots 25 tecken långt Kortnamn)'
+);
+$assert(
+    is_array($spiltanPriceRow)
+    && $spiltanPriceRow['source'] === 'AVANZA_POSITION'
+    && $spiltanPriceRow['close_price'] === '153.290000',
+    'Implicerad NAV-kurs (39700,68 / 258,99065 = 153,2900 kr) sparades i daily_prices som AVANZA_POSITION'
+);
+
+$fundOv = $overviewSvc->getOverview(1, 30, false);
+$holdingsByIsin = [];
+foreach ($fundOv['holdings'] as $h) {
+    if (!empty($h['isin'])) {
+        $holdingsByIsin[(string) $h['isin']] = $h;
+    }
+}
+$spiltanHold = $holdingsByIsin['SE0002152140'] ?? null;
+$tele2Hold = $holdingsByIsin['SE0005190238'] ?? null;
+
+$assert(
+    is_array($spiltanHold)
+    && $spiltanHold['asset_type'] === 'FUND'
+    && $spiltanHold['market_value_sek'] === '39700.68'
+    && $spiltanHold['current_price_sek'] === '153.29'
+    && $spiltanHold['unrealized_pnl_sek'] === '4700.68',
+    'PortfolioOverviewService beräknade Spiltan Räntefond Sverige till exakt 39 700,68 kr (kurs 153,29 kr, orealiserat +4 700,68 kr)'
+);
+$assert(
+    is_array($tele2Hold)
+    && $tele2Hold['market_value_sek'] === '12107.05'
+    && $tele2Hold['current_price_sek'] === '165.85',
+    'PortfolioOverviewService beräknade Tele2 B till exakt 12 107,05 kr (kurs 165,85 kr)'
+);
+
+// Misslyckad extern kurssynk får aldrig skriva 0.00 eller förstöra fondvärdet
+$failingHttp = static fn (string $url): ?string => null;
+$failingSync = new PriceSyncService($pdo, $failingHttp);
+$failingSync->syncAll(true, '2026-12-16');
+
+$zeroPricesCount = (int) $pdo->query('SELECT COUNT(*) FROM daily_prices WHERE (close_price + 0) <= 0')->fetchColumn();
+$assert($zeroPricesCount === 0, 'PriceSyncService skriver aldrig 0.00 eller negativa värden till daily_prices vid misslyckad extern hämtning');
+
+// Även om en 0.00-kurs av misstag skulle finnas i daily_prices ska position_snapshots ha företräde framför 0
+$pdo->prepare(
+    "INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source)
+     VALUES (:gid, '2026-12-17', '0.000000', 'SEK', 'BROKEN_SOURCE')"
+)->execute([':gid' => (int) $spiltanGlobal['id']]);
+
+$afterBrokenOv = $overviewSvc->getOverview(1, 30, false);
+$spiltanAfterBroken = null;
+foreach ($afterBrokenOv['holdings'] as $h) {
+    if (($h['isin'] ?? '') === 'SE0002152140') {
+        $spiltanAfterBroken = $h;
+        break;
+    }
+}
+$assert(
+    is_array($spiltanAfterBroken)
+    && $spiltanAfterBroken['market_value_sek'] === '39700.68'
+    && $spiltanAfterBroken['current_price_sek'] === '153.29',
+    'PortfolioOverviewService ignorerar 0.00-rader i daily_prices och bevarar fondens värde (39 700,68 kr)'
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.4: {$passed} godkända, {$failed} misslyckade.\n";

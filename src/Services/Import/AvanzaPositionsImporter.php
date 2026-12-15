@@ -170,6 +170,16 @@ final class AvanzaPositionsImporter
                     if ($isin === '-') {
                         $isin = '';
                     }
+                    $rawTicker = isset($colMap['ticker']) ? trim((string) ($row[$colMap['ticker']] ?? '')) : '';
+                    $rawAssetType = isset($colMap['asset_type']) ? trim((string) ($row[$colMap['asset_type']] ?? '')) : '';
+                    $rawExchange = isset($colMap['exchange']) ? trim((string) ($row[$colMap['exchange']] ?? '')) : '';
+
+                    $assetType = $this->normalizeAssetType($rawAssetType, $rawExchange);
+                    $ticker = $this->normalizeTicker($rawTicker, $name, $assetType);
+                    $exchange = $rawExchange !== '' && $rawExchange !== '-'
+                        ? mb_substr($rawExchange, 0, 32, 'UTF-8')
+                        : null;
+
                     $qty = $this->parseDecimal((string) ($row[$colMap['quantity']] ?? '0'), 6, '0.000000');
                     $gav = isset($colMap['avg_cost_sek'])
                         ? $this->parseDecimal((string) ($row[$colMap['avg_cost_sek']] ?? '0'), 6, '0.000000')
@@ -189,7 +199,20 @@ final class AvanzaPositionsImporter
                     }
 
                     $fxRate = '1.000000';
-                    if ($ccy !== 'SEK' && DecimalMath::compare($qty, '0', 6) > 0 && DecimalMath::compare($priceNative, '0', 6) > 0 && DecimalMath::compare($marketValueSek, '0', 2) > 0) {
+                    $dailyPriceCurrency = $ccy;
+                    if (
+                        DecimalMath::compare($priceNative, '0', 6) <= 0
+                        && DecimalMath::compare($qty, '0', 6) > 0
+                        && DecimalMath::compare($marketValueSek, '0', 2) > 0
+                    ) {
+                        // Avanza positioner.csv saknar egen Kurs-kolumn: härled implicerad kurs/NAV i SEK deterministiskt
+                        $impliedNav = DecimalMath::div($marketValueSek, $qty, 4);
+                        if (DecimalMath::compare($impliedNav, '0', 4) > 0) {
+                            $priceNative = DecimalMath::normalize($impliedNav, 6);
+                            $fxRate = '1.000000';
+                            $dailyPriceCurrency = 'SEK';
+                        }
+                    } elseif ($ccy !== 'SEK' && DecimalMath::compare($qty, '0', 6) > 0 && DecimalMath::compare($priceNative, '0', 6) > 0 && DecimalMath::compare($marketValueSek, '0', 2) > 0) {
                         $nativeVal = DecimalMath::mul($qty, $priceNative, 6);
                         $impliedFx = DecimalMath::div($marketValueSek, $nativeVal, 6);
                         if (DecimalMath::compare($impliedFx, '0', 6) > 0) {
@@ -206,7 +229,10 @@ final class AvanzaPositionsImporter
                         $familyId,
                         $isin !== '' ? $isin : null,
                         $name !== '' ? $name : $isin,
-                        $ccy
+                        $ccy,
+                        $assetType,
+                        $ticker,
+                        $exchange
                     );
 
                     $findSnap->execute([
@@ -242,7 +268,7 @@ final class AvanzaPositionsImporter
                     }
 
                     if ($globalAssetId !== null && DecimalMath::compare($priceNative, '0', 6) > 0) {
-                        $this->upsertFallbackDailyPrice($globalAssetId, $resolvedDate, $priceNative, $ccy);
+                        $this->upsertFallbackDailyPrice($globalAssetId, $resolvedDate, $priceNative, $dailyPriceCurrency);
                     }
 
                     $accountTotals[$accountId] = DecimalMath::add($accountTotals[$accountId] ?? '0.00', $marketValueSek, 2);
@@ -341,20 +367,26 @@ final class AvanzaPositionsImporter
     private function mapColumns(int $familyId, array $headers): array
     {
         $aliases = [
-            'konto'          => 'account_number',
-            'namn'           => 'instrument_name',
-            'värdepapper'    => 'instrument_name',
-            'isin'           => 'isin',
-            'antal'          => 'quantity',
-            'volym'          => 'quantity',
-            'gav'            => 'avg_cost_sek',
-            'gav (sek)'      => 'avg_cost_sek',
-            'senaste kurs'   => 'market_price_native',
-            'kurs'           => 'market_price_native',
-            'marknadsvärde'  => 'market_value_sek',
-            'valuta'         => 'currency',
-            'avkastning'     => 'unrealized_pnl_sek',
-            'avkastning kr'  => 'unrealized_pnl_sek',
+            'konto'                => 'account_number',
+            'kontonummer'          => 'account_number',
+            'namn'                 => 'instrument_name',
+            'värdepapper'          => 'instrument_name',
+            'kortnamn'             => 'ticker',
+            'ticker'               => 'ticker',
+            'isin'                 => 'isin',
+            'typ'                  => 'asset_type',
+            'värdepapperstyp'      => 'asset_type',
+            'marknad'              => 'exchange',
+            'antal'                => 'quantity',
+            'volym'                => 'quantity',
+            'gav'                  => 'avg_cost_sek',
+            'gav (sek)'            => 'avg_cost_sek',
+            'senaste kurs'         => 'market_price_native',
+            'kurs'                 => 'market_price_native',
+            'marknadsvärde'        => 'market_value_sek',
+            'valuta'               => 'currency',
+            'avkastning'           => 'unrealized_pnl_sek',
+            'avkastning kr'        => 'unrealized_pnl_sek',
             'orealiserat resultat' => 'unrealized_pnl_sek',
         ];
 
@@ -381,7 +413,7 @@ final class AvanzaPositionsImporter
             $norm = BankRowNormalizer::normalizeHeader((string) $h);
             if ($norm !== '' && isset($aliases[$norm])) {
                 $canonical = $aliases[$norm];
-                if (!isset($map[$canonical])) {
+                if (!isset($map[$canonical]) || $norm === 'gav (sek)') {
                     $map[$canonical] = (int) $idx;
                 }
             }
@@ -397,33 +429,79 @@ final class AvanzaPositionsImporter
     /**
      * @return array{0: ?int, 1: int}
      */
-    private function resolveOrCreateAssets(int $familyId, ?string $isin, string $name, string $currency): array
-    {
-        $cleanName = mb_substr(trim($name), 0, 160);
+    private function resolveOrCreateAssets(
+        int $familyId,
+        ?string $isin,
+        string $name,
+        string $currency,
+        string $assetType = 'STOCK',
+        ?string $ticker = null,
+        ?string $exchange = null
+    ): array {
+        $cleanName = mb_substr(trim($name), 0, 160, 'UTF-8');
         $cleanCcy = mb_substr(strtoupper(trim($currency)), 0, 3) ?: 'SEK';
 
         $globalAssetId = null;
         if ($isin !== null) {
-            $gStmt = $this->pdo->prepare('SELECT id FROM global_assets WHERE isin = :isin LIMIT 1');
+            $gStmt = $this->pdo->prepare('SELECT id, ticker, asset_type, exchange FROM global_assets WHERE isin = :isin LIMIT 1');
             $gStmt->execute([':isin' => $isin]);
-            $gid = $gStmt->fetchColumn();
-            if ($gid !== false) {
-                $globalAssetId = (int) $gid;
+            $gRow = $gStmt->fetch();
+            if (is_array($gRow)) {
+                $globalAssetId = (int) $gRow['id'];
+                if (
+                    (string) $gRow['asset_type'] !== $assetType
+                    || ($ticker !== null && (string) ($gRow['ticker'] ?? '') !== $ticker)
+                    || ($exchange !== null && (string) ($gRow['exchange'] ?? '') !== $exchange)
+                ) {
+                    $this->pdo->prepare(
+                        'UPDATE global_assets
+                         SET asset_type = :atype,
+                             ticker = COALESCE(:ticker, ticker),
+                             exchange = COALESCE(:exch, exchange)
+                         WHERE id = :id'
+                    )->execute([
+                        ':atype'  => $assetType,
+                        ':ticker' => $ticker,
+                        ':exch'   => $exchange,
+                        ':id'     => $globalAssetId,
+                    ]);
+                }
             } else {
                 $this->pdo->prepare(
-                    "INSERT INTO global_assets (isin, name, asset_type, currency, is_active)
-                     VALUES (:isin, :name, 'STOCK', :ccy, 1)"
-                )->execute([':isin' => $isin, ':name' => $cleanName, ':ccy' => $cleanCcy]);
+                    'INSERT INTO global_assets (isin, ticker, name, asset_type, currency, exchange, is_active)
+                     VALUES (:isin, :ticker, :name, :atype, :ccy, :exch, 1)'
+                )->execute([
+                    ':isin'   => $isin,
+                    ':ticker' => $ticker,
+                    ':name'   => $cleanName,
+                    ':atype'  => $assetType,
+                    ':ccy'    => $cleanCcy,
+                    ':exch'   => $exchange,
+                ]);
                 $globalAssetId = (int) $this->pdo->lastInsertId();
             }
 
             $fStmt = $this->pdo->prepare(
-                'SELECT id FROM family_assets WHERE family_id = :fid AND isin = :isin ORDER BY id DESC LIMIT 1'
+                'SELECT id, ticker, asset_type FROM family_assets WHERE family_id = :fid AND isin = :isin ORDER BY id DESC LIMIT 1'
             );
             $fStmt->execute([':fid' => $familyId, ':isin' => $isin]);
-            $fid = $fStmt->fetchColumn();
-            if ($fid !== false) {
-                return [$globalAssetId, (int) $fid];
+            $fRow = $fStmt->fetch();
+            if (is_array($fRow)) {
+                $fidAsset = (int) $fRow['id'];
+                if ((string) $fRow['asset_type'] !== $assetType || ($ticker !== null && (string) ($fRow['ticker'] ?? '') !== $ticker)) {
+                    $this->pdo->prepare(
+                        'UPDATE family_assets
+                         SET asset_type = :atype,
+                             ticker = COALESCE(:ticker, ticker)
+                         WHERE id = :id AND family_id = :fid'
+                    )->execute([
+                        ':atype'  => $assetType,
+                        ':ticker' => $ticker,
+                        ':id'     => $fidAsset,
+                        ':fid'    => $familyId,
+                    ]);
+                }
+                return [$globalAssetId, $fidAsset];
             }
         } else {
             $fStmt = $this->pdo->prepare(
@@ -437,14 +515,16 @@ final class AvanzaPositionsImporter
         }
 
         $this->pdo->prepare(
-            "INSERT INTO family_assets (family_id, global_asset_id, isin, name, asset_type, currency, is_active)
-             VALUES (:fid, :gid, :isin, :name, 'STOCK', :ccy, 1)"
+            'INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active)
+             VALUES (:fid, :gid, :isin, :ticker, :name, :atype, :ccy, 1)'
         )->execute([
-            ':fid'  => $familyId,
-            ':gid'  => $globalAssetId,
-            ':isin' => $isin,
-            ':name' => $cleanName,
-            ':ccy'  => $cleanCcy,
+            ':fid'    => $familyId,
+            ':gid'    => $globalAssetId,
+            ':isin'   => $isin,
+            ':ticker' => $ticker,
+            ':name'   => $cleanName,
+            ':atype'  => $assetType,
+            ':ccy'    => $cleanCcy,
         ]);
 
         return [$globalAssetId, (int) $this->pdo->lastInsertId()];
@@ -452,15 +532,21 @@ final class AvanzaPositionsImporter
 
     private function upsertFallbackDailyPrice(int $globalAssetId, string $date, string $priceNative, string $currency): void
     {
+        if (DecimalMath::compare($priceNative, '0', 6) <= 0) {
+            return;
+        }
+
         $stmt = $this->pdo->prepare(
-            'SELECT id, source FROM daily_prices WHERE global_asset_id = :gid AND price_date = :dt LIMIT 1'
+            'SELECT id, close_price, source FROM daily_prices WHERE global_asset_id = :gid AND price_date = :dt LIMIT 1'
         );
         $stmt->execute([':gid' => $globalAssetId, ':dt' => $date]);
         $existing = $stmt->fetch();
         if (is_array($existing)) {
-            if ((string) $existing['source'] === 'AVANZA_SNAPSHOT') {
+            $isFallbackSrc = in_array((string) $existing['source'], ['AVANZA_POSITION', 'AVANZA_SNAPSHOT', 'FALLBACK_LAST_KNOWN'], true);
+            $isNonPositive = DecimalMath::compare(DecimalMath::normalize((string) $existing['close_price'], 6), '0', 6) <= 0;
+            if ($isFallbackSrc || $isNonPositive) {
                 $this->pdo->prepare(
-                    'UPDATE daily_prices SET close_price = :p, currency = :ccy WHERE id = :id'
+                    "UPDATE daily_prices SET close_price = :p, currency = :ccy, source = 'AVANZA_POSITION' WHERE id = :id"
                 )->execute([':p' => $priceNative, ':ccy' => $currency, ':id' => (int) $existing['id']]);
             }
             return;
@@ -468,13 +554,50 @@ final class AvanzaPositionsImporter
 
         $this->pdo->prepare(
             "INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source)
-             VALUES (:gid, :dt, :p, :ccy, 'AVANZA_SNAPSHOT')"
+             VALUES (:gid, :dt, :p, :ccy, 'AVANZA_POSITION')"
         )->execute([
             ':gid' => $globalAssetId,
             ':dt'  => $date,
             ':p'   => $priceNative,
             ':ccy' => $currency,
         ]);
+    }
+
+    private function normalizeAssetType(string $rawType, string $rawExchange): string
+    {
+        $type = strtoupper(trim($rawType));
+        $exch = strtoupper(trim($rawExchange));
+
+        if ($type === 'FUND' || $type === 'FOND' || $exch === 'FUND') {
+            return 'FUND';
+        }
+        if ($type === 'ETF') {
+            return 'ETF';
+        }
+        if ($type === 'BOND' || $type === 'OBLIGATION') {
+            return 'BOND';
+        }
+        if (in_array($type, ['CERTIFICATE', 'CERTIFIKAT', 'WARRANT', 'TRACKER'], true)) {
+            return 'CERTIFICATE';
+        }
+        if ($type === '' || $type === '-' || in_array($type, ['STOCK', 'AKTIE', 'EQUITY'], true)) {
+            return 'STOCK';
+        }
+
+        return 'OTHER';
+    }
+
+    private function normalizeTicker(string $rawTicker, string $instrumentName, string $assetType): ?string
+    {
+        $clean = trim($rawTicker);
+        if ($clean === '' || $clean === '-') {
+            return null;
+        }
+        if ($assetType === 'FUND' && mb_strtolower($clean, 'UTF-8') === mb_strtolower(trim($instrumentName), 'UTF-8')) {
+            return null;
+        }
+
+        return mb_substr($clean, 0, 20, 'UTF-8');
     }
 
     private function parseDecimal(string $raw, int $scale, string $default): string
