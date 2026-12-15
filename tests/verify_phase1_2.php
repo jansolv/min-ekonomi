@@ -260,6 +260,54 @@ $assert(isset($byCatName['Nfj - el']) && ($byCatName['Nfj - el']['months'][1] ??
 $assert(($byCatName['Nfj - el']['months'][12] ?? '') === '1800.00', 'Kolumn P (december) lästes som 1800.00 även utan rubriktext i P1');
 $assert(count($parsedFormula['budget_data']['skipped_rows']) === 1, 'Ogiltig rad utan 4-siffrigt årtal i kolumn D rapporteras i skipped_rows');
 
+// -----------------------------------------------------------------------------
+// 6. Budget inkomster (detaljerade löner D–O) + deduplicering mot samlingsraden "Lön" i Inmatning budget
+// -----------------------------------------------------------------------------
+$tmpIncomeXlsx = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'minekonomi_income_test_' . bin2hex(random_bytes(6)) . '.xlsx';
+createDetailedIncomeBudgetXlsx($tmpIncomeXlsx);
+
+$parsedIncome = $importer->parseAndCleanupFile($tmpIncomeXlsx, ExcelSeedImporter::MODE_BUDGET, null, 'Budgetuträkning 2026 ny.xlsx');
+$assert(!is_file($tmpIncomeXlsx), 'Budget inkomster-testfil raderades omedelbart (unlink)');
+$assert($parsedIncome['budget_data']['has_detailed_salary_rows'] === true, 'Detaljerade lönerader (Lön Janne / Lön Åsa) identifierades i Budget inkomster');
+
+$inc2026 = $parsedIncome['budget_data']['years'][2026] ?? [];
+$incCats = [];
+foreach ($inc2026 as $entry) {
+    $incCats[$entry['category']] = $entry;
+}
+
+$assert(!isset($incCats['Lön']), 'Ihopslagen samlingsrad "Lön" hoppades över (ingen dubbelräkning)');
+$assert(!isset($incCats['Summa']) && !isset($incCats['Differens']), 'Summa- och differensrader (rad 9–10+) i Budget inkomster ignorerades');
+$assert(
+    isset($incCats['Lön Janne'], $incCats['Lön Åsa'], $incCats['Studiebidrag'], $incCats['Semestertillägg'], $incCats['Bonus'], $incCats['Skatteåterbäring']),
+    'Alla 6 detaljerade intäktskategorier (inkl. 0-kr-rader) lästes in från Budget inkomster'
+);
+
+// Kör genom BudgetAndForecastEngine och verifiera exakta intäktssummor (88 000 / 85 500 / 95 500 / 1 038 500 kr)
+$incTree = [[
+    'id' => 1, 'name' => 'Intäkter', 'flow_type' => 'INCOME', 'color_hex' => '#059669',
+    'categories' => [],
+]];
+$incLines = [201 => []];
+$nextCid = 100;
+foreach ($inc2026 as $entry) {
+    if ($entry['group'] !== 'Intäkter') {
+        continue;
+    }
+    $cid = $nextCid++;
+    $incTree[0]['categories'][] = ['id' => $cid, 'name' => $entry['category']];
+    $incLines[201][$cid] = $entry['months'];
+}
+$incVersions = [['id' => 201, 'budget_year' => 2026, 'version_no' => 1, 'effective_from_month' => 1, 'label' => 'v1']];
+$incCalc = BudgetAndForecastEngine::computeMatrixAndForecast($incTree, $incVersions, $incLines, [], 0);
+$incMonths = $incCalc['summary']['income']['months'];
+
+$assert($incMonths[1] === '88000.00', 'INTÄKTER januari = 88 000,00 kr (52 000 + 33 500 + 2 500)');
+$assert($incMonths[2] === '85500.00' && $incMonths[8] === '85500.00', 'INTÄKTER feb–aug = 85 500,00 kr/mån');
+$assert($incMonths[9] === '95500.00', 'INTÄKTER september = 95 500,00 kr (52 000 + 33 500 + 10 000)');
+$assert($incMonths[10] === '85500.00' && $incMonths[12] === '85500.00', 'INTÄKTER okt–dec = 85 500,00 kr/mån');
+$assert($incCalc['summary']['income']['annual_budget_sek'] === '1038500.00', 'INTÄKTER helår = 1 038 500,00 kr utan dubbelräkning');
+
 echo "\nResultat Fas 1.2: {$passed} godkända, {$failed} misslyckade.\n";
 exit($failed > 0 ? 1 : 0);
 
@@ -513,6 +561,127 @@ function createFormulaAndZeroBudgetXlsx(string $path): void
       <c r="B5" t="inlineStr"><is><t>Totalt</t></is></c>
       <c r="C5" t="inlineStr"><is><t>Totalt alla</t></is></c>
       <c r="D5" t="inlineStr"><is><t>—</t></is></c>
+    </row>
+  </sheetData>
+</worksheet>');
+
+    $zip->close();
+}
+
+/**
+ * Skapar test-.xlsx med både "Inmatning budget" (inkl. ihopslagen Lön = 85500)
+ * och "Budget inkomster" (rad 3–8 med Lön Janne, Lön Åsa, Studiebidrag, Semestertillägg, Bonus, Skatteåterbäring i D–O,
+ * följt av Summa/Differens på rad 9–10).
+ */
+function createDetailedIncomeBudgetXlsx(string $path): void
+{
+    $zip = new ZipArchive();
+    if ($zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+        throw new RuntimeException('Kunde inte skapa Budget inkomster-testfil');
+    }
+
+    $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>');
+
+    $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>');
+
+    $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Inmatning budget" sheetId="1" r:id="rId1"/>
+    <sheet name="Budget inkomster" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>');
+
+    $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>');
+
+    $zip->addFromString('xl/worksheets/sheet1.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>Typ</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>Huvudkategori</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>Kategori</t></is></c>
+      <c r="D1" t="inlineStr"><is><t>År</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>Intäkt</t></is></c>
+      <c r="B2" t="inlineStr"><is><t>Intäkter</t></is></c>
+      <c r="C2" t="inlineStr"><is><t>Lön</t></is></c>
+      <c r="D2"><v>2026</v></c>
+      <c r="E2"><v>85500</v></c><c r="F2"><v>85500</v></c><c r="G2"><v>85500</v></c>
+      <c r="H2"><v>85500</v></c><c r="I2"><v>85500</v></c><c r="J2"><v>85500</v></c>
+      <c r="K2"><v>85500</v></c><c r="L2"><v>85500</v></c><c r="M2"><v>85500</v></c>
+      <c r="N2"><v>85500</v></c><c r="O2"><v>85500</v></c><c r="P2"><v>85500</v></c>
+    </row>
+    <row r="3">
+      <c r="A3" t="inlineStr"><is><t>Kostnad</t></is></c>
+      <c r="B3" t="inlineStr"><is><t>Hus kostnader</t></is></c>
+      <c r="C3" t="inlineStr"><is><t>Hus - el</t></is></c>
+      <c r="D3"><v>2026</v></c>
+      <c r="E3"><v>2000</v></c><c r="P3"><v>2000</v></c>
+    </row>
+  </sheetData>
+</worksheet>');
+
+    // Budget inkomster: A = underkategori, D..O = Jan..Dec (D=1, L=9, O=12)
+    $zip->addFromString('xl/worksheets/sheet2.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="2">
+      <c r="A2" t="inlineStr"><is><t>Intäkt</t></is></c>
+      <c r="D2" t="inlineStr"><is><t>Jan</t></is></c>
+      <c r="O2" t="inlineStr"><is><t>Dec</t></is></c>
+    </row>
+    <row r="3">
+      <c r="A3" t="inlineStr"><is><t>Lön Janne</t></is></c>
+      <c r="D3"><v>52000</v></c><c r="E3"><v>52000</v></c><c r="F3"><v>52000</v></c>
+      <c r="G3"><v>52000</v></c><c r="H3"><v>52000</v></c><c r="I3"><v>52000</v></c>
+      <c r="J3"><v>52000</v></c><c r="K3"><v>52000</v></c><c r="L3"><v>52000</v></c>
+      <c r="M3"><v>52000</v></c><c r="N3"><v>52000</v></c><c r="O3"><v>52000</v></c>
+    </row>
+    <row r="4">
+      <c r="A4" t="inlineStr"><is><t>Lön Åsa</t></is></c>
+      <c r="D4"><v>33500</v></c><c r="E4"><v>33500</v></c><c r="F4"><v>33500</v></c>
+      <c r="G4"><v>33500</v></c><c r="H4"><v>33500</v></c><c r="I4"><v>33500</v></c>
+      <c r="J4"><v>33500</v></c><c r="K4"><v>33500</v></c><c r="L4"><v>33500</v></c>
+      <c r="M4"><v>33500</v></c><c r="N4"><v>33500</v></c><c r="O4"><v>33500</v></c>
+    </row>
+    <row r="5">
+      <c r="A5" t="inlineStr"><is><t>Studiebidrag</t></is></c>
+      <c r="D5"><v>0</v></c><c r="O5"><v>0</v></c>
+    </row>
+    <row r="6">
+      <c r="A6" t="inlineStr"><is><t>Semestertillägg</t></is></c>
+      <c r="D6"><v>2500</v></c>
+      <c r="L6"><v>10000</v></c>
+    </row>
+    <row r="7">
+      <c r="A7" t="inlineStr"><is><t>Bonus</t></is></c>
+    </row>
+    <row r="8">
+      <c r="A8" t="inlineStr"><is><t>Skatteåterbäring</t></is></c>
+    </row>
+    <row r="9">
+      <c r="A9" t="inlineStr"><is><t>Summa</t></is></c>
+      <c r="D9"><v>88000</v></c><c r="L9"><v>95500</v></c>
+    </row>
+    <row r="10">
+      <c r="A10" t="inlineStr"><is><t>Differens</t></is></c>
+      <c r="D10"><v>0</v></c>
     </row>
   </sheetData>
 </worksheet>');

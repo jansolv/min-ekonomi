@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.4)
+# Arkitekturspecifikation: Min Ekonomi (v1.5)
 
-> **Version:** v1.4 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.5 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -191,3 +191,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.2 | 2026-12-15 | Dokumenterade Fas 1.2-moduler och endpoints (`AccountService`, `CategoryService`, `XlsxReader`, `ExcelSeedImporter`, `BudgetAndForecastEngine`, `/api/{accounts,categories,family,import,budget}/*` samt `tests/verify_phase1_2.php`). |
 | v1.3 | 2026-12-15 | Skärpte `XlsxReader`/`ExcelSeedImporter` till strikt kolumnbokstavsmappning (`r`-attribut), låsta kolumner för `Hjälp data` (E/F, H/I) och `Inmatning budget` (A–P) samt säker rensningsåtgärd i `/api/import/excel-seed.php`. |
 | v1.4 | 2026-12-15 | Utökade `XlsxReader` för samtliga XML-celltyper (`s`, `str`, `inlineStr`, `b`, `n`/`<f>+<v>`), Strict/Transitional OOXML och normalisering av `xl/worksheets/sheet*.xml`-sökvägar; inkluderade 0-kr-rader i `Inmatning budget`, återaktivering av arkiverade kategorier och utökad importdiagnostik. |
+| v1.5 | 2026-12-15 | Lade till stöd i `ExcelSeedImporter` för fliken `Budget inkomster` (rad 3+, kolumn A & D–O) och automatisk borttagning/deduplicering av samlingsraden `Intäkter / Lön` för att undvika dubbelräkning. |

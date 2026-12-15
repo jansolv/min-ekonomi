@@ -81,6 +81,22 @@ final class ExcelSeedImporter
         'P' => 12,
     ];
 
+    /** Strikt månadsmappning för Budget inkomster: kolumn D (mån 1) till O (mån 12) */
+    private const INCOME_BUDGET_MONTH_COLUMNS = [
+        'D' => 1,
+        'E' => 2,
+        'F' => 3,
+        'G' => 4,
+        'H' => 5,
+        'I' => 6,
+        'J' => 7,
+        'K' => 8,
+        'L' => 9,
+        'M' => 10,
+        'N' => 11,
+        'O' => 12,
+    ];
+
     private const NORDIC_PALETTE = [
         '#0F766E', '#2563EB', '#D97706', '#7C3AED', '#059669', '#475569', '#E11D48',
     ];
@@ -123,15 +139,18 @@ final class ExcelSeedImporter
                 'rows_scanned'           => 0,
             ];
             $budgetData = [
-                'years'        => [],
-                'skipped_rows' => [],
-                'rows_scanned' => 0,
+                'years'                     => [],
+                'skipped_rows'              => [],
+                'rows_scanned'              => 0,
+                'has_detailed_salary_rows'  => false,
+                'income_entries_count'      => 0,
             ];
 
             $helpSheet = $reader->findSheetName('Hjälp data')
                 ?? $reader->findSheetName('Hjälpdata');
 
             $budgetSheet = $reader->findSheetName('Inmatning budget');
+            $incomeSheet = $reader->findSheetName('Budget inkomster');
 
             if ($resolvedMode === self::MODE_RULES || ($resolvedMode === self::MODE_AUTO && $helpSheet !== null)) {
                 if ($helpSheet === null) {
@@ -146,17 +165,45 @@ final class ExcelSeedImporter
                 $rowsScanned += $rulesData['rows_scanned'];
             }
 
-            if ($resolvedMode === self::MODE_BUDGET || ($resolvedMode === self::MODE_AUTO && $budgetSheet !== null)) {
-                if ($budgetSheet === null) {
-                    throw new RuntimeException('Kunde inte hitta fliken "Inmatning budget" i uppladdad Excel-fil.');
+            if ($resolvedMode === self::MODE_BUDGET || ($resolvedMode === self::MODE_AUTO && ($budgetSheet !== null || $incomeSheet !== null))) {
+                if ($budgetSheet === null && $incomeSheet === null) {
+                    throw new RuntimeException('Kunde inte hitta fliken "Inmatning budget" eller "Budget inkomster" i uppladdad Excel-fil.');
                 }
-                $rowsByCol = $reader->readSheetRowsByColumnLetter($budgetSheet);
-                $budgetData = self::parseBudgetInputSheet($rowsByCol, $budgetSheet);
-                $sheetsRead[] = [
-                    'sheet_name'   => $budgetSheet,
-                    'rows_scanned' => $budgetData['rows_scanned'],
-                ];
-                $rowsScanned += $budgetData['rows_scanned'];
+
+                if ($budgetSheet !== null) {
+                    $rowsByCol = $reader->readSheetRowsByColumnLetter($budgetSheet);
+                    $parsedBudget = self::parseBudgetInputSheet($rowsByCol, $budgetSheet);
+                    $budgetData['years'] = $parsedBudget['years'];
+                    $budgetData['skipped_rows'] = array_merge($budgetData['skipped_rows'], $parsedBudget['skipped_rows']);
+                    $budgetData['rows_scanned'] += $parsedBudget['rows_scanned'];
+                    $sheetsRead[] = [
+                        'sheet_name'   => $budgetSheet,
+                        'rows_scanned' => $parsedBudget['rows_scanned'],
+                    ];
+                    $rowsScanned += $parsedBudget['rows_scanned'];
+                }
+
+                if ($incomeSheet !== null) {
+                    $incomeRowsByCol = $reader->readSheetRowsByColumnLetter($incomeSheet);
+                    $parsedIncome = self::parseBudgetIncomeSheet($incomeRowsByCol, $incomeSheet);
+                    $sheetsRead[] = [
+                        'sheet_name'   => $incomeSheet,
+                        'rows_scanned' => $parsedIncome['rows_scanned'],
+                    ];
+                    $rowsScanned += $parsedIncome['rows_scanned'];
+                    $budgetData['rows_scanned'] += $parsedIncome['rows_scanned'];
+                    $budgetData['has_detailed_salary_rows'] = $parsedIncome['has_detailed_salary_rows'];
+                    $budgetData['income_entries_count'] = count($parsedIncome['entries']);
+
+                    if ($parsedIncome['entries'] !== []) {
+                        $targetYears = array_keys($budgetData['years']);
+                        if ($targetYears === []) {
+                            $targetYears = [$fallbackBudgetYear ?? self::inferYearFromFilename($originalFilename) ?? (int) date('Y')];
+                        }
+
+                        $budgetData = self::mergeDetailedIncomeEntries($budgetData, $parsedIncome['entries'], $targetYears, $parsedIncome['has_detailed_salary_rows']);
+                    }
+                }
             }
 
             if (
@@ -678,6 +725,137 @@ final class ExcelSeedImporter
     }
 
     /**
+     * Låst parser för fliken "Budget inkomster" i Budgetuträkning 2026 ny.xlsx:
+     * - Läser från rad 3 och nedåt tills kolumn A är tom eller börjar med "Summa"
+     *   (rad 10+ är summor/differenser och importeras aldrig).
+     * - Kolumn A = Underkategori under huvudkategorin "Intäkter" (flow_type = 'INCOME').
+     * - Kolumn D–O = Månad 1 (Jan) till 12 (Dec).
+     * - Inkluderar även rader med 0 kr (t.ex. Studiebidrag, Bonus, Skatteåterbäring).
+     *
+     * @param array<int, array<string, string>> $rowsByCol
+     * @return array{
+     *   entries: list<array{row: int, type: string, group: string, flow_type: string, category: string, months: array<int, string>}>,
+     *   has_detailed_salary_rows: bool,
+     *   rows_scanned: int
+     * }
+     */
+    public static function parseBudgetIncomeSheet(array $rowsByCol, string $sheetLabel = 'Budget inkomster'): array
+    {
+        $entries = [];
+        $hasDetailedSalaryRows = false;
+        $rowsScanned = 0;
+
+        if ($rowsByCol === []) {
+            return [
+                'entries'                  => [],
+                'has_detailed_salary_rows' => false,
+                'rows_scanned'             => 0,
+            ];
+        }
+
+        $maxRow = max(array_keys($rowsByCol));
+        for ($rowNum = 3; $rowNum <= $maxRow; $rowNum++) {
+            $row = $rowsByCol[$rowNum] ?? [];
+            $catCol = self::cleanLabel((string) ($row['A'] ?? ''));
+
+            // Avbryt direkt när kolumn A är tom eller börjar med "Summa"
+            if ($catCol === '' || preg_match('/^summa\b/iu', $catCol) === 1) {
+                break;
+            }
+
+            $rowsScanned++;
+
+            if (preg_match('/^lön\s+\S+/iu', $catCol) === 1) {
+                $hasDetailedSalaryRows = true;
+            }
+
+            $months = [];
+            for ($m = 1; $m <= 12; $m++) {
+                $months[$m] = '0.00';
+            }
+
+            foreach (self::INCOME_BUDGET_MONTH_COLUMNS as $colLetter => $monthNo) {
+                $rawVal = trim((string) ($row[$colLetter] ?? ''));
+                if ($rawVal === '' || $rawVal === '-' || $rawVal === '−') {
+                    continue;
+                }
+                $months[$monthNo] = self::parseExcelMoneyValue($rawVal);
+            }
+
+            $entries[] = [
+                'row'       => $rowNum,
+                'type'      => 'Intäkt',
+                'group'     => 'Intäkter',
+                'flow_type' => 'INCOME',
+                'category'  => mb_substr($catCol, 0, 100),
+                'months'    => $months,
+            ];
+        }
+
+        return [
+            'entries'                  => $entries,
+            'has_detailed_salary_rows' => $hasDetailedSalaryRows,
+            'rows_scanned'             => $rowsScanned,
+        ];
+    }
+
+    /**
+     * Slår samman detaljerade intäktsrader från "Budget inkomster" med "Inmatning budget" per år
+     * och hoppar över den ihopslagna samlingsraden Intäkter / Lön för att förhindra dubbelräkning.
+     *
+     * @param array<string, mixed> $budgetData
+     * @param list<array{row: int, type: string, group: string, flow_type: string, category: string, months: array<int, string>}> $incomeEntries
+     * @param list<int> $targetYears
+     * @return array<string, mixed>
+     */
+    private static function mergeDetailedIncomeEntries(
+        array $budgetData,
+        array $incomeEntries,
+        array $targetYears,
+        bool $hasDetailedSalaryRows
+    ): array {
+        $incomeKeys = [];
+        foreach ($incomeEntries as $inc) {
+            $incomeKeys[self::normalizeKey($inc['category'])] = true;
+        }
+
+        foreach ($targetYears as $year) {
+            $yearInt = (int) $year;
+            $existing = $budgetData['years'][$yearInt] ?? [];
+            $filtered = [];
+
+            foreach ($existing as $entry) {
+                $normGroup = self::normalizeKey((string) $entry['group']);
+                $normCat = self::normalizeKey((string) $entry['category']);
+
+                // Hoppa över ihopslagen "Intäkter / Lön" när detaljerade lönerader finns i Budget inkomster
+                if ($hasDetailedSalaryRows && $normGroup === 'intäkter' && $normCat === 'lön') {
+                    $budgetData['skipped_rows'][] = [
+                        'sheet'  => 'Inmatning budget',
+                        'row'    => $entry['row'] ?? 0,
+                        'type'   => 'budget',
+                        'value'  => "{$entry['group']} / {$entry['category']} ({$yearInt})",
+                        'reason' => 'Ersatt av detaljerade lönerader från fliken Budget inkomster (undviker dubbelräkning)',
+                    ];
+                    continue;
+                }
+
+                // Om samma underkategori under Intäkter finns i Budget inkomster, låt Budget inkomster gälla
+                if ($normGroup === 'intäkter' && isset($incomeKeys[$normCat])) {
+                    continue;
+                }
+
+                $filtered[] = $entry;
+            }
+
+            $budgetData['years'][$yearInt] = array_merge($incomeEntries, $filtered);
+        }
+
+        ksort($budgetData['years']);
+        return $budgetData;
+    }
+
+    /**
      * Härleder flow_type för huvudkategori utifrån huvudkategorinamn och kolumn A (Typ):
      * Intäkt/Intäkter -> INCOME, Sparande -> SAVING, Överföring -> INTERNAL_TRANSFER,
      * Tjänsteutgifter -> REIMBURSABLE, annars EXPENSE.
@@ -954,7 +1132,7 @@ final class ExcelSeedImporter
                 }
             }
 
-            // 3. Månadsbudgetar från Inmatning budget (strikt kolumn A–P, inkl. 0-kr-rader)
+            // 3. Månadsbudgetar från Inmatning budget & Budget inkomster (inkl. 0-kr-rader)
             $findVersion = $tx->prepare(
                 'SELECT id FROM budget_versions WHERE family_id = :fid AND budget_year = :yr AND version_no = 1 LIMIT 1'
             );
@@ -967,6 +1145,10 @@ final class ExcelSeedImporter
                  VALUES (:fid, :vid, :cid, :month, :amt)
                  ON DUPLICATE KEY UPDATE amount_sek = VALUES(amount_sek)'
             );
+
+            $mergedLonRemoved = false;
+            $hasDetailedSalaryRows = (bool) ($parsed['budget_data']['has_detailed_salary_rows'] ?? false);
+            $importedVersionIds = [];
 
             foreach ($parsed['budget_data']['years'] as $year => $entries) {
                 $yearInt = (int) $year;
@@ -984,6 +1166,7 @@ final class ExcelSeedImporter
                     $versionId = (int) $tx->lastInsertId();
                 }
 
+                $importedVersionIds[] = $versionId;
                 $rowsThisYear = 0;
                 $linesThisYear = 0;
 
@@ -1007,6 +1190,39 @@ final class ExcelSeedImporter
                 $budgetYearsImported[] = $yearInt;
                 $budgetRowsPerYear[(string) $yearInt] = $rowsThisYear;
                 $budgetLinesPerYear[(string) $yearInt] = $linesThisYear;
+            }
+
+            // Rensa automatiskt samlingskategorin "Lön" under "Intäkter" (samt dess budget_lines) om detaljerade
+            // lönerader importerats från Budget inkomster och "Lön" saknar kopplade transaktioner
+            if ($hasDetailedSalaryRows && isset($groupCache['intäkter'])) {
+                $intakterGroupId = (int) $groupCache['intäkter']['id'];
+                $lonKey = $intakterGroupId . '::lön';
+
+                if (isset($catByGroupAndLower[$lonKey])) {
+                    $lonCatId = (int) $catByGroupAndLower[$lonKey]['id'];
+
+                    $txCntStmt = $tx->prepare('SELECT COUNT(*) FROM bank_transactions WHERE family_id = :fid AND category_id = :cid');
+                    $txCntStmt->execute([':fid' => $familyId, ':cid' => $lonCatId]);
+                    $txCount = (int) $txCntStmt->fetchColumn();
+
+                    $spCntStmt = $tx->prepare('SELECT COUNT(*) FROM transaction_splits WHERE family_id = :fid AND category_id = :cid');
+                    $spCntStmt->execute([':fid' => $familyId, ':cid' => $lonCatId]);
+                    $splitCount = (int) $spCntStmt->fetchColumn();
+
+                    if ($txCount === 0 && $splitCount === 0) {
+                        // ON DELETE CASCADE rensar även budget_lines för "Lön"
+                        $tx->prepare('DELETE FROM categories WHERE family_id = :fid AND id = :cid')
+                            ->execute([':fid' => $familyId, ':cid' => $lonCatId]);
+                        $mergedLonRemoved = true;
+                    } elseif ($importedVersionIds !== []) {
+                        // Behåll historisk kategori om den har transaktioner, men rensa budget_lines för importerade år
+                        $vPlaceholders = implode(',', array_fill(0, count($importedVersionIds), '?'));
+                        $delLines = $tx->prepare(
+                            "DELETE FROM budget_lines WHERE family_id = ? AND category_id = ? AND budget_version_id IN ({$vPlaceholders})"
+                        );
+                        $delLines->execute(array_merge([$familyId, $lonCatId], $importedVersionIds));
+                    }
+                }
             }
 
             // Räkna totalt antal aktiva huvud- och underkategorier i familjen efter importen
@@ -1038,6 +1254,8 @@ final class ExcelSeedImporter
                 'budget_rows_per_year'  => $budgetRowsPerYear,
                 'budget_lines_per_year' => $budgetLinesPerYear,
                 'budget_lines_upserted' => $budgetLinesUpserted,
+                'income_entries_count'  => (int) ($parsed['budget_data']['income_entries_count'] ?? 0),
+                'merged_lon_removed'    => $mergedLonRemoved,
                 'skipped_rows'          => $skippedSlice,
                 'skipped_count'         => count($skippedRows),
                 'unmatched_rows'        => $skippedSlice,
