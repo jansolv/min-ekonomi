@@ -56,6 +56,8 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 - **Bjuda in första Familjeadministratör (`FAMILY_ADMIN`):**
   - Klicka på **Bjud in admin** vid en aktiv familj (eller välj familj i formuläret *Bjud in första Familjeadministratör*), ange mottagarens e-postadress och klicka på **Skicka**.
   - En inbjudningslänk (giltig i 72 timmar) skickas via SMTP. Under **Aktiva & senaste inbjudningar** kan du följa status (*Väntar*, *Accepterad*, *Utgången*, *Återkallad*) och klicka på **Återkalla** för väntande inbjudningar.
-- **Schemalagda cron-jobb på Miss Hosting:**
-  - Veckovis databasbackup (`.sql.gz`, 12 veckors gallring): `php /sökväg/cron/backup_db.php`
-  - Nattlig städning av temporära uppladdningar (> 24 h): `php /sökväg/cron/cleanup_tmp_uploads.php`
+- **Schemalagda cron-jobb på Miss Hosting (cPanel Cron):**
+  - Veckovis databasbackup (`.sql.gz`, 12 veckors gallring):
+    `/usr/local/bin/php -q <appmapp>/cron/backup_db.php >> <appmapp>/storage/logs/cron_backup_db.log 2>&1`
+  - Nattlig städning av temporära uppladdningar (> 24 h):
+    `/usr/local/bin/php -q <appmapp>/cron/cleanup_tmp_uploads.php >> <appmapp>/storage/logs/cron_cleanup_tmp.log 2>&1`

@@ -5,7 +5,7 @@ Du utvecklar **Min Ekonomi**, en multi-tenant familjeekonomi- och investeringsap
 
 Följ alltid projektets gällande specifikationer i `/docs/`:
 - `docs/kravspecifikation.md` (Funktionella & icke-funktionella krav, FR/NFR)
-- `docs/arkitekturspecifikation.md` (31-tabellers multi-tenant-schema, kryptering, nyckelflöden)
+- `docs/arkitekturspecifikation.md` (34-tabellers multi-tenant-schema, kryptering, nyckelflöden)
 - `docs/implementeringsplan.md` (Fasindelning Fas 1.1–2.2 & kravspårbarhetsmatris)
 - `docs/ui_design_guidelines.md` (Nordisk Fintech, Tailwind-tokens, svensk talformatering, PC-först ≥ 1280px)
 - `docs/anvandarguide.md` (Slutanvändarguide per roll)
@@ -17,3 +17,7 @@ Följ alltid projektets gällande specifikationer i `/docs/`:
 4. **Kryptering & Dataminimering:** Bankkontonummer, clearingnummer, kortnummer och lånenummer får aldrig lagras i klartext eller exponeras i loggar/AI-anrop. Använd `CryptoService` (AES-256-GCM + HKDF per tenant + HMAC-SHA256 Blind Index) och `PiiScrubber`. Uppladdade källfiler raderas omedelbart (`unlink()`) efter godkänd/avbruten import.
 5. **Roller (RBAC):** Respektera alltid 3-nivåers rollmodell: `SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`.
 6. **Frontend & Svensk UX:** Tailwind CSS + Vanilla JS + ApexCharts.js. Svenskt gränssnitt, `tabular-nums`, högerjusterade belopp, äkta minustecken (`−`), hårt mellanslag som tusentalsavgränsare och maskade kontonummer (t.ex. `Allkonto (****-4)`).
+7. **Cron-skript på Miss Hosting (`/cron/*.php`):** cPanel Cron körs med `/usr/local/bin/php -q <appmapp>/cron/<skript>.php >> <appmapp>/storage/logs/<logg>.log 2>&1`, där `PHP_SAPI` kan vara `cgi-fcgi` (inte enbart `cli`) och `getcwd()` är hemkatalogen. Samtliga cron-skript **MÅSTE** därför:
+   - Blockera webbanrop med `if (!empty($_SERVER['REQUEST_METHOD']) || !empty($_SERVER['HTTP_HOST']))` (aldrig en hård `PHP_SAPI !== 'cli'`-spärr).
+   - Alltid använda `__DIR__` / `dirname(__DIR__)` för `require_once` och filvägar — aldrig relativa sökvägar beroende av `getcwd()`.
+   - Skriva en tydlig, tidsstämplad statusrad (`[YYYY-MM-DD HH:MM:SS] ...`) till `STDOUT` vid lyckad körning och till `STDERR` (med `defined('STDERR')` + fallback `php://stderr` för `cgi-fcgi`) vid fel.

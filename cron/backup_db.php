@@ -8,13 +8,14 @@ declare(strict_types=1);
  * Sparar komprimerad dump i /storage/backups/ (exkluderar config/.env.php enligt NFR-6)
  * och gallrar automatiskt backuper äldre än storage.backup_retention_weeks (standard 12 veckor).
  *
+ * Kompatibel med både cli och cgi-fcgi under Miss Hosting cPanel Cron.
  * Exempel på cPanel Cron (varje söndag kl 03:15):
- *   15 3 * * 0 /usr/local/bin/php /home/cpaneluser/min-ekonomi/cron/backup_db.php
+ *   15 3 * * 0 /usr/local/bin/php -q /home/cpaneluser/min-ekonomi/cron/backup_db.php >> /home/cpaneluser/min-ekonomi/storage/logs/cron_backup_db.log 2>&1
  */
 
-if (PHP_SAPI !== 'cli') {
+if (!empty($_SERVER['REQUEST_METHOD']) || !empty($_SERVER['HTTP_HOST'])) {
     http_response_code(403);
-    exit("Forbidden: CLI only.\n");
+    exit("Forbidden: Cron/CLI only.\n");
 }
 
 require_once dirname(__DIR__) . '/src/bootstrap.php';
@@ -22,21 +23,40 @@ require_once dirname(__DIR__) . '/src/bootstrap.php';
 use MinEkonomi\Core\Config;
 use MinEkonomi\Core\Database;
 
+$writeOut = static function (string $message): void {
+    $line = sprintf("[%s] %s\n", date('Y-m-d H:i:s'), $message);
+    if (defined('STDOUT')) {
+        fwrite(STDOUT, $line);
+    } else {
+        echo $line;
+    }
+};
+
+$writeErr = static function (string $message): void {
+    $line = sprintf("[%s] FEL: %s\n", date('Y-m-d H:i:s'), $message);
+    if (defined('STDERR')) {
+        fwrite(STDERR, $line);
+    } else {
+        file_put_contents('php://stderr', $line);
+    }
+};
+
 if (!Config::isLoaded()) {
-    fwrite(STDERR, "FEL: config/.env.php saknas.\n");
+    $writeErr('config/.env.php saknas.');
     exit(1);
 }
 
 if (!function_exists('gzopen')) {
-    fwrite(STDERR, "FEL: PHP-tillägget zlib krävs för komprimerad databasbackup.\n");
+    $writeErr('PHP-tillägget zlib krävs för komprimerad databasbackup.');
     exit(1);
 }
 
-$backupsDir = rtrim((string) Config::get('storage.backups_path', MIN_EKONOMI_ROOT . '/storage/backups'), '/\\');
+$defaultBackupsDir = dirname(__DIR__) . '/storage/backups';
+$backupsDir = rtrim((string) Config::get('storage.backups_path', $defaultBackupsDir), '/\\');
 $retentionWeeks = max(1, (int) Config::get('storage.backup_retention_weeks', 12));
 
 if (!is_dir($backupsDir) && !@mkdir($backupsDir, 0750, true)) {
-    fwrite(STDERR, "FEL: Kunde inte skapa backupkatalog: {$backupsDir}\n");
+    $writeErr('Kunde inte skapa backupkatalog: ' . $backupsDir);
     exit(1);
 }
 
@@ -44,17 +64,16 @@ $timestamp = date('Ymd_His');
 $filename = sprintf('min_ekonomi_%s.sql.gz', $timestamp);
 $targetPath = $backupsDir . DIRECTORY_SEPARATOR . $filename;
 $tmpPath = $targetPath . '.tmp';
-
-$pdo = Database::connection();
-$dbName = (string) Config::require('db.database');
-
-$gz = gzopen($tmpPath, 'wb9');
-if ($gz === false) {
-    fwrite(STDERR, "FEL: Kunde inte öppna backupfil för skrivning.\n");
-    exit(1);
-}
+$gz = false;
 
 try {
+    $pdo = Database::connection();
+
+    $gz = gzopen($tmpPath, 'wb9');
+    if ($gz === false) {
+        throw new RuntimeException('Kunde inte öppna backupfil för skrivning.');
+    }
+
     $write = static function (string $chunk) use ($gz): void {
         if (gzwrite($gz, $chunk) === false) {
             throw new RuntimeException('Kunde inte skriva till gzip-ström.');
@@ -149,6 +168,7 @@ try {
 
     $write("SET FOREIGN_KEY_CHECKS = 1;\n");
     gzclose($gz);
+    $gz = false;
 
     if (!@rename($tmpPath, $targetPath)) {
         throw new RuntimeException('Kunde inte slutföra namnbyte av backupfil.');
@@ -173,20 +193,19 @@ try {
     }
 
     $sizeKb = round(((int) @filesize($targetPath)) / 1024, 1);
-    echo sprintf(
-        "[%s] Backup klar: %s (%d tabeller, %d rader, %.1f KB). Gallrade gamla backuper: %d.\n",
-        date('Y-m-d H:i:s'),
+    $writeOut(sprintf(
+        'Backup klar: %s (%d tabeller, %d rader, %.1f KB). Gallrade gamla backuper: %d.',
         $filename,
         $tableCount,
         $totalRows,
         $sizeKb,
         $deleted
-    );
+    ));
 } catch (Throwable $e) {
     if (is_resource($gz)) {
         gzclose($gz);
     }
     @unlink($tmpPath);
-    fwrite(STDERR, 'FEL vid databasbackup: ' . $e->getMessage() . "\n");
+    $writeErr('Databasbackup misslyckades: ' . $e->getMessage());
     exit(1);
 }

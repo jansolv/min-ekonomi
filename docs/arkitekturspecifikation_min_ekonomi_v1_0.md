@@ -122,7 +122,8 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
   .env.php                    # DB, MindStudio, SMTP, APP_ENC_ACTIVE_KEY_ID, APP_ENC_KEYS, APP_BIDX_KEY (chmod 600)
   .env.example.php
 /cron/
-  bootstrap_sysadmin.php      # Engångsskript (CLI) för att skapa första SYSTEM_ADMIN
+  .htaccess                   # Require all denied
+  bootstrap_sysadmin.php      # Engångsskript (CLI/Cron) för att skapa första SYSTEM_ADMIN
   backup_db.php               # Veckovis ren PHP/PDO .sql.gz backup (12 veckor)
   cleanup_tmp_uploads.php     # Nattlig städning av temporära filer > 24h
 /database/
@@ -154,3 +155,13 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 /tests/
   verify_phase1_1.php         # CLI-verifiering av CryptoService, PiiScrubber, DecimalMath och TenantContext
 ```
+
+### 4.5 Cron-konvention på Miss Hosting (cPanel)
+På Miss Hosting exekveras schemalagda jobb via cPanel Cron med:
+```bash
+/usr/local/bin/php -q <appmapp>/cron/<skript>.php >> <appmapp>/storage/logs/cron_<namn>.log 2>&1
+```
+Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med hemkatalogen som `getcwd()` följer samtliga skript i `/cron/` (inkl. framtida jobb i Fas 1.4 och Fas 2.1) följande konvention:
+1. **Webbblockering utan `cli`-låsning:** Blockerar HTTP-anrop med `if (!empty($_SERVER['REQUEST_METHOD']) || !empty($_SERVER['HTTP_HOST']))` (samt `.htaccess Require all denied` i `/cron/`), så både `cli` och `cgi-fcgi` från cPanel Cron fungerar. Även `src/bootstrap.php` använder samma kontroll för att inte aktivera webb-JSON-felhanterare vid cron-körning.
+2. **Absoluta filvägar:** Alla `require_once` och filsökvägar byggs från `__DIR__` / `dirname(__DIR__)` — aldrig relativa sökvägar mot `getcwd()`.
+3. **Ren loggning för `>> ... 2>&1`:** Tidsstämplade statusrader (`[YYYY-MM-DD HH:MM:SS] ...`) skrivs till `STDOUT` vid lyckad körning och till `STDERR` (via `STDERR` i `cli` och `php://stderr` i `cgi-fcgi`) vid fel.

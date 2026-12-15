@@ -27,11 +27,14 @@ spl_autoload_register(static function (string $class): void {
     }
 });
 
+// Identifiera faktiska HTTP-anrop (cPanel Cron kan köra som cgi-fcgi utan REQUEST_METHOD/HTTP_HOST)
+$isWebRequest = !empty($_SERVER['REQUEST_METHOD']) || !empty($_SERVER['HTTP_HOST']);
+
 if (!defined('MIN_EKONOMI_SKIP_ENV_LOAD') || MIN_EKONOMI_SKIP_ENV_LOAD !== true) {
     $envFile = MIN_EKONOMI_ROOT . '/config/.env.php';
     if (is_file($envFile)) {
         Config::load($envFile);
-    } elseif (PHP_SAPI !== 'cli') {
+    } elseif ($isWebRequest) {
         Response::error(
             'Applikationen är inte konfigurerad ännu (config/.env.php saknas).',
             503,
@@ -47,7 +50,7 @@ if (function_exists('mb_internal_encoding')) {
     mb_internal_encoding('UTF-8');
 }
 
-if (PHP_SAPI !== 'cli') {
+if ($isWebRequest) {
     set_exception_handler(static function (Throwable $e): void {
         Response::handleException($e);
     });
