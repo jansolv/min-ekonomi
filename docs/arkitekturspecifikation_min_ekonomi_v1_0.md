@@ -1,4 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.0)
+# Arkitekturspecifikation: Min Ekonomi (v1.1)
+
+> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -118,6 +120,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 
 ### 4.4 Katalogstruktur på Miss Hosting
 ```text
+/VERSION                      # Applikationens SemVer-version (Single Source of Truth, följer med FTPS-deploy)
 /config/
   .env.php                    # DB, MindStudio, SMTP, APP_ENC_ACTIVE_KEY_ID, APP_ENC_KEYS, APP_BIDX_KEY (chmod 600)
   .env.example.php
@@ -139,7 +142,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
   /assets/                    # styles.css, app.js, sysadmin.js (utökas med dashboard/budget/transactions/investments/chat/charts)
 /src/
   bootstrap.php
-  /Core/                      # Config, Database, Auth, TenantContext, TenantGuard, CryptoService, PiiScrubber, Response, Mailer, DecimalMath
+  /Core/                      # Config, AppVersion, Database, Auth, TenantContext, TenantGuard, CryptoService, PiiScrubber, Response, Mailer, DecimalMath
   /Services/
     /Budget/                  # BudgetAndForecastEngine, CategoryService
     /Transactions/            # CategorizationPipeline, TransferMatcher, SplitService
@@ -165,3 +168,16 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 1. **Webbblockering utan `cli`-låsning:** Blockerar HTTP-anrop med `if (!empty($_SERVER['REQUEST_METHOD']) || !empty($_SERVER['HTTP_HOST']))` (samt `.htaccess Require all denied` i `/cron/`), så både `cli` och `cgi-fcgi` från cPanel Cron fungerar. Även `src/bootstrap.php` använder samma kontroll för att inte aktivera webb-JSON-felhanterare vid cron-körning.
 2. **Absoluta filvägar:** Alla `require_once` och filsökvägar byggs från `__DIR__` / `dirname(__DIR__)` — aldrig relativa sökvägar mot `getcwd()`.
 3. **Ren loggning för `>> ... 2>&1`:** Tidsstämplade statusrader (`[YYYY-MM-DD HH:MM:SS] ...`) skrivs till `STDOUT` vid lyckad körning och till `STDERR` (via `STDERR` i `cli` och `php://stderr` i `cgi-fcgi`) vid fel.
+
+### 4.6 Versionshantering (`VERSION` & `AppVersion.php`)
+* Filen `/VERSION` i projektroten är *Single Source of Truth* för applikationens SemVer-nummer (`MAJOR.MINOR.PATCH`) och synkas automatiskt till Miss Hosting via FTPS-deploy.
+* `AppVersion::current()` läser och validerar `/VERSION` (fallback `0.0.0-dev`). Versionsnumret exponeras i `GET /api/health.php` och `GET /api/auth/me.php` så frontend visar aktuell version i sidomeny, inloggningsvy och `/sysadmin` utan extra anrop.
+
+---
+
+## Ändringshistorik
+
+| Version | Datum | Ändring |
+| :--- | :--- | :--- |
+| v1.0 | 2026-12-15 | Ursprunglig arkitekturspecifikation, uppdaterad med `base64:`-nyckelformat, 34-tabellers schema och Miss Hosting cPanel Cron-konvention (`cgi-fcgi`). |
+| v1.1 | 2026-12-15 | Införde applikationsversionshantering (`VERSION`, `AppVersion.php`, exponering i `/api/health.php` och `/api/auth/me.php`) samt standardiserad dokumentversionshantering. |

@@ -1,4 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.0)
+# Implementeringsplan: Min Ekonomi (v1.1)
+
+> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-15
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation v1.0** och **Arkitekturspecifikation v1.0**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -31,7 +33,7 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
   * [x] Komplett `database/schema.sql` (34 tabeller med `family_id NOT NULL` på samtliga familjetabeller och sammansatta index) + idempotent `database/seed.sql` (23 Avanza-mappningar, Skandiabanken/Avanza kolumnalias och OMXSPI).
 
-  * [x] Kärnklasser i `/src/bootstrap.php` och `/src/Core/`: `Config.php`, `Database.php`, `DecimalMath.php`, `Response.php`, `CryptoService.php` (AES-256-GCM med per-tenant HKDF + AAD + `base64:`-nyckelavkodning + HMAC-SHA256 Blind Index), `PiiScrubber.php`, `Mailer.php` (ren PHP SMTP).
+  * [x] Kärnklasser i `/src/bootstrap.php` och `/src/Core/`: `Config.php`, `AppVersion.php` (+ rotfilen `VERSION`), `Database.php`, `DecimalMath.php`, `Response.php`, `CryptoService.php` (AES-256-GCM med per-tenant HKDF + AAD + `base64:`-nyckelavkodning + HMAC-SHA256 Blind Index), `PiiScrubber.php`, `Mailer.php` (ren PHP SMTP).
 
   * [x] `Auth.php` (Cross-Device Magic Link med 2-siffrig kontrollkod, konfigurerbar timeout 15–480 min, `user_sessions`, `audit_logs`), `TenantContext.php`, `TenantGuard.php` (CSRF + 3-nivåers RBAC) samt endpoints under `/public/api/auth/*` och `/public/api/health.php`.
 
@@ -108,3 +110,12 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 ### Fas 2.2: Mobilversion (v2.0 — PWA-anpassad)
 
 * Komprimerad 4-fliks mobilvy (*Översikt*, *Granska*, *Ladda upp*, *Chatt*) med fokus på månadsstatus mot budget, aktuella kontosaldon, snabb AI-kategorisering och skärmdumpsuppladdning direkt från telefonen.
+
+---
+
+## Ändringshistorik
+
+| Version | Datum | Ändring |
+| :--- | :--- | :--- |
+| v1.0 | 2026-12-15 | Ursprunglig implementeringsplan och RTM (Fas 1.1–2.2) samt leveransmarkering av Fas 1.1. |
+| v1.1 | 2026-12-15 | Lade till `VERSION` och `AppVersion.php` under Fas 1.1 samt införde standardiserad dokumentversionshantering. |

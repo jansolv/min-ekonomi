@@ -1,4 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.0)
+# UI Design Guidelines: Min Ekonomi (v1.1)
+
+> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -61,6 +63,7 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
   5. **Import & Avstämning** (`/import`) — inkl. badge vid karantänrader
   6. **Inställningar** (`/admin`) — synlig för `FAMILY_ADMIN` (och delvis för `FAMILY_MEMBER` gällande egen profil/AI-kostnad)
   7. *Avskild bottensektion (endast `SYSTEM_ADMIN`):* **Systemadmin** (`/sysadmin`) med tydlig mörk badge
+  8. *Diskret versionsfot längst ned i sidomenyn:* `Min Ekonomi vX.Y.Z` i `text-xs text-slate-400 tabular-nums` (och enbart `vX.Y.Z` i hopfällt `64px`-läge). Samma diskreta versionsmärkning visas även längst ned på inloggningsvyn samt i systemöversikten under `/sysadmin`.
 * **Toppbar (`56px` hög, sticky):**
   * Vänster: Sidtitel + brödsmulor (*Breadcrumbs*) vid drill-down (t.ex. `Översikt › Hus kostnader › Hus - el`).
   * Mitten/Höger: **Globala filterkontroller** (på relevanta vyer):
@@ -140,3 +143,12 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 * **Kontrast:** Minst WCAG AA (`4.5:1`) på all brödtext och siffror; färg kombineras alltid med symbol eller text (`+` / `−`, `✓`, `⚡`, `⇄`) så färgblinda aldrig missar status.
 * **Tangentbordsstöd:** `Esc` stänger modaler/slide-over; `Tab`/`Enter` navigerar budgetmatris och granskningskö; tydliga `focus-visible:ring-2 focus-visible:ring-teal-600`-ramar.
 * **Laddningstillstånd:** Diskreta `animate-pulse` skeleton-block på KPI-kort och tabellrader under API-anrop (aldrig blockerande helskärms-spinnare).
+
+---
+
+## Ändringshistorik
+
+| Version | Datum | Ändring |
+| :--- | :--- | :--- |
+| v1.0 | 2026-12-15 | Ursprungliga UI Design Guidelines (Nordisk Fintech, Tailwind-tokens, PC-först layout och ApexCharts-standard). |
+| v1.1 | 2026-12-15 | Dokumenterade diskret visning av applikationsversion (`text-xs text-slate-400 tabular-nums`) i sidomeny, inloggningsvy och `/sysadmin` samt införde ändringshistorik. |

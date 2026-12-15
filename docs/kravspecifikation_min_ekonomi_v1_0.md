@@ -1,4 +1,6 @@
-# Kravspecifikation: Min Ekonomi (v1.0)
+# Kravspecifikation: Min Ekonomi (v1.1)
+
+> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Projektöversikt & Mål
 * **Syfte:** En webbapplikation för att budgetera, följa upp kassaflöde, hantera skulder/fordringar samt spåra familjens sparande och investeringar.
@@ -103,3 +105,12 @@
 * **NFR-4 (Drift på Miss Hosting):** Ren PHP 8.2+ med **0 `vendor/`-beroenden**, MySQL 8.0+/MariaDB, cPanel Cron och SMTP.
 * **NFR-5 (Kostnadskontroll & Prestanda):** Tiered model routing, batchad AI-kategorisering, full AI-kostnadsloggning per familj/användare i USD & SEK. Dashboard laddas < 500 ms.
 * **NFR-6 (Backup & Nyckelseparation):** Veckovis ren PHP/PDO-backup (`/cron/backup_db.php`) med 12 veckors rullande historik till `.htaccess`-skyddad `/storage/backups/`. Krypteringsnycklar i `/config/.env.php` lagras separat från databasbackuper.
+
+---
+
+## Ändringshistorik
+
+| Version | Datum | Ändring |
+| :--- | :--- | :--- |
+| v1.0 | 2026-12-15 | Ursprunglig kravspecifikation för Min Ekonomi (Fas 1 & Fas 2, FR-1.1–FR-7.3, NFR-1–NFR-6). |
+| v1.1 | 2026-12-15 | Införde standardiserad dokumentversionshantering (metadata-rad och ändringshistorik). |

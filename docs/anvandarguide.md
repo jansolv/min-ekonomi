@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi
+# Användarguide: Min Ekonomi (v1.1)
 
-> *Uppdateras löpande i takt med att funktioner implementeras. Senast uppdaterad: 2026-12-15 (Fas 1.1: Inloggning, sessioner, PC-skal & Systemadmin).*
+> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -61,3 +61,14 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
     `/usr/local/bin/php -q <appmapp>/cron/backup_db.php >> <appmapp>/storage/logs/cron_backup_db.log 2>&1`
   - Nattlig städning av temporära uppladdningar (> 24 h):
     `/usr/local/bin/php -q <appmapp>/cron/cleanup_tmp_uploads.php >> <appmapp>/storage/logs/cron_cleanup_tmp.log 2>&1`
+- **Aktuell appversion (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - Installerad applikationsversion (t.ex. `v0.1.1`) visas alltid diskret längst ned i vänstermenyn, längst ned på inloggningssidan samt i systemöversikten under `/sysadmin`.
+
+---
+
+## Ändringshistorik
+
+| Version | Datum | Ändring |
+| :--- | :--- | :--- |
+| v1.0 | 2026-12-15 | Grundstruktur samt dokumentation av Magic Link-inloggning, inbjudningar, sessionstimeout och Systemadmin (Fas 1.1). |
+| v1.1 | 2026-12-15 | Dokumenterade visning av applikationsversion i gränssnittet samt införde standardiserad dokumentversionshantering. |

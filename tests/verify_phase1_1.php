@@ -16,6 +16,7 @@ if (PHP_SAPI !== 'cli') {
 define('MIN_EKONOMI_SKIP_ENV_LOAD', true);
 require_once dirname(__DIR__) . '/src/bootstrap.php';
 
+use MinEkonomi\Core\AppVersion;
 use MinEkonomi\Core\Config;
 use MinEkonomi\Core\CryptoService;
 use MinEkonomi\Core\DecimalMath;
@@ -64,6 +65,8 @@ Config::loadArray([
 
 $assert(Config::get('security.APP_ENC_ACTIVE_KEY_ID') === 'v1', 'Config punktnoterad hämtning');
 $assert(Config::get('security.missing_key', 'fallback') === 'fallback', 'Config defaultvärde');
+$assert(preg_match('/^\d+\.\d+\.\d+$/', AppVersion::current()) === 1, 'AppVersion läser giltig SemVer från VERSION');
+$assert(AppVersion::current(__DIR__ . '/nonexistent_version_file') === AppVersion::FALLBACK, 'AppVersion fallback till 0.0.0-dev vid saknad fil');
 
 // -----------------------------------------------------------------------------
 // 2. CryptoService (base64 + hex fallback, AES-256-GCM, HKDF/AAD tenant-isolering, Blind Index, maskning)

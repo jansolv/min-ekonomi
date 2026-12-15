@@ -12,10 +12,19 @@
   width: 64px !important;
 }
 
+.version-short {
+  display: none;
+}
+
 .sidebar-collapsed .nav-label,
 .sidebar-collapsed .brand-text,
-.sidebar-collapsed .sysadmin-section-label {
+.sidebar-collapsed .sysadmin-section-label,
+.sidebar-collapsed .version-full {
   display: none;
+}
+
+.sidebar-collapsed .version-short {
+  display: inline;
 }
 
 .sidebar-collapsed .nav-item {

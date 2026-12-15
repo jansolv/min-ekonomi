@@ -78,6 +78,7 @@ window.MinEkonomiSysadmin = (() => {
     const activeFamilies = state.families.filter((f) => f.is_active);
     const pendingInvites = state.invitations.filter((i) => i.status === 'PENDING');
     const totalAiSek = state.families.reduce((acc, f) => acc + Number.parseFloat(f.ai_cost_month_sek || '0'), 0);
+    const appVersion = window.MinEkonomiApp.getAppVersion ? window.MinEkonomiApp.getAppVersion() : '';
 
     const familyOptions = activeFamilies
       .map(
@@ -148,15 +149,22 @@ window.MinEkonomiSysadmin = (() => {
 
     container.innerHTML = `
       <div class="space-y-5">
-        <!-- Info-list om sekretessavgränsning -->
+        <!-- Info-list om sekretessavgränsning & appversion -->
         <div class="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900 px-5 py-3.5 text-slate-100">
-          <div class="flex items-center gap-3">
-            <span class="inline-flex items-center rounded-md bg-amber-500/20 border border-amber-400/40 px-2 py-0.5 text-xs font-semibold uppercase tracking-wider text-amber-300">Systemadmin</span>
+          <div class="flex items-center gap-3 min-w-0">
+            <span class="inline-flex shrink-0 items-center rounded-md bg-amber-500/20 border border-amber-400/40 px-2 py-0.5 text-xs font-semibold uppercase tracking-wider text-amber-300">Systemadmin</span>
             <p class="text-sm text-slate-200">Hantera familjer (tenants), skicka inbjudan till första Familjeadministratör och följ aggregerad AI-kostnad utan insyn i familjers privata data.</p>
           </div>
-          <button type="button" id="sysadmin-refresh-btn" class="shrink-0 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400">
-            Uppdatera
-          </button>
+          <div class="flex shrink-0 items-center gap-3 ml-4">
+            ${
+              appVersion
+                ? `<span class="text-xs text-slate-400 tabular-nums" title="Installerad applikationsversion">v${esc(appVersion)}</span>`
+                : ''
+            }
+            <button type="button" id="sysadmin-refresh-btn" class="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400">
+              Uppdatera
+            </button>
+          </div>
         </div>
 
         <!-- KPI-rad -->

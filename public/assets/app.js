@@ -8,6 +8,7 @@ window.MinEkonomiApp = (() => {
     authenticated: false,
     user: null,
     csrfToken: null,
+    appVersion: '',
     sidebarCollapsed: localStorage.getItem('minekonomi_sidebar_collapsed') === '1',
     userMenuOpen: false,
     chatDrawerOpen: false,
@@ -267,6 +268,11 @@ window.MinEkonomiApp = (() => {
           <p class="mt-5 text-center text-xs text-slate-400">
             Endast inbjudna familjer kan logga in. Kontakta din familje- eller systemadministratör vid behov.
           </p>
+          ${
+            state.appVersion
+              ? `<p class="mt-2 text-center text-xs text-slate-400 tabular-nums">Min Ekonomi v${escapeHtml(state.appVersion)}</p>`
+              : ''
+          }
         </div>
       </div>
     `;
@@ -612,6 +618,16 @@ window.MinEkonomiApp = (() => {
             ${navHtml}
             ${sysadminNavHtml}
           </nav>
+
+          ${
+            state.appVersion
+              ? `
+          <div class="border-t border-slate-200 px-3 py-2.5 text-center text-xs text-slate-400 tabular-nums">
+            <span class="version-full">Min Ekonomi v${escapeHtml(state.appVersion)}</span>
+            <span class="version-short" title="Min Ekonomi v${escapeHtml(state.appVersion)}">v${escapeHtml(state.appVersion)}</span>
+          </div>`
+              : ''
+          }
         </aside>
 
         <!-- Huvudkolumn -->
@@ -896,6 +912,7 @@ window.MinEkonomiApp = (() => {
       state.authenticated = Boolean(res.data?.authenticated);
       state.user = res.data?.user || null;
       state.csrfToken = res.data?.csrf_token || null;
+      state.appVersion = res.data?.version ? String(res.data.version) : '';
     } catch {
       state.authenticated = false;
       state.user = null;
@@ -912,5 +929,6 @@ window.MinEkonomiApp = (() => {
     toast,
     escapeHtml,
     navigate,
+    getAppVersion: () => state.appVersion,
   };
 })();
