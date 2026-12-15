@@ -1,0 +1,52 @@
+<?php
+
+declare(strict_types=1);
+
+require_once dirname(__DIR__, 3) . '/src/bootstrap.php';
+
+use MinEkonomi\Core\Response;
+use MinEkonomi\Core\TenantGuard;
+use MinEkonomi\Services\Accounts\AccountService;
+use MinEkonomi\Services\Budget\CategoryService;
+use MinEkonomi\Services\Transactions\CategorizationPipeline;
+use MinEkonomi\Services\Transactions\TransactionService;
+use MinEkonomi\Services\Transactions\TransferMatcher;
+
+$method = Response::requireMethod(['GET', 'POST']);
+
+if ($method === 'GET') {
+    $ctx = TenantGuard::requireFamilyContext(false);
+    $familyId = $ctx->requireFamilyId();
+
+    $service = new TransactionService();
+    $result = $service->listTransactions($familyId, $_GET);
+
+    if (($_GET['include_meta'] ?? '0') === '1') {
+        $accService = new AccountService();
+        $catService = new CategoryService();
+        $result['accounts'] = $accService->listAccounts($familyId, true);
+        $result['category_tree'] = $catService->listTree($familyId, false);
+    }
+
+    Response::ok($result);
+}
+
+// POST: manuell omkörning av TransferMatcher + 4-stegs CategorizationPipeline på okategoriserade poster
+$ctx = TenantGuard::requireFamilyContext(true);
+$body = Response::readJsonBody();
+
+$useAi = array_key_exists('use_ai', $body) ? (bool) $body['use_ai'] : true;
+$txIds = isset($body['transaction_ids']) && is_array($body['transaction_ids'])
+    ? array_map('intval', $body['transaction_ids'])
+    : null;
+
+$matcher = new TransferMatcher();
+$transferRes = $matcher->matchForFamily($ctx, $txIds);
+
+$pipeline = new CategorizationPipeline();
+$catRes = $pipeline->runForTransactions($ctx, $txIds, $useAi);
+
+Response::ok([
+    'transfers'      => $transferRes,
+    'categorization' => $catRes,
+]);

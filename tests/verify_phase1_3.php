@@ -1,0 +1,543 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Min Ekonomi — Verifieringsskript för Fas 1.3:
+ *   1. SkandiabankenImporter (.csv Windows-1252, .xlsx, text-PDF) & GenericBankCsvImporter
+ *      inkl. Blind Index-matchning, Intra_Day_Sequence, Row_Hash-deduplicering,
+ *      karantän (rätta/importera & avfärda), omedelbar filradering (@unlink) och rollback.
+ *   2. TransferMatcher (intern överföring & kreditkortsbetalning inom ±3 bankdagar).
+ *   3. CategorizationPipeline (statisk regel -> kontextuell beloppsregel Ellevio/Fortum ->
+ *      batchad AI med PiiScrubber + AiUsageLogger i ai_usage_logs -> Human-in-the-Loop).
+ *   4. SplitService (DecimalMath-validering) & extraordinära poster i BudgetAndForecastEngine.
+ *
+ * Körs via CLI: php tests/verify_phase1_3.php
+ */
+
+if (!empty($_SERVER['REQUEST_METHOD']) || !empty($_SERVER['HTTP_HOST'])) {
+    http_response_code(403);
+    exit("Forbidden: CLI only.\n");
+}
+
+define('MIN_EKONOMI_SKIP_ENV_LOAD', true);
+require_once dirname(__DIR__) . '/src/bootstrap.php';
+
+use MinEkonomi\Core\Config;
+use MinEkonomi\Core\CryptoService;
+use MinEkonomi\Core\Database;
+use MinEkonomi\Core\DecimalMath;
+use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\AI\MindStudioClient;
+use MinEkonomi\Services\Budget\BudgetAndForecastEngine;
+use MinEkonomi\Services\Import\BankImportService;
+use MinEkonomi\Services\Import\GenericBankCsvImporter;
+use MinEkonomi\Services\Import\SkandiabankenImporter;
+use MinEkonomi\Services\Transactions\CategorizationPipeline;
+use MinEkonomi\Services\Transactions\RuleService;
+use MinEkonomi\Services\Transactions\SplitService;
+use MinEkonomi\Services\Transactions\TransactionService;
+use MinEkonomi\Services\Transactions\TransferMatcher;
+
+$passed = 0;
+$failed = 0;
+
+$assert = static function (bool $condition, string $label) use (&$passed, &$failed): void {
+    if ($condition) {
+        $passed++;
+        echo "[PASS] {$label}\n";
+    } else {
+        $failed++;
+        $line = "[FAIL] {$label}\n";
+        if (defined('STDERR')) {
+            fwrite(STDERR, $line);
+        } else {
+            echo $line;
+        }
+    }
+};
+
+if (!in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+    fwrite(STDERR, "[FAIL] PDO SQLite-drivrutin krävs för verify_phase1_3.php\n");
+    exit(1);
+}
+
+Config::loadArray([
+    'app' => ['timezone' => 'Europe/Stockholm'],
+    'security' => [
+        'APP_ENC_ACTIVE_KEY_ID' => 'v1',
+        'APP_ENC_KEYS'          => ['v1' => 'base64:' . base64_encode(random_bytes(32))],
+        'APP_BIDX_KEY'          => 'base64:' . base64_encode(random_bytes(32)),
+    ],
+    'mindstudio' => [
+        'api_base_url'          => 'https://api.mindstudio.ai/developer/v2',
+        'api_key'               => 'test-key',
+        'app_id'                => 'test-app',
+        'workflows'             => ['categorize_batch' => 'categorize_transactions.flow'],
+        'categorize_batch_size' => 30,
+        'timeout_seconds'       => 10,
+        'fallback_usd_sek_rate' => 10.50,
+    ],
+]);
+
+$pdo = createInMemoryPhase13Db();
+Database::setConnection($pdo);
+$crypto = new CryptoService();
+
+$ctx = new TenantContext(
+    userId: 1,
+    email: 'admin@familj1.se',
+    displayName: 'Familjeadmin',
+    isSystemAdmin: false,
+    activeFamilyId: 1,
+    activeFamilyName: 'Testfamiljen',
+    familyRole: 'FAMILY_ADMIN',
+    idleTimeoutMinutes: 120,
+    csrfToken: 'csrf-test'
+);
+
+// Skapa konton med krypterat kontonummer + Blind Index
+$allkontoNum = '9159-123.456-4';
+$allkontoBidx = $crypto->computeBlindIndex(1, 'Skandiabanken', $allkontoNum);
+$pdo->prepare(
+    "INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_enc, account_number_bidx, account_number_masked, is_active)
+     VALUES (10, 1, 'LIQUID_BANK', 'Skandiabanken', 'Allkonto', :enc, :bidx, '****-4', 1)"
+)->execute([
+    ':enc'  => $crypto->encryptAccountNumber(1, $allkontoNum),
+    ':bidx' => $allkontoBidx,
+]);
+
+$pdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, is_active)
+            VALUES (11, 1, 'CREDIT_CARD', 'Skandiabanken', 'Kreditkort', '****-9012', 1),
+                   (12, 1, 'LIQUID_BANK', 'Skandiabanken', 'Sparkonto', '****-8', 1),
+                   (13, 1, 'LIQUID_BANK', 'Handelsbanken', 'SHB Lönekonto', '****-1122', 1)");
+
+// Skapa kategorier
+$pdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, color_hex, sort_order) VALUES
+    (1, 1, 'Intäkter', 'INCOME', '#059669', 1),
+    (2, 1, 'Mat & Hushåll', 'EXPENSE', '#0F766E', 2),
+    (3, 1, 'Huset', 'EXPENSE', '#2563EB', 3),
+    (4, 1, 'Norrfjärd', 'EXPENSE', '#D97706', 4),
+    (5, 1, 'Interna överföringar', 'INTERNAL_TRANSFER', '#475569', 5)");
+
+$pdo->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order) VALUES
+    (100, 1, 1, 'Lön', 1),
+    (101, 1, 2, 'Mat', 1),
+    (102, 1, 2, 'Hushållsartiklar', 2),
+    (103, 1, 3, 'Hus - el', 1),
+    (104, 1, 4, 'Nfj - el', 1),
+    (105, 1, 5, 'Intern överföring', 1),
+    (106, 1, 2, 'Restaurang & Café', 3)");
+
+$pdo->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate) VALUES ('USD', 'SEK', '2026-12-15', '10.800000')");
+
+$tmpDir = MIN_EKONOMI_ROOT . '/storage/tmp_uploads';
+if (!is_dir($tmpDir)) {
+    @mkdir($tmpDir, 0750, true);
+}
+
+// =============================================================================
+// 1. SkandiabankenImporter (.csv Windows-1252, .xlsx, text-PDF) + Deduplicering + Karantän + Rollback
+// =============================================================================
+$csvPath = $tmpDir . '/test_skandia_' . bin2hex(random_bytes(4)) . '.csv';
+$csvUtf8 = "Kontonummer:;9159-123.456-4\n"
+    . "Bokföringsdag;Valutadag;Beskrivning;Belopp;Saldo\n"
+    . "2026-12-01;2026-12-01;ICA Maxi Stormarknad;-450,50;24 549,50\n"
+    . "2026-12-01;2026-12-01;ICA Maxi Stormarknad;-450,50;24 099,00\n"
+    . "2026-12-02;2026-12-02;Ellevio AB;-2 450,00;21 649,00\n"
+    . "2026-12-03;2026-12-03;Ellevio AB;-680,00;20 969,00\n"
+    . "2026-12-04;2026-12-04;Överföring Sparkonto;-5 000,00;15 969,00\n"
+    . "2026-12-05;2026-12-05;Betalning Kreditkort;-3 200,00;12 769,00\n"
+    . "FELDATUM;;Trasig rad;ej_belopp;\n";
+
+file_put_contents($csvPath, mb_convert_encoding($csvUtf8, 'Windows-1252', 'UTF-8'));
+
+$importService = new BankImportService($pdo, $crypto);
+$receipt1 = $importService->importFromTempFile($ctx, $csvPath, 'skandia_dec.csv', 'AUTO', null, ['run_pipeline' => false]);
+
+$assert(!is_file($csvPath), 'Skandiabanken CSV källfil raderades omedelbart (@unlink)');
+$assert($receipt1['account_id'] === 10 && $receipt1['auto_detected_account'] === true, 'Blind Index identifierade Allkonto (id 10) automatiskt');
+$assert($receipt1['inserted_new'] === 6, '6 giltiga rader importerades (inkl. 2 identiska ICA Maxi samma dag med intra_day_seq 1 & 2)');
+$assert($receipt1['quarantined_rows'] === 1, '1 ogiltig rad skickades till karantän');
+
+// Verifiera intra_day_seq 1 och 2 på ICA Maxi
+$icaRows = $pdo->query("SELECT intra_day_seq, row_hash FROM bank_transactions WHERE family_id = 1 AND description_clean = 'ICA Maxi Stormarknad' ORDER BY intra_day_seq ASC")->fetchAll();
+$assert(count($icaRows) === 2 && (int) $icaRows[0]['intra_day_seq'] === 1 && (int) $icaRows[1]['intra_day_seq'] === 2, 'Intra_Day_Sequence 1 och 2 beräknad för identiska transaktioner samma dag');
+
+// Importera överlappande CSV — alla 6 ska hoppas över som dubbletter
+$csvOverlapPath = $tmpDir . '/test_skandia_overlap_' . bin2hex(random_bytes(4)) . '.csv';
+file_put_contents($csvOverlapPath, mb_convert_encoding($csvUtf8, 'Windows-1252', 'UTF-8'));
+$receiptOverlap = $importService->importFromTempFile($ctx, $csvOverlapPath, 'skandia_overlap.csv', 'AUTO', null, ['run_pipeline' => false]);
+$assert(!is_file($csvOverlapPath), 'Överlappande CSV raderades omedelbart');
+$assert($receiptOverlap['inserted_new'] === 0 && $receiptOverlap['skipped_duplicates'] === 6, 'Överlappande import hoppade över samtliga 6 dubbletter via Row_Hash');
+
+// Testa SkandiabankenImporter .xlsx
+$xlsxPath = $tmpDir . '/test_skandia_' . bin2hex(random_bytes(4)) . '.xlsx';
+createSkandiaXlsx($xlsxPath);
+$skandiaParser = new SkandiabankenImporter($pdo);
+$parsedXlsx = $skandiaParser->parseFile($xlsxPath, 'skandia_kort.xlsx', 1);
+@unlink($xlsxPath);
+$assert($parsedXlsx['source_type'] === 'SKANDIABANKEN_XLSX' && $parsedXlsx['sub_profile'] === 'SKANDIABANKEN_CREDIT_CARD', 'SkandiabankenImporter detekterade .xlsx kreditkortsformat');
+$assert(count($parsedXlsx['rows']) === 1 && $parsedXlsx['rows'][0]['amount_sek'] === '-1250.00', 'SkandiabankenImporter .xlsx parsade svenskt belopp korrekt');
+
+// Testa SkandiabankenImporter text-PDF (zlib FlateDecode)
+$pdfPath = $tmpDir . '/test_skandia_' . bin2hex(random_bytes(4)) . '.pdf';
+createMinimalTextPdf($pdfPath, "2026-12-10  Espresso House  -65,00  12704,00");
+$parsedPdf = $skandiaParser->parseFile($pdfPath, 'kontoutdrag.pdf', 1);
+@unlink($pdfPath);
+$assert($parsedPdf['source_type'] === 'PDF_TEXT' && count($parsedPdf['rows']) === 1 && $parsedPdf['rows'][0]['amount_sek'] === '-65.00', 'SkandiabankenImporter text-PDF (zlib) parsade transaktionsrad');
+
+// Testa GenericBankCsvImporter med sparad kolumnmappning i column_header_aliases
+$genCsvPath = $tmpDir . '/test_shb_' . bin2hex(random_bytes(4)) . '.csv';
+file_put_contents($genCsvPath, "Transaktionsdag,Handelstext,Summa SEK\n2026-12-08,Espresso House Stockholm,-89.00\n2026-12-09,Systembolaget,-299.00\n");
+$genericImporter = new GenericBankCsvImporter($pdo);
+$insp = $genericImporter->inspectHeadersAndSample($genCsvPath, 'shb.csv', 1, 'SHB');
+$assert(count($insp['headers']) === 3 && count($insp['sample_rows']) === 2, 'GenericBankCsvImporter inspekterade rubriker och exempelrader');
+
+$receiptGen = $importService->importFromTempFile($ctx, $genCsvPath, 'shb.csv', 'GENERIC_CSV', 13, [
+    'source_profile' => 'SHB',
+    'column_mapping' => ['booking_date' => 'Transaktionsdag', 'description' => 'Handelstext', 'amount_sek' => 'Summa SEK'],
+    'run_pipeline'   => false,
+]);
+$assert(!is_file($genCsvPath), 'GenericBankCsvImporter källfil raderades omedelbart');
+$assert($receiptGen['inserted_new'] === 2, 'GenericBankCsvImporter importerade 2 rader för Handelsbanken');
+$aliasCount = (int) $pdo->query("SELECT COUNT(*) FROM column_header_aliases WHERE family_id = 1 AND source_profile = 'SHB'")->fetchColumn();
+$assert($aliasCount === 3, 'Kolumnmappning sparades i column_header_aliases för profil SHB');
+
+// Testa Karantän: rätta & importera
+$qRows = $importService->listQuarantineRows(1);
+$assert(count($qRows) >= 1, 'Karantänlistan innehåller ogiltig rad');
+$qRes = $importService->resolveQuarantineRow($ctx, (int) $qRows[0]['id'], 'IMPORT', [
+    'booking_date'      => '2026-12-06',
+    'description_clean' => 'Korrigerad rad',
+    'amount_sek'        => '-120,00',
+]);
+$assert($qRes['status'] === 'COMMITTED' && $qRes['bank_transaction_id'] > 0, 'Karantänrad kunde korrigeras och importeras');
+
+// Testa Rollback på Generic-batchen
+$rollbackRes = $importService->rollbackBatch($ctx, (int) $receiptGen['batch_id']);
+$assert($rollbackRes['status'] === 'ROLLED_BACK' && $rollbackRes['deleted_transactions'] === 2, 'Rollback raderade samtliga transaktioner i vald batch och satte ROLLED_BACK');
+
+// =============================================================================
+// 2. TransferMatcher (Interna överföringar & Kreditkortsbetalningar)
+// =============================================================================
+// Lägg in motparter på Sparkonto (12) och Kreditkort (11)
+$pdo->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, intra_day_seq, row_hash, categorization_source, review_status)
+            VALUES
+            (9001, 1, 12, '2026-12-05', 'Överföring från Allkonto', '5000.00', 1, 'hash_t_9001', 'UNASSIGNED', 'NEEDS_REVIEW'),
+            (9002, 1, 11, '2026-12-06', 'Inbetalning kreditkort', '3200.00', 1, 'hash_t_9002', 'UNASSIGNED', 'NEEDS_REVIEW')");
+
+$matcher = new TransferMatcher($pdo);
+$matchResult = $matcher->matchForFamily($ctx);
+$assert($matchResult['linked_pairs'] === 2, 'TransferMatcher parade ihop både intern överföring (5 000 kr) och kreditkortsbetalning (3 200 kr)');
+$linkedCount = (int) $pdo->query("SELECT COUNT(*) FROM bank_transactions WHERE family_id = 1 AND is_internal_transfer = 1 AND category_id = 105")->fetchColumn();
+$assert($linkedCount === 4, 'Alla 4 länkade transaktioner fick is_internal_transfer = 1 och INTERNAL_TRANSFER-kategori');
+
+// =============================================================================
+// 3. CategorizationPipeline (4 steg + PiiScrubber + AiUsageLogger)
+// =============================================================================
+$ruleService = new RuleService($pdo);
+// Steg 1: Statisk regel
+$ruleService->createRule($ctx, ['priority' => 10, 'match_type' => 'CONTAINS', 'pattern' => 'ICA Maxi', 'target_category_id' => 101]);
+// Steg 2: Kontextuella regler för Ellevio (beloppsintervall skiljer Hus - el från Nfj - el)
+$ruleService->createRule($ctx, ['priority' => 20, 'match_type' => 'CONTAINS', 'pattern' => 'Ellevio', 'min_amount' => '1500', 'max_amount' => '8000', 'target_category_id' => 103]);
+$ruleService->createRule($ctx, ['priority' => 21, 'match_type' => 'CONTAINS', 'pattern' => 'Ellevio', 'min_amount' => '100', 'max_amount' => '1499.99', 'target_category_id' => 104]);
+
+// Lägg till en oklassad rad som innehåller ett kontonummer i texten för att testa PiiScrubber + AI
+$pdo->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, intra_day_seq, row_hash, categorization_source, review_status)
+            VALUES (9010, 1, 10, '2026-12-07', 'Bistro Kvarnen 9159-123.456-4', '-385.00', 1, 'hash_t_9010', 'UNASSIGNED', 'NEEDS_REVIEW')");
+
+$capturedAiPayload = null;
+$mockTransport = static function (string $path, array $payload) use (&$capturedAiPayload): array {
+    $capturedAiPayload = $payload;
+    return [
+        'model' => 'gpt-4o-mini',
+        'usage' => ['tokensIn' => 420, 'tokensOut' => 85, 'costUsd' => '0.001200'],
+        'result' => [
+            'suggestions' => [
+                ['bank_transaction_id' => 9010, 'category_id' => 106, 'confidence_pct' => 92, 'reason' => 'Restaurangbesök'],
+            ],
+        ],
+    ];
+};
+
+$aiClient = new MindStudioClient($pdo, $mockTransport);
+$pipeline = new CategorizationPipeline($pdo, $aiClient);
+$pipeRes = $pipeline->runForTransactions($ctx, null, true);
+
+$assert($pipeRes['static_matched'] >= 2, 'Steg 1: Statisk regel matchade ICA Maxi (0 AI-tokens)');
+$assert($pipeRes['context_matched'] === 2, 'Steg 2: Kontextuella beloppsregler skilde Ellevio Hus (-2450) från Norrfjärd (-680)');
+
+$elHusCat = (int) $pdo->query("SELECT category_id FROM bank_transactions WHERE family_id = 1 AND amount_sek = '-2450.00'")->fetchColumn();
+$elNfjCat = (int) $pdo->query("SELECT category_id FROM bank_transactions WHERE family_id = 1 AND amount_sek = '-680.00'")->fetchColumn();
+$assert($elHusCat === 103 && $elNfjCat === 104, 'Ellevio 2 450 kr mappades till Hus - el (103) och 680 kr till Nfj - el (104)');
+
+$assert($pipeRes['ai_auto'] === 1, 'Steg 3: AI-förslag med 92 % konfidens sattes som AI_AUTO');
+$aiPayloadJson = json_encode($capturedAiPayload);
+$assert(is_string($aiPayloadJson) && !str_contains($aiPayloadJson, '9159-123.456-4') && str_contains($aiPayloadJson, '[KONTONR-MASKERAT]'), 'PiiScrubber maskerade kontonummer innan payload skickades till MindStudioClient');
+
+$aiLog = $pdo->query("SELECT tokens_in, tokens_out, cost_usd, cost_sek, fx_usd_sek FROM ai_usage_logs WHERE family_id = 1 ORDER BY id DESC LIMIT 1")->fetch();
+$assert(is_array($aiLog) && (int) $aiLog['tokens_in'] === 420 && DecimalMath::normalize((string) $aiLog['cost_sek'], 2) === '0.01', 'AiUsageLogger loggade tokens och omräknad kostnad i SEK i ai_usage_logs');
+
+// =============================================================================
+// 4. SplitService & Extraordinära poster i BudgetAndForecastEngine
+// =============================================================================
+$splitService = new SplitService($pdo);
+$icaId = (int) $pdo->query("SELECT id FROM bank_transactions WHERE family_id = 1 AND description_clean = 'ICA Maxi Stormarknad' LIMIT 1")->fetchColumn();
+
+// Testa att felaktig split-summa avvisas av DecimalMath
+$splitRejected = false;
+try {
+    $splitService->saveSplits($ctx, $icaId, [
+        ['category_id' => 101, 'amount_sek' => '-300.00'],
+        ['category_id' => 102, 'amount_sek' => '-150.00'], // -450.00 != -450.50
+    ]);
+} catch (InvalidArgumentException) {
+    $splitRejected = true;
+}
+$assert($splitRejected, 'SplitService avvisade split med 0,50 kr differens via DecimalMath');
+
+// Spara exakt split (-300.00 Mat + -150.50 Hushållsartiklar, där Hushållsartiklar markeras extraordinär)
+$splitSaved = $splitService->saveSplits($ctx, $icaId, [
+    ['category_id' => 101, 'amount_sek' => '-300.00', 'note' => 'Matvaror'],
+    ['category_id' => 102, 'amount_sek' => '-150.50', 'note' => 'Köksmaskin', 'is_extraordinary' => true, 'extraordinary_note' => 'Engångsköp'],
+]);
+$assert($splitSaved['split_count'] === 2 && $splitSaved['total_sek'] === '-450.50', 'SplitService sparade exakt 2 delrader (-450,50 kr)');
+$mainCatAfterSplit = $pdo->query("SELECT category_id, is_split FROM bank_transactions WHERE id = {$icaId}")->fetch();
+$assert($mainCatAfterSplit['category_id'] === null && (int) $mainCatAfterSplit['is_split'] === 1, 'Huvudradens category_id sattes till NULL och is_split = 1');
+
+// Verifiera BudgetAndForecastEngine i alla 3 lägen (exclude / include / only)
+$engine = new BudgetAndForecastEngine($pdo);
+$ovExclude = $engine->getBudgetOverview(1, 2026, BudgetAndForecastEngine::EXTRAORDINARY_EXCLUDE, 12);
+$ovInclude = $engine->getBudgetOverview(1, 2026, BudgetAndForecastEngine::EXTRAORDINARY_INCLUDE, 12);
+$ovOnly = $engine->getBudgetOverview(1, 2026, BudgetAndForecastEngine::EXTRAORDINARY_ONLY, 12);
+
+$findCatActual = static function (array $overview, int $catId): string {
+    foreach ($overview['groups'] as $g) {
+        foreach ($g['categories'] as $c) {
+            if ((int) $c['id'] === $catId) {
+                return (string) $c['actual_ytd_sek'];
+            }
+        }
+    }
+    return '0.00';
+};
+
+// Mat (101) ska vara 300.00 (från splitten) + 450.50 (från ICA Maxi #2) = 750.50
+$assert($findCatActual($ovExclude, 101) === '750.50', 'BudgetAndForecastEngine summerar Mat (osplittad + split) till 750,50 kr');
+// Hushållsartiklar (102) är extraordinär (150.50): 0.00 i exclude, 150.50 i include & only
+$assert($findCatActual($ovExclude, 102) === '0.00', 'BudgetAndForecastEngine exkluderar extraordinär split i standardläge (exclude)');
+$assert($findCatActual($ovInclude, 102) === '150.50', 'BudgetAndForecastEngine inkluderar extraordinär split i include-läge');
+$assert($findCatActual($ovOnly, 102) === '150.50', 'BudgetAndForecastEngine visar enbart extraordinär split (150,50 kr) i only-läge');
+
+Database::setConnection(null);
+
+echo "\nResultat Fas 1.3: {$passed} godkända, {$failed} misslyckade.\n";
+exit($failed > 0 ? 1 : 0);
+
+// -----------------------------------------------------------------------------
+// Hjälpfunktioner för testdata
+// -----------------------------------------------------------------------------
+
+function createInMemoryPhase13Db(): PDO
+{
+    $pdo = new PDO('sqlite::memory:', null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $pdo->exec('PRAGMA foreign_keys = ON');
+    $pdo->sqliteCreateFunction('MONTH', static fn (string $date): int => (int) substr($date, 5, 2), 1);
+
+    $pdo->exec('CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+    $pdo->exec('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL)');
+    $pdo->exec("CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_category TEXT NOT NULL,
+        institution TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        account_number_enc TEXT NULL,
+        account_number_bidx TEXT NULL,
+        account_number_masked TEXT NULL,
+        currency TEXT NOT NULL DEFAULT 'SEK',
+        opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
+        opening_balance_date TEXT NULL,
+        credit_limit_sek TEXT NULL,
+        interest_rate_pct TEXT NULL,
+        include_in_net_worth INTEGER NOT NULL DEFAULT 1,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        archived_at TEXT NULL
+    )");
+    $pdo->exec("CREATE TABLE import_batches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NULL,
+        source_type TEXT NOT NULL,
+        original_filename TEXT NOT NULL,
+        file_hash_sha256 TEXT NULL,
+        status TEXT NOT NULL DEFAULT 'STAGING',
+        total_rows INTEGER NOT NULL DEFAULT 0,
+        inserted_new INTEGER NOT NULL DEFAULT 0,
+        skipped_duplicates INTEGER NOT NULL DEFAULT 0,
+        skipped_ignored_accounts INTEGER NOT NULL DEFAULT 0,
+        quarantined_rows INTEGER NOT NULL DEFAULT 0,
+        summary_json TEXT NULL,
+        uploaded_by_user_id INTEGER NOT NULL,
+        committed_at TEXT NULL,
+        rolled_back_at TEXT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )");
+    $pdo->exec("CREATE TABLE import_staging_rows (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        import_batch_id INTEGER NOT NULL,
+        row_index INTEGER NOT NULL,
+        row_type TEXT NOT NULL DEFAULT 'BANK_TX',
+        status TEXT NOT NULL DEFAULT 'READY',
+        parsed_json TEXT NULL,
+        raw_row_json TEXT NULL,
+        confidence_pct INTEGER NULL,
+        error_message TEXT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )");
+    $pdo->exec("CREATE TABLE column_header_aliases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NULL,
+        scope_key TEXT NOT NULL UNIQUE,
+        source_profile TEXT NOT NULL,
+        source_header TEXT NOT NULL,
+        canonical_field TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1
+    )");
+    $pdo->exec("CREATE TABLE category_groups (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        flow_type TEXT NOT NULL,
+        color_hex TEXT NOT NULL DEFAULT '#0F766E',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1
+    )");
+    $pdo->exec("CREATE TABLE categories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        category_group_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1
+    )");
+    $pdo->exec('CREATE TABLE budget_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_year INTEGER NOT NULL, version_no INTEGER NOT NULL DEFAULT 1, effective_from_month INTEGER NOT NULL DEFAULT 1, label TEXT NOT NULL, note TEXT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)');
+    $pdo->exec("CREATE TABLE budget_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_version_id INTEGER NOT NULL, category_id INTEGER NOT NULL, month_no INTEGER NOT NULL, amount_sek TEXT NOT NULL DEFAULT '0.00')");
+    $pdo->exec("CREATE TABLE bank_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        import_batch_id INTEGER NULL,
+        booking_date TEXT NOT NULL,
+        value_date TEXT NULL,
+        description_clean TEXT NOT NULL,
+        amount_sek TEXT NOT NULL,
+        running_balance_sek TEXT NULL,
+        intra_day_seq INTEGER NOT NULL DEFAULT 1,
+        row_hash TEXT NOT NULL,
+        category_id INTEGER NULL,
+        categorization_source TEXT NOT NULL DEFAULT 'UNASSIGNED',
+        is_extraordinary INTEGER NOT NULL DEFAULT 0,
+        extraordinary_note TEXT NULL,
+        is_internal_transfer INTEGER NOT NULL DEFAULT 0,
+        is_split INTEGER NOT NULL DEFAULT 0,
+        review_status TEXT NOT NULL DEFAULT 'NEEDS_REVIEW',
+        raw_row_json TEXT NULL,
+        UNIQUE (family_id, row_hash)
+    )");
+    $pdo->exec("CREATE TABLE transaction_splits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        bank_transaction_id INTEGER NOT NULL,
+        category_id INTEGER NOT NULL,
+        amount_sek TEXT NOT NULL,
+        is_extraordinary INTEGER NOT NULL DEFAULT 0,
+        extraordinary_note TEXT NULL,
+        note TEXT NULL
+    )");
+    $pdo->exec("CREATE TABLE categorization_rules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 100,
+        match_type TEXT NOT NULL DEFAULT 'CONTAINS',
+        pattern TEXT NOT NULL,
+        account_id INTEGER NULL,
+        min_amount TEXT NULL,
+        max_amount TEXT NULL,
+        month_mask INTEGER NULL,
+        target_category_id INTEGER NOT NULL,
+        always_review INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        hit_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )");
+    $pdo->exec("CREATE TABLE ai_categorization_suggestions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        bank_transaction_id INTEGER NOT NULL,
+        suggested_category_id INTEGER NOT NULL,
+        confidence_pct INTEGER NOT NULL,
+        reason TEXT NULL,
+        model_name TEXT NULL,
+        status TEXT NOT NULL DEFAULT 'PENDING',
+        decided_by_user_id INTEGER NULL,
+        decided_at TEXT NULL
+    )");
+    $pdo->exec("CREATE TABLE transfer_links (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        from_transaction_id INTEGER NOT NULL,
+        to_transaction_id INTEGER NOT NULL,
+        match_method TEXT NOT NULL DEFAULT 'AUTO',
+        confidence_pct INTEGER NOT NULL DEFAULT 100,
+        created_by_user_id INTEGER NULL
+    )");
+    $pdo->exec('CREATE TABLE fx_rates (id INTEGER PRIMARY KEY AUTOINCREMENT, base_currency TEXT NOT NULL, quote_currency TEXT NOT NULL, rate_date TEXT NOT NULL, rate TEXT NOT NULL)');
+    $pdo->exec("CREATE TABLE ai_usage_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        user_id INTEGER NULL,
+        workflow_type TEXT NOT NULL,
+        model_name TEXT NULL,
+        tokens_in INTEGER NOT NULL DEFAULT 0,
+        tokens_out INTEGER NOT NULL DEFAULT 0,
+        cost_usd TEXT NOT NULL DEFAULT '0.000000',
+        cost_sek TEXT NOT NULL DEFAULT '0.00',
+        fx_usd_sek TEXT NOT NULL DEFAULT '10.500000',
+        latency_ms INTEGER NULL,
+        status TEXT NOT NULL DEFAULT 'SUCCESS',
+        error_code TEXT NULL
+    )");
+    $pdo->exec('CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL)');
+
+    $pdo->exec("INSERT INTO families (id, name) VALUES (1, 'Testfamiljen')");
+    $pdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@familj1.se')");
+
+    return $pdo;
+}
+
+function createSkandiaXlsx(string $path): void
+{
+    $zip = new ZipArchive();
+    $zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+    $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>');
+    $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
+    $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Kreditkort" sheetId="1" r:id="rId1"/></sheets></workbook>');
+    $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>');
+    $zip->addFromString('xl/worksheets/sheet1.xml', '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Köpdatum</t></is></c><c r="B1" t="inlineStr"><is><t>Inköpsställe</t></is></c><c r="C1" t="inlineStr"><is><t>Belopp</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>2026-12-11</t></is></c><c r="B2" t="inlineStr"><is><t>SJ AB</t></is></c><c r="C2" t="inlineStr"><is><t>-1 250,00</t></is></c></row></sheetData></worksheet>');
+    $zip->close();
+}
+
+function createMinimalTextPdf(string $path, string $textLine): void
+{
+    $streamPayload = "BT /F1 12 Tf 50 750 Td (" . $textLine . ") Tj ET";
+    $compressed = gzcompress($streamPayload);
+    $pdf = "%PDF-1.4\n1 0 obj<< /Length " . strlen($compressed) . " /Filter /FlateDecode >>\nstream\n" . $compressed . "\nendstream\nendobj\n%%EOF";
+    file_put_contents($path, $pdf);
+}

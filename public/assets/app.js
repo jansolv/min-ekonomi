@@ -811,6 +811,18 @@ window.MinEkonomiApp = (() => {
       } else {
         window.MinEkonomiSysadmin.mount(pageContent);
       }
+    } else if (activePath === '/transactions') {
+      if (!user.active_family_id) {
+        renderPlaceholderView(pageContent, currentNav);
+      } else {
+        window.MinEkonomiTransactions.mount(pageContent);
+      }
+    } else if (activePath === '/import') {
+      if (!user.active_family_id) {
+        renderPlaceholderView(pageContent, currentNav);
+      } else {
+        window.MinEkonomiImport.mount(pageContent);
+      }
     } else if (activePath === '/budget') {
       if (!user.active_family_id) {
         renderPlaceholderView(pageContent, currentNav);

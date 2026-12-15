@@ -41,6 +41,9 @@ window.MinEkonomiAdmin = (() => {
     accountModal: null, // null | { mode: 'create' | 'edit', account: obj|null }
     snapshotModal: null, // null | { accountId: int, loading: bool, data: obj|null }
     categoryModal: null, // null | { type: 'group' | 'category', mode: 'create' | 'edit', item: obj|null, groupId: int|null }
+    rules: [],
+    ruleSearch: '',
+    ruleModal: null, // null | { mode: 'create' | 'edit', rule: obj|null }
   };
 
   function esc(val) {
@@ -88,6 +91,15 @@ window.MinEkonomiAdmin = (() => {
       } else if (state.activeTab === 'categories') {
         const res = await window.MinEkonomiApp.apiFetch('/api/categories/index.php?include_inactive=1');
         state.categoriesTree = res.data.groups || [];
+      } else if (state.activeTab === 'rules') {
+        const [rulesRes, accRes, catRes] = await Promise.all([
+          window.MinEkonomiApp.apiFetch('/api/rules/index.php?q=' + encodeURIComponent(state.ruleSearch || '')),
+          state.accounts.length ? Promise.resolve(null) : window.MinEkonomiApp.apiFetch('/api/accounts/index.php?include_archived=1'),
+          state.categoriesTree.length ? Promise.resolve(null) : window.MinEkonomiApp.apiFetch('/api/categories/index.php?include_inactive=0'),
+        ]);
+        state.rules = rulesRes.data.rules || [];
+        if (accRes) state.accounts = accRes.data.accounts || [];
+        if (catRes) state.categoriesTree = catRes.data.groups || [];
       } else if (state.activeTab === 'excel-seed') {
         const res = await window.MinEkonomiApp.apiFetch('/api/import/excel-seed.php');
         state.seedBatches = res.data.batches || [];
@@ -111,6 +123,7 @@ window.MinEkonomiAdmin = (() => {
     const tabs = [
       { id: 'accounts', label: 'Konton & Saldon', show: hasFam },
       { id: 'categories', label: 'Kategorier', show: hasFam },
+      { id: 'rules', label: 'Kategoriseringsregler', show: hasFam && admin },
       { id: 'excel-seed', label: 'Excel Seed-import', show: hasFam && admin },
       { id: 'members', label: 'Familjemedlemmar', show: hasFam },
       { id: 'session', label: 'Session & Säkerhet', show: true },
@@ -142,6 +155,8 @@ window.MinEkonomiAdmin = (() => {
       bodyHtml = renderAccountsTab(admin);
     } else if (state.activeTab === 'categories') {
       bodyHtml = renderCategoriesTab(admin);
+    } else if (state.activeTab === 'rules') {
+      bodyHtml = renderRulesTab();
     } else if (state.activeTab === 'excel-seed') {
       bodyHtml = renderExcelSeedTab();
     } else if (state.activeTab === 'members') {
@@ -160,6 +175,7 @@ window.MinEkonomiAdmin = (() => {
       ${renderAccountModal()}
       ${renderSnapshotModal(admin)}
       ${renderCategoryModal()}
+      ${renderRuleModal()}
     `;
 
     bindEvents(container);
@@ -1349,6 +1365,263 @@ window.MinEkonomiAdmin = (() => {
         window.MinEkonomiApp.toast(err.message || 'Kunde inte spara timeout.', 'error');
       }
     });
+
+    // Kategoriseringsregler
+    container.querySelector('#rules-search-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      state.ruleSearch = container.querySelector('#rules-search-input')?.value || '';
+      loadTabData(container);
+    });
+
+    container.querySelector('#add-rule-btn')?.addEventListener('click', () => {
+      state.ruleModal = { mode: 'create', rule: null };
+      render(container);
+    });
+
+    container.querySelectorAll('[data-edit-rule]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const rid = Number(btn.getAttribute('data-edit-rule'));
+        const r = state.rules.find((x) => Number(x.id) === rid) || null;
+        if (r) {
+          state.ruleModal = { mode: 'edit', rule: r };
+          render(container);
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-delete-rule]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const rid = Number(btn.getAttribute('data-delete-rule'));
+        if (!window.confirm('Vill du ta bort denna kategoriseringsregel?')) return;
+        try {
+          await window.MinEkonomiApp.apiFetch('/api/rules/index.php', {
+            method: 'DELETE',
+            body: { id: rid },
+          });
+          window.MinEkonomiApp.toast('Regeln togs bort.', 'success');
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte ta bort regeln.', 'error');
+        }
+      });
+    });
+
+    container.querySelector('#close-rule-modal')?.addEventListener('click', () => {
+      state.ruleModal = null;
+      render(container);
+    });
+
+    container.querySelector('#admin-rule-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const form = e.target;
+      let monthMask = 0;
+      form.querySelectorAll('[data-rule-month]:checked').forEach((cb) => {
+        monthMask |= (1 << Number(cb.getAttribute('data-rule-month')));
+      });
+
+      const payload = {
+        priority: Number(form.querySelector('[name="priority"]')?.value || 100),
+        match_type: form.querySelector('[name="match_type"]')?.value || 'CONTAINS',
+        pattern: form.querySelector('[name="pattern"]')?.value || '',
+        target_category_id: Number(form.querySelector('[name="target_category_id"]')?.value || 0),
+        account_id: form.querySelector('[name="account_id"]')?.value || null,
+        min_amount: form.querySelector('[name="min_amount"]')?.value || null,
+        max_amount: form.querySelector('[name="max_amount"]')?.value || null,
+        month_mask: monthMask > 0 ? monthMask : null,
+        always_review: Boolean(form.querySelector('[name="always_review"]')?.checked),
+        is_active: Boolean(form.querySelector('[name="is_active"]')?.checked),
+      };
+
+      const isEdit = state.ruleModal?.mode === 'edit' && state.ruleModal?.rule?.id;
+      if (isEdit) {
+        payload.id = state.ruleModal.rule.id;
+      }
+
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/rules/index.php', {
+          method: isEdit ? 'PATCH' : 'POST',
+          body: payload,
+        });
+        state.ruleModal = null;
+        window.MinEkonomiApp.toast(isEdit ? 'Regel uppdaterad.' : 'Regel skapad.', 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara regeln.', 'error');
+      }
+    });
+  }
+
+  function renderRulesTab() {
+    return `
+      <div class="space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
+          <form id="rules-search-form" class="flex items-center gap-2">
+            <input type="text" id="rules-search-input" value="${esc(state.ruleSearch)}" placeholder="Sök mönster eller kategori…"
+              class="w-72 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:border-teal-600 focus:outline-none">
+            <button type="submit" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">Sök</button>
+          </form>
+          <button type="button" id="add-rule-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
+            + Ny kategoriseringsregel
+          </button>
+        </div>
+
+        <div class="overflow-hidden rounded-xl border border-slate-200 bg-white">
+          ${state.rules.length === 0 ? `
+            <div class="p-10 text-center text-sm text-slate-500">Inga kategoriseringsregler hittades.</div>
+          ` : `
+            <table class="min-w-full divide-y divide-slate-200 text-sm">
+              <thead class="bg-slate-50 text-xs font-medium uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th class="px-4 py-3 text-right">Prio</th>
+                  <th class="px-4 py-3 text-left">Mönster</th>
+                  <th class="px-4 py-3 text-left">Kontext (Konto / Belopp / Mån)</th>
+                  <th class="px-4 py-3 text-left">Målkategori</th>
+                  <th class="px-4 py-3 text-left">Flaggor</th>
+                  <th class="px-4 py-3 text-right">Träffar</th>
+                  <th class="px-4 py-3 text-right">Åtgärder</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${state.rules.map((r) => {
+                  const ctxParts = [];
+                  if (r.account_display_name) ctxParts.push(r.account_display_name);
+                  if (r.min_amount !== null || r.max_amount !== null) {
+                    ctxParts.push(`${r.min_amount ?? '0'}–${r.max_amount ?? '∞'} kr`);
+                  }
+                  if (r.month_mask) ctxParts.push('Säsongsmask');
+                  return `
+                    <tr class="hover:bg-slate-50/70 ${!r.is_active ? 'opacity-50' : ''}">
+                      <td class="px-4 py-2.5 text-right text-xs font-semibold tabular-nums text-slate-600">${r.priority}</td>
+                      <td class="px-4 py-2.5">
+                        <span class="font-medium text-slate-900">${esc(r.pattern)}</span>
+                        <span class="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">${esc(r.match_type)}</span>
+                      </td>
+                      <td class="px-4 py-2.5 text-xs text-slate-600 tabular-nums">${ctxParts.length ? esc(ctxParts.join(' · ')) : '<span class="text-slate-400">Statisk</span>'}</td>
+                      <td class="px-4 py-2.5 text-xs">
+                        <span class="font-medium text-slate-900">${esc(r.category_name)}</span>
+                        <span class="text-slate-400">(${esc(r.group_name)})</span>
+                      </td>
+                      <td class="px-4 py-2.5">
+                        ${r.always_review ? '<span class="rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-[10px] font-semibold text-amber-800">always_review</span>' : ''}
+                      </td>
+                      <td class="px-4 py-2.5 text-right text-xs tabular-nums text-slate-500">${r.hit_count}</td>
+                      <td class="px-4 py-2.5 text-right whitespace-nowrap">
+                        <button type="button" data-edit-rule="${r.id}" class="text-xs font-semibold text-teal-700 hover:text-teal-900 mr-2">Redigera</button>
+                        <button type="button" data-delete-rule="${r.id}" class="text-xs font-semibold text-rose-600 hover:text-rose-800">Radera</button>
+                      </td>
+                    </tr>
+                  `;
+                }).join('')}
+              </tbody>
+            </table>
+          `}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderRuleModal() {
+    const m = state.ruleModal;
+    if (!m) return '';
+    const r = m.rule || {};
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Maj', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dec'];
+    const mask = Number(r.month_mask || 0);
+
+    return `
+      <div class="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
+        <div class="w-full max-w-xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+          <h3 class="text-base font-semibold text-slate-900">${m.mode === 'edit' ? 'Redigera kategoriseringsregel' : 'Ny kategoriseringsregel'}</h3>
+          <form id="admin-rule-form" class="mt-4 space-y-3.5">
+            <div class="grid grid-cols-4 gap-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Prioritet (lägst först)</label>
+                <input type="number" name="priority" value="${esc(r.priority ?? 100)}" min="1" max="65000" required
+                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm tabular-nums">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Matchning</label>
+                <select name="match_type" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                  ${['CONTAINS', 'STARTS_WITH', 'EXACT', 'REGEX'].map((mt) => `
+                    <option value="${mt}" ${r.match_type === mt ? 'selected' : ''}>${mt}</option>
+                  `).join('')}
+                </select>
+              </div>
+              <div class="col-span-2">
+                <label class="block text-xs font-medium text-slate-600">Mönster / Nyckelord</label>
+                <input type="text" name="pattern" value="${esc(r.pattern || '')}" required placeholder="T.ex. Ellevio"
+                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Målkategori</label>
+                <select name="target_category_id" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                  <option value="">Välj kategori…</option>
+                  ${state.categoriesTree.map((g) => `
+                    <optgroup label="${esc(g.name)}">
+                      ${(g.categories || []).map((c) => `
+                        <option value="${c.id}" ${Number(r.target_category_id) === Number(c.id) ? 'selected' : ''}>${esc(c.name)}</option>
+                      `).join('')}
+                    </optgroup>
+                  `).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Konto (valfri kontext)</label>
+                <select name="account_id" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                  <option value="">Alla konton</option>
+                  ${state.accounts.map((a) => `
+                    <option value="${a.id}" ${Number(r.account_id) === Number(a.id) ? 'selected' : ''}>${esc(a.display_name)}</option>
+                  `).join('')}
+                </select>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Min belopp (valfri, kr)</label>
+                <input type="text" name="min_amount" value="${esc(r.min_amount ?? '')}" placeholder="T.ex. 1500"
+                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm tabular-nums">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Max belopp (valfri, kr)</label>
+                <input type="text" name="max_amount" value="${esc(r.max_amount ?? '')}" placeholder="T.ex. 8000"
+                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm tabular-nums">
+              </div>
+            </div>
+
+            <div>
+              <label class="block text-xs font-medium text-slate-600 mb-1">Månadsmask (valfri — lämna tom för alla månader)</label>
+              <div class="flex flex-wrap gap-2">
+                ${months.map((lbl, idx) => `
+                  <label class="inline-flex items-center gap-1 text-xs text-slate-700">
+                    <input type="checkbox" data-rule-month="${idx}" ${(mask & (1 << idx)) !== 0 ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
+                    ${lbl}
+                  </label>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="flex flex-wrap gap-4 pt-1">
+              <label class="flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input type="checkbox" name="always_review" ${r.always_review ? 'checked' : ''} class="rounded border-slate-300 text-amber-600">
+                Kräv manuell granskning (always_review)
+              </label>
+              <label class="flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input type="checkbox" name="is_active" ${r.is_active !== false ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
+                Aktiv regel
+              </label>
+            </div>
+
+            <div class="flex justify-end gap-2 pt-3">
+              <button type="button" id="close-rule-modal" class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
+              <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">Spara regel</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
   }
 
   return {

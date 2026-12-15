@@ -38,7 +38,7 @@ final class XlsxReader
             throw new RuntimeException('PHP-tilläggen zip och simplexml krävs för Excel-import.');
         }
 
-        if (!is_file($filePath) || !is_readable($filePath)) {
+        if (!is_file($filePath)) {
             throw new RuntimeException('Excel-filen kan inte läsas.');
         }
 

@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.7)
+# Användarguide: Min Ekonomi (v1.8)
 
-> **Version:** v1.7 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.8 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -59,11 +59,37 @@
   - Klicka på **+ Skapa budgetrevidering** (`FAMILY_ADMIN`) och välj startmånad (t.ex. `Jul`) — historiska månader (`Jan–Jun`) förblir oförändrade medan framtida månader förifylls i den nya versionen (`v2`) och avgränsas visuellt med en vertikal streckad linje.
   - Växla mellan **Aktuell budget** och **Jämför med ursprunglig (v1)** samt styr om extraordinära poster ska ingå i **Utfall YTD** och **Helårsprognos** (`Utfall YTD + återstående budget`). Längst ned visas summor för intäkter, utgifter, resultat, sparande och sparkvot (%).
 
-## 5. Import av transaktioner & Avanza-pensionsfilter
-- Import från Skandiabanken (CSV/Excel), Avanza (`transaktioner.csv` / `positioner.csv` inkl. permanent ignorering av privata pensionskonton) samt skärmdumpar/PDF via OCR-staging. *(Fylls i vid Fas 1.3–1.5)*
+## 5. Import av transaktioner (`/import` — `FAMILY_ADMIN`, `FAMILY_MEMBER`)
+- **Ladda upp bankfil (`Skandiabanken` & `Generisk bank-CSV`):**
+  1. Gå till **Import & Avstämning** (`/import`) och välj fliken **Ladda upp bankfil**.
+  2. Välj **Skandiabanken (.xlsx / .csv / text-PDF)** för Skandiabankens bankkonton (Allkonto, lönekonto, sparkonto) och kreditkort, eller **Generisk bank-CSV / Excel** för övriga banker (SHB, SEB, Swedbank, Nordea m.fl.).
+  3. Lämna målkonto på **Automatisk kontoidentifiering (Blind Index)** om filen innehåller kontonummer, eller välj målkonto manuellt i listan.
+  4. Vid generisk bank-CSV: klicka på **Förhandsgranska & mappa kolumner** för att mappa kolumnerna (*Bokföringsdag*, *Beskrivning*, *Belopp*, ev. *Saldo*) och spara mappningen automatiskt för bankprofilen inför framtida importer.
+  5. Släpp filen i uppladdningszonen och klicka på **Importera transaktioner**. Uppladdade källfiler raderas alltid omedelbart efter slutförd eller misslyckad import.
+- **Dubblettskydd (`Intra_Day_Sequence` + `Row_Hash`):**
+  - Överlappande datumintervall från tidigare exporter hoppas automatiskt över, medan flera identiska köp samma dag (t.ex. två köp på samma belopp hos samma butik) behålls via löpnummer per dag.
+- **Karantän (`/import` → *Karantän* — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - Rader med oläsbart datum, saknat belopp eller formatavvikelse hamnar i **Karantän** med tydligt felmeddelande. Du kan rätta datum, beskrivning och belopp direkt i listan och klicka på **Importera rad**, eller **Avfärda** raden.
+- **Batchhistorik & One-Click Rollback (`/import` → *Batchhistorik* — rollback endast `FAMILY_ADMIN`):**
+  - I fliken **Batchhistorik** visas alla importer med antal nya rader, överhoppade dubbletter, karantänrader och status (`COMMITTED` / `ROLLED_BACK`).
+  - `FAMILY_ADMIN` kan klicka på **Rulla tillbaka batch** (med bekräftelsedialog) för att i en databastransaktion radera samtliga transaktioner, splittar, AI-förslag och transfer-länkar som hör till den batchen.
+- *(Avanza-pensionsfilter & AI Vision/OCR för skärmdumpar tillkommer i Fas 1.4–1.5.)*
 
-## 6. Transaktioner, Kategorisering & Extraordinära poster
-- Arbeta i *Att granska*-kön, hantera tvetydiga leverantörer (t.ex. Ellevio/Fortum), splitta transaktioner och flagga extraordinära poster. *(Fylls i vid Fas 1.3)*
+## 6. Transaktioner, Granskningskö, Splittar & Extraordinära poster (`/transactions` & `/admin`)
+- **Flikar & Filter (`/transactions` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - Växla mellan flikarna **Alla transaktioner**, **Att granska** (med röd/amber antal-badge), **Extraordinära** och **Interna överföringar**.
+  - Filtrera på fritext, konto, kategori, datumintervall och kategoriseringsstatus.
+- **4-stegs Hybrid Kategorisering & Tvetydiga leverantörer (t.ex. Ellevio/Fortum):**
+  1. **Interna överföringar (`⇄`):** Överföringar mellan familjens egna konton och kreditkortsbetalningar inom ±3 bankdagar kopplas automatiskt och exkluderas från budgetutfallet.
+  2. **Statiska & kontextuella regler (`Regel`):** Prioriterade nyckelordsregler samt kontextuella regler med beloppsintervall, konto och/eller månadsmask (t.ex. för att skilja *Ellevio* mellan *Hus - el* och *Nfj - el*).
+  3. **Batchad AI-kategorisering (`AI XX %`):** Okategoriserade rader (tvättade från kontonummer via `PiiScrubber`) skickas i batch om max 30 st. Håll muspekaren över `AI XX %`-badgen för att läsa AI:ns korta motivering. Poster med konfidens `< 85 %` eller flaggan `Tvetydig` (`always_review = 1`) hamnar i **Att granska**.
+  4. **Snabbåtgärder per rad:** Klicka på **✓** (1-klicksgodkännande), **✎** (sökbar kategoriväljare), **⚡** (markera som extraordinär med anteckning), **✂** (splitta) eller **+** (skapa regel direkt av transaktionen). Du kan även kryssa i flera rader och klicka på **Godkänn markerade**.
+- **Splittade transaktioner (`✂ Splittad (N)`):**
+  - Klicka på **✂** för att dela upp ett kvitto/transaktion i två eller flera delrader med olika kategorier och egen `⚡ Extraordinär`-flagga. Live-räknaren visar *Återstår att fördela* och aktiverar **Spara splittar** först när differensen är exakt `0,00 kr`. Klicka på `✂ Splittad (N)`-badgen i tabellen för att expandera delraderna direkt under huvudraden.
+- **Extraordinära poster (`⚡ Extraordinär`):**
+  - Markera engångshändelser med **⚡** + anteckning. De exkluderas automatiskt från ordinarie budgetutfall i `/budget` om du inte väljer *Inkl. extraordinära* eller *Endast extraordinära*.
+- **Kategoriseringsregler (`/admin` → *Kategoriseringsregler* — endast `FAMILY_ADMIN`):**
+  - Lista, sök, skapa, redigera, prioritera och radera regler inklusive kontextuella villkor (`account_id`, `min_amount`, `max_amount`, månadsmask och `always_review`).
 
 ## 7. Investeringar & Portföljuppföljning
 - Kontomatris, innehav, GAV, avkastning mot OMXSPI och drill-down per värdepapper. *(Fylls i vid Fas 1.4)*
@@ -106,3 +132,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.5 | 2026-12-15 | Dokumenterade import av detaljerade intäktskategorier från fliken `Budget inkomster` (kolumn A, D–O) samt automatisk deduplicering/rensning av samlingsraden `Intäkter / Lön`. |
 | v1.6 | 2026-12-15 | Uppdaterade Excel Seed-guiden till att läsa `Budgetuträkning 2026 ny.xlsx` från `Budget utgifter`, `Budget inkomster`, `Budget Diagram` och `Avstämning!C1` (istället för `Inmatning budget`) samt visa kontrollerade årssummor i importkvittot. |
 | v1.7 | 2026-12-15 | Dokumenterade ny-seedning via knappen **Rensa kategorier, regler & budgetar** (inkl. transaktionsspärr), rekommenderad seed-ordning (1. budgetfil, 2. regelfil), global dubblettspärr, normalisering av `Studiellån` → `Studielån` samt automatisk mappning av sammanslagna kategorinamn. |
+| v1.8 | 2026-12-15 | Fyllde i Avsnitt 5 (Bankimport, Karantän & Rollback) och Avsnitt 6 (Transaktioner, Granskningskö, 4-stegs Hybrid Kategorisering, Splittar, Extraordinära poster & Regeladmin) för Fas 1.3. |

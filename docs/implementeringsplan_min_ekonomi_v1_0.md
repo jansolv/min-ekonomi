@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.3)
+# Implementeringsplan: Min Ekonomi (v1.4)
 
-> **Version:** v1.3 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.4 | **Senast uppdaterad:** 2026-12-15
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation v1.0** och **Arkitekturspecifikation v1.0**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -57,21 +57,21 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
   * [x] **Budget & Prognos (`/budget`, `BudgetAndForecastEngine.php`, `/api/budget/{index,revisions}.php`, `budget.js`, `admin.js`):** 12-månaders matris med sticky kolumner, tangentbordsnavigering, snabbverktyg (*Samma alla månader*, *Fördela kvartalsvis*, *Kopiera föregående år*), löpande budgetrevidering (`effective_from_month` med jämförelse mot v1) samt deterministisk helårsprognos (`bcmath`, 0 AI-tokens) och CLI-verifiering (`tests/verify_phase1_2.php`).
 
-### Fas 1.3: Transaktionsimport & 4-stegs Hybrid Kategorisering
+### Fas 1.3: Transaktionsimport & 4-stegs Hybrid Kategorisering *(Levererad)*
 
 **Mål:** Möjliggöra ren, dubblettfri import av banktransaktioner med snabb hybrid kategorisering, splittar och extraordinära poster.
 
 * **Leveranser:**
 
-  * `SkandiabankenImporter.php` (`.xlsx` och `.csv` för bankkonton och kreditkort) + `GenericBankCsvImporter.php` med `column_header_aliases`.
+  * [x] `SkandiabankenImporter.php` (`.xlsx`, `.csv` i UTF-8/Windows-1252 och förberedd text-PDF via `zlib` för bankkonton och kreditkort) + `GenericBankCsvImporter.php` med `column_header_aliases` samt `BankRowNormalizer.php`.
 
-  * `Intra_Day_Sequence` + SHA-256 `Row_Hash`-deduplicering, karantänkö, batchhistorik med one-click rollback samt omedelbar `unlink()`-radering av källfiler.
+  * [x] `BankImportService.php`: `Intra_Day_Sequence` + SHA-256 `Row_Hash`-deduplicering, karantänkö (`import_staging_rows`), batchhistorik med one-click rollback (`/api/import/{bank,quarantine,rollback}.php`) samt omedelbar `unlink()`-radering av källfiler.
 
-  * `TransferMatcher.php` (automatisk matchning av interna överföringar och kreditkortsbetalningar).
+  * [x] `TransferMatcher.php` (automatisk matchning av interna överföringar och kreditkortsbetalningar inom ±3 bankdagar).
 
-  * `CategorizationPipeline.php`: Statiska regler → Kontextuella belopps-/kontoregler (t.ex. Ellevio/Fortum) → Batchad AI-kategorisering via `MindStudioClient.php` + `AiUsageLogger.php`.
+  * [x] `CategorizationPipeline.php`: Statiska regler → Kontextuella belopps-/kontoregler (t.ex. Ellevio/Fortum) → Batchad AI-kategorisering via `MindStudioClient.php` (PII-tvättad) + `AiUsageLogger.php` (`ai_usage_logs`) → Human-in-the-Loop (`TransactionService.php`, `RuleService.php`, `/api/transactions/*`, `/api/rules/index.php`).
 
-  * **Transaktionsvy & Granskningskö (`/transactions`):** Sök/filter, snabbgranskning av AI-förslag (1-klicks godkännande + *"Skapa regel"*), inline-kategorisering, split-modal (`transaction_splits`) samt toggle för extraordinära poster (`is_extraordinary`).
+  * [x] **Transaktionsvy & Granskningskö (`/transactions`, `/import`, `/admin`):** Sök/filter, snabbgranskning av AI-förslag (1-klicksgodkännande, batchgodkännande + *"Skapa regel"*), inline-kategorisering, split-modal (`SplitService.php`, `transaction_splits`), toggle för extraordinära poster (`is_extraordinary`), import-/karantän-/rollback-vy samt regeladministration i `/admin` och CLI-verifiering (`tests/verify_phase1_3.php`).
 
 ### Fas 1.4: Investeringsmodul (Okalen-kärna) & Avanza Pensionsfilter
 
@@ -121,3 +121,4 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | v1.1 | 2026-12-15 | Lade till `VERSION` och `AppVersion.php` under Fas 1.1 samt införde standardiserad dokumentversionshantering. |
 | v1.2 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.2 (Konton, Kategorier, Excel Seed, Familjemedlemmar, Budget & Prognos) som levererade. |
 | v1.3 | 2026-12-15 | Uppdaterade Fas 1.2 Excel Seed Importer-beskrivningen till att spegla läsning från `Budget utgifter`, `Budget inkomster`, `Budget Diagram` och `Avstämning!C1` istället för `Inmatning budget`. |
+| v1.4 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.3 (Bankimport, Karantän, Rollback, TransferMatcher, 4-stegs CategorizationPipeline, SplitService, Extraordinära poster & PC-vyer) som levererade. |

@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.7)
+# Arkitekturspecifikation: Min Ekonomi (v1.8)
 
-> **Version:** v1.7 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.8 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -142,17 +142,19 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
     /accounts/                # index (CRUD 6 kontoklasser), snapshots (saldosnapshots & kontrollpunkter)
     /categories/              # index (CRUD huvud-/underkategorier & svensk standardmall 13/43)
     /family/                  # members (familjemedlemmar & inbjudningar)
-    /import/                  # excel-seed (engångsimport .xlsx/.xlsm med global dubblettspärr, sammanslagningsalias, Studiellån->Studielån, ersättning av årsbudgetrader & omedelbar unlink), reset-seed (POST, FAMILY_ADMIN + CSRF: transaktionell FK-rensning av familjens seed-data med spärr om bank_transactions/transaction_splits finns)
+    /import/                  # excel-seed, reset-seed, bank (Skandiabanken/Generisk CSV/XLSX/text-PDF + kolumninspektion), quarantine (rätta/importera eller avfärda), rollback (POST FAMILY_ADMIN + CSRF)
+    /transactions/            # index (lista/filter + manuell pipeline-omkörning), review (VERIFIED/MANUAL + skapa regel), split (CRUD transaction_splits med bcmath-validering), update (is_extraordinary + note)
+    /rules/                   # index (CRUD categorization_rules inkl. kontextuella villkor)
     /budget/                  # index (matris & helårsprognos), revisions (v2+ & kopiera föregående år)
-  /assets/                    # styles.css, app.js, sysadmin.js, budget.js, admin.js (utökas i Fas 1.3–1.5)
+  /assets/                    # styles.css, app.js, sysadmin.js, budget.js, transactions.js, import.js, admin.js
 /src/
   bootstrap.php
   /Core/                      # Config, AppVersion, Database, Auth, TenantContext, TenantGuard, CryptoService, PiiScrubber, Response, Mailer, DecimalMath
   /Services/
     /Accounts/                # AccountService (6 kontoklasser, kryptering, snapshots & avstämning)
     /Budget/                  # BudgetAndForecastEngine, CategoryService
-    /Transactions/            # CategorizationPipeline, TransferMatcher, SplitService
-    /Import/                  # XlsxReader, ExcelSeedImporter, SkandiabankenImporter, GenericBankCsvImporter, AvanzaImporter, AvanzaAccountGate, CorporateActionEngine, VisionOcrStagingAdapter
+    /Transactions/            # CategorizationPipeline, TransferMatcher, SplitService, TransactionService, RuleService
+    /Import/                  # XlsxReader, ExcelSeedImporter, BankRowNormalizer, SkandiabankenImporter, GenericBankCsvImporter, BankImportService, AvanzaImporter, AvanzaAccountGate, CorporateActionEngine, VisionOcrStagingAdapter
     /Investments/             # PortfolioOverviewService, PriceSyncService
     /Chat/                    # ChatContextBuilder, ChatService
     /AI/                      # MindStudioClient, AiUsageLogger
@@ -164,6 +166,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 /tests/
   verify_phase1_1.php         # CLI-verifiering av CryptoService, PiiScrubber, DecimalMath, AppVersion & TenantContext
   verify_phase1_2.php         # CLI-verifiering av kontokryptering, standardmall, BudgetAndForecastEngine & ExcelSeedImporter
+  verify_phase1_3.php         # CLI-verifiering av Bankimport, Intra_Day_Sequence, Row_Hash, Karantän, Rollback, TransferMatcher, 4-stegs CategorizationPipeline & SplitService
 ```
 
 ### 4.5 Cron-konvention på Miss Hosting (cPanel)
@@ -194,3 +197,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.5 | 2026-12-15 | Lade till stöd i `ExcelSeedImporter` för fliken `Budget inkomster` (rad 3+, kolumn A & D–O) och automatisk borttagning/deduplicering av samlingsraden `Intäkter / Lön` för att undvika dubbelräkning. |
 | v1.6 | 2026-12-15 | Bytte budgetkällan i `ExcelSeedImporter` från ofullständiga `Inmatning budget` till `Budget utgifter` (block + `Summa:`/fallback, D–O), `Budget inkomster` (A, D–O), `Budget Diagram` (huvudkategorier) och `Avstämning!C1` (+ valfritt `target_year` i `/api/import/excel-seed.php`) med kontrollerade årssummor i importkvittot. |
 | v1.7 | 2026-12-15 | Lade till skyddad reset-endpoint `POST /api/import/reset-seed.php` (`ExcelSeedImporter::resetSeedData()` i FK-ordning med transaktionsspärr) samt global dubblettspärr på `(family_id, LOWER(TRIM(name)))`, normalisering av `Studiellån` → `Studielån`, ersättning av `budget_lines` per målversion/år och alias-mappning av sammanslagna kategorinamn. |
+| v1.8 | 2026-12-15 | Dokumenterade Fas 1.3-moduler (`BankRowNormalizer`, `SkandiabankenImporter`, `GenericBankCsvImporter`, `BankImportService`, `TransferMatcher`, `CategorizationPipeline`, `SplitService`, `TransactionService`, `RuleService`, `MindStudioClient`, `AiUsageLogger`), endpoints under `/api/{import,transactions,rules}/*` samt `tests/verify_phase1_3.php`. |

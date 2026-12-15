@@ -1,0 +1,422 @@
+<?php
+
+declare(strict_types=1);
+
+namespace MinEkonomi\Services\Import;
+
+use PDO;
+use RuntimeException;
+
+/**
+ * Deterministisk importör för Skandiabanken (0 AI-tokens):
+ * - Bankkonton (Allkonto, lönekonto, sparkonto) och Kreditkort i .xlsx och .csv
+ * - Förberedd text-PDF-parser (zlib FlateDecode)
+ * - Automatisk kontonummerdetektering för Blind Index-matchning.
+ */
+final class SkandiabankenImporter
+{
+    private const DEFAULT_ALIASES = [
+        'bokföringsdag'   => 'booking_date',
+        'bokf.dag'        => 'booking_date',
+        'bokf dag'        => 'booking_date',
+        'bokföringsdatum' => 'booking_date',
+        'datum'           => 'booking_date',
+        'köpdatum'        => 'booking_date',
+        'transaktionsdag' => 'booking_date',
+        'valutadag'       => 'value_date',
+        'beskrivning'     => 'description',
+        'text'            => 'description',
+        'inköpsställe'    => 'description',
+        'mottagare'       => 'description',
+        'belopp'          => 'amount_sek',
+        'belopp (sek)'    => 'amount_sek',
+        'belopp sek'      => 'amount_sek',
+        'saldo'           => 'running_balance_sek',
+        'valuta'          => 'currency',
+    ];
+
+    private ?PDO $pdo;
+
+    public function __construct(?PDO $pdo = null)
+    {
+        $this->pdo = $pdo;
+    }
+
+    /**
+     * Parsar en Skandiabanken-fil (.xlsx, .csv eller text-.pdf).
+     *
+     * @return array<string, mixed>
+     */
+    public function parseFile(string $filePath, string $originalFilename, ?int $familyId = null): array
+    {
+        if (!is_file($filePath)) {
+            throw new RuntimeException('Den uppladdade filen kunde inte läsas.');
+        }
+
+        $ext = strtolower(pathinfo($originalFilename, PATHINFO_EXTENSION));
+        if ($ext === '') {
+            $head = @file_get_contents($filePath, false, null, 0, 5);
+            if ($head !== false && str_starts_with($head, 'PK')) {
+                $ext = 'xlsx';
+            } elseif ($head !== false && str_starts_with($head, '%PDF')) {
+                $ext = 'pdf';
+            } else {
+                $ext = 'csv';
+            }
+        }
+
+        if ($ext === 'xlsx' || $ext === 'xlsm') {
+            return $this->parseXlsx($filePath, $familyId);
+        }
+
+        if ($ext === 'pdf') {
+            return $this->parseTextPdf($filePath);
+        }
+
+        if ($ext === 'csv' || $ext === 'txt') {
+            return $this->parseCsv($filePath, $familyId);
+        }
+
+        throw new RuntimeException(sprintf('Filformatet ".%s" stöds inte av SkandiabankenImporter.', $ext));
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function parseXlsx(string $filePath, ?int $familyId): array
+    {
+        $reader = new XlsxReader($filePath);
+        $sheetNames = $reader->getSheetNames();
+        if ($sheetNames === []) {
+            throw new RuntimeException('Excel-filen innehåller inga arbetsblad.');
+        }
+
+        $rows = [];
+        foreach ($sheetNames as $name) {
+            $candidate = $reader->readSheetRows($name);
+            if (count($candidate) > count($rows)) {
+                $rows = $candidate;
+            }
+        }
+
+        return $this->parseTabularRows($rows, 'SKANDIABANKEN_XLSX', $familyId);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function parseCsv(string $filePath, ?int $familyId): array
+    {
+        $parsed = BankRowNormalizer::parseCsvFile($filePath);
+        return $this->parseTabularRows($parsed['rows'], 'SKANDIABANKEN_CSV', $familyId);
+    }
+
+    /**
+     * Gemensam parser för tabulära rader (XLSX och CSV).
+     *
+     * @param list<list<string>> $rows
+     * @return array<string, mixed>
+     */
+    private function parseTabularRows(array $rows, string $sourceType, ?int $familyId): array
+    {
+        if ($rows === []) {
+            throw new RuntimeException('Filen innehåller inga rader.');
+        }
+
+        $aliases = $this->loadAliases($familyId);
+        $detectedAccount = null;
+        $headerRowIdx = null;
+        $colMap = [];
+        $headerLabels = [];
+
+        // Sök bland de första 20 raderna efter kontonummer och rubrikrad
+        $scanLimit = min(20, count($rows));
+        for ($i = 0; $i < $scanLimit; $i++) {
+            $row = $rows[$i];
+
+            if ($detectedAccount === null) {
+                $detectedAccount = $this->detectAccountNumberInRow($row);
+            }
+
+            $candidateMap = [];
+            foreach ($row as $colIdx => $cell) {
+                $norm = BankRowNormalizer::normalizeHeader((string) $cell);
+                if ($norm !== '' && isset($aliases[$norm])) {
+                    $canonical = $aliases[$norm];
+                    if (!isset($candidateMap[$canonical])) {
+                        $candidateMap[$canonical] = $colIdx;
+                    }
+                }
+            }
+
+            if (isset($candidateMap['booking_date'], $candidateMap['amount_sek']) && isset($candidateMap['description'])) {
+                $headerRowIdx = $i;
+                $colMap = $candidateMap;
+                $headerLabels = $row;
+                break;
+            }
+        }
+
+        if ($headerRowIdx === null) {
+            throw new RuntimeException(
+                'Kunde inte hitta Skandiabankens kolumnrubriker (förväntar t.ex. Bokföringsdag/Datum, Beskrivning/Inköpsställe och Belopp).'
+            );
+        }
+
+        $isCreditCard = false;
+        foreach ($headerLabels as $lbl) {
+            $norm = BankRowNormalizer::normalizeHeader((string) $lbl);
+            if ($norm === 'inköpsställe' || $norm === 'köpdatum') {
+                $isCreditCard = true;
+                break;
+            }
+        }
+
+        $parsedRows = [];
+        $rowCount = count($rows);
+        for ($i = $headerRowIdx + 1; $i < $rowCount; $i++) {
+            $row = $rows[$i];
+            $assoc = $this->buildAssocRawRow($headerLabels, $row);
+
+            $rawDate = (string) ($row[$colMap['booking_date']] ?? '');
+            $rawValueDate = isset($colMap['value_date']) ? (string) ($row[$colMap['value_date']] ?? '') : '';
+            $rawDesc = (string) ($row[$colMap['description']] ?? '');
+            $rawAmount = (string) ($row[$colMap['amount_sek']] ?? '');
+            $rawBalance = isset($colMap['running_balance_sek']) ? (string) ($row[$colMap['running_balance_sek']] ?? '') : '';
+
+            // Hoppa över eventuella summeringsrader längst ned
+            $descNorm = mb_strtolower(trim($rawDesc), 'UTF-8');
+            if ($rawDate === '' && ($descNorm === 'summa' || $descNorm === 'totalt' || $rawAmount === '')) {
+                continue;
+            }
+
+            $bookingDate = BankRowNormalizer::normalizeDate($rawDate);
+            $valueDate = $rawValueDate !== '' ? BankRowNormalizer::normalizeDate($rawValueDate) : null;
+            $descClean = BankRowNormalizer::cleanDescription($rawDesc);
+            $amountSek = BankRowNormalizer::normalizeAmount($rawAmount);
+            $balanceSek = $rawBalance !== '' ? BankRowNormalizer::normalizeAmount($rawBalance) : null;
+
+            $errors = [];
+            if ($bookingDate === null) {
+                $errors[] = 'Ogiltigt eller saknat bokföringsdatum';
+            }
+            if ($descClean === '') {
+                $errors[] = 'Saknad transaktionstext/beskrivning';
+            }
+            if ($amountSek === null) {
+                $errors[] = 'Ogiltigt eller saknat belopp';
+            }
+
+            $parsedRows[] = [
+                'row_index'           => $i + 1,
+                'valid'               => $errors === [],
+                'booking_date'        => $bookingDate,
+                'value_date'          => $valueDate,
+                'description_clean'   => $descClean,
+                'amount_sek'          => $amountSek,
+                'running_balance_sek' => $balanceSek,
+                'error_message'       => $errors !== [] ? implode('; ', $errors) : null,
+                'raw_row'             => $assoc,
+            ];
+        }
+
+        return [
+            'source_type'             => $sourceType,
+            'sub_profile'             => $isCreditCard ? 'SKANDIABANKEN_CREDIT_CARD' : 'SKANDIABANKEN_BANK',
+            'institution'             => 'Skandiabanken',
+            'detected_account_number' => $detectedAccount,
+            'rows'                    => $parsedRows,
+        ];
+    }
+
+    /**
+     * Förberedd text-PDF-parser byggd på inbyggd zlib (gzuncompress på FlateDecode-strömmar).
+     *
+     * @return array<string, mixed>
+     */
+    private function parseTextPdf(string $filePath): array
+    {
+        if (!extension_loaded('zlib')) {
+            throw new RuntimeException('PHP-tillägget zlib krävs för att läsa text-PDF.');
+        }
+
+        $content = @file_get_contents($filePath);
+        if ($content === false || !str_starts_with($content, '%PDF')) {
+            throw new RuntimeException('Filen är inte en giltig PDF.');
+        }
+
+        $textChunks = [];
+
+        // Extrahera stream ... endstream block (både komprimerade med FlateDecode och okomprimerade)
+        if (preg_match_all('/stream\r?\n(.*?)\r?\nendstream/s', $content, $matches)) {
+            foreach ($matches[1] as $streamData) {
+                $decoded = @gzuncompress($streamData);
+                if ($decoded === false) {
+                    // Vissa PDF:er har extra zlib-header eller saknar FlateDecode
+                    $decoded = @gzinflate($streamData);
+                }
+                $candidate = is_string($decoded) ? $decoded : $streamData;
+                if (str_contains($candidate, 'Tj') || str_contains($candidate, 'TJ')) {
+                    $textChunks[] = $this->extractPdfTextOperators($candidate);
+                }
+            }
+        }
+
+        $fullText = trim(implode("\n", array_filter($textChunks)));
+        if ($fullText === '') {
+            throw new RuntimeException(
+                'PDF-filen saknar maskinläsbar text (troligen en skannad bild-PDF). Använd CSV/XLSX eller AI Vision/OCR (Fas 1.5).'
+            );
+        }
+
+        $detectedAccount = null;
+        $parsedRows = [];
+        $lines = preg_split('/\r?\n/', $fullText) ?: [];
+        $lineIdx = 0;
+
+        foreach ($lines as $line) {
+            $lineIdx++;
+            $trimmed = trim($line);
+            if ($trimmed === '') {
+                continue;
+            }
+
+            if ($detectedAccount === null) {
+                $detectedAccount = $this->detectAccountNumberInRow([$trimmed]);
+            }
+
+            // Matcha typisk transaktionsrad i kontoutdrag: YYYY-MM-DD  Beskrivning  -1 234,56  [12 345,67]
+            if (preg_match('/^(\d{4}-\d{2}-\d{2})\s+(.+?)\s+([−\-+]?\d[\d\s\x{00A0}]*[,.]\d{2})(?:\s+([−\-+]?\d[\d\s\x{00A0}]*[,.]\d{2}))?$/u', $trimmed, $m) === 1) {
+                $bookingDate = BankRowNormalizer::normalizeDate($m[1]);
+                $descClean = BankRowNormalizer::cleanDescription($m[2]);
+                $amountSek = BankRowNormalizer::normalizeAmount($m[3]);
+                $balanceSek = isset($m[4]) && $m[4] !== '' ? BankRowNormalizer::normalizeAmount($m[4]) : null;
+
+                $parsedRows[] = [
+                    'row_index'           => $lineIdx,
+                    'valid'               => $bookingDate !== null && $descClean !== '' && $amountSek !== null,
+                    'booking_date'        => $bookingDate,
+                    'value_date'          => null,
+                    'description_clean'   => $descClean,
+                    'amount_sek'          => $amountSek,
+                    'running_balance_sek' => $balanceSek,
+                    'error_message'       => ($bookingDate !== null && $amountSek !== null) ? null : 'Kunde inte tolka PDF-rad',
+                    'raw_row'             => ['pdf_line' => $trimmed],
+                ];
+            }
+        }
+
+        if ($parsedRows === []) {
+            throw new RuntimeException('Kunde inte hitta några transaktionsrader i text-PDF:en.');
+        }
+
+        return [
+            'source_type'             => 'PDF_TEXT',
+            'sub_profile'             => 'SKANDIABANKEN_BANK',
+            'institution'             => 'Skandiabanken',
+            'detected_account_number' => $detectedAccount,
+            'rows'                    => $parsedRows,
+        ];
+    }
+
+    private function extractPdfTextOperators(string $stream): string
+    {
+        $lines = [];
+        // Samla text inom parenteser följt av Tj eller i array [...] TJ
+        if (preg_match_all('/\(([^()]*)\)\s*Tj|\[(.*?)\]\s*TJ/s', $stream, $matches, PREG_SET_ORDER)) {
+            $current = [];
+            foreach ($matches as $m) {
+                if ($m[1] !== '') {
+                    $current[] = $this->unescapePdfString($m[1]);
+                } elseif (!empty($m[2])) {
+                    if (preg_match_all('/\(([^()]*)\)/', $m[2], $inner)) {
+                        $current[] = implode('', array_map([$this, 'unescapePdfString'], $inner[1]));
+                    }
+                }
+            }
+            if ($current !== []) {
+                $lines[] = implode(' ', $current);
+            }
+        }
+        return implode("\n", $lines);
+    }
+
+    private function unescapePdfString(string $str): string
+    {
+        return str_replace(['\\(', '\\)', '\\\\', '\\n', '\\r', '\\t'], ['(', ')', '\\', "\n", "\r", "\t"], $str);
+    }
+
+    /**
+     * Försöker hitta kontonummer eller maskat kortnummer i metadata-rader (t.ex. "Kontonummer: 9159-123.456-4").
+     *
+     * @param list<string> $row
+     */
+    private function detectAccountNumberInRow(array $row): ?string
+    {
+        $joined = implode(' ', $row);
+        if (preg_match('/(?:kontonr|kontonummer|konto|kortnummer|kort)\s*[:\-]?\s*([0-9][0-9\s.\-]{5,22}[0-9])/iu', $joined, $m) === 1) {
+            return trim($m[1]);
+        }
+        // Svenskt clearing+kontonummer fristående i tidig metarad (t.ex. 9159-123.456-4 eller 9159 123 456 4)
+        if (preg_match('/\b(\d{4}[\s\-]\d{2,4}[\s.\-]?\d{3,4}(?:[\s.\-]?\d{1,4})?)\b/', $joined, $m) === 1) {
+            return trim($m[1]);
+        }
+        return null;
+    }
+
+    /**
+     * @return array<string, string> normalized_header => canonical_field
+     */
+    private function loadAliases(?int $familyId): array
+    {
+        $map = self::DEFAULT_ALIASES;
+        if ($this->pdo === null) {
+            return $map;
+        }
+
+        try {
+            $sql = "SELECT source_header, canonical_field, family_id
+                    FROM column_header_aliases
+                    WHERE is_active = 1
+                      AND source_profile IN ('SKANDIABANKEN_BANK', 'SKANDIABANKEN_CREDIT_CARD')";
+            $params = [];
+            if ($familyId !== null) {
+                $sql .= ' AND (family_id IS NULL OR family_id = :fid)';
+                $params[':fid'] = $familyId;
+            } else {
+                $sql .= ' AND family_id IS NULL';
+            }
+            $sql .= ' ORDER BY CASE WHEN family_id IS NULL THEN 0 ELSE 1 END ASC';
+
+            $stmt = $this->pdo->prepare($sql);
+            $stmt->execute($params);
+            foreach ($stmt->fetchAll() as $row) {
+                $norm = BankRowNormalizer::normalizeHeader((string) $row['source_header']);
+                if ($norm !== '') {
+                    $map[$norm] = (string) $row['canonical_field'];
+                }
+            }
+        } catch (\Throwable) {
+            // Fall tillbaka på inbyggda alias om tabellen saknas i isolerade enhetstester
+        }
+
+        return $map;
+    }
+
+    /**
+     * @param list<string> $headers
+     * @param list<string> $row
+     * @return array<string, string>
+     */
+    private function buildAssocRawRow(array $headers, array $row): array
+    {
+        $assoc = [];
+        foreach ($row as $idx => $val) {
+            $key = isset($headers[$idx]) && trim($headers[$idx]) !== ''
+                ? trim($headers[$idx])
+                : ('col_' . ($idx + 1));
+            $assoc[$key] = $val;
+        }
+        return $assoc;
+    }
+}
