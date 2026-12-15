@@ -44,8 +44,22 @@ if ($method === 'GET') {
     ]);
 }
 
-// POST: ladda upp .xlsx / .xlsm för Excel Seed-import (endast FAMILY_ADMIN)
+// POST: antingen JSON-åtgärd (cleanup_misimported) eller multipart filuppladdning (.xlsx / .xlsm) — endast FAMILY_ADMIN
 $ctx = TenantGuard::requireFamilyAdmin(true);
+$contentType = strtolower((string) ($_SERVER['CONTENT_TYPE'] ?? ''));
+
+if (str_contains($contentType, 'application/json')) {
+    $body = Response::readJsonBody();
+    $action = strtolower(trim((string) ($body['action'] ?? '')));
+
+    if ($action === 'cleanup_misimported') {
+        $importer = new ExcelSeedImporter();
+        $cleanup = $importer->cleanupMisimportedAccountCategories($ctx);
+        Response::ok(['cleanup' => $cleanup]);
+    }
+
+    Response::error('Okänd åtgärd för Excel Seed-endpointen.', 400, 'INVALID_ACTION');
+}
 
 if (!isset($_FILES['file']) || !is_array($_FILES['file'])) {
     Response::error('Ingen fil laddades upp (fältet "file" saknas).', 400, 'FILE_MISSING');
@@ -93,11 +107,12 @@ $mode = strtoupper(trim((string) ($_POST['mode'] ?? ExcelSeedImporter::MODE_AUTO
 $fallbackYear = isset($_POST['budget_year']) && ctype_digit((string) $_POST['budget_year'])
     ? (int) $_POST['budget_year']
     : null;
+$cleanupMisimported = ($_POST['cleanup_misimported'] ?? '1') !== '0';
 
 $importer = new ExcelSeedImporter();
 
 try {
-    $receipt = $importer->importFromTempFile($ctx, $tmpPath, $originalName, $mode, $fallbackYear);
+    $receipt = $importer->importFromTempFile($ctx, $tmpPath, $originalName, $mode, $fallbackYear, $cleanupMisimported);
     Response::ok($receipt, [], 201);
 } catch (RuntimeException|InvalidArgumentException $e) {
     if (is_file($tmpPath)) {

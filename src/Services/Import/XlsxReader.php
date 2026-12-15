@@ -10,6 +10,9 @@ use ZipArchive;
 
 /**
  * Ren PHP .xlsx/.xlsm-läsare byggd enbart på inbyggda ZipArchive + SimpleXML (0 vendor/-beroenden).
+ *
+ * Mappar varje <c>-nod strikt via dess r-attribut (t.ex. r="E10" -> rad 10, kolumn 'E')
+ * så att utelämnade tomma celler i Excel-XML aldrig förskjuter kolumner.
  */
 final class XlsxReader
 {
@@ -17,7 +20,7 @@ final class XlsxReader
     private const NS_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
     private const NS_PKG_REL = 'http://schemas.openxmlformats.org/package/2006/relationships';
 
-    /** @var array<string, string> Fliknamn => intern ZIP-sökväg */
+    /** @var array<string, string> Fliknamn => normaliserad intern ZIP-sökväg */
     private array $sheetPaths = [];
 
     /** @var list<string> */
@@ -62,11 +65,12 @@ final class XlsxReader
     }
 
     /**
-     * Läser samtliga rader i en namngiven flik som 0-indexerade kolumnarrayer.
+     * Läser samtliga rader i en flik mappade på exakt Excel-radnummer (1-baserat)
+     * och exakt kolumnbokstav ('A', 'B', ..., 'E', 'F', ..., 'P', 'AA') från varje <c r="..."> attribut.
      *
-     * @return list<array<int, string>>
+     * @return array<int, array<string, string>> [rowNumber => ['A' => '...', 'E' => '...']]
      */
-    public function readSheetRows(string $sheetName): array
+    public function readSheetRowsByColumnLetter(string $sheetName): array
     {
         if (!isset($this->sheetPaths[$sheetName])) {
             throw new RuntimeException(sprintf('Fliken "%s" hittades inte i Excel-filen.', $sheetName));
@@ -87,11 +91,11 @@ final class XlsxReader
         }
 
         $sheetXml = $this->parseXml($xmlContent);
-        $sheetXml->registerXPathNamespace('m', self::NS_MAIN);
-
-        $rows = [];
-        $sheetData = $sheetXml->children(self::NS_MAIN)->sheetData ?? $sheetXml->sheetData;
-        if (!$sheetData) {
+        $sheetData = $sheetXml->children(self::NS_MAIN)->sheetData;
+        if (count($sheetData) === 0) {
+            $sheetData = $sheetXml->sheetData;
+        }
+        if (count($sheetData) === 0) {
             return [];
         }
 
@@ -100,62 +104,113 @@ final class XlsxReader
             $rowNodes = $sheetData->row;
         }
 
+        $rows = [];
+        $fallbackRowNum = 0;
+
         foreach ($rowNodes as $rowNode) {
-            $rowValues = [];
-            $maxCol = -1;
-            $autoCol = 0;
+            $rowAttrs = $rowNode->attributes();
+            $rowNum = (isset($rowAttrs['r']) && ctype_digit((string) $rowAttrs['r']))
+                ? (int) (string) $rowAttrs['r']
+                : ($fallbackRowNum + 1);
+            $fallbackRowNum = $rowNum;
 
             $cellNodes = $rowNode->children(self::NS_MAIN)->c;
             if (count($cellNodes) === 0) {
                 $cellNodes = $rowNode->c;
             }
 
+            $rowMap = [];
+            $hasNonEmpty = false;
+
             foreach ($cellNodes as $cell) {
                 $attrs = $cell->attributes();
-                $ref = isset($attrs['r']) ? (string) $attrs['r'] : '';
-                $colIdx = $ref !== '' ? self::columnReferenceToIndex($ref) : $autoCol;
-                $autoCol = $colIdx + 1;
+                $ref = isset($attrs['r']) ? trim((string) $attrs['r']) : '';
+                if ($ref === '' || preg_match('/^([A-Z]+)(\d+)$/i', $ref, $m) !== 1) {
+                    // Strikt: utan giltigt cell-r-attribut (t.ex. "E10") kan vi inte lita på kolumnpositionen
+                    continue;
+                }
+
+                $colLetter = strtoupper($m[1]);
+                $cellRowNum = (int) $m[2];
+                if ($cellRowNum > 0) {
+                    $rowNum = $cellRowNum;
+                }
 
                 $type = isset($attrs['t']) ? (string) $attrs['t'] : '';
                 $value = $this->extractCellValue($cell, $type);
 
-                $rowValues[$colIdx] = $value;
-                if ($colIdx > $maxCol) {
-                    $maxCol = $colIdx;
+                if ($value !== '') {
+                    $hasNonEmpty = true;
                 }
+                $rowMap[$colLetter] = $value;
             }
 
-            if ($maxCol >= 0) {
-                $normalized = [];
-                $hasNonEmpty = false;
-                for ($c = 0; $c <= $maxCol; $c++) {
-                    $val = $rowValues[$c] ?? '';
-                    if ($val !== '') {
-                        $hasNonEmpty = true;
-                    }
-                    $normalized[$c] = $val;
-                }
-                if ($hasNonEmpty) {
-                    $rows[] = $normalized;
-                }
+            if ($hasNonEmpty) {
+                $rows[$rowNum] = $rowMap;
             }
         }
 
+        ksort($rows);
         return $rows;
     }
 
-    public static function columnReferenceToIndex(string $cellRef): int
+    /**
+     * Bakåtkompatibel läsare som returnerar 0-indexerade kolumnarrayer baserat på strikta kolumnbokstäver.
+     *
+     * @return list<array<int, string>>
+     */
+    public function readSheetRows(string $sheetName): array
     {
-        if (preg_match('/^([A-Z]+)/i', $cellRef, $m) !== 1) {
+        $byLetter = $this->readSheetRowsByColumnLetter($sheetName);
+        $result = [];
+
+        foreach ($byLetter as $rowMap) {
+            $maxIdx = -1;
+            $indexed = [];
+            foreach ($rowMap as $colLetter => $val) {
+                $idx = self::columnLetterToIndex($colLetter);
+                $indexed[$idx] = $val;
+                if ($idx > $maxIdx) {
+                    $maxIdx = $idx;
+                }
+            }
+            if ($maxIdx >= 0) {
+                $dense = [];
+                for ($c = 0; $c <= $maxIdx; $c++) {
+                    $dense[$c] = $indexed[$c] ?? '';
+                }
+                $result[] = $dense;
+            }
+        }
+
+        return $result;
+    }
+
+    public static function columnLetterToIndex(string $columnLetter): int
+    {
+        $letters = strtoupper(trim($columnLetter));
+        if (preg_match('/^([A-Z]+)/', $letters, $m) !== 1) {
             return 0;
         }
-        $letters = strtoupper($m[1]);
+        $letters = $m[1];
         $index = 0;
         $len = strlen($letters);
         for ($i = 0; $i < $len; $i++) {
             $index = ($index * 26) + (ord($letters[$i]) - ord('A') + 1);
         }
         return $index - 1;
+    }
+
+    public static function indexToColumnLetter(int $index): string
+    {
+        $n = $index + 1;
+        $letters = '';
+        while ($n > 0) {
+            $rem = ($n - 1) % 26;
+            $letters = chr(ord('A') + $rem) . $letters;
+            $n = intdiv($n - 1, 26);
+        }
+        return $letters;
     }
 
     private function loadWorkbookMetadata(): void
@@ -170,16 +225,16 @@ final class XlsxReader
             $relsXmlStr = $zip->getFromName('xl/_rels/workbook.xml.rels');
 
             if ($workbookXmlStr === false || $relsXmlStr === false) {
-                throw new RuntimeException('Excel-filen saknar workbook.xml eller relationer.');
+                throw new RuntimeException('Excel-filen saknar workbook.xml eller workbook.xml.rels.');
             }
 
-            // Ladda sharedStrings om de finns
+            // Ladda sharedStrings.xml om den finns (inkl. rich-text <r><t>-noder)
             $sharedXmlStr = $zip->getFromName('xl/sharedStrings.xml');
             if ($sharedXmlStr !== false) {
                 $this->parseSharedStrings($sharedXmlStr);
             }
 
-            // Mappa rId => target-sökväg
+            // Mappa rId => normaliserad ZIP-sökväg oavsett om Target är relativ eller absolut
             $relsXml = $this->parseXml($relsXmlStr);
             $relMap = [];
             $relNodes = $relsXml->children(self::NS_PKG_REL)->Relationship;
@@ -189,18 +244,18 @@ final class XlsxReader
             foreach ($relNodes as $rel) {
                 $attrs = $rel->attributes();
                 $id = (string) ($attrs['Id'] ?? '');
-                $target = ltrim((string) ($attrs['Target'] ?? ''), '/');
+                $target = (string) ($attrs['Target'] ?? '');
                 if ($id !== '' && $target !== '') {
-                    if (!str_starts_with($target, 'xl/')) {
-                        $target = 'xl/' . $target;
-                    }
-                    $relMap[$id] = $target;
+                    $relMap[$id] = $this->resolveZipTarget('xl', $target);
                 }
             }
 
             $wbXml = $this->parseXml($workbookXmlStr);
-            $sheetsContainer = $wbXml->children(self::NS_MAIN)->sheets ?? $wbXml->sheets;
-            if (!$sheetsContainer) {
+            $sheetsContainer = $wbXml->children(self::NS_MAIN)->sheets;
+            if (count($sheetsContainer) === 0) {
+                $sheetsContainer = $wbXml->sheets;
+            }
+            if (count($sheetsContainer) === 0) {
                 throw new RuntimeException('Inga arbetsblad hittades i Excel-filen.');
             }
 
@@ -214,6 +269,7 @@ final class XlsxReader
                 $relAttrs = $sheet->attributes(self::NS_REL);
                 $name = (string) ($attrs['name'] ?? '');
                 $rId = (string) ($relAttrs['id'] ?? $attrs['id'] ?? '');
+
                 if ($name !== '' && $rId !== '' && isset($relMap[$rId])) {
                     $this->sheetPaths[$name] = $relMap[$rId];
                 }
@@ -223,6 +279,9 @@ final class XlsxReader
         }
     }
 
+    /**
+     * Parsar xl/sharedStrings.xml med strikt stöd för både vanliga <t>-noder och rich-text <r><t>-noder.
+     */
     private function parseSharedStrings(string $xmlContent): void
     {
         $xml = $this->parseXml($xmlContent);
@@ -232,28 +291,67 @@ final class XlsxReader
         }
 
         foreach ($siNodes as $si) {
-            $children = $si->children(self::NS_MAIN);
-            if (isset($children->t)) {
-                $this->sharedStrings[] = (string) $children->t;
-            } elseif (isset($children->r)) {
-                $parts = [];
-                foreach ($children->r as $run) {
-                    $runMain = $run->children(self::NS_MAIN);
-                    $parts[] = (string) ($runMain->t ?? $run->t ?? '');
-                }
-                $this->sharedStrings[] = implode('', $parts);
-            } elseif (isset($si->t)) {
-                $this->sharedStrings[] = (string) $si->t;
-            } else {
-                $this->sharedStrings[] = '';
-            }
+            $this->sharedStrings[] = $this->extractRichTextContainer($si);
         }
+    }
+
+    private function extractRichTextContainer(SimpleXMLElement $container): string
+    {
+        $main = $container->children(self::NS_MAIN);
+
+        // Vanlig enkel sträng: <si><t>Text</t></si> eller <is><t>Text</t></is>
+        if (count($main->t) > 0) {
+            $parts = [];
+            foreach ($main->t as $tNode) {
+                $parts[] = (string) $tNode;
+            }
+            return implode('', $parts);
+        }
+
+        // Rich-text-runs: <si><r><rPr>...</rPr><t>Del 1</t></r><r><t>Del 2</t></r></si>
+        if (count($main->r) > 0) {
+            $parts = [];
+            foreach ($main->r as $run) {
+                $runMain = $run->children(self::NS_MAIN);
+                if (count($runMain->t) > 0) {
+                    foreach ($runMain->t as $tNode) {
+                        $parts[] = (string) $tNode;
+                    }
+                } elseif (count($run->t) > 0) {
+                    foreach ($run->t as $tNode) {
+                        $parts[] = (string) $tNode;
+                    }
+                }
+            }
+            return implode('', $parts);
+        }
+
+        // Fallback utan namespace
+        if (count($container->t) > 0) {
+            $parts = [];
+            foreach ($container->t as $tNode) {
+                $parts[] = (string) $tNode;
+            }
+            return implode('', $parts);
+        }
+
+        if (count($container->r) > 0) {
+            $parts = [];
+            foreach ($container->r as $run) {
+                foreach ($run->t as $tNode) {
+                    $parts[] = (string) $tNode;
+                }
+            }
+            return implode('', $parts);
+        }
+
+        return '';
     }
 
     private function extractCellValue(SimpleXMLElement $cell, string $type): string
     {
         $main = $cell->children(self::NS_MAIN);
-        $vNode = isset($main->v) ? $main->v : ($cell->v ?? null);
+        $vNode = count($main->v) > 0 ? $main->v : (count($cell->v) > 0 ? $cell->v : null);
 
         if ($type === 's') {
             $idx = $vNode !== null ? (int) (string) $vNode : -1;
@@ -261,30 +359,47 @@ final class XlsxReader
         }
 
         if ($type === 'inlineStr') {
-            $isNode = isset($main->is) ? $main->is : ($cell->is ?? null);
-            if ($isNode !== null) {
-                $isMain = $isNode->children(self::NS_MAIN);
-                if (isset($isMain->t)) {
-                    return trim((string) $isMain->t);
-                }
-                if (isset($isMain->r)) {
-                    $parts = [];
-                    foreach ($isMain->r as $run) {
-                        $rMain = $run->children(self::NS_MAIN);
-                        $parts[] = (string) ($rMain->t ?? $run->t ?? '');
-                    }
-                    return trim(implode('', $parts));
-                }
-                return trim((string) ($isNode->t ?? ''));
-            }
-            return '';
+            $isNode = count($main->is) > 0 ? $main->is : (count($cell->is) > 0 ? $cell->is : null);
+            return $isNode !== null ? trim($this->extractRichTextContainer($isNode)) : '';
+        }
+
+        if ($type === 'str') {
+            return $vNode !== null ? trim((string) $vNode) : '';
         }
 
         if ($type === 'b') {
             return ((string) $vNode) === '1' ? 'TRUE' : 'FALSE';
         }
 
+        if ($type === 'e') {
+            // Formel-felvärden som #N/A eller #REF! ignoreras som tomma
+            return '';
+        }
+
         return $vNode !== null ? trim((string) $vNode) : '';
+    }
+
+    private function resolveZipTarget(string $baseDir, string $target): string
+    {
+        $normalized = str_replace('\\', '/', trim($target));
+        if (str_starts_with($normalized, '/')) {
+            return ltrim($normalized, '/');
+        }
+
+        $segments = explode('/', trim($baseDir, '/') . '/' . $normalized);
+        $resolved = [];
+        foreach ($segments as $seg) {
+            if ($seg === '' || $seg === '.') {
+                continue;
+            }
+            if ($seg === '..') {
+                array_pop($resolved);
+                continue;
+            }
+            $resolved[] = $seg;
+        }
+
+        return implode('/', $resolved);
     }
 
     private function parseXml(string $xmlContent): SimpleXMLElement

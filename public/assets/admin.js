@@ -36,6 +36,7 @@ window.MinEkonomiAdmin = (() => {
     membersData: null,
     seedBatches: [],
     lastSeedReceipt: null,
+    lastCleanupResult: null,
     accountModal: null, // null | { mode: 'create' | 'edit', account: obj|null }
     snapshotModal: null, // null | { accountId: int, loading: bool, data: obj|null }
     categoryModal: null, // null | { type: 'group' | 'category', mode: 'create' | 'edit', item: obj|null, groupId: int|null }
@@ -354,10 +355,53 @@ window.MinEkonomiAdmin = (() => {
 
   function renderExcelSeedTab() {
     const receipt = state.lastSeedReceipt;
-    const receiptHtml = receipt
-      ? `
+    const cleanupOnly = state.lastCleanupResult;
+
+    let receiptHtml = '';
+    if (receipt) {
+      const s = receipt.stats || {};
+      const rowsPerYear = s.budget_rows_per_year || {};
+      const linesPerYear = s.budget_lines_per_year || {};
+      const yearKeys = Object.keys(rowsPerYear).sort();
+      const budgetPerYearHtml =
+        yearKeys.length > 0
+          ? `<div class="mt-3 flex flex-wrap gap-2 text-xs">
+              ${yearKeys
+                .map(
+                  (yr) =>
+                    `<span class="inline-flex items-center rounded-md border border-emerald-200 bg-white px-2.5 py-1 font-medium text-slate-800 tabular-nums">${esc(yr)}: ${rowsPerYear[yr]} rader (${linesPerYear[yr] || 0} celler)</span>`
+                )
+                .join('')}
+            </div>`
+          : '';
+
+      const cleanupInfo = s.cleanup;
+      const cleanupNote =
+        cleanupInfo && (cleanupInfo.deleted_categories > 0 || cleanupInfo.deleted_groups > 0)
+          ? `<div class="mt-2.5 text-xs text-emerald-900">
+              <strong>Automatisk städning:</strong> Tog bort ${cleanupInfo.deleted_groups} felimporterade huvudkategorier och ${cleanupInfo.deleted_categories} underkategorier (kontonamn).
+            </div>`
+          : '';
+
+      const unmatched = s.unmatched_rows || [];
+      const unmatchedHtml =
+        unmatched.length > 0
+          ? `<div class="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+              <div class="font-semibold">Ommatchade rader (${s.unmatched_count || unmatched.length} st):</div>
+              <ul class="mt-1.5 list-disc pl-5 space-y-0.5 max-h-36 overflow-y-auto">
+                ${unmatched
+                  .map(
+                    (u) =>
+                      `<li><span class="tabular-nums">Rad ${esc(u.row)}</span> (${esc(u.sheet || '')}): <strong>${esc(u.value)}</strong> — ${esc(u.reason)}</li>`
+                  )
+                  .join('')}
+              </ul>
+            </div>`
+          : '';
+
+      receiptHtml = `
         <div class="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-950">
-          <div class="flex items-center justify-between">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="font-semibold">Import slutförd — ${esc(receipt.filename)} (Batch #${receipt.batch_id})</span>
             <span class="rounded-full bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-xs font-medium text-emerald-800">
               ${receipt.source_deleted ? '✓ Källfil raderad omedelbart' : 'Källfil rensad'}
@@ -366,21 +410,41 @@ window.MinEkonomiAdmin = (() => {
           <div class="mt-2.5 grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
             <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
               <div class="text-slate-500">Huvudkategorier</div>
-              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">+${receipt.stats.groups_created}</div>
+              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.groups_total ?? s.groups_created ?? 0} <span class="text-xs font-normal text-emerald-700">(+${s.groups_created ?? 0} nya)</span></div>
             </div>
             <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
               <div class="text-slate-500">Underkategorier</div>
-              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">+${receipt.stats.categories_created}</div>
+              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.categories_total ?? s.categories_created ?? 0} <span class="text-xs font-normal text-emerald-700">(+${s.categories_created ?? 0} nya)</span></div>
             </div>
             <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
               <div class="text-slate-500">Kategoriregler</div>
-              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${receipt.stats.rules_upserted} (${receipt.stats.rules_created} nya)</div>
+              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.rules_upserted ?? 0} <span class="text-xs font-normal text-emerald-700">(${s.rules_created ?? 0} nya)</span></div>
             </div>
             <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
               <div class="text-slate-500">Budgetceller</div>
-              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${receipt.stats.budget_lines_upserted}</div>
+              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.budget_lines_upserted ?? 0}</div>
             </div>
           </div>
+          ${budgetPerYearHtml}
+          ${cleanupNote}
+          ${unmatchedHtml}
+        </div>
+      `;
+    }
+
+    const cleanupBanner = cleanupOnly
+      ? `
+        <div class="rounded-xl border border-slate-200 bg-white p-4 text-xs text-slate-700">
+          <div class="font-semibold text-slate-900">Rensning av felimporterade kontokategorier slutförd</div>
+          <p class="mt-1 tabular-nums">
+            Borttagna huvudkategorier: <strong>${cleanupOnly.deleted_groups}</strong> · Borttagna underkategorier: <strong>${cleanupOnly.deleted_categories}</strong>
+            ${cleanupOnly.skipped_in_use?.length ? ` · Hoppade över (används av transaktion/budget): ${esc(cleanupOnly.skipped_in_use.join(', '))}` : ''}
+          </p>
+          ${
+            cleanupOnly.deleted_group_names?.length || cleanupOnly.deleted_category_names?.length
+              ? `<p class="mt-1 text-slate-500">Rensat: ${esc([...(cleanupOnly.deleted_group_names || []), ...(cleanupOnly.deleted_category_names || [])].join(', '))}</p>`
+              : '<p class="mt-1 text-slate-500">Inga oanvända kontonamn hittades i kategoriregistret.</p>'
+          }
         </div>
       `
       : '';
@@ -409,21 +473,31 @@ window.MinEkonomiAdmin = (() => {
 
     return `
       <div class="space-y-5">
-        <div class="rounded-xl border border-teal-200 bg-teal-50/60 px-4 py-3 text-xs text-teal-950">
-          <strong>Dataminimering &amp; säkerhet:</strong> Uppladdade Excel-filer parsas direkt i ren PHP (<code>ZipArchive</code> + <code>SimpleXML</code>) och <strong>raderas omedelbart från servern</strong> så snart importen slutförts eller avbrutits. Inga banktransaktioner importeras från Excel.
+        <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50/60 px-4 py-3 text-xs text-teal-950">
+          <div>
+            <strong>Dataminimering &amp; exakt kolumnläsning:</strong> Uppladdade Excel-filer parsas via exakt kolumnbokstav (<code>ZipArchive</code> + <code>SimpleXML</code>) och <strong>raderas omedelbart</strong> efter slutförd/avbruten import. Inga konton (kolumn A–C) eller transaktioner importeras.
+          </div>
+          <button type="button" id="cleanup-misimported-btn" class="shrink-0 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100">
+            Rensa oanvända felimporterade kategorier
+          </button>
         </div>
 
+        ${cleanupBanner}
         ${receiptHtml}
 
         <div class="grid grid-cols-1 gap-5 lg:grid-cols-2">
           <!-- Kort 1: Regler & Kategorier -->
           <form id="excel-seed-rules-form" class="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
             <div>
-              <span class="inline-flex rounded bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">Steg 1 · Fliken "Hjälp data"</span>
-              <h3 class="mt-2 text-base font-semibold text-slate-900">Kategoriträd &amp; 232 regler</h3>
-              <p class="mt-1 text-xs text-slate-500">Ladda upp <code>Ekonomiuppföljning v4.xlsm</code>. Tvetydiga leverantörer (t.ex. Ellevio &amp; Fortum) markeras automatiskt med <code>always_review = 1</code>.</p>
+              <span class="inline-flex rounded bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">Steg 1 · Fliken "Hjälp data" (kolumn E/F &amp; H/I)</span>
+              <h3 class="mt-2 text-base font-semibold text-slate-900">13 huvudkategorier, 43 underkategorier &amp; 232 regler</h3>
+              <p class="mt-1 text-xs text-slate-500">Ladda upp <code>Ekonomiuppföljning v4.xlsm</code>. Kolumn A–C (konton) ignoreras helt; E=Underkategori, F=Huvudkategori, H=Innehåller, I=Kategori. <em>Ellevio</em> och <em>Fortum</em> flaggas automatiskt med <code>always_review = 1</code>.</p>
             </div>
             <input type="hidden" name="mode" value="RULES">
+            <label class="inline-flex items-center gap-2 text-xs text-slate-600">
+              <input type="checkbox" name="cleanup_misimported" value="1" checked class="rounded border-slate-300 text-teal-700">
+              Rensa oanvända felimporterade kontokategorier automatiskt före import
+            </label>
             <input type="file" name="file" accept=".xlsx,.xlsm" required class="block w-full rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3 text-xs text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-teal-700 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-teal-800">
             <button type="submit" class="w-full rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
               Importera kategorier &amp; regler
@@ -433,13 +507,13 @@ window.MinEkonomiAdmin = (() => {
           <!-- Kort 2: Budgetar 2025-2026 -->
           <form id="excel-seed-budget-form" class="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
             <div>
-              <span class="inline-flex rounded bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">Steg 2 · Fliken "Inmatning budget"</span>
+              <span class="inline-flex rounded bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">Steg 2 · Fliken "Inmatning budget" (kolumn A–P)</span>
               <h3 class="mt-2 text-base font-semibold text-slate-900">Månadsbudgetar (2025–2026)</h3>
-              <p class="mt-1 text-xs text-slate-500">Ladda upp <code>Budgetuträkning 2026 ny.xlsx</code>. Idempotent import till <code>v1</code> — kan köras om utan dubbletter.</p>
+              <p class="mt-1 text-xs text-slate-500">Ladda upp <code>Budgetuträkning 2026 ny.xlsx</code>. Läser A=Typ, B=Huvudkategori, C=Kategori, D=År, E–P=Jan–Dec. Saknade kategorier skapas automatiskt under sin huvudkategori.</p>
             </div>
             <input type="hidden" name="mode" value="BUDGET">
             <div class="flex items-center gap-2">
-              <label for="seed-fallback-year" class="text-xs text-slate-600 shrink-0">Standardår (om ej angivet i fil):</label>
+              <label for="seed-fallback-year" class="text-xs text-slate-600 shrink-0">Reservår (om kolumn D är tom):</label>
               <input id="seed-fallback-year" type="number" name="budget_year" value="2026" min="2020" max="2035" class="w-24 rounded-md border border-slate-300 px-2.5 py-1 text-xs tabular-nums">
             </div>
             <input type="file" name="file" accept=".xlsx,.xlsm" required class="block w-full rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3 text-xs text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-teal-700 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-teal-800">
@@ -1082,7 +1156,35 @@ window.MinEkonomiAdmin = (() => {
       }
     });
 
-    // Excel Seed-import
+    // Excel Seed-import & Rensning av felimporterade kontokategorier
+    container.querySelector('#cleanup-misimported-btn')?.addEventListener('click', async (e) => {
+      if (
+        !window.confirm(
+          'Rensa oanvända kategorier som matchar kontonamn (Allkonto, Åsas konto, Bilkonto m.fl.)? Kategorier med transaktioner eller aktiva budgetbelopp rörs aldrig.'
+        )
+      ) {
+        return;
+      }
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/import/excel-seed.php', {
+          method: 'POST',
+          body: { action: 'cleanup_misimported' },
+        });
+        state.lastCleanupResult = res.data.cleanup;
+        const total = (res.data.cleanup.deleted_groups || 0) + (res.data.cleanup.deleted_categories || 0);
+        window.MinEkonomiApp.toast(
+          total > 0 ? `Rensade ${total} felimporterade kategoriposter.` : 'Inga felimporterade kontokategorier hittades.',
+          'success'
+        );
+        render(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Rensning misslyckades.', 'error');
+        btn.disabled = false;
+      }
+    });
+
     ['#excel-seed-rules-form', '#excel-seed-budget-form'].forEach((selector) => {
       const form = container.querySelector(selector);
       form?.addEventListener('submit', async (e) => {
@@ -1094,6 +1196,9 @@ window.MinEkonomiAdmin = (() => {
 
         try {
           const fd = new FormData(form);
+          if (form.id === 'excel-seed-rules-form' && !form.querySelector('input[name="cleanup_misimported"]')?.checked) {
+            fd.set('cleanup_misimported', '0');
+          }
           const res = await window.MinEkonomiApp.apiUpload('/api/import/excel-seed.php', fd);
           state.lastSeedReceipt = res.data;
           window.MinEkonomiApp.toast('Excel Seed-import klar och källfilen har raderats.', 'success');

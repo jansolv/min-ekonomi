@@ -8,7 +8,11 @@ declare(strict_types=1);
  *   1. Kontokryptering, Blind Index & maskning över flera kontoklasser
  *   2. Svensk standardmall (13 huvud- / 43 underkategorier)
  *   3. BudgetAndForecastEngine (v1 + revidering v2 fr.o.m. månad 7, bcmath-summor & helårsprognos)
- *   4. ExcelSeedImporter + XlsxReader (parsing av test-.xlsx + verifiering av omedelbar filradering)
+ *   4. ExcelSeedImporter + XlsxReader:
+ *      - Exakt layout för "Hjälp data" (konton i A–C som ignoreras, underkategori/huvudkategori i E–F,
+ *        regler i H–I, glesa XML-rader utan A–D samt rich-text <r><t> i sharedStrings.xml)
+ *      - Exakt layout för "Inmatning budget" (A=Typ, B=Huvudkategori, C=Kategori, D=År 2025/2026, E–P=Jan–Dec)
+ *      - Verifiering av omedelbar filradering (@unlink)
  *
  * Körs via CLI: php tests/verify_phase1_2.php
  */
@@ -115,19 +119,17 @@ $versions = [
 
 $lines = [
     101 => [
-        10 => array_fill(1, 12, '50000.00'), // Lön 50 000/mån i v1 => 600 000/år
-        20 => array_fill(1, 12, '2000.00'),  // El 2 000/mån i v1 => 24 000/år
-        30 => array_fill(1, 12, '10000.00'), // Spar 10 000/mån i v1 => 120 000/år
+        10 => array_fill(1, 12, '50000.00'),
+        20 => array_fill(1, 12, '2000.00'),
+        30 => array_fill(1, 12, '10000.00'),
     ],
     102 => [
-        // Fr.o.m. juli (mån 7..12): Lön höjs till 55 000, El sänks till 1 500, Sparande höjs till 12 000
         10 => array_fill(7, 6, '55000.00'),
         20 => array_fill(7, 6, '1500.00'),
         30 => array_fill(7, 6, '12000.00'),
     ],
 ];
 
-// Utfall t.o.m. månad 3 (jan–mar): Lön +50 000 * 3, El -2 500 * 3 (över budget!), Sparande -10 000 * 3
 $actuals = [
     10 => [1 => '50000.00', 2 => '50000.00', 3 => '50000.00'],
     20 => [1 => '-2500.00', 2 => '-2500.00', 3 => '-2500.00'],
@@ -140,38 +142,65 @@ $assert($result['active_revision_split_month'] === 7, 'Aktiv revideringsgräns d
 $assert($result['effective_version_by_month'][6]['version_no'] === 1, 'Juni använder budgetversion v1');
 $assert($result['effective_version_by_month'][7]['version_no'] === 2, 'Juli använder budgetversion v2');
 
-// Lön: 6*50000 + 6*55000 = 630 000.00; v1 = 600 000.00; Prognos (3*50000 + 3*50000 + 6*55000) = 630 000.00
 $lonCat = $result['groups'][0]['categories'][0];
 $assert($lonCat['annual_budget_sek'] === '630000.00', 'Effektiv årsbudget Lön = 630000.00');
 $assert($lonCat['annual_budget_v1_sek'] === '600000.00', 'Ursprunglig v1 årsbudget Lön = 600000.00');
 $assert($lonCat['revision_delta_sek'] === '30000.00', 'Revideringsdifferens Lön = +30000.00');
 $assert($lonCat['full_year_forecast_sek'] === '630000.00', 'Helårsprognos Lön = 630000.00');
 
-// El: 6*2000 + 6*1500 = 21 000.00; Utfall YTD (mån 1..3) = 7 500.00; Återstående budget (3*2000 + 6*1500) = 15 000.00 => Prognos = 22 500.00
 $elCat = $result['groups'][1]['categories'][0];
 $assert($elCat['annual_budget_sek'] === '21000.00', 'Effektiv årsbudget Hus - el = 21000.00');
 $assert($elCat['actual_ytd_sek'] === '7500.00', 'Utfall YTD Hus - el = 7500.00');
 $assert($elCat['full_year_forecast_sek'] === '22500.00', 'Helårsprognos Hus - el = 22500.00 (7500 + 15000)');
 $assert($elCat['variance_ytd_sek'] === '-1500.00', 'YTD-avvikelse Hus - el = -1500.00 (ogynnsam utgift över budget)');
 
-// Sparkvot: Sparande (6*10000 + 6*12000 = 132000) / Intäkt (630000) * 100 = 20.952... => 21.0 %
 $assert($result['summary']['saving']['annual_budget_sek'] === '132000.00', 'Totalt sparande årsbudget = 132000.00');
 $assert($result['summary']['savings_rate_pct']['annual_budget_pct'] === '21.0', 'Sparkvot årsbudget = 21.0 %');
 
 // -----------------------------------------------------------------------------
-// 4. ExcelSeedImporter + XlsxReader (minimal test-.xlsx + verifiering av @unlink)
+// 4. ExcelSeedImporter + XlsxReader (exakt kolumnlayout + glesa XML-rader + rich-text sharedStrings)
 // -----------------------------------------------------------------------------
 $tmpXlsx = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'minekonomi_seed_test_' . bin2hex(random_bytes(6)) . '.xlsx';
-createMinimalSeedXlsx($tmpXlsx);
+createRealisticSeedXlsx($tmpXlsx);
 
 $assert(is_file($tmpXlsx), 'Temporär test-.xlsx skapad inför importtest');
 
 $importer = new ExcelSeedImporter();
-$parsed = $importer->parseAndCleanupFile($tmpXlsx, ExcelSeedImporter::MODE_AUTO, 2026, 'Budgetuträkning 2026 ny.xlsx');
+$parsed = $importer->parseAndCleanupFile($tmpXlsx, ExcelSeedImporter::MODE_AUTO, 2026, 'Ekonomiuppföljning v4.xlsm');
 
 $assert(!is_file($tmpXlsx), 'ExcelSeedImporter raderade temporär källfil omedelbart (unlink)');
-$assert(count($parsed['rules_data']['rules']) === 3, 'ExcelSeedImporter extraherade 3 regler från fliken Hjälp data');
 
+// Verifiera att 0 konton från kolumn A–C hamnade som kategorier eller huvudkategorier
+$importedCatNames = array_map(static fn (array $c): string => $c['category'], $parsed['rules_data']['categories']);
+$importedGroupNames = array_unique(array_map(static fn (array $c): string => $c['group'], $parsed['rules_data']['categories']));
+
+$forbiddenAccounts = ['Allkonto', 'Åsas konto', 'Bilkonto', 'Sparkonto', 'Huskonto', 'Kredikortskonto', 'Justering', 'Skandiabanken'];
+$accountLeakFound = false;
+foreach ($forbiddenAccounts as $accName) {
+    if (in_array($accName, $importedCatNames, true) || in_array($accName, $importedGroupNames, true)) {
+        $accountLeakFound = true;
+    }
+}
+$assert(!$accountLeakFound, '0 kontonamn från kolumn A–C importerades som kategorier eller huvudkategorier');
+
+// Verifiera att ALLA 5 testkategorier från kolumn E & F kom med (inkl. glesa rader 10 & 11 utan A–D och rich-text <r><t>)
+$assert(count($parsed['rules_data']['categories']) === 5, 'Alla 5 underkategorier från kolumn E/F lästes in (inkl. glesa XML-rader)');
+$assert(in_array('Hus - el', $importedCatNames, true), 'Underkategori "Hus - el" (från rad med A–C) hittades i kolumn E');
+$assert(in_array('Nfj - el', $importedCatNames, true), 'Underkategori "Nfj - el" (från gles XML-rad utan A–D) hittades i kolumn E');
+$assert(in_array('Presenter och julklappar', $importedGroupNames, true), 'Rich-text <r><t> sharedString "Presenter och julklappar" tolkades korrekt');
+
+// Kontrollera flow_type på huvudkategorier
+$flowByGroup = [];
+foreach ($parsed['rules_data']['categories'] as $c) {
+    $flowByGroup[$c['group']] = $c['flow_type'];
+}
+$assert(($flowByGroup['Intäkter'] ?? '') === 'INCOME', 'Huvudkategori "Intäkter" fick flow_type = INCOME');
+$assert(($flowByGroup['Sparande'] ?? '') === 'SAVING', 'Huvudkategori "Sparande" fick flow_type = SAVING');
+$assert(($flowByGroup['Hus kostnader'] ?? '') === 'EXPENSE', 'Huvudkategori "Hus kostnader" fick flow_type = EXPENSE');
+$assert(($flowByGroup['Norrfjärd'] ?? '') === 'EXPENSE', 'Huvudkategori "Norrfjärd" fick flow_type = EXPENSE');
+
+// Verifiera regler i kolumn H & I (inkl. gles rad 15 utan A–G)
+$assert(count($parsed['rules_data']['rules']) === 4, 'Alla 4 regler från kolumn H/I lästes in (inkl. gles rad utan A–G)');
 $byPattern = [];
 foreach ($parsed['rules_data']['rules'] as $r) {
     $byPattern[$r['pattern']] = $r;
@@ -179,19 +208,31 @@ foreach ($parsed['rules_data']['rules'] as $r) {
 $assert(($byPattern['Ellevio']['always_review'] ?? false) === true, 'Ellevio markerades automatiskt med always_review = true');
 $assert(($byPattern['Fortum']['always_review'] ?? false) === true, 'Fortum markerades automatiskt med always_review = true');
 $assert(($byPattern['ICA Maxi']['always_review'] ?? true) === false, 'ICA Maxi fick always_review = false');
+$assert(($byPattern['Avanza']['category'] ?? '') === 'Månadssparande', 'Gles regelrad (enbart H15/I15) mappades exakt till Månadssparande');
+$assert(($byPattern['Avanza']['priority'] ?? 0) === 15, 'Regelprioritet bevarar exakt Excel-radnummer (15)');
 
+// Verifiera Inmatning budget (kolumn A=Typ, B=Huvudkategori, C=Kategori, D=År 2025 & 2026, E–P=Jan–Dec)
+$budget2025 = $parsed['budget_data']['years'][2025] ?? [];
 $budget2026 = $parsed['budget_data']['years'][2026] ?? [];
-$assert(count($budget2026) === 2, 'ExcelSeedImporter extraherade 2 budgetrader för 2026 från fliken Inmatning budget');
-$assert(($budget2026[0]['months'][1] ?? '') === '50000.00', 'Budgetrad 1 månad 1 = 50000.00');
-$assert(($budget2026[1]['months'][12] ?? '') === '2500.00', 'Budgetrad 2 månad 12 = 2500.00');
+$assert(count($budget2025) === 1, 'Inmatning budget extraherade 1 rad för år 2025 (kolumn D)');
+$assert(count($budget2026) === 2, 'Inmatning budget extraherade 2 rader för år 2026 (kolumn D)');
+$assert(($budget2025[0]['months'][1] ?? '') === '48000.00', '2025 kolumn E (Jan) = 48000.00');
+$assert(($budget2025[0]['months'][12] ?? '') === '48000.00', '2025 kolumn P (Dec) = 48000.00');
+$assert(($budget2026[1]['months'][1] ?? '') === '2500.00', '2026 gles budgetrad kolumn E (Jan) = 2500.00');
+$assert(($budget2026[1]['months'][6] ?? '') === '0.00', '2026 utelämnad cell (Jun) = 0.00');
+$assert(($budget2026[1]['months'][7] ?? '') === '0.00', '2026 vetenskaplig notation (1.1368E-13) normaliseras säkert till 0.00');
+$assert(($budget2026[1]['months'][12] ?? '') === '3100.00', '2026 gles budgetrad kolumn P (Dec) = 3100.00');
 
 echo "\nResultat Fas 1.2: {$passed} godkända, {$failed} misslyckade.\n";
 exit($failed > 0 ? 1 : 0);
 
 /**
- * Skapar en minimal, giltig .xlsx-fil med ZipArchive innehållande flikarna "Hjälp data" och "Inmatning budget".
+ * Skapar en realistisk test-.xlsx som exakt speglar:
+ * - "Hjälp data" (rad 2 = rubriker, A–C = konton, E = underkategori, F = huvudkategori, H = Innehåller, I = Kategori,
+ *   inklusive glesa XML-rader där A–D utelämnats samt rich-text <r><t> i sharedStrings.xml)
+ * - "Inmatning budget" (rad 1 = rubriker, A = Typ, B = Huvudkategori, C = Kategori, D = År, E–P = Jan–Dec)
  */
-function createMinimalSeedXlsx(string $path): void
+function createRealisticSeedXlsx(string $path): void
 {
     $zip = new ZipArchive();
     if ($zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
@@ -203,6 +244,7 @@ function createMinimalSeedXlsx(string $path): void
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
   <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
   <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
   <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
 </Types>');
@@ -212,83 +254,145 @@ function createMinimalSeedXlsx(string $path): void
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
 </Relationships>');
 
+    // Medvetet omvänd flikordning i workbook.xml för att testa rId-uppslag via workbook.xml.rels
     $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <sheets>
-    <sheet name="Hjälp data" sheetId="1" r:id="rId1"/>
     <sheet name="Inmatning budget" sheetId="2" r:id="rId2"/>
+    <sheet name="Hjälp data" sheetId="1" r:id="rId1"/>
   </sheets>
 </workbook>');
 
     $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet1.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
 </Relationships>');
 
+    // SharedStrings inkl. rich-text <r><t>-nod på index 0
+    $zip->addFromString('xl/sharedStrings.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="2" uniqueCount="2">
+  <si><r><t>Presenter och </t></r><r><t>julklappar</t></r></si>
+  <si><t>Födelsedagar</t></si>
+</sst>');
+
+    // sheet1 = "Hjälp data": rad 2 rubriker, A–C = konton, E = underkategori, F = huvudkategori, H = Innehåller, I = Kategori
     $zip->addFromString('xl/worksheets/sheet1.xml', '<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
-    <row r="1">
-      <c r="A1" t="inlineStr"><is><t>Nyckelord</t></is></c>
-      <c r="B1" t="inlineStr"><is><t>Huvudkategori</t></is></c>
-      <c r="C1" t="inlineStr"><is><t>Underkategori</t></is></c>
-    </row>
     <row r="2">
-      <c r="A2" t="inlineStr"><is><t>ICA Maxi</t></is></c>
-      <c r="B2" t="inlineStr"><is><t>Mat &amp; Hushåll</t></is></c>
-      <c r="C2" t="inlineStr"><is><t>Dagligvaror</t></is></c>
+      <c r="A2" t="inlineStr"><is><t>Kontonummer</t></is></c>
+      <c r="B2" t="inlineStr"><is><t>Kontonamn</t></is></c>
+      <c r="C2" t="inlineStr"><is><t>Bank</t></is></c>
+      <c r="E2" t="inlineStr"><is><t>Kategorier</t></is></c>
+      <c r="F2" t="inlineStr"><is><t>Huvud kategori</t></is></c>
+      <c r="H2" t="inlineStr"><is><t>Innehåller</t></is></c>
+      <c r="I2" t="inlineStr"><is><t>Kategori</t></is></c>
     </row>
     <row r="3">
-      <c r="A3" t="inlineStr"><is><t>Ellevio</t></is></c>
-      <c r="B3" t="inlineStr"><is><t>Boende &amp; Hus</t></is></c>
-      <c r="C3" t="inlineStr"><is><t>Hus - el</t></is></c>
+      <c r="A3" t="inlineStr"><is><t>9159-111111-1</t></is></c>
+      <c r="B3" t="inlineStr"><is><t>Allkonto</t></is></c>
+      <c r="C3" t="inlineStr"><is><t>Skandiabanken</t></is></c>
+      <c r="E3" t="inlineStr"><is><t>Lön</t></is></c>
+      <c r="F3" t="inlineStr"><is><t>Intäkter</t></is></c>
+      <c r="H3" t="inlineStr"><is><t>ICA Maxi</t></is></c>
+      <c r="I3" t="inlineStr"><is><t>Hus - el</t></is></c>
     </row>
     <row r="4">
-      <c r="A4" t="inlineStr"><is><t>Fortum</t></is></c>
-      <c r="B4" t="inlineStr"><is><t>Boende &amp; Hus</t></is></c>
-      <c r="C4" t="inlineStr"><is><t>Hus - el</t></is></c>
+      <c r="A4" t="inlineStr"><is><t>9159-222222-2</t></is></c>
+      <c r="B4" t="inlineStr"><is><t>Åsas konto</t></is></c>
+      <c r="C4" t="inlineStr"><is><t>Skandiabanken</t></is></c>
+      <c r="E4" t="inlineStr"><is><t>Hus - el</t></is></c>
+      <c r="F4" t="inlineStr"><is><t>Hus kostnader</t></is></c>
+      <c r="H4" t="inlineStr"><is><t>Ellevio</t></is></c>
+      <c r="I4" t="inlineStr"><is><t>Hus - el</t></is></c>
+    </row>
+    <row r="5">
+      <c r="B5" t="inlineStr"><is><t>Bilkonto</t></is></c>
+      <c r="C5" t="inlineStr"><is><t>Skandiabanken</t></is></c>
+      <c r="E5" t="inlineStr"><is><t>Månadssparande</t></is></c>
+      <c r="F5" t="inlineStr"><is><t>Sparande</t></is></c>
+      <c r="H5" t="inlineStr"><is><t>Fortum</t></is></c>
+      <c r="I5" t="inlineStr"><is><t>Nfj - el</t></is></c>
+    </row>
+    <row r="6">
+      <c r="B6" t="inlineStr"><is><t>Sparkonto</t></is></c>
+      <c r="C6" t="inlineStr"><is><t>Skandiabanken</t></is></c>
+    </row>
+    <row r="7">
+      <c r="B7" t="inlineStr"><is><t>Huskonto</t></is></c>
+    </row>
+    <row r="8">
+      <c r="B8" t="inlineStr"><is><t>Kredikortskonto</t></is></c>
+    </row>
+    <row r="9">
+      <c r="B9" t="inlineStr"><is><t>Justering</t></is></c>
+    </row>
+    <!-- Glesa XML-rader där kolumn A–D helt saknas i XML -->
+    <row r="10">
+      <c r="E10" t="inlineStr"><is><t>Nfj - el</t></is></c>
+      <c r="F10" t="inlineStr"><is><t>Norrfjärd</t></is></c>
+    </row>
+    <row r="11">
+      <c r="E11" t="s"><v>1</v></c>
+      <c r="F11" t="s"><v>0</v></c>
+    </row>
+    <!-- Gles regelrad där kolumn A–G helt saknas -->
+    <row r="15">
+      <c r="H15" t="inlineStr"><is><t>Avanza</t></is></c>
+      <c r="I15" t="inlineStr"><is><t>Månadssparande</t></is></c>
     </row>
   </sheetData>
 </worksheet>');
 
+    // sheet2 = "Inmatning budget": rad 1 rubriker, A=Typ, B=Huvudkategori, C=Kategori, D=År, E–P=Jan–Dec
     $zip->addFromString('xl/worksheets/sheet2.xml', '<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
     <row r="1">
-      <c r="A1" t="inlineStr"><is><t>Budget 2026</t></is></c>
+      <c r="A1" t="inlineStr"><is><t>Typ</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>Huvudkategori</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>Kategori</t></is></c>
+      <c r="D1" t="inlineStr"><is><t>År</t></is></c>
+      <c r="E1" t="inlineStr"><is><t>Januari</t></is></c>
+      <c r="F1" t="inlineStr"><is><t>Februari</t></is></c>
+      <c r="G1" t="inlineStr"><is><t>Mars</t></is></c>
+      <c r="H1" t="inlineStr"><is><t>April</t></is></c>
+      <c r="I1" t="inlineStr"><is><t>Maj</t></is></c>
+      <c r="J1" t="inlineStr"><is><t>Juni</t></is></c>
+      <c r="K1" t="inlineStr"><is><t>Juli</t></is></c>
+      <c r="L1" t="inlineStr"><is><t>Augusti</t></is></c>
+      <c r="M1" t="inlineStr"><is><t>September</t></is></c>
+      <c r="N1" t="inlineStr"><is><t>Oktober</t></is></c>
+      <c r="O1" t="inlineStr"><is><t>November</t></is></c>
+      <c r="P1" t="inlineStr"><is><t>December</t></is></c>
     </row>
     <row r="2">
-      <c r="A2" t="inlineStr"><is><t>Huvudkategori</t></is></c>
-      <c r="B2" t="inlineStr"><is><t>Underkategori</t></is></c>
-      <c r="C2" t="inlineStr"><is><t>Jan</t></is></c>
-      <c r="D2" t="inlineStr"><is><t>Feb</t></is></c>
-      <c r="E2" t="inlineStr"><is><t>Mar</t></is></c>
-      <c r="F2" t="inlineStr"><is><t>Apr</t></is></c>
-      <c r="G2" t="inlineStr"><is><t>Maj</t></is></c>
-      <c r="H2" t="inlineStr"><is><t>Jun</t></is></c>
-      <c r="I2" t="inlineStr"><is><t>Jul</t></is></c>
-      <c r="J2" t="inlineStr"><is><t>Aug</t></is></c>
-      <c r="K2" t="inlineStr"><is><t>Sep</t></is></c>
-      <c r="L2" t="inlineStr"><is><t>Okt</t></is></c>
-      <c r="M2" t="inlineStr"><is><t>Nov</t></is></c>
-      <c r="N2" t="inlineStr"><is><t>Dec</t></is></c>
+      <c r="A2" t="inlineStr"><is><t>Intäkt</t></is></c>
+      <c r="B2" t="inlineStr"><is><t>Intäkter</t></is></c>
+      <c r="C2" t="inlineStr"><is><t>Lön</t></is></c>
+      <c r="D2"><v>2025</v></c>
+      <c r="E2"><v>48000</v></c><c r="F2"><v>48000</v></c><c r="G2"><v>48000</v></c>
+      <c r="H2"><v>48000</v></c><c r="I2"><v>48000</v></c><c r="J2"><v>48000</v></c>
+      <c r="K2"><v>48000</v></c><c r="L2"><v>48000</v></c><c r="M2"><v>48000</v></c>
+      <c r="N2"><v>48000</v></c><c r="O2"><v>48000</v></c><c r="P2"><v>48000</v></c>
     </row>
     <row r="3">
-      <c r="A3" t="inlineStr"><is><t>Intäkter</t></is></c>
-      <c r="B3" t="inlineStr"><is><t>Lön</t></is></c>
-      <c r="C3"><v>50000</v></c><c r="D3"><v>50000</v></c><c r="E3"><v>50000</v></c>
-      <c r="F3"><v>50000</v></c><c r="G3"><v>50000</v></c><c r="H3"><v>50000</v></c>
-      <c r="I3"><v>50000</v></c><c r="J3"><v>50000</v></c><c r="K3"><v>50000</v></c>
-      <c r="L3"><v>50000</v></c><c r="M3"><v>50000</v></c><c r="N3"><v>50000</v></c>
+      <c r="A3" t="inlineStr"><is><t>Intäkt</t></is></c>
+      <c r="B3" t="inlineStr"><is><t>Intäkter</t></is></c>
+      <c r="C3" t="inlineStr"><is><t>Lön</t></is></c>
+      <c r="D3"><v>2026</v></c>
+      <c r="E3"><v>50000</v></c><c r="P3"><v>50000</v></c>
     </row>
+    <!-- Gles budgetrad (F–J saknas i XML, K har vetenskaplig notation nära 0) -->
     <row r="4">
-      <c r="A4" t="inlineStr"><is><t>Boende &amp; Hus</t></is></c>
-      <c r="B4" t="inlineStr"><is><t>Hus - el</t></is></c>
-      <c r="C4"><v>2500</v></c><c r="D4"><v>2500</v></c><c r="E4"><v>2500</v></c>
-      <c r="F4"><v>2500</v></c><c r="G4"><v>2500</v></c><c r="H4"><v>2500</v></c>
-      <c r="I4"><v>2500</v></c><c r="J4"><v>2500</v></c><c r="K4"><v>2500</v></c>
-      <c r="L4"><v>2500</v></c><c r="M4"><v>2500</v></c><c r="N4"><v>2500</v></c>
+      <c r="A4" t="inlineStr"><is><t>Kostnad</t></is></c>
+      <c r="B4" t="inlineStr"><is><t>Hus kostnader</t></is></c>
+      <c r="C4" t="inlineStr"><is><t>Hus - el</t></is></c>
+      <c r="D4"><v>2026</v></c>
+      <c r="E4"><v>-2500</v></c>
+      <c r="K4"><v>1.13686837721616E-13</v></c>
+      <c r="P4"><v>-3100</v></c>
     </row>
   </sheetData>
 </worksheet>');

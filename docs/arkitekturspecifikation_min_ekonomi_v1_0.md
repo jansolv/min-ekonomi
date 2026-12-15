@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.2)
+# Arkitekturspecifikation: Min Ekonomi (v1.3)
 
-> **Version:** v1.2 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.3 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -142,7 +142,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
     /accounts/                # index (CRUD 6 kontoklasser), snapshots (saldosnapshots & kontrollpunkter)
     /categories/              # index (CRUD huvud-/underkategorier & svensk standardmall 13/43)
     /family/                  # members (familjemedlemmar & inbjudningar)
-    /import/                  # excel-seed (engångsimport .xlsx/.xlsm med omedelbar unlink)
+    /import/                  # excel-seed (engångsimport .xlsx/.xlsm via exakt kolumnbokstav r="E10", omedelbar unlink & säker rensning av kontokategorier)
     /budget/                  # index (matris & helårsprognos), revisions (v2+ & kopiera föregående år)
   /assets/                    # styles.css, app.js, sysadmin.js, budget.js, admin.js (utökas i Fas 1.3–1.5)
 /src/
@@ -189,3 +189,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.0 | 2026-12-15 | Ursprunglig arkitekturspecifikation, uppdaterad med `base64:`-nyckelformat, 34-tabellers schema och Miss Hosting cPanel Cron-konvention (`cgi-fcgi`). |
 | v1.1 | 2026-12-15 | Införde applikationsversionshantering (`VERSION`, `AppVersion.php`, exponering i `/api/health.php` och `/api/auth/me.php`) samt standardiserad dokumentversionshantering. |
 | v1.2 | 2026-12-15 | Dokumenterade Fas 1.2-moduler och endpoints (`AccountService`, `CategoryService`, `XlsxReader`, `ExcelSeedImporter`, `BudgetAndForecastEngine`, `/api/{accounts,categories,family,import,budget}/*` samt `tests/verify_phase1_2.php`). |
+| v1.3 | 2026-12-15 | Skärpte `XlsxReader`/`ExcelSeedImporter` till strikt kolumnbokstavsmappning (`r`-attribut), låsta kolumner för `Hjälp data` (E/F, H/I) och `Inmatning budget` (A–P) samt säker rensningsåtgärd i `/api/import/excel-seed.php`. |
