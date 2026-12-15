@@ -222,6 +222,15 @@ final class CorporateActionEngine
                             ? DecimalMath::div($newCost, $newQty, 6)
                             : '0.000000';
                         $accAssetState[$key]['fees_sek'] = DecimalMath::add((string) $accAssetState[$key]['fees_sek'], $absFee, 2);
+                    } elseif ($key !== null && in_array($code, ['SUBSCRIPTION', 'RIGHTS_ISSUE'], true) && DecimalMath::compare($absAmt, '0', 2) > 0) {
+                        // Kontant betalningsben för teckning (t.ex. "Teckning likvid") ökar anskaffningsvärdet utan att ändra antal
+                        $newCost = DecimalMath::add((string) $accAssetState[$key]['cost_basis_sek'], $absAmt, 6);
+                        $curQty = (string) $accAssetState[$key]['quantity'];
+                        $accAssetState[$key]['cost_basis_sek'] = $newCost;
+                        $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($curQty, '0', 6) > 0
+                            ? DecimalMath::div($newCost, $curQty, 6)
+                            : '0.000000';
+                        $accAssetState[$key]['fees_sek'] = DecimalMath::add((string) $accAssetState[$key]['fees_sek'], $absFee, 2);
                     }
                     if ($code !== 'SECURITY_TRANSFER' && $code !== 'SPINOFF') {
                         $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
@@ -352,8 +361,20 @@ final class CorporateActionEngine
                     $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
                     break;
 
-                case 'INTEREST_INCOME':
                 case 'LENDING_INTEREST':
+                    if (DecimalMath::compare($amtSek, '0', 2) > 0) {
+                        if ($key !== null) {
+                            $accAssetState[$key]['dividends_sek'] = DecimalMath::add((string) $accAssetState[$key]['dividends_sek'], $amtSek, 2);
+                        }
+                        $accountSummaries[$accountId]['dividends_sek'] = DecimalMath::add($accountSummaries[$accountId]['dividends_sek'], $amtSek, 2);
+                    }
+                    $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
+                    if (DecimalMath::compare($absFee, '0', 2) > 0) {
+                        $accountSummaries[$accountId]['fees_sek'] = DecimalMath::add($accountSummaries[$accountId]['fees_sek'], $absFee, 2);
+                    }
+                    break;
+
+                case 'INTEREST_INCOME':
                 case 'MARGIN_INTEREST':
                 case 'OTHER_FEE_OR_ADJUSTMENT':
                 default:

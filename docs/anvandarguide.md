@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.10)
+# Användarguide: Min Ekonomi (v1.11)
 
-> **Version:** v1.10 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.11 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -99,9 +99,10 @@
 - **Importera Avanza CSV (`FAMILY_ADMIN`, `FAMILY_MEMBER` — Gate-beslut endast `FAMILY_ADMIN`):**
   1. Gå till **Import & Avstämning** (`/import`) och välj fliken **Avanza (Investeringar)**.
   2. Välj **Automatisk detektering** (eller *Transaktioner* / *Positioner* med snapshot-datum) och ladda upp `transaktioner.csv` eller `positioner.csv`.
-  3. **Pre-Import Account Gate (Pensionsfilter):** Om filen innehåller okända kontonummer pausas importen innan någon data skrivs till databasen. `FAMILY_ADMIN` väljer för varje konto:
-     - **Lägg till som familjekonto:** Krypterar kontonumret och lägger till kontot i portföljen.
-     - **Ignorera permanent (t.ex. privat pension):** Kontot hashas envägs (Blind Index) och alla rader från det kontot hoppas över helt i minnet — inga transaktioner, positioner eller `raw_row_json` lagras någonsin.
+  3. **Pre-Import Account Gate (Pensionsfilter & Kontonamn-alias):** Om filen innehåller okända kontonummer (t.ex. `****8575`) eller textbaserade kontonamn utan siffror (t.ex. `Bilspar` eller `Mitt pensionsspar`) pausas importen innan någon data skrivs till databasen. `FAMILY_ADMIN` väljer för varje okänt konto/kontonamn:
+     - **Koppla till befintligt konto:** Länkar ett kontonamn/alias från CSV-filen (t.ex. `Bilspar`) till ett redan upplagt Avanza-konto i familjen utan att ändra det krypterade kontonumret. Framtida importer med samma kontonamn matchas därefter automatiskt.
+     - **Skapa nytt familjekonto:** Krypterar kontoidentifieraren (eller kontonamnet) och lägger till kontot i portföljen.
+     - **Ignorera permanent (t.ex. privat pension):** Kontot/kontonamnet hashas envägs (Blind Index) och alla rader från det kontot hoppas över helt i minnet — inga transaktioner, positioner eller `raw_row_json` lagras någonsin.
   4. Preliminära utlandsaffärer där växelkurs saknas eller är `1,0` hamnar automatiskt i **Karantän** så att GAV i SEK aldrig förvrängs.
   5. Under fliken *Avanza (Investeringar)* kan `FAMILY_ADMIN` även se och ta bort tidigare permanent ignorerade konton (visas enbart med maskat suffix som `****0001`).
 - **Investeringsöversikt (`/investments` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
@@ -154,3 +155,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.8 | 2026-12-15 | Fyllde i Avsnitt 5 (Bankimport, Karantän & Rollback) och Avsnitt 6 (Transaktioner, Granskningskö, 4-stegs Hybrid Kategorisering, Splittar, Extraordinära poster & Regeladmin) för Fas 1.3. |
 | v1.9 | 2026-12-15 | Dokumenterade omkörning av kategoriseringsregler (`Kör om regler` med Dry-run, kontofilter, datumintervall, skydd för splittade/manuella rader och valfri AI-körning) i `/transactions` och `/admin` samt direktapplicering vid **+ Skapa regel**. |
 | v1.10 | 2026-12-15 | Fyllde i Avsnitt 7 (Avanza-import med Pre-Import Account Gate/pensionsfilter, FX=1.0-karantän, portföljvy `/investments`, detaljvy `/investments/asset/{id}` och kurssynk) för Fas 1.4. |
+| v1.11 | 2026-12-15 | Uppdaterade Avsnitt 7 för textbaserade Avanza-kontonamn i CSV (t.ex. `Bilspar`, `Mitt pensionsspar`) samt det tredje gate-valet **Koppla till befintligt konto**. |

@@ -233,7 +233,7 @@ $assert($posReceipt['inserted_new'] === 1 && $posReceipt['skipped_ignored_accoun
 
 // Mockad PriceSyncService (Yahoo FX + Yahoo Chart)
 $mockHttp = static function (string $url): ?string {
-    if (str_contains($url, 'SEK=X')) {
+    if (str_contains($url, 'SEK=X') || str_contains($url, 'SEK%3DX')) {
         return json_encode(['chart' => ['result' => [['meta' => ['regularMarketPrice' => 10.95]]]]]);
     }
     if (str_contains($url, 'finance/search')) {
@@ -269,8 +269,123 @@ $assert(count($ovActive['accounts_matrix']) === 2, 'Kontomatrisen innehåller en
 
 $detail = $overviewSvc->getAssetDetail(1, $volvoNewId);
 $assert(
-    count($detail['transactions']) === 4 && $detail['summary']['quantity'] === '150.000000',
-    'getAssetDetail returnerar sammanslagen historik (4 transaktioner över gammal + ny ISIN)'
+    count($detail['transactions']) === 5 && $detail['summary']['quantity'] === '150.000000',
+    'getAssetDetail returnerar sammanslagen historik (5 transaktioner över gammal + ny ISIN)'
+);
+
+// =============================================================================
+// 4. Textbaserade Avanza-kontonamn + LINK_EXISTING_ACCOUNT + utökade typer
+// =============================================================================
+$assert(
+    $crypto->buildAvanzaAccountBlindIndex(1, '6328575') === $crypto->computeBlindIndex(1, 'Avanza', '6328575'),
+    'buildAvanzaAccountBlindIndex använder numerisk normalisering för rena sifferkonton'
+);
+$assert(
+    $crypto->buildAvanzaAccountBlindIndex(1, 'Mitt pensionsspar') === $crypto->buildAvanzaAccountBlindIndex(1, '  mitt   pensionsspar '),
+    'buildAvanzaAccountBlindIndex normaliserar textalias skiftläges- och blankstegsokänsligt'
+);
+$assert(
+    $crypto->formatAvanzaAccountLabel('6328575') === '****8575'
+    && $crypto->formatAvanzaAccountLabel('Bilspar') === 'Bilspar',
+    'formatAvanzaAccountLabel maskar siffror (****8575) och behåller textalias (Bilspar)'
+);
+
+$mixedCsvPath = $tmpDir . '/test_avanza_mixed_' . bin2hex(random_bytes(4)) . '.csv';
+$mixedCsv = "Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Courtage;Valuta;ISIN;Resultat\n"
+    . "2026-12-10;6328575;Köp;Investor B;20;290,00;-5 800,00;0,00;SEK;SE0000107419;\n"
+    . "2026-12-11;6328575;Utbetalning aktielån;Investor B;;;12,50;0,00;SEK;SE0000107419;\n"
+    . "2026-12-10;Mitt pensionsspar;Flytt från annat pensionsbolag;Privat pension;;;3 000,00;0,00;SEK;;\n"
+    . "2026-12-11;Bilspar;Prelskatt utdelning;Volvo B;;;-45,00;0,00;SEK;SE0000115446;\n"
+    . "2026-12-12;Bilspar;Värdepappersinsättning;Ericsson B;10;80,00;0,00;0,00;SEK;SE0000108656;\n"
+    . "2026-12-13;Bilspar;Teckning likvid;Ericsson B;;;-500,00;0,00;SEK;SE0000108656;\n";
+
+file_put_contents($mixedCsvPath, "\xEF\xBB\xBF" . $mixedCsv);
+
+$mixedPaused = $csvImporter->importFromTempFile($ctx, $mixedCsvPath, 'transaktioner_mixed.csv');
+$assert(
+    $mixedPaused['status'] === 'AWAITING_ACCOUNT_GATE' && count($mixedPaused['unknown_accounts']) === 3,
+    'AvanzaAccountGate pausar för blandade okända konton (6328575, Mitt pensionsspar, Bilspar) utan undantag'
+);
+
+$mixedDecisions = [];
+foreach ($mixedPaused['unknown_accounts'] as $u) {
+    $lbl = (string) $u['label_masked'];
+    if ($lbl === '****8575') {
+        $mixedDecisions[] = [
+            'account_number_bidx' => $u['account_number_bidx'],
+            'action'              => 'ADD_FAMILY_ACCOUNT',
+            'display_name'        => 'Avanza 6328575',
+        ];
+    } elseif ($lbl === 'Mitt pensionsspar') {
+        $mixedDecisions[] = [
+            'account_number_bidx' => $u['account_number_bidx'],
+            'action'              => 'IGNORE_PERMANENT',
+            'reason'              => 'Privat pension (textalias)',
+        ];
+    } else {
+        $mixedDecisions[] = [
+            'account_number_bidx' => $u['account_number_bidx'],
+            'action'              => 'LINK_EXISTING_ACCOUNT',
+            'target_account_id'   => 20,
+        ];
+    }
+}
+
+$mixedResolved = $gate->resolveGateDecisions($ctx, (int) $mixedPaused['batch_id'], $mixedDecisions);
+$mixedReceipt = $csvImporter->importFromTempFile(
+    $ctx,
+    (string) $mixedResolved['staging_path'],
+    'transaktioner_mixed.csv',
+    (int) $mixedPaused['batch_id']
+);
+
+$assert(!is_file($mixedCsvPath), 'Staging-filen raderades omedelbart efter blandad gate-slutföring');
+$assert(
+    $mixedReceipt['status'] === 'COMMITTED'
+    && $mixedReceipt['inserted_new'] === 5
+    && $mixedReceipt['skipped_ignored_accounts'] === 1,
+    '5 transaktioner (6328575 + Bilspar->#20) importerades och 1 textpensionsrad hoppades över'
+);
+
+$acct20Check = $pdo->query('SELECT account_number_bidx, account_number_masked FROM accounts WHERE id = 20')->fetch();
+$assert(
+    is_array($acct20Check)
+    && $acct20Check['account_number_bidx'] === $knownBidx
+    && $acct20Check['account_number_masked'] === '****2222',
+    'LINK_EXISTING_ACCOUNT ändrade inte kontots ursprungliga account_number_bidx eller maskade nummer'
+);
+
+$prelTaxRow = $pdo->query("SELECT canonical_behavior_code, account_id FROM investment_transactions WHERE broker_type_raw = 'Prelskatt utdelning' LIMIT 1")->fetch();
+$lendRow = $pdo->query("SELECT canonical_behavior_code FROM investment_transactions WHERE broker_type_raw = 'Utbetalning aktielån' LIMIT 1")->fetch();
+$secInRow = $pdo->query("SELECT canonical_behavior_code, account_id FROM investment_transactions WHERE broker_type_raw = 'Värdepappersinsättning' LIMIT 1")->fetch();
+$subRow = $pdo->query("SELECT canonical_behavior_code FROM investment_transactions WHERE broker_type_raw = 'Teckning likvid' LIMIT 1")->fetch();
+$assert(
+    is_array($prelTaxRow) && $prelTaxRow['canonical_behavior_code'] === 'WITHHOLDING_TAX' && (int) $prelTaxRow['account_id'] === 20
+    && is_array($lendRow) && $lendRow['canonical_behavior_code'] === 'LENDING_INTEREST'
+    && is_array($secInRow) && $secInRow['canonical_behavior_code'] === 'SECURITY_TRANSFER' && (int) $secInRow['account_id'] === 20
+    && is_array($subRow) && $subRow['canonical_behavior_code'] === 'SUBSCRIPTION',
+    'Nya Avanza-transaktionstyper (Prelskatt utdelning, Utbetalning aktielån, Värdepappersinsättning, Teckning likvid) mappades korrekt'
+);
+
+$rawLeakCount = (int) $pdo->query("SELECT COUNT(*) FROM investment_transactions WHERE raw_row_json LIKE '%pensionsspar%'")->fetchColumn();
+$assetLeakCount = (int) $pdo->query("SELECT COUNT(*) FROM family_assets WHERE name LIKE '%Privat pension%'")->fetchColumn();
+$assert($rawLeakCount === 0 && $assetLeakCount === 0, 'Textbaserat pensionskonto (Mitt pensionsspar) lämnade 0 rader i investment_transactions och family_assets');
+
+// Andra importen ska auto-matcha samtliga tre konton direkt utan ny paus
+$reimportPath = $tmpDir . '/test_avanza_reimport_' . bin2hex(random_bytes(4)) . '.csv';
+$reimportCsv = "Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Courtage;Valuta;ISIN;Resultat\n"
+    . "2026-12-14;Bilspar;Preliminärskatt kapitalränta;Konto;;;-15,00;0,00;SEK;;\n"
+    . "2026-12-14;6328575;Byte värdepapper;Investor B;0;;0,00;0,00;SEK;SE0000107419;\n"
+    . "2026-12-14;Mitt pensionsspar;Swish insättning;Pension;;;1 000,00;0,00;SEK;;\n";
+file_put_contents($reimportPath, "\xEF\xBB\xBF" . $reimportCsv);
+
+$reimportReceipt = $csvImporter->importFromTempFile($ctx, $reimportPath, 'transaktioner_reimport.csv');
+$assert(!is_file($reimportPath), 'Andra Avanza-filen raderades omedelbart efter auto-matchad import');
+$assert(
+    $reimportReceipt['status'] === 'COMMITTED'
+    && $reimportReceipt['inserted_new'] === 2
+    && $reimportReceipt['skipped_ignored_accounts'] === 1,
+    'Nästa import auto-matchade Bilspar (alias), 6328575 (nytt konto) och skippade Mitt pensionsspar utan gate-paus'
 );
 
 Database::setConnection(null);

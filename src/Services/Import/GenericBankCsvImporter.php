@@ -177,9 +177,11 @@ final class GenericBankCsvImporter
      */
     public function listAliases(int $familyId, ?string $sourceProfile = null): array
     {
-        $sql = 'SELECT id, family_id, source_profile, source_header, canonical_field
+        $sql = "SELECT id, family_id, source_profile, source_header, canonical_field
                 FROM column_header_aliases
-                WHERE is_active = 1 AND (family_id IS NULL OR family_id = :fid)';
+                WHERE is_active = 1
+                  AND source_profile <> 'AVANZA_ACCOUNT_ALIAS'
+                  AND (family_id IS NULL OR family_id = :fid)";
         $params = [':fid' => $familyId];
 
         if ($sourceProfile !== null && trim($sourceProfile) !== '') {
@@ -378,9 +380,10 @@ final class GenericBankCsvImporter
 
         try {
             $stmt = $this->pdo->prepare(
-                'SELECT source_header, canonical_field, family_id
+                 'SELECT source_header, canonical_field, family_id
                  FROM column_header_aliases
                  WHERE is_active = 1
+                   AND source_profile <> \'AVANZA_ACCOUNT_ALIAS\'
                    AND (family_id IS NULL OR family_id = :fid)
                    AND (source_profile = :profile OR family_id IS NULL)
                  ORDER BY CASE WHEN family_id IS NULL THEN 0 ELSE 1 END ASC'

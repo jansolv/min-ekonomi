@@ -56,6 +56,7 @@ try {
     }
 
     $receipt['added_accounts'] = $resolved['added_accounts'];
+    $receipt['linked_accounts'] = $resolved['linked_accounts'] ?? [];
     $receipt['ignored_accounts'] = $resolved['ignored_accounts'];
 
     Response::ok($receipt, [], 201);

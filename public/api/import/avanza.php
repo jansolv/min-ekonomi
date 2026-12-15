@@ -21,10 +21,25 @@ if ($method === 'GET') {
     $batches = $gate->listAvanzaBatches($familyId, 30);
     $ignored = $gate->listIgnoredAccounts($familyId);
 
+    $invStmt = Database::connection()->prepare(
+        "SELECT id, display_name, account_number_masked, institution
+         FROM accounts
+         WHERE family_id = :fid AND account_category = 'INVESTMENT' AND is_active = 1
+         ORDER BY display_name ASC"
+    );
+    $invStmt->execute([':fid' => $familyId]);
+    $investmentAccounts = array_map(static fn (array $r): array => [
+        'id'                    => (int) $r['id'],
+        'display_name'          => (string) $r['display_name'],
+        'account_number_masked' => (string) ($r['account_number_masked'] ?? ''),
+        'institution'           => (string) ($r['institution'] ?? 'Avanza'),
+    ], $invStmt->fetchAll());
+
     Response::ok([
         'batches'               => $batches,
         'ignored_accounts'      => $ignored,
         'ignored_count'         => count($ignored),
+        'investment_accounts'   => $investmentAccounts,
         'can_resolve_gate'      => $ctx->isFamilyAdmin(),
     ]);
 }

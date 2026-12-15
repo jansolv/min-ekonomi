@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.11)
+# Arkitekturspecifikation: Min Ekonomi (v1.12)
 
-> **Version:** v1.11 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.12 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -101,11 +101,12 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 ## 4. Kärnmoduler & Dataflöden
 
 ### 4.1 Avanza Pre-Import Account Gate (`AvanzaAccountGate.php`)
-1. Filen (`transaktioner.csv` eller `positioner.csv`) skannas i minnet efter unika kontonummer.
-2. Varje kontonummer hashas till `account_number_bidx` (Blind Index).
-3. Konton som finns i `ignored_external_accounts` (t.ex. privata pensionskonton) filtreras bort direkt i minnet — inga rader skrivs till DB.
-4. Om okända konton hittas pausas importen och UI visar en dialog där `FAMILY_ADMIN` väljer *Lägg till som familjekonto* eller *Ignorera permanent*.
-5. Godkända familjekonton körs genom `AvanzaCsvImporter` + `CorporateActionEngine` (deduplicering, `FX=1.0`-karantän, GAV-beräkning, statusuppdatering).
+1. Filen (`transaktioner.csv` eller `positioner.csv`) skannas i minnet efter unika kontoidentifierare (både numeriska kontonummer som `6328575` och textbaserade kontonamn utan siffror som `Mitt pensionsspar` / `Bilspar`).
+2. Varje kontoidentifierare omvandlas via `CryptoService::buildAvanzaAccountBlindIndex()` till deterministiskt Blind Index: rena sifferkonton använder `family_id:Avanza:<siffror>`, medan textbaserade kontonamn normaliseras skiftläges- och blankstegsokänsligt med `family_id:Avanza:alias:<namn>`.
+3. Konton som finns i `ignored_external_accounts` (t.ex. privata pensionskonton eller textnamnet `Mitt pensionsspar`) filtreras bort direkt i minnet — inga rader skrivs till DB.
+4. Därefter matchas godkända familjekonton mot `accounts.account_number_bidx`, sparade alias-kopplingar i `column_header_aliases` (`source_profile = 'AVANZA_ACCOUNT_ALIAS'`) samt skiftlägesokänsligt mot aktiva Avanza-kontons `display_name`.
+5. Om okända konton eller kontonamn hittas pausas importen i `STAGING` och UI visar en dialog där `FAMILY_ADMIN` väljer **Koppla till befintligt konto** (`LINK_EXISTING_ACCOUNT`), **Skapa nytt familjekonto** (`ADD_FAMILY_ACCOUNT`) eller **Ignorera permanent** (`IGNORE_PERMANENT`).
+6. Godkända familjekonton körs genom `AvanzaCsvImporter` + `CorporateActionEngine` (med utökad täckning av Avanzas transaktionstyper inkl. `Prelskatt utdelning`, `Utbetalning aktielån`, `Värdepappersinsättning`, `Teckning likvid`, deduplicering, `FX=1.0`-karantän, GAV-beräkning och statusuppdatering).
 
 ### 4.2 Hybrid 4-stegs Kategoriseringspipeline (`CategorizationPipeline.php`)
 1. **Steg 1 — Intern överföring (`TransferMatcher`):** Matchar uttag/insättning mellan familjens konton (t.ex. Allkonto → Kreditkort eller Allkonto → Avanza) inom 0–3 bankdagar → `is_internal_transfer = 1`.
@@ -204,3 +205,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.9 | 2026-12-15 | Härdade `XlsxReader`, `SkandiabankenImporter`, `GenericBankCsvImporter` och `BankRowNormalizer` för Skandiabankens exporterade `.xlsx`-format (`x:`-prefixat SpreadsheetML-namespace, saknad `sharedStrings.xml`, `t="str"`-celler, `/xl/worksheets/sheet1.xml`-relationer, rubrikrad 4 med `Bokf. datum`, kontonummer från rad 1 via Blind Index samt både svenska och råa XML-decimaler). |
 | v1.10 | 2026-12-15 | Lade till omkörning av kategoriseringsregler på befintliga transaktioner via `CategorizationPipeline::reprocessTransactions()` (stöd för `include_manual`, `account_id`, `date_from`/`date_to`, `rule_id`, `dry_run`, `run_ai = false` som standard och strikt skydd av `transaction_splits`), endpointen `POST /api/transactions/recategorize.php` samt delade frontend-modalen `recategorize-modal.js`. |
 | v1.11 | 2026-12-15 | Dokumenterade Fas 1.4-moduler (`AvanzaAccountGate`, `AvanzaCsvImporter`, `AvanzaPositionsImporter`, `CorporateActionEngine`, `PriceSyncService`, `PortfolioOverviewService`), `/cron/sync_prices.php`, API-endpoints under `/api/import/{avanza,avanza-gate,ignored-accounts}.php` och `/api/investments/*`, `investments.js` samt `tests/verify_phase1_4.php`. |
+| v1.12 | 2026-12-15 | Utökade `CryptoService` (`buildAvanzaAccountBlindIndex`, `formatAvanzaAccountLabel`), `AvanzaAccountGate` och `AvanzaCsvImporter` för textbaserade Avanza-kontonamn i CSV, `LINK_EXISTING_ACCOUNT`-koppling via `column_header_aliases` (`AVANZA_ACCOUNT_ALIAS`) samt full täckning av Avanzas svenska transaktionstyper. |

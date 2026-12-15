@@ -26,31 +26,46 @@ use Throwable;
 final class AvanzaCsvImporter
 {
     private const BUILTIN_TYPE_MAPPINGS = [
-        'köp'                     => ['code' => 'BUY', 'qty' => 1, 'cost' => 1, 'cash' => 1],
-        'sälj'                    => ['code' => 'SELL', 'qty' => 1, 'cost' => 1, 'cash' => 1],
-        'utdelning'               => ['code' => 'DIVIDEND', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'utländsk källskatt'      => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'källskatt'               => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'preliminärskatt'        => ['code' => 'PRELIMINARY_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'avkastningsskatt'        => ['code' => 'ACCOUNT_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'ränta'                   => ['code' => 'INTEREST_INCOME', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'utlåningsränta'          => ['code' => 'LENDING_INTEREST', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'kreditränta'             => ['code' => 'MARGIN_INTEREST', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'insättning'              => ['code' => 'CASH_DEPOSIT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'uttag'                   => ['code' => 'CASH_WITHDRAWAL', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'intern överföring'       => ['code' => 'INTERNAL_TRANSFER', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'split'                   => ['code' => 'SPLIT', 'qty' => 1, 'cost' => 0, 'cash' => 0],
-        'omvänd split'            => ['code' => 'REVERSE_SPLIT', 'qty' => 1, 'cost' => 0, 'cash' => 0],
-        'inlösen'                 => ['code' => 'REDEMPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
-        'inlösenlikvid'           => ['code' => 'REDEMPTION_CASH', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'nyemission'              => ['code' => 'RIGHTS_ISSUE', 'qty' => 1, 'cost' => 1, 'cash' => 1],
-        'teckning'                => ['code' => 'SUBSCRIPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
-        'avknoppning'             => ['code' => 'SPINOFF', 'qty' => 1, 'cost' => 1, 'cash' => 0],
-        'fusion'                  => ['code' => 'MERGER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
-        'namnbyte'                => ['code' => 'NAME_OR_ISIN_CHANGE', 'qty' => 1, 'cost' => 0, 'cash' => 0],
-        'värdepappersöverföring'  => ['code' => 'SECURITY_TRANSFER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
-        'fondbyte'                => ['code' => 'FUND_SWITCH', 'qty' => 1, 'cost' => 1, 'cash' => 0],
-        'övrigt'                  => ['code' => 'OTHER_FEE_OR_ADJUSTMENT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'köp'                          => ['code' => 'BUY', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'sälj'                         => ['code' => 'SELL', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'utdelning'                    => ['code' => 'DIVIDEND', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'utländsk källskatt'           => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'källskatt'                    => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'prelskatt utdelning'          => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'preliminärskatt utdelning'     => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'preliminärskatt kapitalränta'  => ['code' => 'PRELIMINARY_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'preliminärskatt'             => ['code' => 'PRELIMINARY_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'avkastningsskatt'             => ['code' => 'ACCOUNT_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'utbetalning aktielån'         => ['code' => 'LENDING_INTEREST', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'utlåningsränta'               => ['code' => 'LENDING_INTEREST', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'kreditränta'                  => ['code' => 'MARGIN_INTEREST', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'ränta'                        => ['code' => 'INTEREST_INCOME', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'swish insättning'             => ['code' => 'CASH_DEPOSIT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'insättning'                   => ['code' => 'CASH_DEPOSIT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'uttag'                        => ['code' => 'CASH_WITHDRAWAL', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'intern överföring'            => ['code' => 'INTERNAL_TRANSFER', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'flytt från annat pensionsbolag' => ['code' => 'INTERNAL_TRANSFER', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'värdepappersinsättning'       => ['code' => 'SECURITY_TRANSFER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'värdepappersuttag'            => ['code' => 'SECURITY_TRANSFER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'inbokning'                    => ['code' => 'SECURITY_TRANSFER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'värdepappersöverföring'       => ['code' => 'SECURITY_TRANSFER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'split'                        => ['code' => 'SPLIT', 'qty' => 1, 'cost' => 0, 'cash' => 0],
+        'omvänd split'                 => ['code' => 'REVERSE_SPLIT', 'qty' => 1, 'cost' => 0, 'cash' => 0],
+        'inlösen'                      => ['code' => 'REDEMPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'inlösenlikvid'                => ['code' => 'REDEMPTION_CASH', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'tilldelning nyemission'       => ['code' => 'RIGHTS_ISSUE', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'nyemission'                   => ['code' => 'RIGHTS_ISSUE', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'teckning likvid'              => ['code' => 'SUBSCRIPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'teckning rätter'              => ['code' => 'SUBSCRIPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'teckning inlägg'              => ['code' => 'SUBSCRIPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'teckning'                     => ['code' => 'SUBSCRIPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'avknoppning'                  => ['code' => 'SPINOFF', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'fusion'                       => ['code' => 'MERGER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'byte värdepapper'             => ['code' => 'NAME_OR_ISIN_CHANGE', 'qty' => 1, 'cost' => 0, 'cash' => 0],
+        'namnbyte'                     => ['code' => 'NAME_OR_ISIN_CHANGE', 'qty' => 1, 'cost' => 0, 'cash' => 0],
+        'fondbyte'                     => ['code' => 'FUND_SWITCH', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'kontoavgift'                  => ['code' => 'OTHER_FEE_OR_ADJUSTMENT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'övrigt'                       => ['code' => 'OTHER_FEE_OR_ADJUSTMENT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
     ];
 
     private const FX_SENSITIVE_BEHAVIORS = [
@@ -220,7 +235,7 @@ final class AvanzaCsvImporter
                         continue;
                     }
 
-                    $bidx = $this->crypto->computeBlindIndex($familyId, 'Avanza', $rawAcct);
+                    $bidx = $this->crypto->buildAvanzaAccountBlindIndex($familyId, $rawAcct);
 
                     // 1. Ignorerat pensionskonto -> hoppa över helt i minnet utan att skriva någonting till DB
                     if (isset($ignoredAccounts[$bidx])) {
@@ -637,9 +652,13 @@ final class AvanzaCsvImporter
             return $typeMap[$norm];
         }
 
-        foreach ($typeMap as $key => $info) {
-            if (str_contains($norm, $key)) {
-                return $info;
+        // Matcha längsta delsträng först så att t.ex. "utländsk källskatt" inte skuggas av kortare nyckel
+        $sortedKeys = array_keys($typeMap);
+        usort($sortedKeys, static fn (string $a, string $b): int => mb_strlen((string) $b, 'UTF-8') <=> mb_strlen((string) $a, 'UTF-8'));
+
+        foreach ($sortedKeys as $key) {
+            if (str_contains($norm, (string) $key)) {
+                return $typeMap[$key];
             }
         }
 

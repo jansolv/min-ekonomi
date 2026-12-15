@@ -150,7 +150,7 @@ final class AvanzaPositionsImporter
                         continue;
                     }
 
-                    $bidx = $this->crypto->computeBlindIndex($familyId, 'Avanza', $rawAcct);
+                    $bidx = $this->crypto->buildAvanzaAccountBlindIndex($familyId, $rawAcct);
 
                     // Ignorerat konto -> hoppa över i minnet, 0 rader skrivs
                     if (isset($ignoredAccounts[$bidx])) {

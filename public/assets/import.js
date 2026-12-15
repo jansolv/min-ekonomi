@@ -13,6 +13,7 @@ window.MinEkonomiImport = (() => {
     batches: [],
     avanzaBatches: [],
     ignoredAccounts: [],
+    investmentAccounts: [],
     canResolveGate: false,
     quarantineRows: [],
     accounts: [],
@@ -75,6 +76,7 @@ window.MinEkonomiImport = (() => {
       state.quarantineRows = quarRes.data?.rows || [];
       state.avanzaBatches = avRes.data?.batches || [];
       state.ignoredAccounts = avRes.data?.ignored_accounts || [];
+      state.investmentAccounts = avRes.data?.investment_accounts || [];
       state.canResolveGate = Boolean(avRes.data?.can_resolve_gate);
     } catch (err) {
       window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda importdata.', 'error');
@@ -482,15 +484,16 @@ window.MinEkonomiImport = (() => {
     const g = state.gateModal;
     if (!g) return '';
     const unknowns = g.unknown_accounts || [];
+    const invAccounts = state.investmentAccounts || [];
 
     return `
       <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
-        <div class="w-full max-w-2xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+        <div class="w-full max-w-3xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
           <div class="flex items-start justify-between gap-3">
             <div>
               <h3 class="text-base font-semibold text-slate-900">Avanza Pre-Import Account Gate</h3>
               <p class="mt-1 text-xs text-slate-500">
-                Filen <strong>${esc(g.filename)}</strong> innehåller ${unknowns.length} okända konton. Välj för varje konto om det ska läggas till som familjekonto eller ignoreras permanent (t.ex. privat pension).
+                Filen <strong>${esc(g.filename)}</strong> innehåller ${unknowns.length} okända konton eller kontonamn. Koppla till ett befintligt Avanza-konto, skapa ett nytt familjekonto eller ignorera permanent (t.ex. privat pension).
               </p>
             </div>
             <button type="button" id="gate-cancel-x" class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
@@ -499,27 +502,39 @@ window.MinEkonomiImport = (() => {
           <div class="space-y-3 max-h-96 overflow-y-auto pr-1">
             ${unknowns.map((u) => {
               const bidx = u.account_number_bidx;
-              const dec = g.decisions[bidx] || { action: 'IGNORE_PERMANENT', display_name: '', reason: 'Privat pension' };
-              const isAdd = dec.action === 'ADD_FAMILY_ACCOUNT';
+              const dec = g.decisions[bidx] || { action: 'IGNORE_PERMANENT', display_name: '', reason: 'Privat pension', target_account_id: '' };
+              const action = dec.action || 'IGNORE_PERMANENT';
+              const isLink = action === 'LINK_EXISTING_ACCOUNT';
+              const isAdd = action === 'ADD_FAMILY_ACCOUNT';
+              const isIgn = action === 'IGNORE_PERMANENT';
+              const hasInvAccounts = invAccounts.length > 0;
               return `
                 <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-                  <div class="flex items-center justify-between">
+                  <div class="flex items-center justify-between flex-wrap gap-2">
                     <div>
                       <span class="text-sm font-bold text-slate-900 tabular-nums">Avanza-konto ${esc(u.label_masked)}</span>
+                      ${u.is_numeric === false ? '<span class="ml-1.5 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 border border-indigo-200">Kontonamn i CSV</span>' : ''}
                       <span class="ml-2 rounded-full bg-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700 tabular-nums">${u.row_count} rader i filen</span>
                     </div>
                   </div>
 
-                  <div class="grid grid-cols-2 gap-3">
+                  <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <label class="flex items-start gap-2 rounded-lg border p-3 ${hasInvAccounts ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed'} ${isLink ? 'border-indigo-600 bg-indigo-50/60' : 'border-slate-200 bg-white'}">
+                      <input type="radio" name="gate_action_${esc(bidx)}" data-gate-action="${esc(bidx)}" value="LINK_EXISTING_ACCOUNT" ${isLink ? 'checked' : ''} ${!hasInvAccounts ? 'disabled' : ''} class="mt-0.5 text-indigo-700">
+                      <span class="text-xs">
+                        <strong class="block text-slate-900">Koppla till befintligt</strong>
+                        <span class="text-slate-500">Matcha alias mot upplagt konto</span>
+                      </span>
+                    </label>
                     <label class="flex items-start gap-2 rounded-lg border p-3 cursor-pointer ${isAdd ? 'border-teal-600 bg-teal-50/60' : 'border-slate-200 bg-white'}">
                       <input type="radio" name="gate_action_${esc(bidx)}" data-gate-action="${esc(bidx)}" value="ADD_FAMILY_ACCOUNT" ${isAdd ? 'checked' : ''} class="mt-0.5 text-teal-700">
                       <span class="text-xs">
-                        <strong class="block text-slate-900">Lägg till som familjekonto</strong>
+                        <strong class="block text-slate-900">Skapa nytt familjekonto</strong>
                         <span class="text-slate-500">Krypteras &amp; inkluderas i portföljen</span>
                       </span>
                     </label>
-                    <label class="flex items-start gap-2 rounded-lg border p-3 cursor-pointer ${!isAdd ? 'border-rose-400 bg-rose-50/60' : 'border-slate-200 bg-white'}">
-                      <input type="radio" name="gate_action_${esc(bidx)}" data-gate-action="${esc(bidx)}" value="IGNORE_PERMANENT" ${!isAdd ? 'checked' : ''} class="mt-0.5 text-rose-600">
+                    <label class="flex items-start gap-2 rounded-lg border p-3 cursor-pointer ${isIgn ? 'border-rose-400 bg-rose-50/60' : 'border-slate-200 bg-white'}">
+                      <input type="radio" name="gate_action_${esc(bidx)}" data-gate-action="${esc(bidx)}" value="IGNORE_PERMANENT" ${isIgn ? 'checked' : ''} class="mt-0.5 text-rose-600">
                       <span class="text-xs">
                         <strong class="block text-slate-900">Ignorera permanent</strong>
                         <span class="text-slate-500">T.ex. privat pension (0 rader sparas)</span>
@@ -527,7 +542,19 @@ window.MinEkonomiImport = (() => {
                     </label>
                   </div>
 
-                  ${isAdd ? `
+                  ${isLink ? `
+                    <div>
+                      <label class="block text-[11px] font-medium text-slate-600">Befintligt Avanza-/investeringskonto *</label>
+                      <select data-gate-target="${esc(bidx)}" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm">
+                        <option value="">Välj befintligt konto…</option>
+                        ${invAccounts.map((a) => `
+                          <option value="${a.id}" ${String(dec.target_account_id) === String(a.id) ? 'selected' : ''}>
+                            ${esc(a.display_name)}${a.account_number_masked ? ` (${esc(a.account_number_masked)})` : ''}
+                          </option>
+                        `).join('')}
+                      </select>
+                    </div>
+                  ` : isAdd ? `
                     <div>
                       <label class="block text-[11px] font-medium text-slate-600">Visningsnamn för kontot *</label>
                       <input type="text" data-gate-name="${esc(bidx)}" value="${esc(dec.display_name || '')}" placeholder="T.ex. Avanza ISK Gemensam"
@@ -1014,7 +1041,18 @@ window.MinEkonomiImport = (() => {
         if (state.gateModal && bidx) {
           state.gateModal.decisions[bidx] = state.gateModal.decisions[bidx] || {};
           state.gateModal.decisions[bidx].action = radio.value;
+          if (radio.value === 'LINK_EXISTING_ACCOUNT' && !state.gateModal.decisions[bidx].target_account_id && state.investmentAccounts.length > 0) {
+            state.gateModal.decisions[bidx].target_account_id = String(state.investmentAccounts[0].id);
+          }
           render();
+        }
+      });
+    });
+    c.querySelectorAll('[data-gate-target]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const bidx = sel.getAttribute('data-gate-target');
+        if (state.gateModal && bidx) {
+          state.gateModal.decisions[bidx].target_account_id = sel.value;
         }
       });
     });
@@ -1062,6 +1100,7 @@ window.MinEkonomiImport = (() => {
       const decisions = Object.entries(g.decisions).map(([bidx, d]) => ({
         account_number_bidx: bidx,
         action: d.action,
+        target_account_id: d.target_account_id ? Number(d.target_account_id) : 0,
         display_name: d.display_name || '',
         reason: d.reason || 'Privat pension',
       }));
@@ -1082,10 +1121,21 @@ window.MinEkonomiImport = (() => {
 
   function openGateModalFromPayload(payload) {
     const decisions = {};
+    const invAccounts = state.investmentAccounts || [];
     for (const u of payload.unknown_accounts || []) {
+      const label = String(u.label_masked || '');
+      const lower = label.toLowerCase();
+      const looksPension = lower.includes('pension') || lower.includes('tjänstepension');
+      let defaultAction = looksPension ? 'IGNORE_PERMANENT' : 'ADD_FAMILY_ACCOUNT';
+      let defaultTarget = '';
+      if (!looksPension && u.is_numeric === false && invAccounts.length > 0) {
+        defaultAction = 'LINK_EXISTING_ACCOUNT';
+        defaultTarget = String(invAccounts[0].id);
+      }
       decisions[u.account_number_bidx] = {
-        action: 'ADD_FAMILY_ACCOUNT',
-        display_name: `Avanza ${u.label_masked}`,
+        action: defaultAction,
+        target_account_id: defaultTarget,
+        display_name: u.is_numeric === false ? label : `Avanza ${label}`,
         reason: 'Privat pension',
       };
     }

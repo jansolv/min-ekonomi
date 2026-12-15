@@ -209,6 +209,64 @@ final class CryptoService
     }
 
     /**
+     * Avgör om en rå Avanza-kontoidentifierare är rent numerisk (innehåller siffror och inga bokstäver).
+     */
+    public function isNumericAccountIdentifier(string $rawAccountIdentifier): bool
+    {
+        $trimmed = trim($rawAccountIdentifier);
+        if ($trimmed === '') {
+            return false;
+        }
+        return preg_match('/\d/', $trimmed) === 1 && preg_match('/\p{L}/u', $trimmed) !== 1;
+    }
+
+    /**
+     * Beräknar deterministiskt HMAC-SHA256 Blind Index för Avanza-kontoidentifierare,
+     * med stöd för både numeriska kontonummer ("6328575") och textbaserade kontonamn ("Bilspar").
+     */
+    public function buildAvanzaAccountBlindIndex(int $familyId, string $rawAccountIdentifier): string
+    {
+        $this->assertValidFamilyId($familyId);
+
+        $trimmed = trim($rawAccountIdentifier);
+        if ($trimmed === '') {
+            throw new InvalidArgumentException('Avanza-kontoidentifierare får inte vara tom.');
+        }
+
+        if ($this->isNumericAccountIdentifier($trimmed)) {
+            return $this->computeBlindIndex($familyId, 'Avanza', $trimmed);
+        }
+
+        $collapsed = preg_replace('/\s+/u', ' ', $trimmed) ?? $trimmed;
+        $normalizedAlias = mb_strtolower($collapsed, 'UTF-8');
+        $message = sprintf('%d:Avanza:alias:%s', $familyId, $normalizedAlias);
+
+        return hash_hmac('sha256', $message, $this->bidxKey);
+    }
+
+    /**
+     * Formaterar säker UI-etikett för en Avanza-kontoidentifierare ("****8575" eller "Bilspar").
+     */
+    public function formatAvanzaAccountLabel(string $rawAccountIdentifier): string
+    {
+        $trimmed = trim($rawAccountIdentifier);
+        if ($trimmed === '') {
+            return 'Okänt konto';
+        }
+
+        if ($this->isNumericAccountIdentifier($trimmed)) {
+            $digits = $this->normalizeAccountNumber($trimmed);
+            if (strlen($digits) <= 4) {
+                return '****-' . substr($digits, -1);
+            }
+            return '****' . substr($digits, -4);
+        }
+
+        $collapsed = preg_replace('/\s+/u', ' ', $trimmed) ?? $trimmed;
+        return mb_substr($collapsed, 0, 80, 'UTF-8');
+    }
+
+    /**
      * Beräknar deterministiskt HMAC-SHA256 Blind Index för säker kontomatchning vid import.
      */
     public function computeBlindIndex(int $familyId, string $institution, string $rawAccountNumber): string

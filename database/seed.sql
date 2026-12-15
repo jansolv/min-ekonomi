@@ -37,7 +37,22 @@ VALUES
     (NULL, 'global:AVANZA:fusion',                   'AVANZA', 'Fusion',                   'MERGER',                  1, 1, 0, 'Fusion / uppköp mot aktier', 1),
     (NULL, 'global:AVANZA:namnbyte',                 'AVANZA', 'Namnbyte',                 'NAME_OR_ISIN_CHANGE',     1, 0, 0, 'Namnbyte eller ISIN-byte (länkas via parent_asset_id)', 1),
     (NULL, 'global:AVANZA:vardepappersoverforing',   'AVANZA', 'Värdepappersöverföring',   'SECURITY_TRANSFER',       1, 1, 0, 'Flytt av värdepapper in/ut från konto', 1),
-    (NULL, 'global:AVANZA:ovrigt',                   'AVANZA', 'Övrigt',                   'OTHER_FEE_OR_ADJUSTMENT', 0, 0, 1, 'Övriga avgifter, justeringar eller återbetalningar', 1)
+    (NULL, 'global:AVANZA:ovrigt',                   'AVANZA', 'Övrigt',                   'OTHER_FEE_OR_ADJUSTMENT', 0, 0, 1, 'Övriga avgifter, justeringar eller återbetalningar', 1),
+    (NULL, 'global:AVANZA:prelskatt_utdelning',      'AVANZA', 'Prelskatt utdelning',      'WITHHOLDING_TAX',         0, 0, 1, 'Preliminär källskatt på utdelning (Avanza-kortform)', 1),
+    (NULL, 'global:AVANZA:preliminarskatt_utdelning','AVANZA', 'Preliminärskatt utdelning','WITHHOLDING_TAX',         0, 0, 1, 'Preliminärskatt på utdelning', 1),
+    (NULL, 'global:AVANZA:preliminarskatt_ranta',    'AVANZA', 'Preliminärskatt kapitalränta','PRELIMINARY_TAX',      0, 0, 1, 'Preliminärskatt på kapitalränta', 1),
+    (NULL, 'global:AVANZA:utbetalning_aktielan',     'AVANZA', 'Utbetalning aktielån',     'LENDING_INTEREST',        0, 0, 1, 'Utbetalning av ersättning från aktielån', 1),
+    (NULL, 'global:AVANZA:flytt_pensionsbolag',      'AVANZA', 'Flytt från annat pensionsbolag','INTERNAL_TRANSFER',   0, 0, 1, 'Flytt av kapital från annat bolag', 1),
+    (NULL, 'global:AVANZA:vardepappersinsattning',   'AVANZA', 'Värdepappersinsättning',   'SECURITY_TRANSFER',       1, 1, 0, 'Inkommande flytt av värdepapper', 1),
+    (NULL, 'global:AVANZA:vardepappersuttag',        'AVANZA', 'Värdepappersuttag',        'SECURITY_TRANSFER',       1, 1, 0, 'Utgående flytt av värdepapper', 1),
+    (NULL, 'global:AVANZA:inbokning',                'AVANZA', 'Inbokning',                'SECURITY_TRANSFER',       1, 1, 0, 'Inbokning av värdepapper på konto', 1),
+    (NULL, 'global:AVANZA:teckning_likvid',          'AVANZA', 'Teckning likvid',          'SUBSCRIPTION',            1, 1, 1, 'Likvid vid teckning av värdepapper', 1),
+    (NULL, 'global:AVANZA:teckning_ratter',          'AVANZA', 'Teckning rätter',          'SUBSCRIPTION',            1, 1, 1, 'Teckning med teckningsrätter', 1),
+    (NULL, 'global:AVANZA:teckning_inlagg',          'AVANZA', 'Teckning inlägg',          'SUBSCRIPTION',            1, 1, 1, 'Inläggning av tecknade aktier/BTA', 1),
+    (NULL, 'global:AVANZA:tilldelning_nyemission',   'AVANZA', 'Tilldelning nyemission',   'RIGHTS_ISSUE',            1, 1, 1, 'Tilldelning i nyemission', 1),
+    (NULL, 'global:AVANZA:byte_vardepapper',         'AVANZA', 'Byte värdepapper',         'NAME_OR_ISIN_CHANGE',     1, 0, 0, 'Byte av värdepapper / ISIN-omvandling', 1),
+    (NULL, 'global:AVANZA:swish_insattning',         'AVANZA', 'Swish insättning',         'CASH_DEPOSIT',            0, 0, 1, 'Insättning via Swish till Avanza-konto', 1),
+    (NULL, 'global:AVANZA:kontoavgift',              'AVANZA', 'Kontoavgift',              'OTHER_FEE_OR_ADJUSTMENT', 0, 0, 1, 'Konto- eller plattformsavgift', 1)
 ON DUPLICATE KEY UPDATE
     `canonical_behavior_code` = VALUES(`canonical_behavior_code`),
     `affects_quantity`        = VALUES(`affects_quantity`),

@@ -98,12 +98,42 @@ final class AvanzaAccountGate
              WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1
              LIMIT 1'
         );
+        $aliasStmt = $this->pdo->prepare(
+            "SELECT canonical_field
+             FROM column_header_aliases
+             WHERE family_id = :fid
+               AND source_profile = 'AVANZA_ACCOUNT_ALIAS'
+               AND source_header = :bidx
+               AND is_active = 1
+             LIMIT 1"
+        );
+        $accountByIdStmt = $this->pdo->prepare(
+            'SELECT id, display_name, account_number_masked, account_category
+             FROM accounts
+             WHERE id = :id AND family_id = :fid AND is_active = 1
+             LIMIT 1'
+        );
         $ignoredStmt = $this->pdo->prepare(
             'SELECT id, label_masked, reason
              FROM ignored_external_accounts
              WHERE family_id = :fid AND account_number_bidx = :bidx
              LIMIT 1'
         );
+
+        $avanzaNamesStmt = $this->pdo->prepare(
+            "SELECT id, display_name, account_number_masked, account_category
+             FROM accounts
+             WHERE family_id = :fid AND LOWER(institution) = 'avanza' AND is_active = 1
+             ORDER BY id ASC"
+        );
+        $avanzaNamesStmt->execute([':fid' => $familyId]);
+        $avanzaDisplayMap = [];
+        foreach ($avanzaNamesStmt->fetchAll() as $avRow) {
+            $normName = $this->normalizeTextIdentifier((string) $avRow['display_name']);
+            if ($normName !== '' && !isset($avanzaDisplayMap[$normName])) {
+                $avanzaDisplayMap[$normName] = $avRow;
+            }
+        }
 
         $knownAccounts = [];
         $ignoredAccounts = [];
@@ -123,15 +153,15 @@ final class AvanzaAccountGate
             $totalDataRows++;
             $dataRows[$i + 1] = $row;
 
-            $bidx = $this->crypto->computeBlindIndex($familyId, 'Avanza', $rawAcct);
+            $bidx = $this->crypto->buildAvanzaAccountBlindIndex($familyId, $rawAcct);
 
-            if (isset($knownAccounts[$bidx])) {
-                $knownAccounts[$bidx]['row_count']++;
-                continue;
-            }
             if (isset($ignoredAccounts[$bidx])) {
                 $ignoredAccounts[$bidx]['row_count']++;
                 $ignoredRowsCount++;
+                continue;
+            }
+            if (isset($knownAccounts[$bidx])) {
+                $knownAccounts[$bidx]['row_count']++;
                 continue;
             }
             if (isset($unknownAccounts[$bidx])) {
@@ -139,20 +169,7 @@ final class AvanzaAccountGate
                 continue;
             }
 
-            $knownStmt->execute([':fid' => $familyId, ':bidx' => $bidx]);
-            $knownRow = $knownStmt->fetch();
-            if (is_array($knownRow)) {
-                $knownAccounts[$bidx] = [
-                    'account_id'            => (int) $knownRow['id'],
-                    'display_name'          => (string) $knownRow['display_name'],
-                    'account_number_masked' => (string) ($knownRow['account_number_masked'] ?? ''),
-                    'account_category'      => (string) $knownRow['account_category'],
-                    'account_number_bidx'   => $bidx,
-                    'row_count'             => 1,
-                ];
-                continue;
-            }
-
+            // 1. Permanent ignorerade konton skippas direkt i minnet
             $ignoredStmt->execute([':fid' => $familyId, ':bidx' => $bidx]);
             $ignoredRow = $ignoredStmt->fetch();
             if (is_array($ignoredRow)) {
@@ -167,9 +184,44 @@ final class AvanzaAccountGate
                 continue;
             }
 
+            // 2. Direktträff på registrerat account_number_bidx
+            $knownStmt->execute([':fid' => $familyId, ':bidx' => $bidx]);
+            $knownRow = $knownStmt->fetch();
+
+            // 3. Alias-koppling via Pre-Import Account Gate (LINK_EXISTING_ACCOUNT)
+            if (!is_array($knownRow)) {
+                $aliasStmt->execute([':fid' => $familyId, ':bidx' => $bidx]);
+                $aliasRow = $aliasStmt->fetch();
+                if (is_array($aliasRow) && preg_match('/^account:(\d+)$/', (string) ($aliasRow['canonical_field'] ?? ''), $m)) {
+                    $accountByIdStmt->execute([':id' => (int) $m[1], ':fid' => $familyId]);
+                    $knownRow = $accountByIdStmt->fetch();
+                }
+            }
+
+            // 4. Skiftlägesokänslig matchning mot befintligt Avanza-kontos visningsnamn för textalias
+            if (!is_array($knownRow) && !$this->crypto->isNumericAccountIdentifier($rawAcct)) {
+                $normRaw = $this->normalizeTextIdentifier($rawAcct);
+                if ($normRaw !== '' && isset($avanzaDisplayMap[$normRaw])) {
+                    $knownRow = $avanzaDisplayMap[$normRaw];
+                }
+            }
+
+            if (is_array($knownRow)) {
+                $knownAccounts[$bidx] = [
+                    'account_id'            => (int) $knownRow['id'],
+                    'display_name'          => (string) $knownRow['display_name'],
+                    'account_number_masked' => (string) ($knownRow['account_number_masked'] ?? ''),
+                    'account_category'      => (string) $knownRow['account_category'],
+                    'account_number_bidx'   => $bidx,
+                    'row_count'             => 1,
+                ];
+                continue;
+            }
+
             $unknownAccounts[$bidx] = [
                 'account_number_bidx' => $bidx,
-                'label_masked'        => $this->crypto->maskAccountNumber($rawAcct, 4),
+                'label_masked'        => $this->crypto->formatAvanzaAccountLabel($rawAcct),
+                'is_numeric'          => $this->crypto->isNumericAccountIdentifier($rawAcct),
                 'row_count'           => 1,
                 'raw_account_number'  => $rawAcct,
             ];
@@ -203,6 +255,7 @@ final class AvanzaAccountGate
         return array_values(array_map(static fn (array $u): array => [
             'account_number_bidx' => (string) $u['account_number_bidx'],
             'label_masked'        => (string) $u['label_masked'],
+            'is_numeric'          => (bool) ($u['is_numeric'] ?? false),
             'row_count'           => (int) $u['row_count'],
         ], $unknownAccounts));
     }
@@ -329,6 +382,14 @@ final class AvanzaAccountGate
             }
         }
 
+        $validateTargetStmt = $this->pdo->prepare(
+            "SELECT id, display_name, account_number_masked
+             FROM accounts
+             WHERE id = :id AND family_id = :fid AND account_category = 'INVESTMENT' AND is_active = 1
+             LIMIT 1"
+        );
+        $resolvedTargetAccounts = [];
+
         foreach ($unknownByBidx as $bidx => $u) {
             if (!isset($decisionByBidx[$bidx])) {
                 throw new InvalidArgumentException(sprintf(
@@ -337,8 +398,8 @@ final class AvanzaAccountGate
                 ));
             }
             $action = strtoupper(trim((string) ($decisionByBidx[$bidx]['action'] ?? '')));
-            if (!in_array($action, ['ADD_FAMILY_ACCOUNT', 'IGNORE_PERMANENT'], true)) {
-                throw new InvalidArgumentException('Ogiltigt beslut för Avanza-konto (ange ADD_FAMILY_ACCOUNT eller IGNORE_PERMANENT).');
+            if (!in_array($action, ['LINK_EXISTING_ACCOUNT', 'ADD_FAMILY_ACCOUNT', 'IGNORE_PERMANENT'], true)) {
+                throw new InvalidArgumentException('Ogiltigt beslut för Avanza-konto (ange LINK_EXISTING_ACCOUNT, ADD_FAMILY_ACCOUNT eller IGNORE_PERMANENT).');
             }
             if ($action === 'ADD_FAMILY_ACCOUNT') {
                 $name = trim((string) ($decisionByBidx[$bidx]['display_name'] ?? ''));
@@ -349,9 +410,28 @@ final class AvanzaAccountGate
                     ));
                 }
             }
+            if ($action === 'LINK_EXISTING_ACCOUNT') {
+                $targetId = (int) ($decisionByBidx[$bidx]['target_account_id'] ?? 0);
+                if ($targetId <= 0) {
+                    throw new InvalidArgumentException(sprintf(
+                        'Välj vilket befintligt konto som "%s" ska kopplas till.',
+                        (string) $u['label_masked']
+                    ));
+                }
+                $validateTargetStmt->execute([':id' => $targetId, ':fid' => $familyId]);
+                $targetAcc = $validateTargetStmt->fetch();
+                if (!is_array($targetAcc)) {
+                    throw new InvalidArgumentException(sprintf(
+                        'Det valda investeringskontot (#%d) hittades inte för familjen.',
+                        $targetId
+                    ));
+                }
+                $resolvedTargetAccounts[$bidx] = $targetAcc;
+            }
         }
 
         $addedAccounts = [];
+        $linkedAccounts = [];
         $ignoredAccounts = [];
 
         Database::transaction(function (PDO $db) use (
@@ -359,7 +439,9 @@ final class AvanzaAccountGate
             $ctx,
             $unknownByBidx,
             $decisionByBidx,
+            $resolvedTargetAccounts,
             &$addedAccounts,
+            &$linkedAccounts,
             &$ignoredAccounts
         ): void {
             $insertAcc = $db->prepare(
@@ -372,6 +454,21 @@ final class AvanzaAccountGate
                     :enc, :bidx, :masked,
                     'SEK', '0.00', 1, 1
                  )"
+            );
+            $findAlias = $db->prepare(
+                'SELECT id FROM column_header_aliases WHERE scope_key = :sk LIMIT 1'
+            );
+            $insertAlias = $db->prepare(
+                "INSERT INTO column_header_aliases (
+                    family_id, scope_key, source_profile, source_header, canonical_field, is_active
+                 ) VALUES (
+                    :fid, :sk, 'AVANZA_ACCOUNT_ALIAS', :bidx, :cf, 1
+                 )"
+            );
+            $updateAlias = $db->prepare(
+                'UPDATE column_header_aliases
+                 SET family_id = :fid, canonical_field = :cf, is_active = 1
+                 WHERE id = :id'
             );
             $findIgnored = $db->prepare(
                 'SELECT id FROM ignored_external_accounts WHERE family_id = :fid AND account_number_bidx = :bidx LIMIT 1'
@@ -393,7 +490,47 @@ final class AvanzaAccountGate
                 $masked = (string) $u['label_masked'];
                 $rawAcct = (string) $u['raw_account_number'];
 
-                if ($action === 'ADD_FAMILY_ACCOUNT') {
+                if ($action === 'LINK_EXISTING_ACCOUNT') {
+                    $targetAcc = $resolvedTargetAccounts[$bidx];
+                    $targetId = (int) $targetAcc['id'];
+                    $scopeKey = sprintf('avanza_acct:%d:%s', $familyId, $bidx);
+                    $canonicalField = sprintf('account:%d', $targetId);
+
+                    $findAlias->execute([':sk' => $scopeKey]);
+                    $existingAliasId = $findAlias->fetchColumn();
+                    if ($existingAliasId !== false) {
+                        $updateAlias->execute([
+                            ':fid' => $familyId,
+                            ':cf'  => $canonicalField,
+                            ':id'  => (int) $existingAliasId,
+                        ]);
+                    } else {
+                        $insertAlias->execute([
+                            ':fid'  => $familyId,
+                            ':sk'   => $scopeKey,
+                            ':bidx' => $bidx,
+                            ':cf'   => $canonicalField,
+                        ]);
+                    }
+
+                    Auth::auditLog(
+                        $familyId,
+                        $ctx->userId,
+                        $ctx->actorRole(),
+                        'AVANZA_ALIAS_LINKED_TO_ACCOUNT',
+                        'account',
+                        (string) $targetId,
+                        ['label_masked' => $masked, 'alias_bidx' => $bidx]
+                    );
+
+                    $linkedAccounts[] = [
+                        'account_id'            => $targetId,
+                        'display_name'          => (string) $targetAcc['display_name'],
+                        'account_number_masked' => (string) ($targetAcc['account_number_masked'] ?? ''),
+                        'alias_label'           => $masked,
+                        'account_number_bidx'   => $bidx,
+                    ];
+                } elseif ($action === 'ADD_FAMILY_ACCOUNT') {
                     $displayName = trim((string) $dec['display_name']);
                     $enc = $this->crypto->encryptAccountNumber($familyId, $rawAcct);
 
@@ -475,6 +612,7 @@ final class AvanzaAccountGate
             'staging_path'     => $stagingPath,
             'summary'          => $summary,
             'added_accounts'   => $addedAccounts,
+            'linked_accounts'  => $linkedAccounts,
             'ignored_accounts' => $ignoredAccounts,
         ];
     }
@@ -656,6 +794,12 @@ final class AvanzaAccountGate
         }
 
         throw new RuntimeException('Kunde inte hitta kolumnen "Konto" i den uppladdade Avanza-filen.');
+    }
+
+    private function normalizeTextIdentifier(string $value): string
+    {
+        $collapsed = preg_replace('/\s+/u', ' ', trim($value)) ?? trim($value);
+        return mb_strtolower($collapsed, 'UTF-8');
     }
 
     private function resolveStagingPath(string $filename): string
