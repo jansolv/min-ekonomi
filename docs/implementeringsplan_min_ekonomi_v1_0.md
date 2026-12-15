@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.4)
+# Implementeringsplan: Min Ekonomi (v1.5)
 
-> **Version:** v1.4 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.5 | **Senast uppdaterad:** 2026-12-15
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation v1.0** och **Arkitekturspecifikation v1.0**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -73,19 +73,19 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
   * [x] **Transaktionsvy & Granskningskö (`/transactions`, `/import`, `/admin`):** Sök/filter, snabbgranskning av AI-förslag (1-klicksgodkännande, batchgodkännande + *"Skapa regel"*), inline-kategorisering, split-modal (`SplitService.php`, `transaction_splits`), toggle för extraordinära poster (`is_extraordinary`), import-/karantän-/rollback-vy samt regeladministration i `/admin` och CLI-verifiering (`tests/verify_phase1_3.php`).
 
-### Fas 1.4: Investeringsmodul (Okalen-kärna) & Avanza Pensionsfilter
+### Fas 1.4: Investeringsmodul (Okalen-kärna) & Avanza Pensionsfilter *(Levererad)*
 
 **Mål:** Lyfta in Okalens deterministiska investeringsmotor anpassad för multi-tenant och familjens Avanza-konton utan att blanda in privata pensionskonton.
 
 * **Leveranser:**
 
-  * `AvanzaAccountGate.php` + UI-dialog för att permanent ignorera privata pensionskonton (`ignored_external_accounts`) eller koppla nya familjekonton vid uppladdning.
+  * [x] `AvanzaAccountGate.php` (`/api/import/{avanza,avanza-gate,ignored-accounts}.php`) + UI-dialog i `/import` för att permanent ignorera privata pensionskonton (`ignored_external_accounts`) eller koppla nya familjekonton vid uppladdning.
 
-  * `AvanzaCsvImporter.php` (`transaktioner.csv`), `AvanzaPositionsImporter.php` (`positioner.csv`) och `CorporateActionEngine.php` (20-beteendens GAV, splits, nyemissioner, inlösen, `FX=1.0`-karantän).
+  * [x] `AvanzaCsvImporter.php` (`transaktioner.csv`), `AvanzaPositionsImporter.php` (`positioner.csv`) och `CorporateActionEngine.php` (20-beteendens GAV i `bcmath`, splits med automatisk ISIN-länkning via `parent_asset_id`, nyemissioner, inlösen, `FX=1.0`-karantän).
 
-  * Delad global marknadsdatasynk (`global_assets`, `daily_prices`, `fx_rates`, `PriceSyncService.php` + Google Sheets/Yahoo/FT NAV-skript).
+  * [x] Delad global marknadsdatasynk (`global_assets`, `daily_prices`, `fx_rates`, `PriceSyncService.php`, `/cron/sync_prices.php`, `POST /api/investments/sync-prices.php`).
 
-  * **Investeringsvy (`/investments`):** Kontomatris för familjens Avanza-konton, innehavstabell (`Parent_Asset_ID`-hopslagning), avkastningsgraf mot OMXSPI samt drill-down till enskilt värdepapper.
+  * [x] **Investeringsvy (`/investments`, `/investments/asset/{id}`, `PortfolioOverviewService.php`, `/api/investments/{overview,asset}.php`, `investments.js`):** Kontomatris för familjens Avanza-konton, innehavstabell (`Parent_Asset_ID`-hopslagning, `ACTIVE`/`EXITED`-filter), avkastningsgraf mot OMXSPI samt drill-down till enskilt värdepapper och CLI-verifiering (`tests/verify_phase1_4.php`).
 
 ### Fas 1.5: PC-Dashboard, 3-nivåers Drill-down, OCR-staging & AI-Chatt
 
@@ -122,3 +122,4 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | v1.2 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.2 (Konton, Kategorier, Excel Seed, Familjemedlemmar, Budget & Prognos) som levererade. |
 | v1.3 | 2026-12-15 | Uppdaterade Fas 1.2 Excel Seed Importer-beskrivningen till att spegla läsning från `Budget utgifter`, `Budget inkomster`, `Budget Diagram` och `Avstämning!C1` istället för `Inmatning budget`. |
 | v1.4 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.3 (Bankimport, Karantän, Rollback, TransferMatcher, 4-stegs CategorizationPipeline, SplitService, Extraordinära poster & PC-vyer) som levererade. |
+| v1.5 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.4 (AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, CorporateActionEngine, PriceSyncService, PortfolioOverviewService, `/investments`-vyer & `tests/verify_phase1_4.php`) som levererade. |

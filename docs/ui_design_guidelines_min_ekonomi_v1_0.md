@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.4)
+# UI Design Guidelines: Min Ekonomi (v1.5)
 
-> **Version:** v1.4 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.5 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -111,6 +111,7 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 * **Inställningar (`/admin`):** Flikindelad PC-vy för `FAMILY_ADMIN` (*Konton & Saldon*, *Kategorier*, *Kategoriseringsregler*, *Excel Seed-import*, *Familjemedlemmar*, *Session & Säkerhet*), där konton grupperas efter de 6 kontoklasserna med maskade suffix och grön/gul avstämningsindikator, och regler kan filtreras och konfigureras med beloppsintervall, konto, månadsmask och `always_review`.
 
 ### 5.5 Import, Avanza Account Gate & OCR-Staging (`/import`)
+* **Flik *Avanza (Investeringar)*:** Laddar upp `transaktioner.csv` och `positioner.csv` (med snapshot-datum), visar importkvitto inkl. antal ignorerade pensionsrader och karantänrader (`FX = 1.0`) samt hantering av permanent ignorerade konton (`FAMILY_ADMIN`).
 * **Drag-and-drop-zon:** Accepterar CSV, `.xlsx`/`.xlsm`, PDF och PNG/JPG/WebP med automatisk typdetektering.
 * **Avanza Pre-Import Account Gate (Modal):** Visas innan några rader skrivs när okända konton hittas. Varje okänt konto presenteras som ett kort med maskat kontonummer (`****8912`), antal rader i filen och två tydliga radio-/knappval:
   * **[Lägg till som familjekonto]** (kräver visningsnamn + kontotyp)
@@ -118,7 +119,12 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 * **OCR/Vision-staging:** Delad vy (vänster: tillfällig förhandsvisning av skärmdumpen/PDF:en; höger: redigerbar tabell med extraherade rader och konfidensindikator). En tydlig informationslist påminner om att källfilen raderas automatiskt så snart importen godkänns eller avbryts.
 * **Importkvitto & Rollback:** Efter import visas ett koncist kvitto (`Nya rader`, `Överhoppade dubbletter`, `Ignorerade konton`, `Karantän`) och i batchhistoriken finns en skyddad knapp **Rulla tillbaka batch** (med bekräftelsedialog).
 
-### 5.6 AI-Chatt (Slide-Over Drawer & `/chat`)
+### 5.6 Investeringsportfölj (`/investments` & `/investments/asset/{id}` via `investments.js`)
+* **4 KPI-kort:** *Totalt portföljvärde*, *Orealiserat resultat (kr/%)*, *Realiserat + Utdelningar* och *Kontant saldo* samt knappen **Synka kurser nu**.
+* **Kontomatris & OMXSPI-graf:** Klickbara kontokort (filtrerar innehavstabell) bredvid en ApexCharts-linjegraf (*Familjens portfölj* vs. *OMXSPI*, Index = 100).
+* **Innehavstabell & Detaljvy:** Visar sammanslagna `Parent_Asset_ID`-poster (`+N historisk ISIN`), switch **Visa avslutade innehav (`EXITED`)**, `tabular-nums`, högerjusterade belopp samt radklick till `/investments/asset/{id}` med kurshistorik och komplett transaktions-/corporate action-tabell.
+
+### 5.7 AI-Chatt (Slide-Over Drawer & `/chat`)
 * **Slide-over (`440px` bred på PC):** Glider in från höger ovanpå valfri vy så användaren kan ställa frågor om siffrorna hen tittar på, med knapp för att expandera till helskärm `/chat`.
 * **Kontroller i chatt-huvudet:** 3-läges modellväljare (`Auto` | `Enkel` | `Djupanalys`), ny chatt-knapp och diskret kostnadsindikator för sessionen.
 * **Diagram & Siffror i svar:** Stöd för upp till 4 inline ApexCharts-diagram per svar med samma färgpalett och `tabular-nums`-formatering som övriga appen.
@@ -157,3 +163,4 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 | v1.2 | 2026-12-15 | Uppdaterade avsnitt 5.4 med `Prognos`-kolumn, summeringsrader, revideringslinje samt flikindelad `/admin`-vy (Fas 1.2). |
 | v1.3 | 2026-12-15 | Lade till fliken *Kategoriseringsregler* under `/admin` i avsnitt 5.4 samt verifierade UI-komponenter för `/transactions` (`transactions.js`) och `/import` (`import.js`) i Fas 1.3. |
 | v1.4 | 2026-12-15 | Dokumenterade delad modal för regelomkörning (`recategorize-modal.js`) med Dry-run-förhandsgranskning och resultatbanner i `/transactions` och `/admin` samt direktapplicering i **+ Skapa regel**. |
+| v1.5 | 2026-12-15 | Dokumenterade investeringsvyerna `/investments` & `/investments/asset/{id}` (`investments.js`, ApexCharts mot OMXSPI, `Parent_Asset_ID`-indikator, `EXITED`-växlare) samt fliken *Avanza (Investeringar)* i `/import`. |

@@ -7,10 +7,13 @@
  */
 window.MinEkonomiImport = (() => {
   const state = {
-    activeTab: 'upload', // upload | quarantine | history
+    activeTab: 'upload', // upload | avanza | quarantine | history
     loading: false,
     uploading: false,
     batches: [],
+    avanzaBatches: [],
+    ignoredAccounts: [],
+    canResolveGate: false,
     quarantineRows: [],
     accounts: [],
     aliases: [],
@@ -20,6 +23,12 @@ window.MinEkonomiImport = (() => {
     sourceProfile: 'GENERIC_BANK',
     invertAmounts: false,
     selectedFile: null,
+    avanzaFile: null,
+    avanzaType: 'AUTO', // AUTO | AVANZA_TRANSACTIONS | AVANZA_POSITIONS
+    avanzaSnapshotDate: new Date().toISOString().slice(0, 10),
+    avanzaUploading: false,
+    lastAvanzaReceipt: null,
+    gateModal: null, // null | { batch_id, source_type, filename, unknown_accounts, known_accounts_count, ignored_rows_count, decisions: {} }
     inspection: null, // { headers, sample_rows, suggested_mapping }
     columnMapping: {
       booking_date: '',
@@ -54,15 +63,19 @@ window.MinEkonomiImport = (() => {
     render();
 
     try {
-      const [bankRes, quarRes] = await Promise.all([
+      const [bankRes, quarRes, avRes] = await Promise.all([
         window.MinEkonomiApp.apiFetch('/api/import/bank.php'),
         window.MinEkonomiApp.apiFetch('/api/import/quarantine.php'),
+        window.MinEkonomiApp.apiFetch('/api/import/avanza.php'),
       ]);
       state.batches = bankRes.data?.batches || [];
       state.accounts = bankRes.data?.accounts || [];
       state.aliases = bankRes.data?.aliases || [];
       state.canRollback = Boolean(bankRes.data?.can_rollback);
       state.quarantineRows = quarRes.data?.rows || [];
+      state.avanzaBatches = avRes.data?.batches || [];
+      state.ignoredAccounts = avRes.data?.ignored_accounts || [];
+      state.canResolveGate = Boolean(avRes.data?.can_resolve_gate);
     } catch (err) {
       window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda importdata.', 'error');
     } finally {
@@ -76,10 +89,12 @@ window.MinEkonomiImport = (() => {
     if (!c) return;
 
     const qCount = state.quarantineRows.length;
+    const allBatchesCount = state.batches.length + state.avanzaBatches.length;
     const tabs = [
       { id: 'upload', label: 'Ladda upp bankfil' },
+      { id: 'avanza', label: 'Avanza (Investeringar)' },
       { id: 'quarantine', label: 'Karantän', count: qCount, warn: qCount > 0 },
-      { id: 'history', label: 'Batchhistorik', count: state.batches.length },
+      { id: 'history', label: 'Batchhistorik', count: allBatchesCount },
     ];
 
     c.innerHTML = `
@@ -114,11 +129,13 @@ window.MinEkonomiImport = (() => {
         </div>
 
         ${state.activeTab === 'upload' ? renderUploadTab() : ''}
+        ${state.activeTab === 'avanza' ? renderAvanzaTab() : ''}
         ${state.activeTab === 'quarantine' ? renderQuarantineTab() : ''}
         ${state.activeTab === 'history' ? renderHistoryTab() : ''}
       </div>
 
       ${renderRollbackModal()}
+      ${renderAvanzaGateModal()}
     `;
 
     bindEvents();
@@ -322,6 +339,225 @@ window.MinEkonomiImport = (() => {
     `;
   }
 
+  function renderAvanzaTab() {
+    const pendingGateBatches = state.avanzaBatches.filter((b) => b.status === 'AWAITING_ACCOUNT_GATE');
+
+    return `
+      <div class="space-y-5">
+        ${pendingGateBatches.length > 0 ? `
+          <div class="rounded-xl border border-amber-300 bg-amber-50 p-4 flex flex-wrap items-center justify-between gap-3">
+            <div class="text-xs text-amber-950">
+              <strong>Pausad Avanza-import väntar på Account Gate:</strong>
+              ${pendingGateBatches.map((b) => `${esc(b.original_filename)} (${(b.unknown_accounts || []).length} okända konton)`).join(', ')}
+            </div>
+            ${state.canResolveGate ? `
+              <button type="button" data-open-pending-gate="${pendingGateBatches[0].id}"
+                class="rounded-lg bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-800">
+                Öppna kontofilter
+              </button>
+            ` : '<span class="text-xs text-amber-800">Endast FAMILY_ADMIN kan godkänna nya konton.</span>'}
+          </div>
+        ` : ''}
+
+        <div class="grid grid-cols-12 gap-5">
+          <div class="col-span-7 space-y-4 rounded-xl border border-slate-200 bg-white p-6">
+            <div>
+              <h2 class="text-base font-semibold text-slate-900">Importera Avanza CSV (Med Pensionsfilter)</h2>
+              <p class="mt-1 text-xs text-slate-500">
+                Ladda upp <code>transaktioner.csv</code> eller <code>positioner.csv</code>. Samtliga kontonummer kontrolleras via <strong>Avanza Pre-Import Account Gate</strong> innan någon data lagras.
+              </p>
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Avanza-filtyp</label>
+                <select id="avanza-type-select" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:outline-none">
+                  <option value="AUTO" ${state.avanzaType === 'AUTO' ? 'selected' : ''}>Automatisk detektering</option>
+                  <option value="AVANZA_TRANSACTIONS" ${state.avanzaType === 'AVANZA_TRANSACTIONS' ? 'selected' : ''}>Transaktioner (transaktioner.csv)</option>
+                  <option value="AVANZA_POSITIONS" ${state.avanzaType === 'AVANZA_POSITIONS' ? 'selected' : ''}>Positioner (positioner.csv)</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Snapshot-datum (för positioner.csv)</label>
+                <input type="date" id="avanza-snapshot-date" value="${esc(state.avanzaSnapshotDate)}"
+                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums text-slate-900 focus:border-teal-600 focus:outline-none">
+              </div>
+            </div>
+
+            <div id="avanza-dropzone"
+              class="flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/70 px-6 py-8 text-center transition-colors hover:border-teal-500 hover:bg-teal-50/30 cursor-pointer">
+              <svg class="h-8 w-8 text-slate-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6" />
+              </svg>
+              <p class="mt-2 text-sm font-medium text-slate-800">
+                ${state.avanzaFile ? `Vald Avanza-fil: ${esc(state.avanzaFile.name)}` : 'Släpp Avanza CSV här eller klicka för att välja'}
+              </p>
+              <p class="mt-1 text-xs text-slate-500">Accepterar .csv / .txt (UTF-8 eller ISO-8859-1)</p>
+              <input type="file" id="avanza-file-input" accept=".csv,.txt" class="hidden">
+            </div>
+
+            <div class="flex items-center justify-end gap-2 pt-2">
+              <button type="button" id="start-avanza-import-btn" ${!state.avanzaFile || state.avanzaUploading ? 'disabled' : ''}
+                class="rounded-lg bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-40 disabled:cursor-not-allowed">
+                ${state.avanzaUploading ? 'Skannar & importerar…' : 'Skanna & importera Avanza-fil'}
+              </button>
+            </div>
+          </div>
+
+          <div class="col-span-5 space-y-4">
+            ${state.lastAvanzaReceipt ? renderAvanzaReceiptCard(state.lastAvanzaReceipt) : `
+              <div class="rounded-xl border border-slate-200 bg-white p-6 space-y-2.5">
+                <h3 class="text-sm font-semibold text-slate-900">Så skyddas privata pensionskonton</h3>
+                <ul class="space-y-2 text-xs text-slate-600 list-disc pl-4">
+                  <li><strong>Pre-Import Account Gate:</strong> Kontonummer hashas i minnet (Blind Index) före all databaslagring.</li>
+                  <li><strong>0 rader från ignorerade konton:</strong> Privata pensionskonton hoppas över helt i minnet — inget sparas i <code>raw_row_json</code>.</li>
+                  <li><strong>20-beteendens GAV-motor:</strong> Hanterar köp, sälj, utdelning, källskatt och splits med ISIN-byte (<code>Parent_Asset_ID</code>) deterministiskt i <code>bcmath</code>.</li>
+                  <li><strong>FX = 1.0-karantän:</strong> Preliminära utlandsaffärer där växelkurs saknas eller är 1,0 läggs i karantän så GAV aldrig förvrängs.</li>
+                </ul>
+              </div>
+            `}
+
+            <div class="rounded-xl border border-slate-200 bg-white p-5">
+              <div class="flex items-center justify-between mb-2">
+                <h3 class="text-sm font-semibold text-slate-900">Ignorerade pensionskonton (${state.ignoredAccounts.length})</h3>
+                <span class="text-[11px] text-slate-400">Enbart maskat suffix lagras</span>
+              </div>
+              ${state.ignoredAccounts.length === 0 ? `
+                <p class="text-xs text-slate-400">Inga ignorerade konton registrerade ännu.</p>
+              ` : `
+                <div class="divide-y divide-slate-100">
+                  ${state.ignoredAccounts.map((ign) => `
+                    <div class="flex items-center justify-between py-2 text-xs">
+                      <div>
+                        <span class="font-semibold text-slate-800 tabular-nums">${esc(ign.label_masked)}</span>
+                        <span class="ml-1.5 text-slate-500">${esc(ign.reason || 'Ignorerat konto')}</span>
+                      </div>
+                      ${state.canResolveGate ? `
+                        <button type="button" data-delete-ignored="${ign.id}" class="text-rose-600 hover:text-rose-800 font-medium">Ta bort</button>
+                      ` : ''}
+                    </div>
+                  `).join('')}
+                </div>
+              `}
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderAvanzaReceiptCard(r) {
+    return `
+      <div class="rounded-xl border border-emerald-200 bg-white p-6 space-y-4">
+        <div class="flex items-center justify-between">
+          <h3 class="text-sm font-semibold text-emerald-900">✓ Avanza-import klar (Batch #${r.batch_id})</h3>
+          <span class="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">Källfil raderad</span>
+        </div>
+        <div class="grid grid-cols-2 gap-2.5 text-center">
+          <div class="rounded-lg bg-emerald-50 p-3">
+            <div class="text-lg font-bold tabular-nums text-emerald-800">${r.inserted_new || 0}</div>
+            <div class="text-[11px] text-emerald-700">Nya rader</div>
+          </div>
+          <div class="rounded-lg bg-slate-50 p-3">
+            <div class="text-lg font-bold tabular-nums text-slate-700">${r.skipped_duplicates || 0}</div>
+            <div class="text-[11px] text-slate-500">Dubbletter</div>
+          </div>
+          <div class="rounded-lg bg-slate-100 p-3">
+            <div class="text-lg font-bold tabular-nums text-slate-800">${r.skipped_ignored_accounts || 0}</div>
+            <div class="text-[11px] text-slate-600">Ignorerade pensionsrader</div>
+          </div>
+          <div class="rounded-lg bg-amber-50 p-3">
+            <div class="text-lg font-bold tabular-nums text-amber-800">${r.quarantined_rows || 0}</div>
+            <div class="text-[11px] text-amber-700">Karantän (FX=1.0)</div>
+          </div>
+        </div>
+        <a href="/investments" data-spa-link class="block w-full rounded-lg bg-teal-700 px-3 py-2 text-center text-xs font-semibold text-white hover:bg-teal-800">
+          Öppna Investeringsportfölj →
+        </a>
+      </div>
+    `;
+  }
+
+  function renderAvanzaGateModal() {
+    const g = state.gateModal;
+    if (!g) return '';
+    const unknowns = g.unknown_accounts || [];
+
+    return `
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+        <div class="w-full max-w-2xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+          <div class="flex items-start justify-between gap-3">
+            <div>
+              <h3 class="text-base font-semibold text-slate-900">Avanza Pre-Import Account Gate</h3>
+              <p class="mt-1 text-xs text-slate-500">
+                Filen <strong>${esc(g.filename)}</strong> innehåller ${unknowns.length} okända konton. Välj för varje konto om det ska läggas till som familjekonto eller ignoreras permanent (t.ex. privat pension).
+              </p>
+            </div>
+            <button type="button" id="gate-cancel-x" class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
+          </div>
+
+          <div class="space-y-3 max-h-96 overflow-y-auto pr-1">
+            ${unknowns.map((u) => {
+              const bidx = u.account_number_bidx;
+              const dec = g.decisions[bidx] || { action: 'IGNORE_PERMANENT', display_name: '', reason: 'Privat pension' };
+              const isAdd = dec.action === 'ADD_FAMILY_ACCOUNT';
+              return `
+                <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                  <div class="flex items-center justify-between">
+                    <div>
+                      <span class="text-sm font-bold text-slate-900 tabular-nums">Avanza-konto ${esc(u.label_masked)}</span>
+                      <span class="ml-2 rounded-full bg-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700 tabular-nums">${u.row_count} rader i filen</span>
+                    </div>
+                  </div>
+
+                  <div class="grid grid-cols-2 gap-3">
+                    <label class="flex items-start gap-2 rounded-lg border p-3 cursor-pointer ${isAdd ? 'border-teal-600 bg-teal-50/60' : 'border-slate-200 bg-white'}">
+                      <input type="radio" name="gate_action_${esc(bidx)}" data-gate-action="${esc(bidx)}" value="ADD_FAMILY_ACCOUNT" ${isAdd ? 'checked' : ''} class="mt-0.5 text-teal-700">
+                      <span class="text-xs">
+                        <strong class="block text-slate-900">Lägg till som familjekonto</strong>
+                        <span class="text-slate-500">Krypteras &amp; inkluderas i portföljen</span>
+                      </span>
+                    </label>
+                    <label class="flex items-start gap-2 rounded-lg border p-3 cursor-pointer ${!isAdd ? 'border-rose-400 bg-rose-50/60' : 'border-slate-200 bg-white'}">
+                      <input type="radio" name="gate_action_${esc(bidx)}" data-gate-action="${esc(bidx)}" value="IGNORE_PERMANENT" ${!isAdd ? 'checked' : ''} class="mt-0.5 text-rose-600">
+                      <span class="text-xs">
+                        <strong class="block text-slate-900">Ignorera permanent</strong>
+                        <span class="text-slate-500">T.ex. privat pension (0 rader sparas)</span>
+                      </span>
+                    </label>
+                  </div>
+
+                  ${isAdd ? `
+                    <div>
+                      <label class="block text-[11px] font-medium text-slate-600">Visningsnamn för kontot *</label>
+                      <input type="text" data-gate-name="${esc(bidx)}" value="${esc(dec.display_name || '')}" placeholder="T.ex. Avanza ISK Gemensam"
+                        class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm">
+                    </div>
+                  ` : `
+                    <div>
+                      <label class="block text-[11px] font-medium text-slate-600">Orsak (valfri)</label>
+                      <input type="text" data-gate-reason="${esc(bidx)}" value="${esc(dec.reason || 'Privat pension')}" placeholder="T.ex. Privat tjänstepension"
+                        class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm">
+                    </div>
+                  `}
+                </div>
+              `;
+            }).join('')}
+          </div>
+
+          <div class="flex justify-end gap-2 border-t border-slate-100 pt-3">
+            <button type="button" id="gate-cancel-btn" class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+              Avbryt &amp; radera fil
+            </button>
+            <button type="button" id="gate-confirm-btn" class="rounded-lg bg-teal-700 px-5 py-2 text-xs font-semibold text-white hover:bg-teal-800">
+              Bekräfta &amp; slutför import
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderQuarantineTab() {
     if (state.quarantineRows.length === 0) {
       return `
@@ -368,10 +604,12 @@ window.MinEkonomiImport = (() => {
                     class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
                     Avfärda
                   </button>
-                  <button type="button" data-q-import="${q.id}"
-                    class="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">
-                    Importera rad
-                  </button>
+                  ${q.row_type !== 'INVESTMENT_TX' ? `
+                    <button type="button" data-q-import="${q.id}"
+                      class="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">
+                      Importera rad
+                    </button>
+                  ` : '<span class="self-center text-[11px] text-amber-800">Uppdatera CSV när FX fastställts</span>'}
                 </div>
               </div>
             </div>
@@ -382,10 +620,14 @@ window.MinEkonomiImport = (() => {
   }
 
   function renderHistoryTab() {
-    if (state.batches.length === 0) {
+    const combined = [...state.batches, ...state.avanzaBatches].sort((a, b) =>
+      String(b.created_at || '').localeCompare(String(a.created_at || ''))
+    );
+
+    if (combined.length === 0) {
       return `
         <div class="rounded-xl border border-slate-200 bg-white p-12 text-center">
-          <p class="text-sm font-medium text-slate-700">Ingen bankimport har körts ännu.</p>
+          <p class="text-sm font-medium text-slate-700">Ingen transaktionsimport har körts ännu.</p>
         </div>
       `;
     }
@@ -400,13 +642,16 @@ window.MinEkonomiImport = (() => {
               <th class="px-4 py-3 text-left">Konto</th>
               <th class="px-4 py-3 text-right">Nya</th>
               <th class="px-4 py-3 text-right">Dubbletter</th>
+              <th class="px-4 py-3 text-right">Ignorerade</th>
               <th class="px-4 py-3 text-right">Karantän</th>
               <th class="px-4 py-3 text-left">Status</th>
               <th class="px-4 py-3 text-right">Åtgärd</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100">
-            ${state.batches.map((b) => `
+            ${combined.map((b) => {
+              const isAvanza = b.source_type === 'AVANZA_TRANSACTIONS' || b.source_type === 'AVANZA_POSITIONS';
+              return `
               <tr class="hover:bg-slate-50/70">
                 <td class="px-4 py-3 text-xs tabular-nums text-slate-600">
                   #${b.id}<div class="text-[11px] text-slate-400">${esc(b.created_at)}</div>
@@ -416,30 +661,39 @@ window.MinEkonomiImport = (() => {
                   <div class="text-[11px] text-slate-500">${esc(b.source_type)}</div>
                 </td>
                 <td class="px-4 py-3 text-xs text-slate-700">
-                  ${esc(b.account_display_name || '—')}
+                  ${isAvanza ? '<span class="text-teal-700 font-medium">Flera Avanza-konton</span>' : esc(b.account_display_name || '—')}
                   ${b.account_number_masked ? `<span class="text-slate-400 tabular-nums">(${esc(b.account_number_masked)})</span>` : ''}
                 </td>
                 <td class="px-4 py-3 text-right text-xs font-semibold tabular-nums text-emerald-700">${b.inserted_new}</td>
                 <td class="px-4 py-3 text-right text-xs tabular-nums text-slate-500">${b.skipped_duplicates}</td>
+                <td class="px-4 py-3 text-right text-xs tabular-nums text-slate-500">${b.skipped_ignored_accounts || 0}</td>
                 <td class="px-4 py-3 text-right text-xs tabular-nums ${b.quarantined_rows > 0 ? 'font-semibold text-amber-700' : 'text-slate-400'}">${b.quarantined_rows}</td>
                 <td class="px-4 py-3">
                   ${b.status === 'COMMITTED'
                     ? '<span class="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">COMMITTED</span>'
                     : b.status === 'ROLLED_BACK'
                       ? '<span class="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">ROLLED_BACK</span>'
-                      : `<span class="rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700">${esc(b.status)}</span>`
+                      : b.status === 'AWAITING_ACCOUNT_GATE'
+                        ? '<span class="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800">AWAITING_ACCOUNT_GATE</span>'
+                        : `<span class="rounded-full bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700">${esc(b.status)}</span>`
                   }
                 </td>
                 <td class="px-4 py-3 text-right">
-                  ${state.canRollback && b.status === 'COMMITTED' ? `
+                  ${!isAvanza && state.canRollback && b.status === 'COMMITTED' ? `
                     <button type="button" data-rollback-batch="${b.id}"
                       class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100">
                       Rulla tillbaka batch
                     </button>
-                  ` : '—'}
+                  ` : (isAvanza && b.status === 'AWAITING_ACCOUNT_GATE' && state.canResolveGate ? `
+                    <button type="button" data-open-pending-gate="${b.id}"
+                      class="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800 hover:bg-amber-100">
+                      Välj konton
+                    </button>
+                  ` : '—')}
                 </td>
               </tr>
-            `).join('')}
+            `;
+            }).join('')}
           </tbody>
         </table>
       </div>
@@ -653,6 +907,195 @@ window.MinEkonomiImport = (() => {
         window.MinEkonomiApp.toast(err.message || 'Rollback misslyckades.', 'error');
       }
     });
+
+    // Avanza CSV-uppladdning & Pre-Import Account Gate
+    document.getElementById('avanza-type-select')?.addEventListener('change', (e) => {
+      state.avanzaType = e.target.value;
+    });
+    document.getElementById('avanza-snapshot-date')?.addEventListener('change', (e) => {
+      state.avanzaSnapshotDate = e.target.value;
+    });
+
+    const avDrop = document.getElementById('avanza-dropzone');
+    const avInp = document.getElementById('avanza-file-input');
+    avDrop?.addEventListener('click', () => avInp?.click());
+    avDrop?.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      avDrop.classList.add('border-teal-600', 'bg-teal-50/50');
+    });
+    avDrop?.addEventListener('dragleave', () => {
+      avDrop.classList.remove('border-teal-600', 'bg-teal-50/50');
+    });
+    avDrop?.addEventListener('drop', (e) => {
+      e.preventDefault();
+      avDrop.classList.remove('border-teal-600', 'bg-teal-50/50');
+      const file = e.dataTransfer?.files?.[0];
+      if (file) {
+        state.avanzaFile = file;
+        render();
+      }
+    });
+    avInp?.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (file) {
+        state.avanzaFile = file;
+        render();
+      }
+    });
+
+    document.getElementById('start-avanza-import-btn')?.addEventListener('click', async () => {
+      if (!state.avanzaFile) return;
+      state.avanzaUploading = true;
+      render();
+
+      const fd = new FormData();
+      fd.append('file', state.avanzaFile);
+      fd.append('avanza_type', state.avanzaType);
+      fd.append('snapshot_date', state.avanzaSnapshotDate);
+
+      try {
+        const res = await window.MinEkonomiApp.apiUpload('/api/import/avanza.php', fd);
+        const d = res.data || {};
+        state.avanzaFile = null;
+        if (d.status === 'AWAITING_ACCOUNT_GATE') {
+          openGateModalFromPayload(d);
+          window.MinEkonomiApp.toast('Okända Avanza-konton hittades — välj vilka som tillhör familjen.', 'info');
+          await loadAll();
+          return;
+        }
+        state.lastAvanzaReceipt = d;
+        window.MinEkonomiApp.toast(`Avanza-import klar: ${d.inserted_new || 0} nya rader.`, 'success');
+        await loadAll();
+      } catch (err) {
+        state.avanzaUploading = false;
+        window.MinEkonomiApp.toast(err.message || 'Avanza-importen misslyckades.', 'error');
+        render();
+      } finally {
+        state.avanzaUploading = false;
+      }
+    });
+
+    c.querySelectorAll('[data-open-pending-gate]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const bid = Number(btn.getAttribute('data-open-pending-gate'));
+        const batch = state.avanzaBatches.find((b) => Number(b.id) === bid);
+        if (batch) {
+          openGateModalFromPayload({
+            batch_id: batch.id,
+            source_type: batch.source_type,
+            filename: batch.original_filename,
+            unknown_accounts: batch.unknown_accounts || [],
+          });
+          render();
+        }
+      });
+    });
+
+    c.querySelectorAll('[data-delete-ignored]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.getAttribute('data-delete-ignored'));
+        try {
+          await window.MinEkonomiApp.apiFetch('/api/import/ignored-accounts.php', {
+            method: 'DELETE',
+            body: { id },
+          });
+          window.MinEkonomiApp.toast('Ignorerat konto togs bort.', 'success');
+          loadAll();
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte ta bort ignorerat konto.', 'error');
+        }
+      });
+    });
+
+    // Gate-modalens event
+    c.querySelectorAll('[data-gate-action]').forEach((radio) => {
+      radio.addEventListener('change', () => {
+        const bidx = radio.getAttribute('data-gate-action');
+        if (state.gateModal && bidx) {
+          state.gateModal.decisions[bidx] = state.gateModal.decisions[bidx] || {};
+          state.gateModal.decisions[bidx].action = radio.value;
+          render();
+        }
+      });
+    });
+    c.querySelectorAll('[data-gate-name]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const bidx = inp.getAttribute('data-gate-name');
+        if (state.gateModal && bidx) {
+          state.gateModal.decisions[bidx].display_name = inp.value;
+        }
+      });
+    });
+    c.querySelectorAll('[data-gate-reason]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const bidx = inp.getAttribute('data-gate-reason');
+        if (state.gateModal && bidx) {
+          state.gateModal.decisions[bidx].reason = inp.value;
+        }
+      });
+    });
+
+    const cancelGate = async () => {
+      const g = state.gateModal;
+      if (!g) return;
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/import/avanza-gate.php', {
+          method: 'POST',
+          body: { batch_id: g.batch_id, action: 'CANCEL' },
+        });
+        state.gateModal = null;
+        window.MinEkonomiApp.toast('Avanza-importen avbröts och källfilen raderades.', 'info');
+        loadAll();
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte avbryta importen.', 'error');
+      }
+    };
+    document.getElementById('gate-cancel-btn')?.addEventListener('click', cancelGate);
+    document.getElementById('gate-cancel-x')?.addEventListener('click', () => {
+      state.gateModal = null;
+      render();
+    });
+
+    document.getElementById('gate-confirm-btn')?.addEventListener('click', async () => {
+      const g = state.gateModal;
+      if (!g) return;
+      const decisions = Object.entries(g.decisions).map(([bidx, d]) => ({
+        account_number_bidx: bidx,
+        action: d.action,
+        display_name: d.display_name || '',
+        reason: d.reason || 'Privat pension',
+      }));
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/import/avanza-gate.php', {
+          method: 'POST',
+          body: { batch_id: g.batch_id, action: 'RESOLVE', decisions },
+        });
+        state.gateModal = null;
+        state.lastAvanzaReceipt = res.data;
+        window.MinEkonomiApp.toast(`Avanza-import slutförd (${res.data.inserted_new || 0} nya rader).`, 'success');
+        loadAll();
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte slutföra Avanza Gate.', 'error');
+      }
+    });
+  }
+
+  function openGateModalFromPayload(payload) {
+    const decisions = {};
+    for (const u of payload.unknown_accounts || []) {
+      decisions[u.account_number_bidx] = {
+        action: 'ADD_FAMILY_ACCOUNT',
+        display_name: `Avanza ${u.label_masked}`,
+        reason: 'Privat pension',
+      };
+    }
+    state.gateModal = {
+      batch_id: payload.batch_id,
+      source_type: payload.source_type,
+      filename: payload.filename,
+      unknown_accounts: payload.unknown_accounts || [],
+      decisions,
+    };
   }
 
   function mount(container) {

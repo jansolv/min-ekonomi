@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.9)
+# Användarguide: Min Ekonomi (v1.10)
 
-> **Version:** v1.9 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.10 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -95,8 +95,23 @@
 - **Kategoriseringsregler (`/admin` → *Kategoriseringsregler* — endast `FAMILY_ADMIN`):**
   - Lista, sök, skapa, redigera, prioritera och radera regler inklusive kontextuella villkor (`account_id`, `min_amount`, `max_amount`, månadsmask och `always_review`).
 
-## 7. Investeringar & Portföljuppföljning
-- Kontomatris, innehav, GAV, avkastning mot OMXSPI och drill-down per värdepapper. *(Fylls i vid Fas 1.4)*
+## 7. Investeringar & Portföljuppföljning (`/import` → *Avanza* & `/investments`)
+- **Importera Avanza CSV (`FAMILY_ADMIN`, `FAMILY_MEMBER` — Gate-beslut endast `FAMILY_ADMIN`):**
+  1. Gå till **Import & Avstämning** (`/import`) och välj fliken **Avanza (Investeringar)**.
+  2. Välj **Automatisk detektering** (eller *Transaktioner* / *Positioner* med snapshot-datum) och ladda upp `transaktioner.csv` eller `positioner.csv`.
+  3. **Pre-Import Account Gate (Pensionsfilter):** Om filen innehåller okända kontonummer pausas importen innan någon data skrivs till databasen. `FAMILY_ADMIN` väljer för varje konto:
+     - **Lägg till som familjekonto:** Krypterar kontonumret och lägger till kontot i portföljen.
+     - **Ignorera permanent (t.ex. privat pension):** Kontot hashas envägs (Blind Index) och alla rader från det kontot hoppas över helt i minnet — inga transaktioner, positioner eller `raw_row_json` lagras någonsin.
+  4. Preliminära utlandsaffärer där växelkurs saknas eller är `1,0` hamnar automatiskt i **Karantän** så att GAV i SEK aldrig förvrängs.
+  5. Under fliken *Avanza (Investeringar)* kan `FAMILY_ADMIN` även se och ta bort tidigare permanent ignorerade konton (visas enbart med maskat suffix som `****0001`).
+- **Investeringsöversikt (`/investments` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - Toppkorten visar **Totalt portföljvärde** (innehav + likvid), **Orealiserat resultat (kr och %)**, **Realiserat + Utdelningar** samt **Kontant saldo**.
+  - **Kontomatrisen** listar familjens inkluderade Avanza-konton — klicka på ett konto för att filtrera innehavstabellen och grafen.
+  - **Avkastningsgrafen (ApexCharts)** jämför portföljens utveckling mot indexet **OMXSPI**.
+  - **Innehavstabellen** slår ihop historiska ISIN-byten och splits via `Parent_Asset_ID` och har reglaget **Visa avslutade innehav (`EXITED`)**.
+- **Värdepappersdetalj (`/investments/asset/{id}`) & Kurssynk:**
+  - Klicka på valfri rad i innehavstabellen för att se GAV-utveckling, kurshistorik, fördelning per konto samt samtliga transaktioner och corporate actions.
+  - Klicka på **Synka kurser nu** (`FAMILY_ADMIN` / `SYSTEM_ADMIN`) för att manuellt hämta senaste kurser och valutakurser mot SEK. Daglig automatisk synk kan köras via `/cron/sync_prices.php`.
 
 ## 8. AI-Chatt & Kostnadskontroll
 - Använda slide-over-chatten, välja modell-läge (*Auto / Enkel / Djupanalys*) och följa AI-kostnader. *(Fylls i vid Fas 1.5)*
@@ -138,3 +153,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.7 | 2026-12-15 | Dokumenterade ny-seedning via knappen **Rensa kategorier, regler & budgetar** (inkl. transaktionsspärr), rekommenderad seed-ordning (1. budgetfil, 2. regelfil), global dubblettspärr, normalisering av `Studiellån` → `Studielån` samt automatisk mappning av sammanslagna kategorinamn. |
 | v1.8 | 2026-12-15 | Fyllde i Avsnitt 5 (Bankimport, Karantän & Rollback) och Avsnitt 6 (Transaktioner, Granskningskö, 4-stegs Hybrid Kategorisering, Splittar, Extraordinära poster & Regeladmin) för Fas 1.3. |
 | v1.9 | 2026-12-15 | Dokumenterade omkörning av kategoriseringsregler (`Kör om regler` med Dry-run, kontofilter, datumintervall, skydd för splittade/manuella rader och valfri AI-körning) i `/transactions` och `/admin` samt direktapplicering vid **+ Skapa regel**. |
+| v1.10 | 2026-12-15 | Fyllde i Avsnitt 7 (Avanza-import med Pre-Import Account Gate/pensionsfilter, FX=1.0-karantän, portföljvy `/investments`, detaljvy `/investments/asset/{id}` och kurssynk) för Fas 1.4. |

@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.10)
+# Arkitekturspecifikation: Min Ekonomi (v1.11)
 
-> **Version:** v1.10 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.11 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -142,11 +142,13 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
     /accounts/                # index (CRUD 6 kontoklasser), snapshots (saldosnapshots & kontrollpunkter)
     /categories/              # index (CRUD huvud-/underkategorier & svensk standardmall 13/43)
     /family/                  # members (familjemedlemmar & inbjudningar)
-    /import/                  # excel-seed, reset-seed, bank (Skandiabanken/Generisk CSV/XLSX/text-PDF + kolumninspektion), quarantine (rätta/importera eller avfärda), rollback (POST FAMILY_ADMIN + CSRF)
+    /import/                  # excel-seed, reset-seed, bank (Skandiabanken/Generisk CSV/XLSX/text-PDF + kolumninspektion), avanza (transaktioner/positioner med Account Gate), avanza-gate (FAMILY_ADMIN beslut/avbryt), ignored-accounts (GET/DELETE), quarantine (rätta/importera eller avfärda), rollback (POST FAMILY_ADMIN + CSRF)
     /transactions/            # index (lista/filter + manuell pipeline-omkörning), recategorize (regelomkörning + dry_run + valfri AI), review (VERIFIED/MANUAL + skapa regel), split (CRUD transaction_splits med bcmath-validering), update (is_extraordinary + note)
     /rules/                   # index (CRUD categorization_rules inkl. kontextuella villkor)
     /budget/                  # index (matris & helårsprognos), revisions (v2+ & kopiera föregående år)
-  /assets/                    # styles.css, app.js, sysadmin.js, budget.js, recategorize-modal.js, transactions.js, import.js, admin.js
+    /investments/             # overview (kontomatris, innehav & OMXSPI-serie), asset (detaljvy + parent_asset_id-historik), sync-prices (POST ADMIN + CSRF)
+  /assets/                    # styles.css, app.js, sysadmin.js, budget.js, recategorize-modal.js, transactions.js, investments.js, import.js, admin.js
+/cron/                        # bootstrap_sysadmin.php, backup_db.php, cleanup_tmp_uploads.php, sync_prices.php
 /src/
   bootstrap.php
   /Core/                      # Config, AppVersion, Database, Auth, TenantContext, TenantGuard, CryptoService, PiiScrubber, Response, Mailer, DecimalMath
@@ -154,8 +156,8 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
     /Accounts/                # AccountService (6 kontoklasser, kryptering, snapshots & avstämning)
     /Budget/                  # BudgetAndForecastEngine, CategoryService
     /Transactions/            # CategorizationPipeline, TransferMatcher, SplitService, TransactionService, RuleService
-    /Import/                  # XlsxReader, ExcelSeedImporter, BankRowNormalizer, SkandiabankenImporter, GenericBankCsvImporter, BankImportService, AvanzaImporter, AvanzaAccountGate, CorporateActionEngine, VisionOcrStagingAdapter
-    /Investments/             # PortfolioOverviewService, PriceSyncService
+    /Import/                  # XlsxReader, ExcelSeedImporter, BankRowNormalizer, SkandiabankenImporter, GenericBankCsvImporter, BankImportService, AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, VisionOcrStagingAdapter
+    /Investments/             # CorporateActionEngine, PriceSyncService, PortfolioOverviewService
     /Chat/                    # ChatContextBuilder, ChatService
     /AI/                      # MindStudioClient, AiUsageLogger
 /storage/                     # Samtliga undermappar skyddade med .htaccess Require all denied
@@ -167,6 +169,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
   verify_phase1_1.php         # CLI-verifiering av CryptoService, PiiScrubber, DecimalMath, AppVersion & TenantContext
   verify_phase1_2.php         # CLI-verifiering av kontokryptering, standardmall, BudgetAndForecastEngine & ExcelSeedImporter
   verify_phase1_3.php         # CLI-verifiering av Bankimport, Intra_Day_Sequence, Row_Hash, Karantän, Rollback, TransferMatcher, 4-stegs CategorizationPipeline & SplitService
+  verify_phase1_4.php         # CLI-verifiering av AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, CorporateActionEngine, PriceSyncService & PortfolioOverviewService
 ```
 
 ### 4.5 Cron-konvention på Miss Hosting (cPanel)
@@ -200,3 +203,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.8 | 2026-12-15 | Dokumenterade Fas 1.3-moduler (`BankRowNormalizer`, `SkandiabankenImporter`, `GenericBankCsvImporter`, `BankImportService`, `TransferMatcher`, `CategorizationPipeline`, `SplitService`, `TransactionService`, `RuleService`, `MindStudioClient`, `AiUsageLogger`), endpoints under `/api/{import,transactions,rules}/*` samt `tests/verify_phase1_3.php`. |
 | v1.9 | 2026-12-15 | Härdade `XlsxReader`, `SkandiabankenImporter`, `GenericBankCsvImporter` och `BankRowNormalizer` för Skandiabankens exporterade `.xlsx`-format (`x:`-prefixat SpreadsheetML-namespace, saknad `sharedStrings.xml`, `t="str"`-celler, `/xl/worksheets/sheet1.xml`-relationer, rubrikrad 4 med `Bokf. datum`, kontonummer från rad 1 via Blind Index samt både svenska och råa XML-decimaler). |
 | v1.10 | 2026-12-15 | Lade till omkörning av kategoriseringsregler på befintliga transaktioner via `CategorizationPipeline::reprocessTransactions()` (stöd för `include_manual`, `account_id`, `date_from`/`date_to`, `rule_id`, `dry_run`, `run_ai = false` som standard och strikt skydd av `transaction_splits`), endpointen `POST /api/transactions/recategorize.php` samt delade frontend-modalen `recategorize-modal.js`. |
+| v1.11 | 2026-12-15 | Dokumenterade Fas 1.4-moduler (`AvanzaAccountGate`, `AvanzaCsvImporter`, `AvanzaPositionsImporter`, `CorporateActionEngine`, `PriceSyncService`, `PortfolioOverviewService`), `/cron/sync_prices.php`, API-endpoints under `/api/import/{avanza,avanza-gate,ignored-accounts}.php` och `/api/investments/*`, `investments.js` samt `tests/verify_phase1_4.php`. |

@@ -571,13 +571,17 @@ window.MinEkonomiApp = (() => {
   function renderShell(activePath) {
     const user = state.user;
     const isSysadminActive = activePath === '/sysadmin';
-    const currentNav = NAV_ITEMS.find((item) => item.path === activePath) || NAV_ITEMS[0];
-    const pageTitle = isSysadminActive ? 'Systemadministration' : currentNav.title;
+    const assetDetailMatch = activePath.match(/^\/investments\/asset\/(\d+)$/);
+    const navMatchPath = assetDetailMatch ? '/investments' : activePath;
+    const currentNav = NAV_ITEMS.find((item) => item.path === navMatchPath) || NAV_ITEMS[0];
+    const pageTitle = isSysadminActive
+      ? 'Systemadministration'
+      : (assetDetailMatch ? 'Värdepappersdetalj' : currentNav.title);
 
     document.title = `${pageTitle} – Min Ekonomi`;
 
     const navHtml = NAV_ITEMS.map((item) => {
-      const isActive = item.path === activePath;
+      const isActive = item.path === navMatchPath;
       return `
         <a
           href="${item.path}"
@@ -829,6 +833,12 @@ window.MinEkonomiApp = (() => {
       } else {
         window.MinEkonomiBudget.mount(pageContent);
       }
+    } else if (activePath === '/investments' || assetDetailMatch) {
+      if (!user.active_family_id) {
+        renderPlaceholderView(pageContent, currentNav);
+      } else {
+        window.MinEkonomiInvestments.mount(pageContent, assetDetailMatch ? Number(assetDetailMatch[1]) : null);
+      }
     } else if (activePath === '/admin') {
       window.MinEkonomiAdmin.mount(pageContent);
     } else {
@@ -922,7 +932,8 @@ window.MinEkonomiApp = (() => {
     }
 
     const allowedPaths = ['/', '/transactions', '/budget', '/investments', '/import', '/admin', '/sysadmin'];
-    const normalized = allowedPaths.includes(path) ? path : '/';
+    const isAssetDetail = /^\/investments\/asset\/\d+$/.test(path);
+    const normalized = (allowedPaths.includes(path) || isAssetDetail) ? path : '/';
     renderShell(normalized);
   }
 

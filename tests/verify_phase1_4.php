@@ -1,0 +1,493 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Min Ekonomi — Verifieringsskript för Fas 1.4:
+ *   1. AvanzaAccountGate (familjekonto godkänns, ignorerat pensionskonto lämnar 0 spår i DB,
+ *      okänt konto pausar i STAGING tills beslut tas, omedelbar filradering).
+ *   2. AvanzaCsvImporter + CorporateActionEngine (köp, utdelning, utländsk källskatt,
+ *      2:1 split med ISIN-byte via parent_asset_id, del- & helförsäljning med exakt bcmath-GAV,
+ *      ACTIVE/EXITED-status, Row_Hash-deduplicering samt FX=1.0-karantän).
+ *   3. AvanzaPositionsImporter + PriceSyncService (mockad HTTP) + PortfolioOverviewService
+ *      (kontomatris, innehavstabell, OMXSPI-serie och värdepappersdetalj).
+ *
+ * Körs via CLI: php tests/verify_phase1_4.php
+ */
+
+if (!empty($_SERVER['REQUEST_METHOD']) || !empty($_SERVER['HTTP_HOST'])) {
+    http_response_code(403);
+    exit("Forbidden: CLI only.\n");
+}
+
+define('MIN_EKONOMI_SKIP_ENV_LOAD', true);
+require_once dirname(__DIR__) . '/src/bootstrap.php';
+
+use MinEkonomi\Core\Config;
+use MinEkonomi\Core\CryptoService;
+use MinEkonomi\Core\Database;
+use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Import\AvanzaAccountGate;
+use MinEkonomi\Services\Import\AvanzaCsvImporter;
+use MinEkonomi\Services\Import\AvanzaPositionsImporter;
+use MinEkonomi\Services\Investments\CorporateActionEngine;
+use MinEkonomi\Services\Investments\PortfolioOverviewService;
+use MinEkonomi\Services\Investments\PriceSyncService;
+
+$passed = 0;
+$failed = 0;
+
+$assert = static function (bool $condition, string $label) use (&$passed, &$failed): void {
+    if ($condition) {
+        $passed++;
+        echo "[PASS] {$label}\n";
+    } else {
+        $failed++;
+        $line = "[FAIL] {$label}\n";
+        if (defined('STDERR')) {
+            fwrite(STDERR, $line);
+        } else {
+            echo $line;
+        }
+    }
+};
+
+if (!in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+    fwrite(STDERR, "[FAIL] PDO SQLite-drivrutin krävs för verify_phase1_4.php\n");
+    exit(1);
+}
+
+Config::loadArray([
+    'app' => ['timezone' => 'Europe/Stockholm'],
+    'security' => [
+        'APP_ENC_ACTIVE_KEY_ID' => 'v1',
+        'APP_ENC_KEYS'          => ['v1' => 'base64:' . base64_encode(random_bytes(32))],
+        'APP_BIDX_KEY'          => 'base64:' . base64_encode(random_bytes(32)),
+    ],
+    'market_data' => [
+        'enable_yahoo_fallback' => true,
+        'enable_ft_fallback'    => false,
+    ],
+    'storage' => [
+        'tmp_uploads_path' => MIN_EKONOMI_ROOT . '/storage/tmp_uploads',
+    ],
+]);
+
+$pdo = createInMemoryPhase14Db();
+Database::setConnection($pdo);
+$crypto = new CryptoService();
+
+$ctx = new TenantContext(
+    userId: 1,
+    email: 'admin@familj1.se',
+    displayName: 'Familjeadmin',
+    isSystemAdmin: false,
+    activeFamilyId: 1,
+    activeFamilyName: 'Testfamiljen',
+    familyRole: 'FAMILY_ADMIN',
+    idleTimeoutMinutes: 120,
+    csrfToken: 'csrf-test'
+);
+
+// Förregistrera ett känt familjekonto (1111-2222) och ett ignorerat pensionskonto (9999-0001)
+$knownAcct = '1111-2222';
+$knownBidx = $crypto->computeBlindIndex(1, 'Avanza', $knownAcct);
+$pdo->prepare(
+    "INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_enc, account_number_bidx, account_number_masked, is_active)
+     VALUES (20, 1, 'INVESTMENT', 'Avanza', 'Avanza ISK Familj', :enc, :bidx, '****2222', 1)"
+)->execute([
+    ':enc'  => $crypto->encryptAccountNumber(1, $knownAcct),
+    ':bidx' => $knownBidx,
+]);
+
+$ignoredAcct = '9999-0001';
+$ignoredBidx = $crypto->computeBlindIndex(1, 'Avanza', $ignoredAcct);
+$pdo->prepare(
+    "INSERT INTO ignored_external_accounts (family_id, institution, account_number_bidx, label_masked, reason, created_by_user_id)
+     VALUES (1, 'Avanza', :bidx, '****0001', 'Privat tjänstepension', 1)"
+)->execute([':bidx' => $ignoredBidx]);
+
+// Seed FX + OMXSPI + 23 Avanza-mappningar
+$pdo->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate) VALUES ('USD', 'SEK', '2026-12-01', '10.800000')");
+$pdo->exec("INSERT INTO global_assets (id, isin, ticker, yahoo_symbol, name, asset_type, currency, is_active)
+            VALUES (1, 'SE0000744195', 'OMXSPI', '^OMXSPI', 'OMX Stockholm PI', 'BENCHMARK', 'SEK', 1)");
+$pdo->exec("INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source)
+            VALUES (1, '2026-12-15', '980.000000', 'SEK', 'YAHOO')");
+
+$tmpDir = MIN_EKONOMI_ROOT . '/storage/tmp_uploads';
+if (!is_dir($tmpDir)) {
+    @mkdir($tmpDir, 0750, true);
+}
+
+// =============================================================================
+// 1. AvanzaAccountGate + AvanzaCsvImporter (Pensionsfilter, Staging & FX=1.0-karantän)
+// =============================================================================
+$txCsvPath = $tmpDir . '/test_avanza_tx_' . bin2hex(random_bytes(4)) . '.csv';
+$txCsv = "Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Courtage;Valuta;ISIN;Resultat\n"
+    . "2026-12-01;1111-2222;Köp;Volvo B;100;200,00;-20 000,00;0,00;SEK;SE0000115446;\n"
+    . "2026-12-02;1111-2222;Utdelning;Volvo B;;;-;0,00;SEK;SE0000115446;\n"; // ersätt med giltig utdelning nedan
+$txCsv = "Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Courtage;Valuta;ISIN;Resultat\n"
+    . "2026-12-01;1111-2222;Köp;Volvo B;100;200,00;-20 000,00;0,00;SEK;SE0000115446;\n"
+    . "2026-12-02;1111-2222;Utdelning;Volvo B;;;500,00;0,00;SEK;SE0000115446;\n"
+    . "2026-12-03;1111-2222;Split;Volvo B;-100;;0,00;0,00;SEK;SE0000115446;\n"
+    . "2026-12-03;1111-2222;Split;Volvo B Split;200;;0,00;0,00;SEK;SE0000999999;\n"
+    . "2026-12-05;1111-2222;Sälj;Volvo B Split;-50;150,00;7 500,00;0,00;SEK;SE0000999999;2 500,00\n"
+    . "2026-12-06;1111-2222;Köp;Apple Inc (Preliminär FX=1);10;100,00;-1 000,00;0,00;USD;US0378331005;\n"
+    . "2026-12-07;1111-2222;Utländsk källskatt;Apple Inc;;;-150,00;0,00;USD;US0378331005;\n"
+    . "2026-12-01;3333-4444;Köp;SAAB B;10;100,00;-1 000,00;0,00;SEK;SE0000112385;\n"
+    . "2026-12-08;3333-4444;Sälj;SAAB B;-10;130,00;1 300,00;0,00;SEK;SE0000112385;300,00\n"
+    . "2026-12-01;9999-0001;Köp;HEMLIG PENSION;50;500,00;-25 000,00;0,00;SEK;SE0000990001;\n"
+    . "2026-12-02;8888-9999;Köp;OKÄND PENSION;20;300,00;-6 000,00;0,00;SEK;SE0000889999;\n";
+
+file_put_contents($txCsvPath, "\xEF\xBB\xBF" . $txCsv);
+
+$gate = new AvanzaAccountGate($pdo, $crypto);
+$csvImporter = new AvanzaCsvImporter($pdo, $crypto, $gate);
+
+// Steg 1: Första körningen ska pausa på okända konton (3333-4444 & 8888-9999)
+$paused = $csvImporter->importFromTempFile($ctx, $txCsvPath, 'transaktioner.csv');
+$assert($paused['status'] === 'AWAITING_ACCOUNT_GATE', 'AvanzaAccountGate pausade import i STAGING vid okända konton');
+$assert(count($paused['unknown_accounts']) === 2 && is_file($txCsvPath), 'Staging-filen behölls för 2 okända konton (utan råa kontonr i svar)');
+$assert((int) $pdo->query('SELECT COUNT(*) FROM investment_transactions')->fetchColumn() === 0, 'Inga transaktioner skrevs före Account Gate-beslut');
+
+// Besluta: 3333-4444 = Familjekonto, 8888-9999 = Ignorera permanent
+$decisions = [];
+foreach ($paused['unknown_accounts'] as $u) {
+    if (str_contains((string) $u['label_masked'], '4444')) {
+        $decisions[] = [
+            'account_number_bidx' => $u['account_number_bidx'],
+            'action'              => 'ADD_FAMILY_ACCOUNT',
+            'display_name'        => 'Avanza Barnspar',
+        ];
+    } else {
+        $decisions[] = [
+            'account_number_bidx' => $u['account_number_bidx'],
+            'action'              => 'IGNORE_PERMANENT',
+            'reason'              => 'Privat IPS',
+        ];
+    }
+}
+
+$resolved = $gate->resolveGateDecisions($ctx, (int) $paused['batch_id'], $decisions);
+$receiptTx = $csvImporter->importFromTempFile($ctx, (string) $resolved['staging_path'], 'transaktioner.csv', (int) $paused['batch_id']);
+
+$assert(!is_file($txCsvPath), 'Avanza transaktionsfil raderades omedelbart (@unlink) efter slutförd gate');
+$assert($receiptTx['status'] === 'COMMITTED' && $receiptTx['inserted_new'] === 8, '8 giltiga transaktioner importerades (6 på 1111-2222 + 2 på 3333-4444)');
+$assert($receiptTx['skipped_ignored_accounts'] === 2, '2 rader från ignorerade pensionskonton hoppades över helt');
+$assert($receiptTx['quarantined_rows'] === 1, '1 preliminär utlandsaffär (FX=1.0) lades i karantän');
+
+// Säkerställ att 0 spår av pensionskonton finns någonstans i databasen
+$secretCount = (int) $pdo->query("SELECT COUNT(*) FROM investment_transactions WHERE raw_row_json LIKE '%HEMLIG PENSION%' OR raw_row_json LIKE '%OKÄND PENSION%'")->fetchColumn();
+$secretAssetCount = (int) $pdo->query("SELECT COUNT(*) FROM family_assets WHERE name LIKE '%PENSION%'")->fetchColumn();
+$assert($secretCount === 0 && $secretAssetCount === 0, 'Ignorerade pensionskonton lämnade 0 rader i investment_transactions och family_assets');
+
+// Kontrollera karantänraden för FX=1.0
+$qFxRow = $pdo->query("SELECT row_type, status, error_message FROM import_staging_rows WHERE family_id = 1")->fetch();
+$assert(is_array($qFxRow) && $qFxRow['row_type'] === 'INVESTMENT_TX' && $qFxRow['status'] === 'QUARANTINE', 'Preliminär USD-affär med FX=1.0 hamnade i import_staging_rows (QUARANTINE)');
+
+// Testa idempotent om-import (0 nya, 8 dubbletter, 2 ignorerade, 1 karantän)
+$dupCsvPath = $tmpDir . '/test_avanza_dup_' . bin2hex(random_bytes(4)) . '.csv';
+file_put_contents($dupCsvPath, $txCsv);
+$dupReceipt = $csvImporter->importFromTempFile($ctx, $dupCsvPath, 'transaktioner_dup.csv');
+$assert(!is_file($dupCsvPath) && $dupReceipt['inserted_new'] === 0 && $dupReceipt['skipped_duplicates'] === 8, 'Överlappande Avanza-import gav 0 nya och 8 överhoppade dubbletter via Row_Hash');
+
+// =============================================================================
+// 2. CorporateActionEngine (Split + ISIN-byte Parent_Asset_ID + GAV + ACTIVE/EXITED)
+// =============================================================================
+$volvoNewId = (int) $pdo->query("SELECT id FROM family_assets WHERE family_id = 1 AND isin = 'SE0000999999'")->fetchColumn();
+$volvoOldRow = $pdo->query("SELECT id, parent_asset_id, is_active FROM family_assets WHERE family_id = 1 AND isin = 'SE0000115446'")->fetch();
+$assert(
+    is_array($volvoOldRow) && (int) $volvoOldRow['parent_asset_id'] === $volvoNewId && (int) $volvoOldRow['is_active'] === 0,
+    'CorporateActionEngine länkade automatiskt gammal ISIN till ny ISIN via parent_asset_id efter split'
+);
+
+$saabRow = $pdo->query("SELECT id, is_active FROM family_assets WHERE family_id = 1 AND isin = 'SE0000112385'")->fetch();
+$assert(is_array($saabRow) && (int) $saabRow['is_active'] === 0, 'Helt sålt innehav (SAAB B) sattes till is_active = 0 (EXITED)');
+
+$engine = new CorporateActionEngine($pdo);
+$calc = $engine->recalculateForFamily(1, true);
+$volvoState = $calc['positions_by_root_asset'][$volvoNewId] ?? null;
+$assert(
+    is_array($volvoState)
+    && $volvoState['quantity'] === '150.000000'
+    && $volvoState['avg_cost_sek'] === '100.000000'
+    && $volvoState['realized_pnl_sek'] === '2500.00'
+    && $volvoState['dividends_sek'] === '500.00',
+    'CorporateActionEngine beräknade exakt antal (150), GAV efter 2:1 split (100,00 kr), realiserat (2 500 kr) & utdelning (500 kr)'
+);
+
+// =============================================================================
+// 3. AvanzaPositionsImporter + PriceSyncService (mockad HTTP) + PortfolioOverviewService
+// =============================================================================
+$posCsvPath = $tmpDir . '/test_avanza_pos_' . bin2hex(random_bytes(4)) . '.csv';
+$posCsv = "Konto;Namn;ISIN;Volym;GAV (SEK);Senaste kurs;Marknadsvärde;Valuta\n"
+    . "1111-2222;Volvo B Split;SE0000999999;150;100,00;130,00;19 500,00;SEK\n"
+    . "9999-0001;HEMLIG PENSION;SE0000990001;50;500,00;510,00;25 500,00;SEK\n";
+file_put_contents($posCsvPath, mb_convert_encoding($posCsv, 'ISO-8859-1', 'UTF-8'));
+
+$posImporter = new AvanzaPositionsImporter($pdo, $crypto, $gate);
+$posReceipt = $posImporter->importFromTempFile($ctx, $posCsvPath, 'positioner.csv', '2026-12-15');
+$assert(!is_file($posCsvPath), 'Avanza positioner.csv raderades omedelbart (@unlink)');
+$assert($posReceipt['inserted_new'] === 1 && $posReceipt['skipped_ignored_accounts'] === 1, 'AvanzaPositionsImporter importerade 1 familjeposition och skippade 1 pensionsrad');
+
+// Mockad PriceSyncService (Yahoo FX + Yahoo Chart)
+$mockHttp = static function (string $url): ?string {
+    if (str_contains($url, 'SEK=X')) {
+        return json_encode(['chart' => ['result' => [['meta' => ['regularMarketPrice' => 10.95]]]]]);
+    }
+    if (str_contains($url, 'finance/search')) {
+        return json_encode(['quotes' => [['symbol' => 'VOLV-B.ST']]]);
+    }
+    if (str_contains($url, 'VOLV-B.ST')) {
+        return json_encode(['chart' => ['result' => [['meta' => ['regularMarketPrice' => 135.0, 'currency' => 'SEK', 'regularMarketTime' => strtotime('2026-12-15')]]]]]);
+    }
+    if (str_contains($url, 'OMXSPI')) {
+        return json_encode(['chart' => ['result' => [['meta' => ['regularMarketPrice' => 985.0, 'currency' => 'SEK', 'regularMarketTime' => strtotime('2026-12-15')]]]]]);
+    }
+    return null;
+};
+
+$priceSync = new PriceSyncService($pdo, $mockHttp);
+$syncRes = $priceSync->syncAll(true, '2026-12-15');
+$assert($syncRes['fx_updated'] === 6 && $syncRes['assets_synced'] >= 2, 'PriceSyncService uppdaterade valutakurser och globala tillgångskurser (inkl. OMXSPI)');
+
+// PortfolioOverviewService: översikt (endast aktiva) + EXITED + värdepappersdetalj
+$overviewSvc = new PortfolioOverviewService($pdo);
+$ovActive = $overviewSvc->getOverview(1, null, false);
+$ovWithExited = $overviewSvc->getOverview(1, null, true);
+
+$assert(
+    count($ovActive['holdings']) === 1
+    && $ovActive['holdings'][0]['market_value_sek'] === '20250.00'
+    && $ovActive['holdings'][0]['unrealized_pnl_sek'] === '5250.00'
+    && $ovActive['holdings'][0]['merged_child_count'] === 1,
+    'PortfolioOverviewService slog ihop parent_asset_id och beräknade marknadsvärde (20 250 kr) & orealiserat (+5 250 kr)'
+);
+$assert(count($ovWithExited['holdings']) >= 2, 'PortfolioOverviewService inkluderar EXITED-innehav när includeExited = true');
+$assert(count($ovActive['accounts_matrix']) === 2, 'Kontomatrisen innehåller enbart familjens 2 godkända Avanza-konton');
+
+$detail = $overviewSvc->getAssetDetail(1, $volvoNewId);
+$assert(
+    count($detail['transactions']) === 4 && $detail['summary']['quantity'] === '150.000000',
+    'getAssetDetail returnerar sammanslagen historik (4 transaktioner över gammal + ny ISIN)'
+);
+
+Database::setConnection(null);
+
+echo "\nResultat Fas 1.4: {$passed} godkända, {$failed} misslyckade.\n";
+exit($failed > 0 ? 1 : 0);
+
+// -----------------------------------------------------------------------------
+// SQLite-schema för isolerad Fas 1.4-verifiering
+// -----------------------------------------------------------------------------
+
+function createInMemoryPhase14Db(): PDO
+{
+    $pdo = new PDO('sqlite::memory:', null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $pdo->exec('PRAGMA foreign_keys = ON');
+
+    $pdo->exec('CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+    $pdo->exec('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL)');
+    $pdo->exec("CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_category TEXT NOT NULL,
+        institution TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        account_number_enc TEXT NULL,
+        account_number_bidx TEXT NULL,
+        account_number_masked TEXT NULL,
+        currency TEXT NOT NULL DEFAULT 'SEK',
+        opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
+        opening_balance_date TEXT NULL,
+        credit_limit_sek TEXT NULL,
+        interest_rate_pct TEXT NULL,
+        include_in_net_worth INTEGER NOT NULL DEFAULT 1,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        archived_at TEXT NULL
+    )");
+    $pdo->exec("CREATE TABLE ignored_external_accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        institution TEXT NOT NULL,
+        account_number_bidx TEXT NOT NULL,
+        label_masked TEXT NOT NULL,
+        reason TEXT NULL,
+        created_by_user_id INTEGER NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (family_id, account_number_bidx)
+    )");
+    $pdo->exec("CREATE TABLE import_batches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NULL,
+        source_type TEXT NOT NULL,
+        original_filename TEXT NOT NULL,
+        file_hash_sha256 TEXT NULL,
+        status TEXT NOT NULL DEFAULT 'STAGING',
+        total_rows INTEGER NOT NULL DEFAULT 0,
+        inserted_new INTEGER NOT NULL DEFAULT 0,
+        skipped_duplicates INTEGER NOT NULL DEFAULT 0,
+        skipped_ignored_accounts INTEGER NOT NULL DEFAULT 0,
+        quarantined_rows INTEGER NOT NULL DEFAULT 0,
+        summary_json TEXT NULL,
+        uploaded_by_user_id INTEGER NOT NULL,
+        committed_at TEXT NULL,
+        rolled_back_at TEXT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )");
+    $pdo->exec("CREATE TABLE import_staging_rows (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        import_batch_id INTEGER NOT NULL,
+        row_index INTEGER NOT NULL,
+        row_type TEXT NOT NULL DEFAULT 'BANK_TX',
+        status TEXT NOT NULL DEFAULT 'READY',
+        parsed_json TEXT NULL,
+        raw_row_json TEXT NULL,
+        confidence_pct INTEGER NULL,
+        error_message TEXT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )");
+    $pdo->exec("CREATE TABLE account_balance_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        snapshot_date TEXT NOT NULL,
+        balance_sek TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'MANUAL',
+        import_batch_id INTEGER NULL,
+        note TEXT NULL
+    )");
+    $pdo->exec("CREATE TABLE column_header_aliases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NULL,
+        scope_key TEXT NOT NULL UNIQUE,
+        source_profile TEXT NOT NULL,
+        source_header TEXT NOT NULL,
+        canonical_field TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1
+    )");
+    $pdo->exec("CREATE TABLE global_assets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        isin TEXT NULL UNIQUE,
+        ticker TEXT NULL,
+        yahoo_symbol TEXT NULL,
+        ft_symbol TEXT NULL,
+        name TEXT NOT NULL,
+        asset_type TEXT NOT NULL DEFAULT 'STOCK',
+        currency TEXT NOT NULL DEFAULT 'SEK',
+        exchange TEXT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1
+    )");
+    $pdo->exec("CREATE TABLE daily_prices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        global_asset_id INTEGER NOT NULL,
+        price_date TEXT NOT NULL,
+        close_price TEXT NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'SEK',
+        source TEXT NOT NULL DEFAULT 'YAHOO',
+        fetched_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (global_asset_id, price_date)
+    )");
+    $pdo->exec("CREATE TABLE fx_rates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        base_currency TEXT NOT NULL,
+        quote_currency TEXT NOT NULL DEFAULT 'SEK',
+        rate_date TEXT NOT NULL,
+        rate TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'YAHOO_FX',
+        fetched_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (base_currency, quote_currency, rate_date)
+    )");
+    $pdo->exec("CREATE TABLE family_assets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        global_asset_id INTEGER NULL,
+        parent_asset_id INTEGER NULL,
+        isin TEXT NULL,
+        ticker TEXT NULL,
+        name TEXT NOT NULL,
+        asset_type TEXT NOT NULL DEFAULT 'STOCK',
+        currency TEXT NOT NULL DEFAULT 'SEK',
+        is_active INTEGER NOT NULL DEFAULT 1
+    )");
+    $pdo->exec("CREATE TABLE transaction_type_mappings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NULL,
+        scope_key TEXT NOT NULL UNIQUE,
+        institution TEXT NOT NULL DEFAULT 'AVANZA',
+        broker_type_raw TEXT NOT NULL,
+        canonical_behavior_code TEXT NOT NULL,
+        affects_quantity INTEGER NOT NULL DEFAULT 0,
+        affects_cost_basis INTEGER NOT NULL DEFAULT 0,
+        affects_cash INTEGER NOT NULL DEFAULT 0,
+        description TEXT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1
+    )");
+    $pdo->exec("CREATE TABLE investment_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        import_batch_id INTEGER NULL,
+        family_asset_id INTEGER NULL,
+        transaction_date TEXT NOT NULL,
+        settlement_date TEXT NULL,
+        broker_type_raw TEXT NOT NULL,
+        canonical_behavior_code TEXT NOT NULL,
+        quantity TEXT NOT NULL DEFAULT '0.000000',
+        price_native TEXT NULL,
+        amount_native TEXT NULL,
+        amount_sek TEXT NOT NULL DEFAULT '0.00',
+        fee_sek TEXT NOT NULL DEFAULT '0.00',
+        tax_sek TEXT NOT NULL DEFAULT '0.00',
+        fx_rate TEXT NOT NULL DEFAULT '1.000000',
+        currency TEXT NOT NULL DEFAULT 'SEK',
+        intra_day_seq INTEGER NOT NULL DEFAULT 1,
+        row_hash TEXT NOT NULL,
+        is_quarantined INTEGER NOT NULL DEFAULT 0,
+        quarantine_reason TEXT NULL,
+        raw_row_json TEXT NULL,
+        UNIQUE (family_id, row_hash)
+    )");
+    $pdo->exec("CREATE TABLE position_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        family_asset_id INTEGER NOT NULL,
+        snapshot_date TEXT NOT NULL,
+        quantity TEXT NOT NULL DEFAULT '0.000000',
+        avg_cost_sek TEXT NOT NULL DEFAULT '0.000000',
+        market_price_native TEXT NOT NULL DEFAULT '0.000000',
+        fx_rate TEXT NOT NULL DEFAULT '1.000000',
+        market_value_sek TEXT NOT NULL DEFAULT '0.00',
+        unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00',
+        import_batch_id INTEGER NULL,
+        UNIQUE (family_id, account_id, family_asset_id, snapshot_date)
+    )");
+    $pdo->exec("CREATE TABLE investment_performance_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NULL,
+        snapshot_date TEXT NOT NULL,
+        total_market_value_sek TEXT NOT NULL DEFAULT '0.00',
+        total_cost_basis_sek TEXT NOT NULL DEFAULT '0.00',
+        net_deposits_sek TEXT NOT NULL DEFAULT '0.00',
+        realized_pnl_sek TEXT NOT NULL DEFAULT '0.00',
+        unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00',
+        dividends_sek TEXT NOT NULL DEFAULT '0.00',
+        fees_sek TEXT NOT NULL DEFAULT '0.00',
+        taxes_sek TEXT NOT NULL DEFAULT '0.00',
+        twr_index TEXT NOT NULL DEFAULT '100.000000'
+    )");
+    $pdo->exec('CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL)');
+
+    $pdo->exec("INSERT INTO families (id, name) VALUES (1, 'Testfamiljen')");
+    $pdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@familj1.se')");
+
+    return $pdo;
+}
