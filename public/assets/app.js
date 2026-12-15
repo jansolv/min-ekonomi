@@ -1,0 +1,916 @@
+'use strict';
+
+/**
+ * Min Ekonomi — Huvudapplikation (PC-först SPA i Nordisk Fintech-stil, 0 externa ramverk)
+ */
+window.MinEkonomiApp = (() => {
+  const state = {
+    authenticated: false,
+    user: null,
+    csrfToken: null,
+    sidebarCollapsed: localStorage.getItem('minekonomi_sidebar_collapsed') === '1',
+    userMenuOpen: false,
+    chatDrawerOpen: false,
+  };
+
+  const NAV_ITEMS = [
+    {
+      path: '/',
+      label: 'Översikt',
+      phase: 'Fas 1.5',
+      title: 'Ekonomiöversikt',
+      desc: 'Här visas 5 KPI-kort (Nettoförmögenhet, Disponibel likviditet, Periodens resultat vs. budget, Helårsprognos, Investeringar & Sparande), Budget vs. Utfall med 3-nivåers drill-down samt balans- och kontostatus.',
+      icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0h6" />',
+    },
+    {
+      path: '/transactions',
+      label: 'Transaktioner',
+      phase: 'Fas 1.3',
+      title: 'Transaktioner & Granskningskö',
+      desc: 'Här arbetar du med 4-stegs hybrid kategorisering, snabbgranskning av AI-förslag, tvetydiga leverantörer (Ellevio/Fortum), splittade transaktioner samt extraordinära poster.',
+      icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M4 6h16M4 12h16M4 18h10" />',
+    },
+    {
+      path: '/budget',
+      label: 'Budget & Prognos',
+      phase: 'Fas 1.2',
+      title: 'Budget & Helårsprognos',
+      desc: 'Här redigerar du familjens 12-månaders budgetmatris, skapar löpande budgetrevideringar (effective_from_month) och följer deterministisk helårsprognos (Zero AI Math).',
+      icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M9 17v-2m3 2v-4m3 4v-6m2 10H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />',
+    },
+    {
+      path: '/investments',
+      label: 'Investeringar',
+      phase: 'Fas 1.4',
+      title: 'Investeringsportfölj',
+      desc: 'Här följer du familjens inkluderade Avanza-konton (helt isolerade från privata pensionskonton), GAV, realiserat/orealiserat resultat, utdelningar och utveckling mot OMXSPI.',
+      icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6" />',
+    },
+    {
+      path: '/import',
+      label: 'Import & Avstämning',
+      phase: 'Fas 1.2 – 1.5',
+      title: 'Import & Avstämning',
+      desc: 'Här laddar du upp Excel-seed (budgetar & regler), Skandiabanken CSV/Excel, Avanza-filer (med Pre-Import Account Gate) samt skärmdumpar/PDF via AI Vision-staging. Källfiler raderas omedelbart efter import.',
+      icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />',
+    },
+    {
+      path: '/admin',
+      label: 'Inställningar',
+      phase: 'Fas 1.1 – 1.2',
+      title: 'Inställningar & Familjekonton',
+      desc: 'Hantera din sessionstimeout redan idag. I Fas 1.2 tillkommer kontoregister (6 kontoklasser med AES-256-GCM-krypterade kontonummer), kategoriträd, regler och inbjudan av familjemedlemmar.',
+      icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" /><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />',
+    },
+  ];
+
+  function escapeHtml(val) {
+    return String(val ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function toast(message, type = 'info') {
+    const container = document.getElementById('toast-container');
+    if (!container) return;
+
+    const styles = {
+      success: 'border-emerald-200 bg-emerald-50 text-emerald-900',
+      error: 'border-rose-200 bg-rose-50 text-rose-900',
+      info: 'border-slate-200 bg-white text-slate-800',
+    };
+    const el = document.createElement('div');
+    el.className = `pointer-events-auto rounded-lg border px-4 py-3 text-sm shadow-sm transition-opacity duration-200 ${styles[type] || styles.info}`;
+    el.textContent = message;
+    container.appendChild(el);
+
+    setTimeout(() => {
+      el.classList.add('opacity-0');
+      setTimeout(() => el.remove(), 220);
+    }, 4200);
+  }
+
+  async function apiFetch(url, options = {}) {
+    const method = (options.method || 'GET').toUpperCase();
+    const headers = {
+      Accept: 'application/json',
+      ...(options.headers || {}),
+    };
+
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (state.csrfToken && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      headers['X-CSRF-Token'] = state.csrfToken;
+    }
+
+    const res = await fetch(url, {
+      method,
+      headers,
+      credentials: 'same-origin',
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+
+    let payload = null;
+    try {
+      payload = await res.json();
+    } catch {
+      throw new Error(`Oväntat serversvar (HTTP ${res.status}).`);
+    }
+
+    if (!res.ok || !payload || payload.ok === false) {
+      if (res.status === 401 && state.authenticated) {
+        state.authenticated = false;
+        state.user = null;
+        state.csrfToken = null;
+        navigate('/login', true);
+      }
+      const msg = payload?.error?.message || `Begäran misslyckades (HTTP ${res.status}).`;
+      const error = new Error(msg);
+      error.code = payload?.error?.code || 'REQUEST_FAILED';
+      error.status = res.status;
+      throw error;
+    }
+
+    return payload;
+  }
+
+  function currentPath() {
+    return window.location.pathname || '/';
+  }
+
+  function navigate(path, replace = false) {
+    state.userMenuOpen = false;
+    state.chatDrawerOpen = false;
+    if (replace) {
+      window.history.replaceState({}, '', path);
+    } else if (window.location.pathname + window.location.search !== path) {
+      window.history.pushState({}, '', path);
+    }
+    renderRoute();
+  }
+
+  function roleLabel(user) {
+    if (!user) return '';
+    if (user.family_role === 'FAMILY_ADMIN') return 'Familjeadministratör';
+    if (user.family_role === 'FAMILY_MEMBER') return 'Familjemedlem';
+    if (user.is_system_admin) return 'Systemadministratör';
+    return 'Användare';
+  }
+
+  function renderLoginView() {
+    const params = new URLSearchParams(window.location.search);
+    const urlToken = (params.get('token') || '').trim();
+    const app = document.getElementById('app');
+
+    document.title = 'Logga in – Min Ekonomi';
+
+    app.innerHTML = `
+      <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
+        <div class="w-full max-w-md">
+          <div class="mb-6 text-center">
+            <div class="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-teal-700 text-white font-bold text-lg">ME</div>
+            <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Min Ekonomi</h1>
+            <p class="mt-1 text-sm text-slate-600">Lösenordslös inloggning med Magic Link</p>
+          </div>
+
+          <div class="rounded-xl border border-slate-200 bg-white p-7">
+            <div id="login-step-request" class="${urlToken ? 'hidden' : ''}">
+              <h2 class="text-base font-semibold text-slate-800">Logga in via e-post</h2>
+              <p class="mt-1 text-sm text-slate-500">Ange din registrerade e-postadress så skickar vi en engångslänk och en 2-siffrig kontrollkod.</p>
+
+              <form id="request-link-form" class="mt-5 space-y-4">
+                <div>
+                  <label for="login-email" class="block text-xs font-medium uppercase tracking-wider text-slate-600">E-postadress</label>
+                  <input
+                    id="login-email"
+                    name="email"
+                    type="email"
+                    required
+                    autocomplete="email"
+                    placeholder="namn@exempel.se"
+                    class="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
+                  >
+                </div>
+                <button
+                  type="submit"
+                  class="w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-1"
+                >
+                  Skicka inloggningslänk
+                </button>
+              </form>
+
+              <div id="request-link-feedback" class="mt-4 hidden rounded-lg border border-emerald-200 bg-emerald-50 p-3.5 text-sm text-emerald-900"></div>
+
+              <div class="mt-5 border-t border-slate-100 pt-4 text-center">
+                <button type="button" id="show-manual-verify-btn" class="text-xs font-medium text-teal-700 hover:text-teal-800">
+                  Har du redan fått länk och kontrollkod?
+                </button>
+              </div>
+            </div>
+
+            <div id="login-step-verify" class="${urlToken ? '' : 'hidden'}">
+              <h2 class="text-base font-semibold text-slate-800">Bekräfta kontrollkod</h2>
+              <p class="mt-1 text-sm text-slate-500">Ange den 2-siffriga kontrollkoden från e-postmeddelandet för att slutföra inloggningen.</p>
+
+              <form id="verify-link-form" class="mt-5 space-y-4">
+                <div class="${urlToken ? 'hidden' : ''}">
+                  <label for="verify-token" class="block text-xs font-medium uppercase tracking-wider text-slate-600">Inloggningstoken</label>
+                  <input
+                    id="verify-token"
+                    name="token"
+                    type="text"
+                    required
+                    value="${escapeHtml(urlToken)}"
+                    placeholder="Klistra in token från länken"
+                    class="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-mono text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
+                  >
+                </div>
+
+                <div>
+                  <label for="verify-code" class="block text-xs font-medium uppercase tracking-wider text-slate-600">2-siffrig kontrollkod</label>
+                  <input
+                    id="verify-code"
+                    name="control_code"
+                    type="text"
+                    inputmode="numeric"
+                    pattern="\\d{2}"
+                    maxlength="2"
+                    required
+                    autocomplete="one-time-code"
+                    placeholder="00"
+                    class="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-4 py-3 text-center text-2xl font-bold tracking-[0.25em] tabular-nums text-slate-900 placeholder:text-slate-300 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
+                  >
+                </div>
+
+                <div id="verify-error" class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-800"></div>
+
+                <button
+                  type="submit"
+                  class="w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-1"
+                >
+                  Verifiera och logga in
+                </button>
+              </form>
+
+              <div class="mt-5 border-t border-slate-100 pt-4 text-center">
+                <button type="button" id="back-to-request-btn" class="text-xs font-medium text-slate-600 hover:text-slate-900">
+                  ← Begär en ny inloggningslänk
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <p class="mt-5 text-center text-xs text-slate-400">
+            Endast inbjudna familjer kan logga in. Kontakta din familje- eller systemadministratör vid behov.
+          </p>
+        </div>
+      </div>
+    `;
+
+    const requestStep = document.getElementById('login-step-request');
+    const verifyStep = document.getElementById('login-step-verify');
+    const requestForm = document.getElementById('request-link-form');
+    const feedback = document.getElementById('request-link-feedback');
+    const verifyForm = document.getElementById('verify-link-form');
+    const verifyErr = document.getElementById('verify-error');
+
+    if (urlToken) {
+      const codeInput = document.getElementById('verify-code');
+      if (codeInput) codeInput.focus();
+    }
+
+    document.getElementById('show-manual-verify-btn')?.addEventListener('click', () => {
+      requestStep.classList.add('hidden');
+      verifyStep.classList.remove('hidden');
+      document.getElementById('verify-token')?.focus();
+    });
+
+    document.getElementById('back-to-request-btn')?.addEventListener('click', () => {
+      verifyStep.classList.add('hidden');
+      requestStep.classList.remove('hidden');
+      window.history.replaceState({}, '', '/login');
+    });
+
+    requestForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const email = document.getElementById('login-email').value.trim();
+      const btn = requestForm.querySelector('button[type="submit"]');
+      btn.disabled = true;
+      feedback.classList.add('hidden');
+
+      try {
+        const res = await apiFetch('/api/auth/request-link.php', {
+          method: 'POST',
+          body: { email },
+        });
+        feedback.textContent = res.data.message;
+        feedback.classList.remove('hidden');
+      } catch (err) {
+        toast(err.message || 'Kunde inte skicka inloggningslänk.', 'error');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    verifyForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const token = document.getElementById('verify-token').value.trim();
+      const controlCode = document.getElementById('verify-code').value.trim();
+      const btn = verifyForm.querySelector('button[type="submit"]');
+      btn.disabled = true;
+      verifyErr.classList.add('hidden');
+
+      try {
+        const res = await apiFetch('/api/auth/verify.php', {
+          method: 'POST',
+          body: { token, control_code: controlCode },
+        });
+        state.authenticated = true;
+        state.user = res.data.user;
+        state.csrfToken = res.data.csrf_token;
+        toast('Inloggning lyckades.', 'success');
+
+        const landing = state.user.is_system_admin && !state.user.active_family_id ? '/sysadmin' : '/';
+        navigate(landing, true);
+      } catch (err) {
+        verifyErr.textContent = err.message || 'Verifieringen misslyckades.';
+        verifyErr.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  async function renderInviteView() {
+    const params = new URLSearchParams(window.location.search);
+    const token = (params.get('token') || '').trim();
+    const app = document.getElementById('app');
+
+    document.title = 'Acceptera inbjudan – Min Ekonomi';
+
+    app.innerHTML = `
+      <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
+        <div class="w-full max-w-md">
+          <div class="mb-6 text-center">
+            <div class="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-teal-700 text-white font-bold text-lg">ME</div>
+            <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Min Ekonomi</h1>
+            <p class="mt-1 text-sm text-slate-600">Familjeinbjudan</p>
+          </div>
+          <div id="invite-card" class="rounded-xl border border-slate-200 bg-white p-7">
+            <div class="animate-pulse space-y-3">
+              <div class="h-5 w-40 rounded bg-slate-200"></div>
+              <div class="h-4 w-full rounded bg-slate-100"></div>
+              <div class="h-10 w-full rounded bg-slate-100"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const card = document.getElementById('invite-card');
+    if (!token) {
+      card.innerHTML = `
+        <h2 class="text-base font-semibold text-rose-700">Ogiltig inbjudningslänk</h2>
+        <p class="mt-2 text-sm text-slate-600">Länken saknar en inbjudningstoken. Öppna den fullständiga länken från e-postmeddelandet.</p>
+        <a href="/login" data-spa-link class="mt-5 inline-flex items-center rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">Gå till inloggning</a>
+      `;
+      return;
+    }
+
+    try {
+      const res = await apiFetch(`/api/auth/accept-invite.php?token=${encodeURIComponent(token)}`);
+      const info = res.data;
+      const roleText = info.role === 'FAMILY_ADMIN' ? 'Familjeadministratör' : 'Familjemedlem';
+
+      card.innerHTML = `
+        <div class="inline-flex items-center rounded-full border border-teal-200 bg-teal-50 px-2.5 py-0.5 text-xs font-medium text-teal-800">
+          ${escapeHtml(roleText)}
+        </div>
+        <h2 class="mt-3 text-lg font-semibold text-slate-900">Välkommen till ${escapeHtml(info.family_name)}</h2>
+        <p class="mt-1.5 text-sm text-slate-600">
+          Inbjudan gäller <span class="font-medium text-slate-800">${escapeHtml(info.email_masked)}</span> och löper ut <span class="tabular-nums">${escapeHtml(String(info.expires_at).slice(0, 16))}</span>.
+        </p>
+
+        <form id="accept-invite-form" class="mt-5 space-y-4">
+          <div>
+            <label for="invite-display-name" class="block text-xs font-medium uppercase tracking-wider text-slate-600">Ditt namn</label>
+            <input
+              id="invite-display-name"
+              name="display_name"
+              type="text"
+              required
+              minlength="2"
+              maxlength="120"
+              value="${escapeHtml(info.existing_display_name || '')}"
+              placeholder="Förnamn Efternamn"
+              class="mt-1.5 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
+            >
+          </div>
+          <div id="invite-error" class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-800"></div>
+          <button
+            type="submit"
+            class="w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+          >
+            Acceptera inbjudan &amp; logga in
+          </button>
+        </form>
+      `;
+
+      document.getElementById('accept-invite-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const displayName = document.getElementById('invite-display-name').value.trim();
+        const errBox = document.getElementById('invite-error');
+        const btn = e.target.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        errBox.classList.add('hidden');
+
+        try {
+          const postRes = await apiFetch('/api/auth/accept-invite.php', {
+            method: 'POST',
+            body: { token, display_name: displayName },
+          });
+          state.authenticated = true;
+          state.user = postRes.data.user;
+          state.csrfToken = postRes.data.csrf_token;
+          toast(`Du är nu ansluten till ${info.family_name}.`, 'success');
+          navigate('/', true);
+        } catch (err) {
+          errBox.textContent = err.message || 'Kunde inte acceptera inbjudan.';
+          errBox.classList.remove('hidden');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    } catch (err) {
+      card.innerHTML = `
+        <h2 class="text-base font-semibold text-rose-700">Inbjudan kan inte användas</h2>
+        <p class="mt-2 text-sm text-slate-600">${escapeHtml(err.message || 'Inbjudningslänken är ogiltig eller har löpt ut.')}</p>
+        <a href="/login" data-spa-link class="mt-5 inline-flex items-center rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800">Gå till inloggning</a>
+      `;
+    }
+  }
+
+  function renderPlaceholderView(container, navItem) {
+    const isAdminRoute = navItem.path === '/admin';
+    const user = state.user;
+
+    const sessionCard = isAdminRoute
+      ? `
+        <section class="mt-5 rounded-xl border border-slate-200 bg-white p-6">
+          <h2 class="text-base font-semibold text-slate-800">Säkerhet &amp; inaktivitetstimeout</h2>
+          <p class="mt-1 text-sm text-slate-500">Välj hur länge din inloggning hålls aktiv utan aktivitet (15–480 minuter).</p>
+          <form id="admin-timeout-form" class="mt-4 flex flex-wrap items-end gap-3">
+            <div>
+              <label for="admin-timeout-select" class="block text-xs font-medium uppercase tracking-wider text-slate-500">Sessionstimeout</label>
+              <select id="admin-timeout-select" name="idle_timeout_minutes" class="mt-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tabular-nums text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20">
+                ${[15, 30, 60, 120, 240, 480]
+                  .map(
+                    (m) =>
+                      `<option value="${m}" ${user.idle_timeout_minutes === m ? 'selected' : ''}>${m} minuter${m === 120 ? ' (standard)' : ''}</option>`
+                  )
+                  .join('')}
+              </select>
+            </div>
+            <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-sm font-medium text-white hover:bg-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600">
+              Spara timeout
+            </button>
+          </form>
+        </section>
+      `
+      : '';
+
+    const noFamilyNotice =
+      !user.active_family_id && user.is_system_admin
+        ? `
+        <div class="mb-5 flex items-center justify-between rounded-xl border border-amber-200 bg-amber-50 px-5 py-3.5 text-sm text-amber-900">
+          <span>Du är inloggad som <strong>Systemadministratör</strong> utan kopplad familj ännu. Skapa en familj och bjud in en familjeadministratör i Systemadmin-panelen.</span>
+          <a href="/sysadmin" data-spa-link class="shrink-0 ml-4 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800">Öppna Systemadmin →</a>
+        </div>
+      `
+        : '';
+
+    container.innerHTML = `
+      ${noFamilyNotice}
+      <div class="rounded-xl border border-slate-200 bg-white p-10 text-center">
+        <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-teal-50 text-teal-700 border border-teal-100">
+          <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">${navItem.icon}</svg>
+        </div>
+        <div class="mt-4 inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+          Planerad leverans: ${escapeHtml(navItem.phase)}
+        </div>
+        <h2 class="mt-3 text-lg font-semibold text-slate-900">${escapeHtml(navItem.title)}</h2>
+        <p class="mx-auto mt-2 max-w-xl text-sm leading-relaxed text-slate-600">${escapeHtml(navItem.desc)}</p>
+      </div>
+      ${sessionCard}
+    `;
+
+    if (isAdminRoute) {
+      const form = container.querySelector('#admin-timeout-form');
+      form?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const val = Number.parseInt(document.getElementById('admin-timeout-select').value, 10);
+        const btn = form.querySelector('button[type="submit"]');
+        btn.disabled = true;
+        try {
+          const res = await apiFetch('/api/auth/session-settings.php', {
+            method: 'PATCH',
+            body: { idle_timeout_minutes: val },
+          });
+          state.user.idle_timeout_minutes = res.data.idle_timeout_minutes;
+          toast(res.data.message, 'success');
+        } catch (err) {
+          toast(err.message || 'Kunde inte uppdatera sessionstimeout.', 'error');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+  }
+
+  function renderShell(activePath) {
+    const user = state.user;
+    const isSysadminActive = activePath === '/sysadmin';
+    const currentNav = NAV_ITEMS.find((item) => item.path === activePath) || NAV_ITEMS[0];
+    const pageTitle = isSysadminActive ? 'Systemadministration' : currentNav.title;
+
+    document.title = `${pageTitle} – Min Ekonomi`;
+
+    const navHtml = NAV_ITEMS.map((item) => {
+      const isActive = item.path === activePath;
+      return `
+        <a
+          href="${item.path}"
+          data-spa-link
+          title="${escapeHtml(item.label)}"
+          class="nav-item flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
+            isActive
+              ? 'bg-teal-50 text-teal-800 border border-teal-200/80'
+              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 border border-transparent'
+          }"
+        >
+          <svg class="h-5 w-5 shrink-0 ${isActive ? 'text-teal-700' : 'text-slate-400'}" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            ${item.icon}
+          </svg>
+          <span class="nav-label truncate">${escapeHtml(item.label)}</span>
+        </a>
+      `;
+    }).join('');
+
+    const sysadminNavHtml = user.is_system_admin
+      ? `
+        <div class="mt-auto border-t border-slate-200 pt-3">
+          <div class="sysadmin-section-label px-3 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Plattform</div>
+          <a
+            href="/sysadmin"
+            data-spa-link
+            title="Systemadmin"
+            class="nav-item flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 ${
+              isSysadminActive
+                ? 'bg-slate-900 text-white'
+                : 'bg-slate-900/5 text-slate-800 hover:bg-slate-900 hover:text-white'
+            }"
+          >
+            <svg class="h-5 w-5 shrink-0 text-amber-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
+            </svg>
+            <span class="nav-label flex-1 truncate">Systemadmin</span>
+            <span class="nav-label rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-amber-400">SYS</span>
+          </a>
+        </div>
+      `
+      : '';
+
+    const app = document.getElementById('app');
+    app.innerHTML = `
+      <div class="flex min-h-screen bg-slate-50">
+        <!-- Fast vänster sidomeny (224px, hopfällbar till 64px) -->
+        <aside id="sidebar" class="sticky top-0 flex h-screen w-[224px] shrink-0 flex-col border-r border-slate-200 bg-white transition-all duration-150 ${
+          state.sidebarCollapsed ? 'sidebar-collapsed' : ''
+        }">
+          <div class="flex h-14 items-center justify-between border-b border-slate-200 px-3.5">
+            <a href="/" data-spa-link class="flex items-center gap-2.5 overflow-hidden">
+              <span class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-teal-700 text-xs font-bold text-white">ME</span>
+              <span class="brand-text truncate text-sm font-semibold tracking-tight text-slate-900">Min Ekonomi</span>
+            </a>
+            <button
+              type="button"
+              id="sidebar-toggle-btn"
+              title="Fäll ihop/expandera meny"
+              class="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+            >
+              <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M4 6h16M4 12h10M4 18h16" />
+              </svg>
+            </button>
+          </div>
+
+          <nav class="flex flex-1 flex-col gap-1 overflow-y-auto p-3" aria-label="Huvudnavigation">
+            ${navHtml}
+            ${sysadminNavHtml}
+          </nav>
+        </aside>
+
+        <!-- Huvudkolumn -->
+        <div class="flex min-w-0 flex-1 flex-col">
+          <!-- Sticky toppbar (56px) -->
+          <header class="sticky top-0 z-20 flex h-14 items-center justify-between border-b px-6 ${
+            isSysadminActive ? 'border-slate-800 bg-slate-900 text-white' : 'border-slate-200 bg-white text-slate-900'
+          }">
+            <div class="flex items-center gap-3 min-w-0">
+              <h1 class="truncate text-lg font-semibold tracking-tight ${isSysadminActive ? 'text-white' : 'text-slate-900'}">
+                ${escapeHtml(pageTitle)}
+              </h1>
+              ${
+                isSysadminActive
+                  ? '<span class="rounded-full bg-amber-500/20 border border-amber-400/40 px-2.5 py-0.5 text-xs font-medium text-amber-300">SYSTEM_ADMIN</span>'
+                  : ''
+              }
+            </div>
+
+            <div class="flex items-center gap-3">
+              <!-- Familjeindikator -->
+              <span class="hidden sm:inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
+                isSysadminActive
+                  ? 'border-slate-700 bg-slate-800 text-slate-200'
+                  : 'border-slate-200 bg-slate-50 text-slate-700'
+              }">
+                <span class="h-1.5 w-1.5 rounded-full ${user.active_family_name ? 'bg-emerald-500' : 'bg-amber-500'}"></span>
+                ${escapeHtml(user.active_family_name || 'Systemläge')}
+              </span>
+
+              <!-- AI-chatt platshållarknapp -->
+              <button
+                type="button"
+                id="ai-chat-btn"
+                class="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500"
+              >
+                <svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+                </svg>
+                <span>AI-Chatt</span>
+              </button>
+
+              <!-- Användarmeny -->
+              <div class="relative">
+                <button
+                  type="button"
+                  id="user-menu-btn"
+                  aria-expanded="false"
+                  class="inline-flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 ${
+                    isSysadminActive
+                      ? 'border-slate-700 bg-slate-800 text-slate-100 hover:bg-slate-700'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                  }"
+                >
+                  <span class="flex h-6 w-6 items-center justify-center rounded-full bg-teal-700 text-[11px] font-semibold text-white">
+                    ${escapeHtml((user.display_name || user.email || '?').slice(0, 1).toUpperCase())}
+                  </span>
+                  <span class="max-w-[140px] truncate">${escapeHtml(user.display_name || user.email)}</span>
+                  <svg class="h-3.5 w-3.5 opacity-60" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                  </svg>
+                </button>
+
+                <div
+                  id="user-menu-dropdown"
+                  class="hidden absolute right-0 mt-2 w-72 rounded-xl border border-slate-200 bg-white p-4 text-slate-900 shadow-lg z-30"
+                >
+                  <div class="border-b border-slate-100 pb-3">
+                    <div class="text-sm font-semibold text-slate-900 truncate">${escapeHtml(user.display_name || 'Användare')}</div>
+                    <div class="text-xs text-slate-500 truncate">${escapeHtml(user.email)}</div>
+                    <div class="mt-1.5 inline-flex items-center rounded bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                      ${escapeHtml(roleLabel(user))}
+                    </div>
+                  </div>
+
+                  <form id="quick-timeout-form" class="border-b border-slate-100 py-3 space-y-2">
+                    <label for="quick-timeout-select" class="block text-xs font-medium text-slate-600">Inaktivitetstimeout</label>
+                    <div class="flex gap-2">
+                      <select id="quick-timeout-select" class="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs tabular-nums text-slate-900 focus:border-teal-600 focus:outline-none">
+                        ${[15, 30, 60, 120, 240, 480]
+                          .map(
+                            (m) =>
+                              `<option value="${m}" ${user.idle_timeout_minutes === m ? 'selected' : ''}>${m} min</option>`
+                          )
+                          .join('')}
+                      </select>
+                      <button type="submit" class="rounded-md bg-teal-700 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-teal-800">
+                        Spara
+                      </button>
+                    </div>
+                  </form>
+
+                  <div class="pt-3">
+                    <button
+                      type="button"
+                      id="logout-btn"
+                      class="w-full rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-left text-xs font-semibold text-rose-700 hover:bg-rose-100"
+                    >
+                      Logga ut
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </header>
+
+          <!-- Arbetsyta (max-w-[1600px]) -->
+          <main id="page-content" class="w-full max-w-[1600px] mx-auto px-6 py-5 flex-1"></main>
+        </div>
+      </div>
+
+      <!-- AI-Chatt Slide-Over Platshållare (Fas 1.5) -->
+      <div id="chat-drawer-overlay" class="hidden fixed inset-0 z-40 drawer-backdrop">
+        <div class="fixed inset-y-0 right-0 flex w-full max-w-[440px] flex-col border-l border-slate-200 bg-white shadow-xl">
+          <div class="flex h-14 items-center justify-between border-b border-slate-200 px-5">
+            <div class="flex items-center gap-2">
+              <span class="h-2 w-2 rounded-full bg-indigo-600"></span>
+              <h2 class="text-sm font-semibold text-slate-900">AI-Chatt</h2>
+              <span class="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700">Fas 1.5</span>
+            </div>
+            <button type="button" id="close-chat-drawer" class="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label="Stäng">
+              ✕
+            </button>
+          </div>
+          <div class="flex flex-1 flex-col items-center justify-center p-8 text-center">
+            <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100">
+              <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+              </svg>
+            </div>
+            <h3 class="mt-4 text-sm font-semibold text-slate-900">Ekonomi- &amp; Portföljchatt</h3>
+            <p class="mt-2 text-xs leading-relaxed text-slate-600">
+              I Fas 1.5 aktiveras slide-over-chatten med 3-läges modellväljare (Auto / Enkel / Djupanalys), deterministisk familjekontext (Zero AI Math) och upp till 4 inline ApexCharts-diagram per svar.
+            </p>
+          </div>
+        </div>
+      </div>
+    `;
+
+    bindShellEvents();
+
+    const pageContent = document.getElementById('page-content');
+    if (isSysadminActive) {
+      if (!user.is_system_admin) {
+        pageContent.innerHTML = `
+          <div class="rounded-xl border border-rose-200 bg-rose-50 p-6 text-sm text-rose-800">
+            Åtkomst nekad. Denna vy kräver behörigheten <strong>SYSTEM_ADMIN</strong>.
+          </div>
+        `;
+      } else {
+        window.MinEkonomiSysadmin.mount(pageContent);
+      }
+    } else {
+      renderPlaceholderView(pageContent, currentNav);
+    }
+  }
+
+  function bindShellEvents() {
+    document.getElementById('sidebar-toggle-btn')?.addEventListener('click', () => {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      localStorage.setItem('minekonomi_sidebar_collapsed', state.sidebarCollapsed ? '1' : '0');
+      document.getElementById('sidebar')?.classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
+    });
+
+    const userBtn = document.getElementById('user-menu-btn');
+    const dropdown = document.getElementById('user-menu-dropdown');
+    userBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.userMenuOpen = !state.userMenuOpen;
+      dropdown?.classList.toggle('hidden', !state.userMenuOpen);
+      userBtn.setAttribute('aria-expanded', state.userMenuOpen ? 'true' : 'false');
+    });
+
+    const chatOverlay = document.getElementById('chat-drawer-overlay');
+    document.getElementById('ai-chat-btn')?.addEventListener('click', () => {
+      state.chatDrawerOpen = true;
+      chatOverlay?.classList.remove('hidden');
+    });
+    document.getElementById('close-chat-drawer')?.addEventListener('click', () => {
+      state.chatDrawerOpen = false;
+      chatOverlay?.classList.add('hidden');
+    });
+    chatOverlay?.addEventListener('click', (e) => {
+      if (e.target === chatOverlay) {
+        state.chatDrawerOpen = false;
+        chatOverlay.classList.add('hidden');
+      }
+    });
+
+    document.getElementById('quick-timeout-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const select = document.getElementById('quick-timeout-select');
+      const minutes = Number.parseInt(select.value, 10);
+      try {
+        const res = await apiFetch('/api/auth/session-settings.php', {
+          method: 'PATCH',
+          body: { idle_timeout_minutes: minutes },
+        });
+        state.user.idle_timeout_minutes = res.data.idle_timeout_minutes;
+        toast(res.data.message, 'success');
+      } catch (err) {
+        toast(err.message || 'Kunde inte spara timeout.', 'error');
+      }
+    });
+
+    document.getElementById('logout-btn')?.addEventListener('click', async () => {
+      try {
+        await apiFetch('/api/auth/logout.php', { method: 'POST' });
+      } catch {
+        // Ignorera eventuellt utgången session vid utloggning
+      }
+      state.authenticated = false;
+      state.user = null;
+      state.csrfToken = null;
+      toast('Du har loggats ut.', 'info');
+      navigate('/login', true);
+    });
+  }
+
+  function renderRoute() {
+    const path = currentPath();
+
+    if (path === '/invite') {
+      renderInviteView();
+      return;
+    }
+
+    if (!state.authenticated) {
+      if (path !== '/login') {
+        window.history.replaceState({}, '', '/login');
+      }
+      renderLoginView();
+      return;
+    }
+
+    if (path === '/login') {
+      const target = state.user.is_system_admin && !state.user.active_family_id ? '/sysadmin' : '/';
+      window.history.replaceState({}, '', target);
+      renderShell(target);
+      return;
+    }
+
+    const allowedPaths = ['/', '/transactions', '/budget', '/investments', '/import', '/admin', '/sysadmin'];
+    const normalized = allowedPaths.includes(path) ? path : '/';
+    renderShell(normalized);
+  }
+
+  async function init() {
+    // Global klickhantering för SPA-länkar & stängning av användarmeny
+    document.addEventListener('click', (e) => {
+      const link = e.target.closest('a[data-spa-link]');
+      if (link && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        navigate(link.getAttribute('href'));
+        return;
+      }
+
+      if (state.userMenuOpen && !e.target.closest('#user-menu-dropdown') && !e.target.closest('#user-menu-btn')) {
+        state.userMenuOpen = false;
+        document.getElementById('user-menu-dropdown')?.classList.add('hidden');
+      }
+    });
+
+    // Tangentbordsstöd: Esc stänger dropdown och slide-over
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (state.chatDrawerOpen) {
+          state.chatDrawerOpen = false;
+          document.getElementById('chat-drawer-overlay')?.classList.add('hidden');
+        }
+        if (state.userMenuOpen) {
+          state.userMenuOpen = false;
+          document.getElementById('user-menu-dropdown')?.classList.add('hidden');
+        }
+      }
+    });
+
+    window.addEventListener('popstate', () => renderRoute());
+
+    try {
+      const res = await apiFetch('/api/auth/me.php');
+      state.authenticated = Boolean(res.data?.authenticated);
+      state.user = res.data?.user || null;
+      state.csrfToken = res.data?.csrf_token || null;
+    } catch {
+      state.authenticated = false;
+      state.user = null;
+      state.csrfToken = null;
+    }
+
+    renderRoute();
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+
+  return {
+    apiFetch,
+    toast,
+    escapeHtml,
+    navigate,
+  };
+})();

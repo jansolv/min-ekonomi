@@ -80,7 +80,7 @@ Bankkontonummer, clearingnummer, kortnummer och lånenummer lagras **aldrig** i 
 
 Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) och **Tenant-isolerade tabeller** (samtliga har `family_id INT UNSIGNED NOT NULL` med FK till `families.id` och sammansatta index som inleds med `family_id`).
 
-### 3.1 Tabellöversikt (31 kärntabeller i Fas 1)
+### 3.1 Tabellöversikt (34 kärntabeller i Fas 1)
 
 | Domän | Tabeller | Centrala fält & ansvar |
 | :--- | :--- | :--- |
@@ -119,19 +119,26 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 ### 4.4 Katalogstruktur på Miss Hosting
 ```text
 /config/
-  .env.php                    # DB, MindStudio, SMTP, APP_ENC_KEYS, APP_BIDX_KEY (chmod 600)
+  .env.php                    # DB, MindStudio, SMTP, APP_ENC_ACTIVE_KEY_ID, APP_ENC_KEYS, APP_BIDX_KEY (chmod 600)
   .env.example.php
 /cron/
+  bootstrap_sysadmin.php      # Engångsskript (CLI) för att skapa första SYSTEM_ADMIN
   backup_db.php               # Veckovis ren PHP/PDO .sql.gz backup (12 veckor)
   cleanup_tmp_uploads.php     # Nattlig städning av temporära filer > 24h
+/database/
+  schema.sql                  # 34 tabeller (InnoDB, utf8mb4_unicode_ci, multi-tenant)
+  seed.sql                    # 23 Avanza-mappningar, Skandiabanken/Avanza kolumnalias, OMXSPI
 /public/                      # Webbrot
-  .htaccess                   # SPA-routing + riktig 404 för saknade /api/ och /assets/
+  .htaccess                   # SPA-routing + riktig 404 för saknade /api/ och /assets/ + skydd av dolda filer
   index.html
-  /api/                       # REST-endpoints (auth, sysadmin, dashboard, budget, transactions, import, investments, chat)
-  /assets/                    # Tailwind CSS, app.js, dashboard.js, budget.js, transactions.js, investments.js, chat.js, charts.js
+  /api/                       # REST-endpoints (health, auth/*, sysadmin/*; utökas i Fas 1.2–1.5)
+    health.php
+    /auth/                    # request-link, verify, me, logout, session-settings, accept-invite
+    /sysadmin/                # families, invitations
+  /assets/                    # styles.css, app.js, sysadmin.js (utökas med dashboard/budget/transactions/investments/chat/charts)
 /src/
   bootstrap.php
-  /Core/                      # Config, Database, Auth, TenantGuard, CryptoService, PiiScrubber, Response, Mailer, DecimalMath
+  /Core/                      # Config, Database, Auth, TenantContext, TenantGuard, CryptoService, PiiScrubber, Response, Mailer, DecimalMath
   /Services/
     /Budget/                  # BudgetAndForecastEngine, CategoryService
     /Transactions/            # CategorizationPipeline, TransferMatcher, SplitService
@@ -144,4 +151,6 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
   /logs/
   /sessions/                  # chmod 700
   /tmp_uploads/               # Temporära uppladdningar (raderas omedelbart efter import)
+/tests/
+  verify_phase1_1.php         # CLI-verifiering av CryptoService, PiiScrubber, DecimalMath och TenantContext
 ```

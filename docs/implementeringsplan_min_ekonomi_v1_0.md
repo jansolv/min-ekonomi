@@ -21,25 +21,25 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
 ## 2. Detaljerad Fasplan
 
-### Fas 1.1: Infrastruktur, Multi-Tenant Databas, Kryptering & RBAC
+### Fas 1.1: Infrastruktur, Multi-Tenant Databas, Kryptering & RBAC *(Levererad)*
 
 **Mål:** Etablera en säker, driftklar grund på Miss Hosting med komplett databasschema, kryptering, inloggning och PC-skal.
 
 * **Leveranser:**
 
-  * Katalogstruktur på Miss Hosting (`/config/.env.php`, `/storage/{sessions,tmp_uploads,logs,backups}`, `/public/.htaccess` med 404-skydd).
+  * [x] Katalogstruktur på Miss Hosting (`/config/.env.example.php`, `/storage/{sessions,tmp_uploads,logs,backups}` med `.htaccess`, `/public/.htaccess` med SPA-fallback, 404-skydd för `/api/` och `/assets/` samt skydd av dolda filer).
 
-  * Komplett `database/schema.sql` (31 tabeller med `family_id NOT NULL` och sammansatta index) + `database/seed.sql` (23 Avanza-mappningar, standardbankmallar).
+  * [x] Komplett `database/schema.sql` (34 tabeller med `family_id NOT NULL` på samtliga familjetabeller och sammansatta index) + idempotent `database/seed.sql` (23 Avanza-mappningar, Skandiabanken/Avanza kolumnalias och OMXSPI).
 
-  * `CryptoService.php` (AES-256-GCM med per-tenant HKDF + HMAC-SHA256 Blind Index) och `PiiScrubber.php`.
+  * [x] Kärnklasser i `/src/bootstrap.php` och `/src/Core/`: `Config.php`, `Database.php`, `DecimalMath.php`, `Response.php`, `CryptoService.php` (AES-256-GCM med per-tenant HKDF + AAD + `base64:`-nyckelavkodning + HMAC-SHA256 Blind Index), `PiiScrubber.php`, `Mailer.php` (ren PHP SMTP).
 
-  * `Auth.php` (Cross-Device Magic Link med kontrollkod, konfigurerbar timeout, `user_sessions`), `TenantGuard.php` och 3-nivåers RBAC (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`).
+  * [x] `Auth.php` (Cross-Device Magic Link med 2-siffrig kontrollkod, konfigurerbar timeout 15–480 min, `user_sessions`, `audit_logs`), `TenantContext.php`, `TenantGuard.php` (CSRF + 3-nivåers RBAC) samt endpoints under `/public/api/auth/*` och `/public/api/health.php`.
 
-  * `SYSTEM_ADMIN`-panel för att skapa nya familjer och skicka inbjudningar.
+  * [x] `SYSTEM_ADMIN`-panel (`/sysadmin` + `/public/api/sysadmin/{families,invitations}.php`) samt CLI-skriptet `cron/bootstrap_sysadmin.php` för initial `SYSTEM_ADMIN`.
 
-  * Veckovis ren PHP/PDO-backup (`/cron/backup_db.php`) och nattlig temporärfilsstädning (`/cron/cleanup_tmp_uploads.php`).
+  * [x] Veckovis ren PHP/PDO-backup (`/cron/backup_db.php` med 12 veckors gallring) och nattlig temporärfilsstädning (`/cron/cleanup_tmp_uploads.php`).
 
-  * PC-optimerat navigationsskal i Tailwind CSS (Nordisk Fintech-stil).
+  * [x] PC-optimerat navigationsskal i Tailwind CSS (Nordisk Fintech-stil, hopfällbar 224px/64px sidomeny, sticky toppbar, inloggnings-/inbjudningsvy, `/sysadmin` och platshållarvyer) samt verifieringsskript `tests/verify_phase1_1.php`.
 
 ### Fas 1.2: Konton, Kategorier, Excel Seed & Budgetmotor
 

@@ -1,0 +1,34 @@
+# Min Ekonomi — Webbrot (.htaccess för Apache / LiteSpeed på Miss Hosting)
+Options -Indexes -MultiViews
+
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "DENY"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>
+
+# Blockera direkt åtkomst till dolda filer (.env, .git, .htaccess m.fl.)
+<FilesMatch "^\.">
+    Require all denied
+</FilesMatch>
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+    RewriteBase /
+
+    # Blockera dolda kataloger och filer (t.ex. /.git/, /.env)
+    RewriteRule (^|/)\. - [F,L]
+
+    # Returnera riktig 404 för saknade endpoints under /api/ och saknade filer under /assets/
+    RewriteCond %{REQUEST_FILENAME} !-f
+    RewriteCond %{REQUEST_FILENAME} !-d
+    RewriteRule ^(api|assets)(/|$) - [R=404,L]
+
+    # Servera befintliga filer och kataloger direkt
+    RewriteCond %{REQUEST_FILENAME} -f [OR]
+    RewriteCond %{REQUEST_FILENAME} -d
+    RewriteRule ^ - [L]
+
+    # SPA-fallback till index.html för alla frontend-rutter
+    RewriteRule ^ index.html [L]
+</IfModule>

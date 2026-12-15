@@ -1,0 +1,31 @@
+/* Min Ekonomi — Nordisk Fintech basstilar */
+:root {
+  color-scheme: light;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Hopfälld sidomeny (64px ikonläge) */
+.sidebar-collapsed {
+  width: 64px !important;
+}
+
+.sidebar-collapsed .nav-label,
+.sidebar-collapsed .brand-text,
+.sidebar-collapsed .sysadmin-section-label {
+  display: none;
+}
+
+.sidebar-collapsed .nav-item {
+  justify-content: center;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+/* Mjuk slide-over-panel */
+.drawer-backdrop {
+  background-color: rgba(15, 23, 42, 0.25);
+  backdrop-filter: blur(1px);
+}

@@ -1,0 +1,718 @@
+-- =============================================================================
+-- Min Ekonomi — Komplett Multi-Tenant Databasschema (Fas 1, 34 tabeller)
+-- Kompatibel med MySQL 8.0+ och MariaDB 10.6+ (InnoDB, utf8mb4_unicode_ci)
+--
+-- Kör denna fil i phpMyAdmin på Miss Hosting följt av database/seed.sql.
+-- =============================================================================
+
+SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;
+SET time_zone = '+00:00';
+SET FOREIGN_KEY_CHECKS = 0;
+
+-- -----------------------------------------------------------------------------
+-- DOMÄN 1: Tenant, Auth & RBAC (7 tabeller)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `families` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `name` VARCHAR(120) NOT NULL,
+    `slug` VARCHAR(120) NOT NULL,
+    `currency` CHAR(3) NOT NULL DEFAULT 'SEK',
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `created_by_user_id` INT UNSIGNED NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_families_slug` (`slug`),
+    KEY `idx_families_active` (`is_active`, `name`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `users` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `email` VARCHAR(191) NOT NULL,
+    `display_name` VARCHAR(120) NOT NULL DEFAULT '',
+    `is_system_admin` TINYINT(1) NOT NULL DEFAULT 0,
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `session_idle_timeout_minutes` SMALLINT UNSIGNED NOT NULL DEFAULT 120,
+    `last_login_at` DATETIME NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_users_email` (`email`),
+    KEY `idx_users_sysadmin` (`is_system_admin`, `is_active`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `family_memberships` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `user_id` INT UNSIGNED NOT NULL,
+    `role` ENUM('FAMILY_ADMIN', 'FAMILY_MEMBER') NOT NULL DEFAULT 'FAMILY_MEMBER',
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `joined_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_family_memberships_family_user` (`family_id`, `user_id`),
+    KEY `idx_family_memberships_family_role` (`family_id`, `role`, `is_active`),
+    KEY `idx_family_memberships_user` (`user_id`, `is_active`),
+    CONSTRAINT `fk_family_memberships_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_family_memberships_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `invitations` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `email` VARCHAR(191) NOT NULL,
+    `role` ENUM('FAMILY_ADMIN', 'FAMILY_MEMBER') NOT NULL DEFAULT 'FAMILY_MEMBER',
+    `token_hash` CHAR(64) NOT NULL,
+    `invited_by_user_id` INT UNSIGNED NOT NULL,
+    `expires_at` DATETIME NOT NULL,
+    `accepted_at` DATETIME NULL,
+    `accepted_by_user_id` INT UNSIGNED NULL,
+    `revoked_at` DATETIME NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_invitations_token_hash` (`token_hash`),
+    KEY `idx_invitations_family_status` (`family_id`, `accepted_at`, `revoked_at`, `expires_at`),
+    KEY `idx_invitations_family_email` (`family_id`, `email`),
+    CONSTRAINT `fk_invitations_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_invitations_invited_by` FOREIGN KEY (`invited_by_user_id`) REFERENCES `users` (`id`) ON DELETE RESTRICT,
+    CONSTRAINT `fk_invitations_accepted_by` FOREIGN KEY (`accepted_by_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `login_tokens` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `user_id` INT UNSIGNED NOT NULL,
+    `email` VARCHAR(191) NOT NULL,
+    `token_hash` CHAR(64) NOT NULL,
+    `control_code` CHAR(2) NOT NULL,
+    `challenge_id` CHAR(32) NOT NULL,
+    `request_ip` VARCHAR(45) NULL,
+    `user_agent` VARCHAR(255) NULL,
+    `expires_at` DATETIME NOT NULL,
+    `consumed_at` DATETIME NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_login_tokens_token_hash` (`token_hash`),
+    UNIQUE KEY `uq_login_tokens_challenge_id` (`challenge_id`),
+    KEY `idx_login_tokens_user_expires` (`user_id`, `expires_at`),
+    CONSTRAINT `fk_login_tokens_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `user_sessions` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `session_id_hash` CHAR(64) NOT NULL,
+    `user_id` INT UNSIGNED NOT NULL,
+    `active_family_id` INT UNSIGNED NULL,
+    `ip_address` VARCHAR(45) NULL,
+    `user_agent` VARCHAR(255) NULL,
+    `idle_timeout_minutes` SMALLINT UNSIGNED NOT NULL DEFAULT 120,
+    `last_activity_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `expires_at` DATETIME NOT NULL,
+    `revoked_at` DATETIME NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_user_sessions_sid_hash` (`session_id_hash`),
+    KEY `idx_user_sessions_user_active` (`user_id`, `revoked_at`, `expires_at`),
+    KEY `idx_user_sessions_family` (`active_family_id`, `revoked_at`),
+    CONSTRAINT `fk_user_sessions_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_user_sessions_family` FOREIGN KEY (`active_family_id`) REFERENCES `families` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `audit_logs` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NULL,
+    `user_id` INT UNSIGNED NULL,
+    `actor_role` VARCHAR(32) NOT NULL DEFAULT 'SYSTEM',
+    `action` VARCHAR(80) NOT NULL,
+    `entity_type` VARCHAR(64) NULL,
+    `entity_id` VARCHAR(64) NULL,
+    `metadata_json` JSON NULL,
+    `ip_address` VARCHAR(45) NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_audit_logs_family_created` (`family_id`, `created_at`),
+    KEY `idx_audit_logs_user_created` (`user_id`, `created_at`),
+    KEY `idx_audit_logs_action_created` (`action`, `created_at`),
+    CONSTRAINT `fk_audit_logs_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_audit_logs_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- DOMÄN 2: Konton, Skulder & Filter (4 tabeller)
+-- (import_batches skapas före account_balance_snapshots för FK-stöd)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `accounts` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `account_category` ENUM('LIQUID_BANK', 'CREDIT_CARD', 'INVESTMENT', 'RECEIVABLE', 'LIABILITY', 'MANUAL_ASSET') NOT NULL,
+    `institution` VARCHAR(80) NOT NULL,
+    `display_name` VARCHAR(120) NOT NULL,
+    `account_number_enc` TEXT NULL,
+    `account_number_bidx` CHAR(64) NULL,
+    `account_number_masked` VARCHAR(32) NULL,
+    `currency` CHAR(3) NOT NULL DEFAULT 'SEK',
+    `opening_balance_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `opening_balance_date` DATE NULL,
+    `credit_limit_sek` DECIMAL(16,2) NULL,
+    `interest_rate_pct` DECIMAL(6,3) NULL,
+    `include_in_net_worth` TINYINT(1) NOT NULL DEFAULT 1,
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `archived_at` DATETIME NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_accounts_family_bidx` (`family_id`, `account_number_bidx`),
+    KEY `idx_accounts_family_category` (`family_id`, `account_category`, `is_active`),
+    CONSTRAINT `fk_accounts_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `ignored_external_accounts` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `institution` VARCHAR(80) NOT NULL,
+    `account_number_bidx` CHAR(64) NOT NULL,
+    `label_masked` VARCHAR(64) NOT NULL,
+    `reason` VARCHAR(160) NULL,
+    `created_by_user_id` INT UNSIGNED NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_ignored_accounts_family_bidx` (`family_id`, `account_number_bidx`),
+    KEY `idx_ignored_accounts_family_inst` (`family_id`, `institution`),
+    CONSTRAINT `fk_ignored_accounts_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_ignored_accounts_user` FOREIGN KEY (`created_by_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- DOMÄN 5 (del 1): Import-batcher (skapas här p.g.a. FK från snapshots/transaktioner)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `import_batches` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `account_id` INT UNSIGNED NULL,
+    `source_type` ENUM('SKANDIABANKEN_XLSX', 'SKANDIABANKEN_CSV', 'GENERIC_CSV', 'AVANZA_TRANSACTIONS', 'AVANZA_POSITIONS', 'EXCEL_SEED', 'VISION_OCR', 'PDF_TEXT') NOT NULL,
+    `original_filename` VARCHAR(255) NOT NULL,
+    `file_hash_sha256` CHAR(64) NULL,
+    `status` ENUM('STAGING', 'AWAITING_ACCOUNT_GATE', 'COMMITTED', 'ROLLED_BACK', 'FAILED', 'CANCELLED') NOT NULL DEFAULT 'STAGING',
+    `total_rows` INT UNSIGNED NOT NULL DEFAULT 0,
+    `inserted_new` INT UNSIGNED NOT NULL DEFAULT 0,
+    `skipped_duplicates` INT UNSIGNED NOT NULL DEFAULT 0,
+    `skipped_ignored_accounts` INT UNSIGNED NOT NULL DEFAULT 0,
+    `quarantined_rows` INT UNSIGNED NOT NULL DEFAULT 0,
+    `summary_json` JSON NULL,
+    `uploaded_by_user_id` INT UNSIGNED NOT NULL,
+    `committed_at` DATETIME NULL,
+    `rolled_back_at` DATETIME NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_import_batches_family_status` (`family_id`, `status`, `created_at`),
+    KEY `idx_import_batches_family_account` (`family_id`, `account_id`, `created_at`),
+    CONSTRAINT `fk_import_batches_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_import_batches_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_import_batches_user` FOREIGN KEY (`uploaded_by_user_id`) REFERENCES `users` (`id`) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `account_balance_snapshots` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `account_id` INT UNSIGNED NOT NULL,
+    `snapshot_date` DATE NOT NULL,
+    `balance_sek` DECIMAL(16,2) NOT NULL,
+    `source` ENUM('IMPORT', 'MANUAL', 'OCR', 'CALCULATED') NOT NULL DEFAULT 'MANUAL',
+    `import_batch_id` INT UNSIGNED NULL,
+    `note` VARCHAR(255) NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_balance_snapshots_family_acct_date` (`family_id`, `account_id`, `snapshot_date`),
+    CONSTRAINT `fk_balance_snapshots_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_balance_snapshots_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_balance_snapshots_batch` FOREIGN KEY (`import_batch_id`) REFERENCES `import_batches` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `reconciliation_checkpoints` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `account_id` INT UNSIGNED NOT NULL,
+    `checkpoint_date` DATE NOT NULL,
+    `expected_balance_sek` DECIMAL(16,2) NOT NULL,
+    `actual_balance_sek` DECIMAL(16,2) NOT NULL,
+    `difference_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `status` ENUM('MATCHED', 'DISCREPANCY', 'RESOLVED') NOT NULL DEFAULT 'MATCHED',
+    `note` VARCHAR(255) NULL,
+    `created_by_user_id` INT UNSIGNED NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_reconciliations_family_acct_date` (`family_id`, `account_id`, `checkpoint_date`),
+    CONSTRAINT `fk_reconciliations_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_reconciliations_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_reconciliations_user` FOREIGN KEY (`created_by_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- DOMÄN 3: Kategorier & Budget (4 tabeller)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `category_groups` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `name` VARCHAR(100) NOT NULL,
+    `flow_type` ENUM('INCOME', 'EXPENSE', 'SAVING', 'INTERNAL_TRANSFER', 'REIMBURSABLE', 'DEBT_AMORTIZATION') NOT NULL,
+    `color_hex` CHAR(7) NOT NULL DEFAULT '#0F766E',
+    `sort_order` SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_category_groups_family_name` (`family_id`, `name`),
+    KEY `idx_category_groups_family_sort` (`family_id`, `flow_type`, `sort_order`),
+    CONSTRAINT `fk_category_groups_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `categories` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `category_group_id` INT UNSIGNED NOT NULL,
+    `name` VARCHAR(100) NOT NULL,
+    `sort_order` SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_categories_family_group_name` (`family_id`, `category_group_id`, `name`),
+    KEY `idx_categories_family_group` (`family_id`, `category_group_id`, `sort_order`),
+    CONSTRAINT `fk_categories_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_categories_group` FOREIGN KEY (`category_group_id`) REFERENCES `category_groups` (`id`) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `budget_versions` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `budget_year` SMALLINT UNSIGNED NOT NULL,
+    `version_no` SMALLINT UNSIGNED NOT NULL DEFAULT 1,
+    `effective_from_month` TINYINT UNSIGNED NOT NULL DEFAULT 1,
+    `label` VARCHAR(100) NOT NULL DEFAULT 'Ursprunglig budget',
+    `note` VARCHAR(255) NULL,
+    `created_by_user_id` INT UNSIGNED NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_budget_versions_family_year_ver` (`family_id`, `budget_year`, `version_no`),
+    KEY `idx_budget_versions_family_year_eff` (`family_id`, `budget_year`, `effective_from_month`),
+    CONSTRAINT `fk_budget_versions_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_budget_versions_user` FOREIGN KEY (`created_by_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `budget_lines` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `budget_version_id` INT UNSIGNED NOT NULL,
+    `category_id` INT UNSIGNED NOT NULL,
+    `month_no` TINYINT UNSIGNED NOT NULL,
+    `amount_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_budget_lines_family_ver_cat_month` (`family_id`, `budget_version_id`, `category_id`, `month_no`),
+    KEY `idx_budget_lines_family_ver_month` (`family_id`, `budget_version_id`, `month_no`),
+    CONSTRAINT `fk_budget_lines_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_budget_lines_version` FOREIGN KEY (`budget_version_id`) REFERENCES `budget_versions` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_budget_lines_category` FOREIGN KEY (`category_id`) REFERENCES `categories` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- DOMÄN 4: Banktransaktioner & Regler (5 tabeller)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `bank_transactions` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `account_id` INT UNSIGNED NOT NULL,
+    `import_batch_id` INT UNSIGNED NULL,
+    `booking_date` DATE NOT NULL,
+    `value_date` DATE NULL,
+    `description_clean` VARCHAR(255) NOT NULL,
+    `amount_sek` DECIMAL(16,2) NOT NULL,
+    `running_balance_sek` DECIMAL(16,2) NULL,
+    `intra_day_seq` SMALLINT UNSIGNED NOT NULL DEFAULT 1,
+    `row_hash` CHAR(64) NOT NULL,
+    `category_id` INT UNSIGNED NULL,
+    `categorization_source` ENUM('UNASSIGNED', 'AUTO_RULE', 'AI_PENDING', 'AI_AUTO', 'MANUAL', 'TRANSFER') NOT NULL DEFAULT 'UNASSIGNED',
+    `is_extraordinary` TINYINT(1) NOT NULL DEFAULT 0,
+    `extraordinary_note` VARCHAR(255) NULL,
+    `is_internal_transfer` TINYINT(1) NOT NULL DEFAULT 0,
+    `is_split` TINYINT(1) NOT NULL DEFAULT 0,
+    `review_status` ENUM('APPROVED', 'NEEDS_REVIEW', 'QUARANTINE') NOT NULL DEFAULT 'NEEDS_REVIEW',
+    `raw_row_json` JSON NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_bank_tx_family_row_hash` (`family_id`, `row_hash`),
+    KEY `idx_bank_tx_family_date` (`family_id`, `booking_date`, `account_id`),
+    KEY `idx_bank_tx_family_review` (`family_id`, `review_status`, `booking_date`),
+    KEY `idx_bank_tx_family_category` (`family_id`, `category_id`, `booking_date`),
+    KEY `idx_bank_tx_family_batch` (`family_id`, `import_batch_id`),
+    CONSTRAINT `fk_bank_tx_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_bank_tx_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE RESTRICT,
+    CONSTRAINT `fk_bank_tx_batch` FOREIGN KEY (`import_batch_id`) REFERENCES `import_batches` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_bank_tx_category` FOREIGN KEY (`category_id`) REFERENCES `categories` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `transaction_splits` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `bank_transaction_id` BIGINT UNSIGNED NOT NULL,
+    `category_id` INT UNSIGNED NOT NULL,
+    `amount_sek` DECIMAL(16,2) NOT NULL,
+    `is_extraordinary` TINYINT(1) NOT NULL DEFAULT 0,
+    `extraordinary_note` VARCHAR(255) NULL,
+    `note` VARCHAR(255) NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_tx_splits_family_tx` (`family_id`, `bank_transaction_id`),
+    KEY `idx_tx_splits_family_cat` (`family_id`, `category_id`),
+    CONSTRAINT `fk_tx_splits_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_tx_splits_tx` FOREIGN KEY (`bank_transaction_id`) REFERENCES `bank_transactions` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_tx_splits_category` FOREIGN KEY (`category_id`) REFERENCES `categories` (`id`) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `categorization_rules` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `priority` SMALLINT UNSIGNED NOT NULL DEFAULT 100,
+    `match_type` ENUM('CONTAINS', 'STARTS_WITH', 'EXACT', 'REGEX') NOT NULL DEFAULT 'CONTAINS',
+    `pattern` VARCHAR(191) NOT NULL,
+    `account_id` INT UNSIGNED NULL,
+    `min_amount` DECIMAL(16,2) NULL,
+    `max_amount` DECIMAL(16,2) NULL,
+    `month_mask` SMALLINT UNSIGNED NULL COMMENT 'Bitmask 1..4095 (bit 0 = jan .. bit 11 = dec)',
+    `target_category_id` INT UNSIGNED NOT NULL,
+    `always_review` TINYINT(1) NOT NULL DEFAULT 0,
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `hit_count` INT UNSIGNED NOT NULL DEFAULT 0,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_cat_rules_family_prio` (`family_id`, `is_active`, `priority`),
+    KEY `idx_cat_rules_family_account` (`family_id`, `account_id`),
+    CONSTRAINT `fk_cat_rules_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_cat_rules_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_cat_rules_target_cat` FOREIGN KEY (`target_category_id`) REFERENCES `categories` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `ai_categorization_suggestions` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `bank_transaction_id` BIGINT UNSIGNED NOT NULL,
+    `suggested_category_id` INT UNSIGNED NOT NULL,
+    `confidence_pct` TINYINT UNSIGNED NOT NULL,
+    `reason` VARCHAR(255) NULL,
+    `model_name` VARCHAR(80) NULL,
+    `status` ENUM('PENDING', 'ACCEPTED', 'REJECTED', 'OVERRIDDEN') NOT NULL DEFAULT 'PENDING',
+    `decided_by_user_id` INT UNSIGNED NULL,
+    `decided_at` DATETIME NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_ai_sugg_family_status` (`family_id`, `status`, `created_at`),
+    KEY `idx_ai_sugg_family_tx` (`family_id`, `bank_transaction_id`),
+    CONSTRAINT `fk_ai_sugg_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_ai_sugg_tx` FOREIGN KEY (`bank_transaction_id`) REFERENCES `bank_transactions` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_ai_sugg_category` FOREIGN KEY (`suggested_category_id`) REFERENCES `categories` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_ai_sugg_user` FOREIGN KEY (`decided_by_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `transfer_links` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `from_transaction_id` BIGINT UNSIGNED NOT NULL,
+    `to_transaction_id` BIGINT UNSIGNED NOT NULL,
+    `match_method` ENUM('AUTO', 'MANUAL') NOT NULL DEFAULT 'AUTO',
+    `confidence_pct` TINYINT UNSIGNED NOT NULL DEFAULT 100,
+    `created_by_user_id` INT UNSIGNED NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_transfer_links_family_pair` (`family_id`, `from_transaction_id`, `to_transaction_id`),
+    KEY `idx_transfer_links_family_to` (`family_id`, `to_transaction_id`),
+    CONSTRAINT `fk_transfer_links_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_transfer_links_from` FOREIGN KEY (`from_transaction_id`) REFERENCES `bank_transactions` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_transfer_links_to` FOREIGN KEY (`to_transaction_id`) REFERENCES `bank_transactions` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_transfer_links_user` FOREIGN KEY (`created_by_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- DOMÄN 5 (del 2): Import Staging & Kolumnalias (2 återstående tabeller)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `import_staging_rows` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `import_batch_id` INT UNSIGNED NOT NULL,
+    `row_index` INT UNSIGNED NOT NULL,
+    `row_type` ENUM('BANK_TX', 'INVESTMENT_TX', 'POSITION', 'BALANCE_SNAPSHOT', 'UNKNOWN') NOT NULL DEFAULT 'BANK_TX',
+    `status` ENUM('READY', 'NEEDS_REVIEW', 'QUARANTINE', 'COMMITTED', 'DISCARDED') NOT NULL DEFAULT 'READY',
+    `parsed_json` JSON NULL,
+    `raw_row_json` JSON NULL,
+    `confidence_pct` TINYINT UNSIGNED NULL,
+    `error_message` VARCHAR(255) NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_staging_rows_family_batch` (`family_id`, `import_batch_id`, `status`),
+    CONSTRAINT `fk_staging_rows_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_staging_rows_batch` FOREIGN KEY (`import_batch_id`) REFERENCES `import_batches` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `column_header_aliases` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NULL COMMENT 'NULL = global standardmall, annars familjespecifikt alias',
+    `scope_key` VARCHAR(160) NOT NULL COMMENT 'Idempotent nyckel t.ex. global:SKANDIABANKEN_BANK:bokforingsdag',
+    `source_profile` VARCHAR(64) NOT NULL,
+    `source_header` VARCHAR(120) NOT NULL,
+    `canonical_field` VARCHAR(64) NOT NULL,
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_header_aliases_scope_key` (`scope_key`),
+    KEY `idx_header_aliases_family_profile` (`family_id`, `source_profile`, `is_active`),
+    CONSTRAINT `fk_header_aliases_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- DOMÄN 7 (del 1): Global Marknadsdata (3 delade tabeller, utan family_id)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `global_assets` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `isin` VARCHAR(20) NULL,
+    `ticker` VARCHAR(32) NULL,
+    `yahoo_symbol` VARCHAR(32) NULL,
+    `ft_symbol` VARCHAR(64) NULL,
+    `name` VARCHAR(160) NOT NULL,
+    `asset_type` ENUM('STOCK', 'FUND', 'ETF', 'BOND', 'CERTIFICATE', 'BENCHMARK', 'OTHER') NOT NULL DEFAULT 'STOCK',
+    `currency` CHAR(3) NOT NULL DEFAULT 'SEK',
+    `exchange` VARCHAR(32) NULL,
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_global_assets_isin` (`isin`),
+    KEY `idx_global_assets_ticker` (`ticker`),
+    KEY `idx_global_assets_type_active` (`asset_type`, `is_active`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `daily_prices` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `global_asset_id` INT UNSIGNED NOT NULL,
+    `price_date` DATE NOT NULL,
+    `close_price` DECIMAL(18,6) NOT NULL,
+    `currency` CHAR(3) NOT NULL DEFAULT 'SEK',
+    `source` VARCHAR(40) NOT NULL DEFAULT 'YAHOO',
+    `fetched_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_daily_prices_asset_date` (`global_asset_id`, `price_date`),
+    KEY `idx_daily_prices_date` (`price_date`),
+    CONSTRAINT `fk_daily_prices_asset` FOREIGN KEY (`global_asset_id`) REFERENCES `global_assets` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `fx_rates` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `base_currency` CHAR(3) NOT NULL,
+    `quote_currency` CHAR(3) NOT NULL DEFAULT 'SEK',
+    `rate_date` DATE NOT NULL,
+    `rate` DECIMAL(18,6) NOT NULL,
+    `source` VARCHAR(40) NOT NULL DEFAULT 'RIKSBANK_OR_YAHOO',
+    `fetched_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_fx_rates_pair_date` (`base_currency`, `quote_currency`, `rate_date`),
+    KEY `idx_fx_rates_date` (`rate_date`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- DOMÄN 6: Investeringar (Familj, 5 tabeller)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `family_assets` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `global_asset_id` INT UNSIGNED NULL,
+    `parent_asset_id` INT UNSIGNED NULL COMMENT 'Sammanlänkar historiska ISIN-byten/splits till aktiv moderpost',
+    `isin` VARCHAR(20) NULL,
+    `ticker` VARCHAR(32) NULL,
+    `name` VARCHAR(160) NOT NULL,
+    `asset_type` ENUM('STOCK', 'FUND', 'ETF', 'BOND', 'CERTIFICATE', 'OTHER') NOT NULL DEFAULT 'STOCK',
+    `currency` CHAR(3) NOT NULL DEFAULT 'SEK',
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_family_assets_family_isin` (`family_id`, `isin`),
+    KEY `idx_family_assets_family_parent` (`family_id`, `parent_asset_id`),
+    KEY `idx_family_assets_family_global` (`family_id`, `global_asset_id`),
+    CONSTRAINT `fk_family_assets_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_family_assets_global` FOREIGN KEY (`global_asset_id`) REFERENCES `global_assets` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_family_assets_parent` FOREIGN KEY (`parent_asset_id`) REFERENCES `family_assets` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `transaction_type_mappings` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NULL COMMENT 'NULL = global standardmappning, annars familjeöverskrivning',
+    `scope_key` VARCHAR(160) NOT NULL COMMENT 'Idempotent nyckel t.ex. global:AVANZA:kop',
+    `institution` VARCHAR(64) NOT NULL DEFAULT 'AVANZA',
+    `broker_type_raw` VARCHAR(120) NOT NULL,
+    `canonical_behavior_code` VARCHAR(64) NOT NULL,
+    `affects_quantity` TINYINT(1) NOT NULL DEFAULT 0,
+    `affects_cost_basis` TINYINT(1) NOT NULL DEFAULT 0,
+    `affects_cash` TINYINT(1) NOT NULL DEFAULT 0,
+    `description` VARCHAR(255) NULL,
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_tx_type_mappings_scope_key` (`scope_key`),
+    KEY `idx_tx_type_mappings_family_inst` (`family_id`, `institution`, `broker_type_raw`),
+    CONSTRAINT `fk_tx_type_mappings_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `investment_transactions` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `account_id` INT UNSIGNED NOT NULL,
+    `import_batch_id` INT UNSIGNED NULL,
+    `family_asset_id` INT UNSIGNED NULL,
+    `transaction_date` DATE NOT NULL,
+    `settlement_date` DATE NULL,
+    `broker_type_raw` VARCHAR(120) NOT NULL,
+    `canonical_behavior_code` VARCHAR(64) NOT NULL,
+    `quantity` DECIMAL(18,6) NOT NULL DEFAULT 0.000000,
+    `price_native` DECIMAL(18,6) NULL,
+    `amount_native` DECIMAL(16,2) NULL,
+    `amount_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `fee_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `tax_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `fx_rate` DECIMAL(18,6) NOT NULL DEFAULT 1.000000,
+    `currency` CHAR(3) NOT NULL DEFAULT 'SEK',
+    `intra_day_seq` SMALLINT UNSIGNED NOT NULL DEFAULT 1,
+    `row_hash` CHAR(64) NOT NULL,
+    `is_quarantined` TINYINT(1) NOT NULL DEFAULT 0,
+    `quarantine_reason` VARCHAR(255) NULL,
+    `raw_row_json` JSON NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_inv_tx_family_row_hash` (`family_id`, `row_hash`),
+    KEY `idx_inv_tx_family_acct_date` (`family_id`, `account_id`, `transaction_date`),
+    KEY `idx_inv_tx_family_asset_date` (`family_id`, `family_asset_id`, `transaction_date`),
+    KEY `idx_inv_tx_family_quarantine` (`family_id`, `is_quarantined`),
+    CONSTRAINT `fk_inv_tx_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_inv_tx_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE RESTRICT,
+    CONSTRAINT `fk_inv_tx_batch` FOREIGN KEY (`import_batch_id`) REFERENCES `import_batches` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_inv_tx_asset` FOREIGN KEY (`family_asset_id`) REFERENCES `family_assets` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `position_snapshots` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `account_id` INT UNSIGNED NOT NULL,
+    `family_asset_id` INT UNSIGNED NOT NULL,
+    `snapshot_date` DATE NOT NULL,
+    `quantity` DECIMAL(18,6) NOT NULL DEFAULT 0.000000,
+    `avg_cost_sek` DECIMAL(18,6) NOT NULL DEFAULT 0.000000,
+    `market_price_native` DECIMAL(18,6) NOT NULL DEFAULT 0.000000,
+    `fx_rate` DECIMAL(18,6) NOT NULL DEFAULT 1.000000,
+    `market_value_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `unrealized_pnl_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `import_batch_id` INT UNSIGNED NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_pos_snap_family_acct_asset_date` (`family_id`, `account_id`, `family_asset_id`, `snapshot_date`),
+    KEY `idx_pos_snap_family_date` (`family_id`, `snapshot_date`),
+    CONSTRAINT `fk_pos_snap_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_pos_snap_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_pos_snap_asset` FOREIGN KEY (`family_asset_id`) REFERENCES `family_assets` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_pos_snap_batch` FOREIGN KEY (`import_batch_id`) REFERENCES `import_batches` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `investment_performance_snapshots` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `account_id` INT UNSIGNED NULL COMMENT 'NULL = aggregerat för hela familjens portfölj',
+    `snapshot_date` DATE NOT NULL,
+    `total_market_value_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `total_cost_basis_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `net_deposits_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `realized_pnl_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `unrealized_pnl_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `dividends_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `fees_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `taxes_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `twr_index` DECIMAL(18,6) NOT NULL DEFAULT 100.000000,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_inv_perf_family_date` (`family_id`, `snapshot_date`),
+    KEY `idx_inv_perf_family_acct_date` (`family_id`, `account_id`, `snapshot_date`),
+    CONSTRAINT `fk_inv_perf_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_inv_perf_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- DOMÄN 7 (del 2): AI-kostnadslogg & Chatt (3 tenant-isolerade tabeller)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `ai_usage_logs` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `user_id` INT UNSIGNED NULL,
+    `workflow_type` ENUM('CATEGORIZE_BATCH', 'VISION_OCR', 'CHAT_SIMPLE', 'CHAT_DEEP', 'REPORT_ANALYSIS', 'NEWS_SWEEP') NOT NULL,
+    `model_name` VARCHAR(80) NULL,
+    `tokens_in` INT UNSIGNED NOT NULL DEFAULT 0,
+    `tokens_out` INT UNSIGNED NOT NULL DEFAULT 0,
+    `cost_usd` DECIMAL(12,6) NOT NULL DEFAULT 0.000000,
+    `cost_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `fx_usd_sek` DECIMAL(18,6) NOT NULL DEFAULT 10.500000,
+    `latency_ms` INT UNSIGNED NULL,
+    `status` ENUM('SUCCESS', 'ERROR') NOT NULL DEFAULT 'SUCCESS',
+    `error_code` VARCHAR(64) NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_ai_usage_family_created` (`family_id`, `created_at`),
+    KEY `idx_ai_usage_family_user` (`family_id`, `user_id`, `created_at`),
+    KEY `idx_ai_usage_workflow` (`workflow_type`, `created_at`),
+    CONSTRAINT `fk_ai_usage_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_ai_usage_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `chat_sessions` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `user_id` INT UNSIGNED NOT NULL,
+    `title` VARCHAR(160) NOT NULL DEFAULT 'Ny chatt',
+    `model_mode` ENUM('AUTO', 'SIMPLE', 'DEEP') NOT NULL DEFAULT 'AUTO',
+    `total_cost_usd` DECIMAL(12,6) NOT NULL DEFAULT 0.000000,
+    `total_cost_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `last_message_at` DATETIME NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_chat_sessions_family_user` (`family_id`, `user_id`, `last_message_at`),
+    CONSTRAINT `fk_chat_sessions_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_chat_sessions_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `chat_messages` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `chat_session_id` BIGINT UNSIGNED NOT NULL,
+    `role` ENUM('USER', 'ASSISTANT', 'SYSTEM') NOT NULL,
+    `content` MEDIUMTEXT NOT NULL,
+    `charts_json` JSON NULL,
+    `model_used` VARCHAR(80) NULL,
+    `tokens_in` INT UNSIGNED NOT NULL DEFAULT 0,
+    `tokens_out` INT UNSIGNED NOT NULL DEFAULT 0,
+    `cost_usd` DECIMAL(12,6) NOT NULL DEFAULT 0.000000,
+    `cost_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_chat_messages_family_session` (`family_id`, `chat_session_id`, `created_at`),
+    CONSTRAINT `fk_chat_messages_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_chat_messages_session` FOREIGN KEY (`chat_session_id`) REFERENCES `chat_sessions` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+SET FOREIGN_KEY_CHECKS = 1;

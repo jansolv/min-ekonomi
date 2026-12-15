@@ -1,0 +1,114 @@
+-- =============================================================================
+-- Min Ekonomi — Global Seed-data (Idempotent)
+-- Innehåller:
+--   1. 23 standardmappningar för Avanza-transaktionstyper (transaction_type_mappings)
+--   2. Standardmallar för kolumnrubriker (column_header_aliases) för Skandiabanken & Avanza
+--   3. Jämförelseindex OMXSPI i global_assets
+-- =============================================================================
+
+SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- 1. 23 Avanza-transaktionstyper (Okalens 20-beteendens corporate action-modell)
+-- -----------------------------------------------------------------------------
+
+INSERT INTO `transaction_type_mappings`
+    (`family_id`, `scope_key`, `institution`, `broker_type_raw`, `canonical_behavior_code`, `affects_quantity`, `affects_cost_basis`, `affects_cash`, `description`, `is_active`)
+VALUES
+    (NULL, 'global:AVANZA:kop',                      'AVANZA', 'Köp',                      'BUY',                     1, 1, 1, 'Köp av värdepapper (ökar antal & GAV-underlag)', 1),
+    (NULL, 'global:AVANZA:salj',                     'AVANZA', 'Sälj',                     'SELL',                    1, 1, 1, 'Försäljning av värdepapper (minskar antal, realiserar resultat)', 1),
+    (NULL, 'global:AVANZA:utdelning',                'AVANZA', 'Utdelning',                'DIVIDEND',                0, 0, 1, 'Kontantutdelning', 1),
+    (NULL, 'global:AVANZA:utlandsk_kallskatt',       'AVANZA', 'Utländsk källskatt',       'WITHHOLDING_TAX',         0, 0, 1, 'Utländsk källskatt på utdelning', 1),
+    (NULL, 'global:AVANZA:preliminarskatt',          'AVANZA', 'Preliminärskatt',         'PRELIMINARY_TAX',         0, 0, 1, 'Preliminärskatt på utdelning/ränta', 1),
+    (NULL, 'global:AVANZA:avkastningsskatt',         'AVANZA', 'Avkastningsskatt',         'ACCOUNT_TAX',             0, 0, 1, 'Schablon-/avkastningsskatt (KF m.fl.)', 1),
+    (NULL, 'global:AVANZA:ranta',                    'AVANZA', 'Ränta',                    'INTEREST_INCOME',         0, 0, 1, 'Ränteintäkt på likvida medel', 1),
+    (NULL, 'global:AVANZA:utlaningsranta',           'AVANZA', 'Utlåningsränta',           'LENDING_INTEREST',        0, 0, 1, 'Ersättning för aktieutlåning', 1),
+    (NULL, 'global:AVANZA:kreditranta',              'AVANZA', 'Kreditränta',              'MARGIN_INTEREST',         0, 0, 1, 'Räntekostnad på värdepapperskredit', 1),
+    (NULL, 'global:AVANZA:insattning',               'AVANZA', 'Insättning',               'CASH_DEPOSIT',            0, 0, 1, 'Insättning av likvida medel till konto', 1),
+    (NULL, 'global:AVANZA:uttag',                    'AVANZA', 'Uttag',                    'CASH_WITHDRAWAL',         0, 0, 1, 'Uttag av likvida medel från konto', 1),
+    (NULL, 'global:AVANZA:intern_overforing',        'AVANZA', 'Intern överföring',        'INTERNAL_TRANSFER',       0, 0, 1, 'Intern likvidöverföring mellan Avanza-konton', 1),
+    (NULL, 'global:AVANZA:split',                    'AVANZA', 'Split',                    'SPLIT',                   1, 0, 0, 'Aktiesplit (justerar antal utan nytt anskaffningsvärde)', 1),
+    (NULL, 'global:AVANZA:omvand_split',             'AVANZA', 'Omvänd split',             'REVERSE_SPLIT',           1, 0, 0, 'Omvänd split / sammanläggning', 1),
+    (NULL, 'global:AVANZA:inlosen',                  'AVANZA', 'Inlösen',                  'REDEMPTION',              1, 1, 1, 'Inlösen av aktier/inlösenaktier', 1),
+    (NULL, 'global:AVANZA:inlosenlikvid',            'AVANZA', 'Inlösenlikvid',            'REDEMPTION_CASH',         0, 0, 1, 'Kontant inlösenlikvid', 1),
+    (NULL, 'global:AVANZA:nyemission',               'AVANZA', 'Nyemission',               'RIGHTS_ISSUE',            1, 1, 1, 'Tilldelning eller teckning i nyemission', 1),
+    (NULL, 'global:AVANZA:teckning',                 'AVANZA', 'Teckning',                 'SUBSCRIPTION',            1, 1, 1, 'Teckning av nya aktier/BTA/BTU', 1),
+    (NULL, 'global:AVANZA:avknoppning',              'AVANZA', 'Avknoppning',              'SPINOFF',                 1, 1, 0, 'Utdelning av dotterbolag / avknoppning', 1),
+    (NULL, 'global:AVANZA:fusion',                   'AVANZA', 'Fusion',                   'MERGER',                  1, 1, 0, 'Fusion / uppköp mot aktier', 1),
+    (NULL, 'global:AVANZA:namnbyte',                 'AVANZA', 'Namnbyte',                 'NAME_OR_ISIN_CHANGE',     1, 0, 0, 'Namnbyte eller ISIN-byte (länkas via parent_asset_id)', 1),
+    (NULL, 'global:AVANZA:vardepappersoverforing',   'AVANZA', 'Värdepappersöverföring',   'SECURITY_TRANSFER',       1, 1, 0, 'Flytt av värdepapper in/ut från konto', 1),
+    (NULL, 'global:AVANZA:ovrigt',                   'AVANZA', 'Övrigt',                   'OTHER_FEE_OR_ADJUSTMENT', 0, 0, 1, 'Övriga avgifter, justeringar eller återbetalningar', 1)
+ON DUPLICATE KEY UPDATE
+    `canonical_behavior_code` = VALUES(`canonical_behavior_code`),
+    `affects_quantity`        = VALUES(`affects_quantity`),
+    `affects_cost_basis`      = VALUES(`affects_cost_basis`),
+    `affects_cash`            = VALUES(`affects_cash`),
+    `description`             = VALUES(`description`),
+    `is_active`               = VALUES(`is_active`);
+
+-- -----------------------------------------------------------------------------
+-- 2. Standardmallar för kolumnrubriker (Skandiabanken & Avanza)
+-- -----------------------------------------------------------------------------
+
+INSERT INTO `column_header_aliases`
+    (`family_id`, `scope_key`, `source_profile`, `source_header`, `canonical_field`, `is_active`)
+VALUES
+    -- Skandiabanken Bankkonto (.xlsx / .csv)
+    (NULL, 'global:SKANDIABANKEN_BANK:bokforingsdag',       'SKANDIABANKEN_BANK',        'Bokföringsdag',          'booking_date',        1),
+    (NULL, 'global:SKANDIABANKEN_BANK:bokf_dag',            'SKANDIABANKEN_BANK',        'Bokf.dag',               'booking_date',        1),
+    (NULL, 'global:SKANDIABANKEN_BANK:bokforingsdatum',     'SKANDIABANKEN_BANK',        'Bokföringsdatum',        'booking_date',        1),
+    (NULL, 'global:SKANDIABANKEN_BANK:valutadag',           'SKANDIABANKEN_BANK',        'Valutadag',              'value_date',          1),
+    (NULL, 'global:SKANDIABANKEN_BANK:beskrivning',         'SKANDIABANKEN_BANK',        'Beskrivning',            'description',         1),
+    (NULL, 'global:SKANDIABANKEN_BANK:text',                'SKANDIABANKEN_BANK',        'Text',                   'description',         1),
+    (NULL, 'global:SKANDIABANKEN_BANK:belopp',              'SKANDIABANKEN_BANK',        'Belopp',                 'amount_sek',          1),
+    (NULL, 'global:SKANDIABANKEN_BANK:saldo',               'SKANDIABANKEN_BANK',        'Saldo',                  'running_balance_sek', 1),
+
+    -- Skandiabanken Kreditkort (.xlsx / .csv)
+    (NULL, 'global:SKANDIABANKEN_CARD:datum',               'SKANDIABANKEN_CREDIT_CARD', 'Datum',                  'booking_date',        1),
+    (NULL, 'global:SKANDIABANKEN_CARD:kopdatum',            'SKANDIABANKEN_CREDIT_CARD', 'Köpdatum',               'booking_date',        1),
+    (NULL, 'global:SKANDIABANKEN_CARD:bokforingsdatum',     'SKANDIABANKEN_CREDIT_CARD', 'Bokföringsdatum',        'booking_date',        1),
+    (NULL, 'global:SKANDIABANKEN_CARD:inkopsstalle',        'SKANDIABANKEN_CREDIT_CARD', 'Inköpsställe',           'description',         1),
+    (NULL, 'global:SKANDIABANKEN_CARD:beskrivning',         'SKANDIABANKEN_CREDIT_CARD', 'Beskrivning',            'description',         1),
+    (NULL, 'global:SKANDIABANKEN_CARD:belopp',              'SKANDIABANKEN_CREDIT_CARD', 'Belopp',                 'amount_sek',          1),
+    (NULL, 'global:SKANDIABANKEN_CARD:valuta',              'SKANDIABANKEN_CREDIT_CARD', 'Valuta',                 'currency',            1),
+
+    -- Avanza Transaktioner (transaktioner.csv)
+    (NULL, 'global:AVANZA_TX:datum',                        'AVANZA_TRANSACTIONS',       'Datum',                  'transaction_date',    1),
+    (NULL, 'global:AVANZA_TX:konto',                        'AVANZA_TRANSACTIONS',       'Konto',                  'account_number',      1),
+    (NULL, 'global:AVANZA_TX:typ_av_transaktion',           'AVANZA_TRANSACTIONS',       'Typ av transaktion',     'broker_type_raw',     1),
+    (NULL, 'global:AVANZA_TX:vardepapper_beskrivning',      'AVANZA_TRANSACTIONS',       'Värdepapper/beskrivning','instrument_name',     1),
+    (NULL, 'global:AVANZA_TX:antal',                        'AVANZA_TRANSACTIONS',       'Antal',                  'quantity',            1),
+    (NULL, 'global:AVANZA_TX:kurs',                         'AVANZA_TRANSACTIONS',       'Kurs',                   'price_native',        1),
+    (NULL, 'global:AVANZA_TX:belopp',                       'AVANZA_TRANSACTIONS',       'Belopp',                 'amount_sek',          1),
+    (NULL, 'global:AVANZA_TX:courtage',                     'AVANZA_TRANSACTIONS',       'Courtage',               'fee_sek',             1),
+    (NULL, 'global:AVANZA_TX:valuta',                       'AVANZA_TRANSACTIONS',       'Valuta',                 'currency',            1),
+    (NULL, 'global:AVANZA_TX:isin',                         'AVANZA_TRANSACTIONS',       'ISIN',                   'isin',                1),
+    (NULL, 'global:AVANZA_TX:resultat',                     'AVANZA_TRANSACTIONS',       'Resultat',               'realized_result_sek', 1),
+
+    -- Avanza Positioner (positioner.csv)
+    (NULL, 'global:AVANZA_POS:konto',                       'AVANZA_POSITIONS',          'Konto',                  'account_number',      1),
+    (NULL, 'global:AVANZA_POS:namn',                        'AVANZA_POSITIONS',          'Namn',                   'instrument_name',     1),
+    (NULL, 'global:AVANZA_POS:isin',                        'AVANZA_POSITIONS',          'ISIN',                   'isin',                1),
+    (NULL, 'global:AVANZA_POS:antal',                       'AVANZA_POSITIONS',          'Antal',                  'quantity',            1),
+    (NULL, 'global:AVANZA_POS:volym',                       'AVANZA_POSITIONS',          'Volym',                  'quantity',            1),
+    (NULL, 'global:AVANZA_POS:gav',                         'AVANZA_POSITIONS',          'GAV',                    'avg_cost_sek',        1),
+    (NULL, 'global:AVANZA_POS:gav_sek',                     'AVANZA_POSITIONS',          'GAV (SEK)',              'avg_cost_sek',        1),
+    (NULL, 'global:AVANZA_POS:senaste_kurs',                'AVANZA_POSITIONS',          'Senaste kurs',           'market_price_native', 1),
+    (NULL, 'global:AVANZA_POS:marknadsvarde',               'AVANZA_POSITIONS',          'Marknadsvärde',          'market_value_sek',    1),
+    (NULL, 'global:AVANZA_POS:valuta',                      'AVANZA_POSITIONS',          'Valuta',                 'currency',            1)
+ON DUPLICATE KEY UPDATE
+    `canonical_field` = VALUES(`canonical_field`),
+    `is_active`       = VALUES(`is_active`);
+
+-- -----------------------------------------------------------------------------
+-- 3. Standardreferensindex (OMXSPI) i global_assets
+-- -----------------------------------------------------------------------------
+
+INSERT INTO `global_assets`
+    (`isin`, `ticker`, `yahoo_symbol`, `ft_symbol`, `name`, `asset_type`, `currency`, `exchange`, `is_active`)
+VALUES
+    ('SE0000744195', 'OMXSPI', '^OMXSPI', NULL, 'OMX Stockholm PI', 'BENCHMARK', 'SEK', 'NASDAQ_OMX', 1)
+ON DUPLICATE KEY UPDATE
+    `name`         = VALUES(`name`),
+    `yahoo_symbol` = VALUES(`yahoo_symbol`),
+    `is_active`    = VALUES(`is_active`);
