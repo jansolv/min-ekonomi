@@ -54,6 +54,39 @@ final class TransactionService
 
         $counts = $this->loadTabCounts($familyId);
 
+        $selectedAccount = null;
+        if ($accountId !== null && $accountId > 0) {
+            $accStmt = $this->pdo->prepare(
+                'SELECT id, account_category, display_name, account_number_masked, institution
+                 FROM accounts
+                 WHERE id = :aid AND family_id = :fid
+                 LIMIT 1'
+            );
+            $accStmt->execute([':aid' => $accountId, ':fid' => $familyId]);
+            $accRow = $accStmt->fetch();
+            if (is_array($accRow)) {
+                $selectedAccount = [
+                    'id'                    => (int) $accRow['id'],
+                    'account_category'      => (string) $accRow['account_category'],
+                    'display_name'          => (string) $accRow['display_name'],
+                    'account_number_masked' => $accRow['account_number_masked'] !== null ? (string) $accRow['account_number_masked'] : null,
+                    'institution'           => (string) $accRow['institution'],
+                ];
+                if (strtoupper($selectedAccount['account_category']) === 'INVESTMENT') {
+                    return $this->listInvestmentTransactionsForAccount(
+                        $familyId,
+                        $selectedAccount,
+                        $search,
+                        $dateFrom,
+                        $dateTo,
+                        $page,
+                        $perPage,
+                        $counts
+                    );
+                }
+            }
+        }
+
         $where = ["bt.family_id = :fid", "bt.review_status <> 'QUARANTINE'"];
         $params = [':fid' => $familyId];
 
@@ -193,9 +226,127 @@ final class TransactionService
         }, $rows);
 
         return [
-            'transactions' => $items,
-            'counts'       => $counts,
-            'pagination'   => [
+            'mode'             => 'BANK',
+            'selected_account' => $selectedAccount,
+            'transactions'     => $items,
+            'counts'           => $counts,
+            'pagination'       => [
+                'total'    => $total,
+                'page'     => $page,
+                'per_page' => $perPage,
+                'pages'    => (int) max(1, ceil($total / $perPage)),
+            ],
+        ];
+    }
+
+    /**
+     * Hämtar skrivskyddade värdepapperstransaktioner när användaren filtrerar på ett INVESTMENT-konto i /transactions.
+     * Räknas aldrig in i månadsbudgetens utfall eller granskningskö.
+     *
+     * @param array<string, mixed> $account
+     * @param array<string, int> $counts
+     * @return array<string, mixed>
+     */
+    private function listInvestmentTransactionsForAccount(
+        int $familyId,
+        array $account,
+        string $search,
+        ?string $dateFrom,
+        ?string $dateTo,
+        int $page,
+        int $perPage,
+        array $counts
+    ): array {
+        $offset = ($page - 1) * $perPage;
+        $where = ['it.family_id = :fid', 'it.account_id = :aid', 'it.is_quarantined = 0'];
+        $params = [
+            ':fid' => $familyId,
+            ':aid' => (int) $account['id'],
+        ];
+
+        if ($search !== '') {
+            $where[] = '(COALESCE(fa.name, \'\') LIKE :q1 OR COALESCE(fa.isin, \'\') LIKE :q2 OR it.broker_type_raw LIKE :q3 OR it.canonical_behavior_code LIKE :q4)';
+            $q = '%' . $search . '%';
+            $params[':q1'] = $q;
+            $params[':q2'] = $q;
+            $params[':q3'] = $q;
+            $params[':q4'] = $q;
+        }
+        if ($dateFrom !== null) {
+            $where[] = 'it.transaction_date >= :dfrom';
+            $params[':dfrom'] = $dateFrom;
+        }
+        if ($dateTo !== null) {
+            $where[] = 'it.transaction_date <= :dto';
+            $params[':dto'] = $dateTo;
+        }
+
+        $whereSql = implode(' AND ', $where);
+
+        $countStmt = $this->pdo->prepare(
+            "SELECT COUNT(*)
+             FROM investment_transactions it
+             LEFT JOIN family_assets fa ON fa.id = it.family_asset_id AND fa.family_id = it.family_id
+             WHERE {$whereSql}"
+        );
+        $countStmt->execute($params);
+        $total = (int) $countStmt->fetchColumn();
+
+        $sql = "SELECT it.id, it.account_id, it.import_batch_id, it.family_asset_id,
+                       it.transaction_date, it.settlement_date, it.broker_type_raw,
+                       it.canonical_behavior_code, it.quantity, it.price_native,
+                       it.amount_native, it.amount_sek, it.fee_sek, it.tax_sek,
+                       it.fx_rate, it.currency,
+                       fa.name AS asset_name, fa.isin AS asset_isin
+                FROM investment_transactions it
+                LEFT JOIN family_assets fa ON fa.id = it.family_asset_id AND fa.family_id = it.family_id
+                WHERE {$whereSql}
+                ORDER BY it.transaction_date DESC, it.id DESC
+                LIMIT {$perPage} OFFSET {$offset}";
+
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll();
+
+        $items = array_map(static function (array $r) use ($account): array {
+            $assetName = $r['asset_name'] !== null && trim((string) $r['asset_name']) !== ''
+                ? (string) $r['asset_name']
+                : null;
+            $brokerType = (string) $r['broker_type_raw'];
+            $desc = $assetName !== null ? $assetName : $brokerType;
+
+            return [
+                'id'                      => (int) $r['id'],
+                'is_investment'           => true,
+                'read_only'               => true,
+                'account_id'              => (int) $r['account_id'],
+                'account_display_name'    => (string) $account['display_name'],
+                'account_number_masked'   => $account['account_number_masked'],
+                'account_category'        => 'INVESTMENT',
+                'import_batch_id'         => $r['import_batch_id'] !== null ? (int) $r['import_batch_id'] : null,
+                'family_asset_id'         => $r['family_asset_id'] !== null ? (int) $r['family_asset_id'] : null,
+                'instrument_name'         => $assetName,
+                'asset_isin'              => $r['asset_isin'] !== null ? (string) $r['asset_isin'] : null,
+                'booking_date'            => (string) $r['transaction_date'],
+                'value_date'              => $r['settlement_date'] !== null ? (string) $r['settlement_date'] : null,
+                'description_clean'       => $desc,
+                'broker_type_raw'         => $brokerType,
+                'canonical_behavior_code' => (string) $r['canonical_behavior_code'],
+                'quantity'                => DecimalMath::normalize((string) ($r['quantity'] ?? '0'), 6),
+                'price_native'            => $r['price_native'] !== null ? DecimalMath::normalize((string) $r['price_native'], 2) : null,
+                'currency'                => (string) ($r['currency'] ?? 'SEK'),
+                'amount_sek'              => DecimalMath::normalize((string) ($r['amount_sek'] ?? '0'), 2),
+                'fee_sek'                 => DecimalMath::normalize((string) ($r['fee_sek'] ?? '0'), 2),
+                'tax_sek'                 => DecimalMath::normalize((string) ($r['tax_sek'] ?? '0'), 2),
+            ];
+        }, $rows);
+
+        return [
+            'mode'             => 'INVESTMENT',
+            'selected_account' => $account,
+            'transactions'     => $items,
+            'counts'           => $counts,
+            'pagination'       => [
                 'total'    => $total,
                 'page'     => $page,
                 'per_page' => $perPage,

@@ -31,9 +31,11 @@ use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\Import\AvanzaAccountGate;
 use MinEkonomi\Services\Import\AvanzaCsvImporter;
 use MinEkonomi\Services\Import\AvanzaPositionsImporter;
+use MinEkonomi\Services\Import\BankImportService;
 use MinEkonomi\Services\Investments\CorporateActionEngine;
 use MinEkonomi\Services\Investments\PortfolioOverviewService;
 use MinEkonomi\Services\Investments\PriceSyncService;
+use MinEkonomi\Services\Transactions\TransactionService;
 
 $passed = 0;
 $failed = 0;
@@ -388,6 +390,133 @@ $assert(
     'Nästa import auto-matchade Bilspar (alias), 6328575 (nytt konto) och skippade Mitt pensionsspar utan gate-paus'
 );
 
+// =============================================================================
+// 5. Prioritetsregel mot dubbelräkning (manuell snapshot vs Avanza-import),
+//    Avanza-vy i TransactionService och Rollback av Avanza-batcher
+// =============================================================================
+$acct30Num = '5555-6666';
+$acct30Bidx = $crypto->buildAvanzaAccountBlindIndex(1, $acct30Num);
+$pdo->prepare(
+    "INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_enc, account_number_bidx, account_number_masked, opening_balance_sek, opening_balance_date, is_active)
+     VALUES (30, 1, 'INVESTMENT', 'Avanza', 'Avanza Test 100k', :enc, :bidx, '****6666', '100000.00', '2026-12-01', 1)"
+)->execute([
+    ':enc'  => $crypto->encryptAccountNumber(1, $acct30Num),
+    ':bidx' => $acct30Bidx,
+]);
+$pdo->exec(
+    "INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source, import_batch_id, note)
+     VALUES (1, 30, '2026-12-05', '100000.00', 'MANUAL', NULL, 'Manuellt saldosnapshot före Avanza-import')"
+);
+
+$findAcctMatrix = static function (array $overview, int $targetAid): ?array {
+    foreach ($overview['accounts_matrix'] ?? [] as $m) {
+        if ((int) $m['id'] === $targetAid) {
+            return $m;
+        }
+    }
+    return null;
+};
+
+// 5.1 Före import: manuellt snapshot ska gälla (100 000 kr)
+$preOv = $overviewSvc->getOverview(1, 30, false);
+$preMat30 = $findAcctMatrix($preOv, 30);
+$assert(
+    is_array($preMat30)
+    && $preMat30['has_imported_data'] === false
+    && $preMat30['valuation_source'] === 'MANUAL_SNAPSHOT'
+    && $preMat30['total_value_sek'] === '100000.00',
+    'Före Avanza-import visar kontomatrisen manuellt saldosnapshot (100 000,00 kr)'
+);
+
+// 5.2 Importera positioner.csv värda exakt 100 000 kr -> totalsaldo ska fortfarande vara 100 000 kr (INTE 200 000 kr)
+$pos100kPath = $tmpDir . '/test_avanza_pos100k_' . bin2hex(random_bytes(4)) . '.csv';
+$pos100kCsv = "Konto;Namn;ISIN;Volym;GAV (SEK);Senaste kurs;Marknadsvärde;Valuta\n"
+    . "5555-6666;Handelsbanken A;SE0007100599;100;1000,00;1000,00;100 000,00;SEK\n";
+file_put_contents($pos100kPath, "\xEF\xBB\xBF" . $pos100kCsv);
+$pos100kReceipt = $posImporter->importFromTempFile($ctx, $pos100kPath, 'pos_100k.csv', '2026-12-15');
+$assert(!is_file($pos100kPath) && $pos100kReceipt['status'] === 'COMMITTED', 'Positioner.csv (100 000 kr) importerades och filen raderades');
+
+$postPosOv = $overviewSvc->getOverview(1, 30, false);
+$postPosMat30 = $findAcctMatrix($postPosOv, 30);
+$assert(
+    is_array($postPosMat30)
+    && $postPosMat30['has_imported_data'] === true
+    && $postPosMat30['market_value_sek'] === '100000.00'
+    && $postPosMat30['cash_balance_sek'] === '0.00'
+    && $postPosMat30['total_value_sek'] === '100000.00'
+    && $postPosOv['kpis']['total_portfolio_value_sek'] === '100000.00',
+    'Manuellt snapshot (100k) + positioner.csv (100k) ger exakt 100 000,00 kr totalt (ingen dubbelräkning)'
+);
+
+// 5.3 Importera transaktioner.csv (Insättning +100 000, Köp -100 000) -> totalsaldo 100 000 kr (0 kr likvid)
+$tx100kPath = $tmpDir . '/test_avanza_tx100k_' . bin2hex(random_bytes(4)) . '.csv';
+$tx100kCsv = "Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Courtage;Valuta;ISIN;Resultat\n"
+    . "2026-12-01;5555-6666;Insättning;;;;100 000,00;0,00;SEK;;\n"
+    . "2026-12-02;5555-6666;Köp;Handelsbanken A;100;1000,00;-100 000,00;0,00;SEK;SE0007100599;\n";
+file_put_contents($tx100kPath, "\xEF\xBB\xBF" . $tx100kCsv);
+$tx100kReceipt = $csvImporter->importFromTempFile($ctx, $tx100kPath, 'tx_100k.csv');
+$assert($tx100kReceipt['status'] === 'COMMITTED' && $tx100kReceipt['inserted_new'] === 2, 'Avanza transaktioner.csv (Insättning + Köp) importerades');
+
+$postTxOv = $overviewSvc->getOverview(1, 30, false);
+$postTxMat30 = $findAcctMatrix($postTxOv, 30);
+$assert(
+    is_array($postTxMat30)
+    && $postTxMat30['valuation_source'] === 'IMPORTED_TRANSACTIONS'
+    && $postTxMat30['market_value_sek'] === '100000.00'
+    && $postTxMat30['cash_balance_sek'] === '0.00'
+    && $postTxMat30['total_value_sek'] === '100000.00',
+    'Efter transaktionsimport kvarstår totalvärde 100 000,00 kr utan att opening_balance_sek/snapshot dubblas'
+);
+
+// 5.4 Idempotent omimport -> 0 nya rader, oförändrat saldo
+$tx100kReimportPath = $tmpDir . '/test_avanza_tx100k_re_' . bin2hex(random_bytes(4)) . '.csv';
+file_put_contents($tx100kReimportPath, "\xEF\xBB\xBF" . $tx100kCsv);
+$tx100kReReceipt = $csvImporter->importFromTempFile($ctx, $tx100kReimportPath, 'tx_100k_re.csv');
+$postReOv = $overviewSvc->getOverview(1, 30, false);
+$postReMat30 = $findAcctMatrix($postReOv, 30);
+$assert(
+    $tx100kReReceipt['inserted_new'] === 0
+    && $tx100kReReceipt['skipped_duplicates'] === 2
+    && is_array($postReMat30)
+    && $postReMat30['total_value_sek'] === '100000.00',
+    'Idempotent omimport av Avanza-fil ger 0 nya rader och oförändrat saldo (100 000,00 kr)'
+);
+
+// 5.5 TransactionService vid filtrering på INVESTMENT-konto -> skrivskyddade värdepappersposter
+$txService = new TransactionService($pdo);
+$invListRes = $txService->listTransactions(1, ['account_id' => 30]);
+$assert(
+    ($invListRes['mode'] ?? '') === 'INVESTMENT'
+    && count($invListRes['transactions'] ?? []) === 2
+    && ($invListRes['transactions'][0]['is_investment'] ?? false) === true
+    && ($invListRes['transactions'][0]['read_only'] ?? false) === true
+    && (int) ($invListRes['counts']['all'] ?? -1) === 0,
+    'TransactionService returnerar skrivskyddade Avanza-transaktioner vid filtrering på INVESTMENT-konto utan att påverka budgeträknare'
+);
+
+// 5.6 Rollback av Avanza-batcher -> raderar investeringstransaktioner/positionssnapshots och återgår till manuellt snapshot
+$bankImportSvc = new BankImportService($pdo, $crypto);
+$rbTx = $bankImportSvc->rollbackBatch($ctx, (int) $tx100kReceipt['batch_id']);
+$rbPos = $bankImportSvc->rollbackBatch($ctx, (int) $pos100kReceipt['batch_id']);
+
+$txLeft30 = (int) $pdo->query('SELECT COUNT(*) FROM investment_transactions WHERE family_id = 1 AND account_id = 30')->fetchColumn();
+$posLeft30 = (int) $pdo->query('SELECT COUNT(*) FROM position_snapshots WHERE family_id = 1 AND account_id = 30')->fetchColumn();
+$afterRbOv = $overviewSvc->getOverview(1, 30, false);
+$afterRbMat30 = $findAcctMatrix($afterRbOv, 30);
+$assert(
+    $rbTx['status'] === 'ROLLED_BACK'
+    && (int) $rbTx['deleted_investment_transactions'] === 2
+    && $rbPos['status'] === 'ROLLED_BACK'
+    && (int) $rbPos['deleted_position_snapshots'] === 1
+    && $txLeft30 === 0
+    && $posLeft30 === 0
+    && is_array($afterRbMat30)
+    && $afterRbMat30['has_imported_data'] === false
+    && $afterRbMat30['valuation_source'] === 'MANUAL_SNAPSHOT'
+    && $afterRbMat30['total_value_sek'] === '100000.00',
+    'Rollback av Avanza-batcher raderade transaktioner & snapshots och föll rent tillbaka på manuellt snapshot (100 000,00 kr)'
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.4: {$passed} godkända, {$failed} misslyckade.\n";
@@ -598,6 +727,37 @@ function createInMemoryPhase14Db(): PDO
         fees_sek TEXT NOT NULL DEFAULT '0.00',
         taxes_sek TEXT NOT NULL DEFAULT '0.00',
         twr_index TEXT NOT NULL DEFAULT '100.000000'
+    )");
+    $pdo->exec("CREATE TABLE bank_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        import_batch_id INTEGER NULL,
+        booking_date TEXT NOT NULL,
+        value_date TEXT NULL,
+        description_clean TEXT NOT NULL,
+        amount_sek TEXT NOT NULL,
+        running_balance_sek TEXT NULL,
+        intra_day_seq INTEGER NOT NULL DEFAULT 1,
+        row_hash TEXT NOT NULL,
+        category_id INTEGER NULL,
+        categorization_source TEXT NOT NULL DEFAULT 'UNASSIGNED',
+        is_extraordinary INTEGER NOT NULL DEFAULT 0,
+        extraordinary_note TEXT NULL,
+        is_internal_transfer INTEGER NOT NULL DEFAULT 0,
+        is_split INTEGER NOT NULL DEFAULT 0,
+        review_status TEXT NOT NULL DEFAULT 'NEEDS_REVIEW',
+        raw_row_json TEXT NULL
+    )");
+    $pdo->exec("CREATE TABLE transaction_splits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        bank_transaction_id INTEGER NOT NULL,
+        category_id INTEGER NOT NULL,
+        amount_sek TEXT NOT NULL,
+        is_extraordinary INTEGER NOT NULL DEFAULT 0,
+        extraordinary_note TEXT NULL,
+        note TEXT NULL
     )");
     $pdo->exec('CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL)');
 

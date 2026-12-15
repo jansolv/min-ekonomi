@@ -244,8 +244,13 @@ window.MinEkonomiInvestments = (() => {
                         <span class="text-sm font-bold tabular-nums text-slate-900">${formatKr(a.total_value_sek, 0)}</span>
                       </div>
                       <div class="mt-1.5 flex items-center justify-between text-xs text-slate-500 tabular-nums">
-                        <span>${a.holdings_count} innehav · Likvid ${formatKr(a.cash_balance_sek, 0)}${a.last_activity_date ? ` · ${esc(a.last_activity_date)}` : ''}</span>
-                        <span class="font-semibold ${uCls}">${formatSignedKr(a.unrealized_pnl_sek, 0)} (${formatPct(a.unrealized_pnl_pct)})</span>
+                        ${a.has_imported_data === false ? `
+                          <span>Manuellt saldo (ej importerat)${a.last_activity_date ? ` · ${esc(a.last_activity_date)}` : ''}</span>
+                          <span class="text-slate-400">Väntar på Avanza-import</span>
+                        ` : `
+                          <span>${a.holdings_count} innehav · Likvid ${formatKr(a.cash_balance_sek, 0)}${a.last_activity_date ? ` · ${esc(a.last_activity_date)}` : ''}</span>
+                          <span class="font-semibold ${uCls}">${formatSignedKr(a.unrealized_pnl_sek, 0)} (${formatPct(a.unrealized_pnl_pct)})</span>
+                        `}
                       </div>
                     </button>
                   `;

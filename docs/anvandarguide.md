@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.11)
+# Användarguide: Min Ekonomi (v1.12)
 
-> **Version:** v1.11 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.12 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -79,6 +79,7 @@
 - **Flikar & Filter (`/transactions` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Växla mellan flikarna **Alla transaktioner**, **Att granska** (med röd/amber antal-badge), **Extraordinära** och **Interna överföringar**.
   - Filtrera på fritext, konto, kategori, datumintervall och kategoriseringsstatus.
+  - **Värdepapperskonton (`INVESTMENT` / Avanza) i `/transactions`:** Om du väljer ett Avanza-konto i kontofiltert växlar tabellen automatiskt till skrivskyddat investeringsläge och visar kontots `Investering`-märkta värdepapperstransaktioner (datum, värdepapper, typ, antal, kurs och belopp i SEK) med länk till `/investments`. Dessa poster räknas **aldrig** in i månadsbudgetens utfall.
 - **4-stegs Hybrid Kategorisering & Tvetydiga leverantörer (t.ex. Ellevio/Fortum):**
   1. **Interna överföringar (`⇄`):** Överföringar mellan familjens egna konton och kreditkortsbetalningar inom ±3 bankdagar kopplas automatiskt och exkluderas från budgetutfallet.
   2. **Statiska & kontextuella regler (`Regel`):** Prioriterade nyckelordsregler samt kontextuella regler med beloppsintervall, konto och/eller månadsmask (t.ex. för att skilja *Ellevio* mellan *Hus - el* och *Nfj - el*).
@@ -105,8 +106,10 @@
      - **Ignorera permanent (t.ex. privat pension):** Kontot/kontonamnet hashas envägs (Blind Index) och alla rader från det kontot hoppas över helt i minnet — inga transaktioner, positioner eller `raw_row_json` lagras någonsin.
   4. Preliminära utlandsaffärer där växelkurs saknas eller är `1,0` hamnar automatiskt i **Karantän** så att GAV i SEK aldrig förvrängs.
   5. Under fliken *Avanza (Investeringar)* kan `FAMILY_ADMIN` även se och ta bort tidigare permanent ignorerade konton (visas enbart med maskat suffix som `****0001`).
+  6. **Rollback av Avanza-batch (`FAMILY_ADMIN`):** Under fliken *Batchhistorik* kan `FAMILY_ADMIN` rulla tillbaka även en slutförd Avanza-import (**Rulla tillbaka batch**), varvid dess investeringstransaktioner, positionssnapshots och ev. karantänrader raderas i en databastransaktion och kontovärdena räknas om.
 - **Investeringsöversikt (`/investments` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Toppkorten visar **Totalt portföljvärde** (innehav + likvid), **Orealiserat resultat (kr och %)**, **Realiserat + Utdelningar** samt **Kontant saldo**.
+  - **Prioritetsregel mot dubbelräkning:** Om ett Avanza-konto först har ett manuellt saldosnapshot (t.ex. `100 000 kr` före import) och därefter får importerade transaktioner eller positioner, överskuggas det manuella snapshotet automatiskt av den importerade portföljdatan (likvid beräknas deterministiskt ur importerade transaktioner — aldrig ovanpå ett äldre totalsaldo). Saknar kontot importerad data visas det manuella saldosnapshotet som fallback.
   - **Kontomatrisen** listar familjens inkluderade Avanza-konton — klicka på ett konto för att filtrera innehavstabellen och grafen.
   - **Avkastningsgrafen (ApexCharts)** jämför portföljens utveckling mot indexet **OMXSPI**.
   - **Innehavstabellen** slår ihop historiska ISIN-byten och splits via `Parent_Asset_ID` och har reglaget **Visa avslutade innehav (`EXITED`)**.
@@ -156,3 +159,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.9 | 2026-12-15 | Dokumenterade omkörning av kategoriseringsregler (`Kör om regler` med Dry-run, kontofilter, datumintervall, skydd för splittade/manuella rader och valfri AI-körning) i `/transactions` och `/admin` samt direktapplicering vid **+ Skapa regel**. |
 | v1.10 | 2026-12-15 | Fyllde i Avsnitt 7 (Avanza-import med Pre-Import Account Gate/pensionsfilter, FX=1.0-karantän, portföljvy `/investments`, detaljvy `/investments/asset/{id}` och kurssynk) för Fas 1.4. |
 | v1.11 | 2026-12-15 | Uppdaterade Avsnitt 7 för textbaserade Avanza-kontonamn i CSV (t.ex. `Bilspar`, `Mitt pensionsspar`) samt det tredje gate-valet **Koppla till befintligt konto**. |
+| v1.12 | 2026-12-15 | Dokumenterade Avsnitt 6 (skrivskyddad visning av Avanza-transaktioner vid filtrering på `INVESTMENT`-konto i `/transactions`) samt Avsnitt 7 (prioritetsregel mot dubbelräkning av manuella saldosnapshots + One-Click Rollback för Avanza-batcher). |

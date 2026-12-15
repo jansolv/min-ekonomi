@@ -95,9 +95,9 @@ final class CorporateActionEngine
             $rootMap[$aid] = $this->resolveRootAssetId($aid, $assets);
         }
 
-        // Ladda investeringskonton i familjen
+        // Ladda investeringskonton i familjen (kontantsaldo beräknas deterministiskt från 0.00 utifrån transaktioner — aldrig från opening_balance_sek)
         $accStmt = $this->pdo->prepare(
-            "SELECT id, opening_balance_sek FROM accounts WHERE family_id = :fid AND account_category = 'INVESTMENT'"
+            "SELECT id FROM accounts WHERE family_id = :fid AND account_category = 'INVESTMENT'"
         );
         $accStmt->execute([':fid' => $familyId]);
         $accountSummaries = [];
@@ -105,7 +105,8 @@ final class CorporateActionEngine
             $aid = (int) $acc['id'];
             $accountSummaries[$aid] = [
                 'account_id'       => $aid,
-                'cash_balance_sek' => DecimalMath::normalize((string) ($acc['opening_balance_sek'] ?? '0.00'), 2),
+                'tx_count'         => 0,
+                'cash_balance_sek' => '0.00',
                 'net_deposits_sek' => '0.00',
                 'realized_pnl_sek' => '0.00',
                 'dividends_sek'    => '0.00',
@@ -138,6 +139,7 @@ final class CorporateActionEngine
             if (!isset($accountSummaries[$accountId])) {
                 $accountSummaries[$accountId] = [
                     'account_id'       => $accountId,
+                    'tx_count'         => 0,
                     'cash_balance_sek' => '0.00',
                     'net_deposits_sek' => '0.00',
                     'realized_pnl_sek' => '0.00',
@@ -146,6 +148,7 @@ final class CorporateActionEngine
                     'taxes_sek'        => '0.00',
                 ];
             }
+            $accountSummaries[$accountId]['tx_count']++;
 
             if ($rootAssetId !== null) {
                 $key = $accountId . ':' . $rootAssetId;

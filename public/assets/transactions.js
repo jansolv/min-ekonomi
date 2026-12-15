@@ -16,6 +16,8 @@ window.MinEkonomiTransactions = (() => {
       date_to: '',
       source: '',
     },
+    mode: 'BANK', // BANK | INVESTMENT
+    selectedAccount: null,
     page: 1,
     transactions: [],
     counts: { all: 0, review: 0, extraordinary: 0, transfers: 0 },
@@ -49,6 +51,28 @@ window.MinEkonomiTransactions = (() => {
     const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '\u00A0');
     const sign = isNeg ? '\u2212' : '';
     return decimals > 0 ? `${sign}${grouped},${decPart} kr` : `${sign}${grouped} kr`;
+  }
+
+  function formatNumberSv(value, decimals = 2) {
+    const num = Number.parseFloat(String(value ?? '0'));
+    if (!Number.isFinite(num)) return '0';
+    const isNeg = num < 0;
+    const abs = Math.abs(num);
+    const fixed = abs.toFixed(decimals);
+    const [intPart, decPart] = fixed.split('.');
+    const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '\u00A0');
+    const sign = isNeg ? '\u2212' : '';
+    return decimals > 0 ? `${sign}${grouped},${decPart}` : `${sign}${grouped}`;
+  }
+
+  function formatQtySv(value) {
+    const num = Number.parseFloat(String(value ?? '0'));
+    if (!Number.isFinite(num) || num === 0) return '—';
+    const isWhole = Math.abs(num - Math.round(num)) < 0.00001;
+    if (isWhole) {
+      return formatNumberSv(Math.round(num), 0);
+    }
+    return num.toLocaleString('sv-SE', { minimumFractionDigits: 2, maximumFractionDigits: 4 }).replace('-', '\u2212');
   }
 
   function toCents(val) {
@@ -105,6 +129,8 @@ window.MinEkonomiTransactions = (() => {
 
       const res = await window.MinEkonomiApp.apiFetch(`/api/transactions/index.php?${qs.toString()}`);
       const d = res.data || {};
+      state.mode = d.mode || 'BANK';
+      state.selectedAccount = d.selected_account || null;
       state.transactions = d.transactions || [];
       state.counts = d.counts || { all: 0, review: 0, extraordinary: 0, transfers: 0 };
       state.pagination = d.pagination || { total: 0, page: 1, per_page: 50, pages: 1 };
@@ -183,10 +209,15 @@ window.MinEkonomiTransactions = (() => {
       { id: 'transfers', label: 'Interna överföringar', count: state.counts.transfers },
     ];
 
+    const isInvestmentMode = state.mode === 'INVESTMENT';
     const selectedCount = state.selectedIds.size;
-    const recatBanner = window.MinEkonomiRecategorizeModal
+    const recatBanner = !isInvestmentMode && window.MinEkonomiRecategorizeModal
       ? window.MinEkonomiRecategorizeModal.renderResultBanner(state.lastRecategorizeResult, 'dismiss-tx-recat-banner')
       : '';
+
+    const invAcctLabel = state.selectedAccount
+      ? `${esc(state.selectedAccount.display_name)}${state.selectedAccount.account_number_masked ? ` (${esc(state.selectedAccount.account_number_masked)})` : ''}`
+      : 'Avanza-konto';
 
     container.innerHTML = `
       <div class="space-y-4">
@@ -194,19 +225,21 @@ window.MinEkonomiTransactions = (() => {
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
           <div class="flex flex-wrap items-center gap-1.5">
             ${tabs.map((t) => {
-              const active = state.tab === t.id;
+              const active = !isInvestmentMode && state.tab === t.id;
               return `
-                <button type="button" data-tx-tab="${t.id}"
+                <button type="button" data-tx-tab="${t.id}" ${isInvestmentMode ? 'disabled' : ''}
                   class="inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${
-                    active
-                      ? 'bg-teal-700 text-white'
-                      : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                    isInvestmentMode
+                      ? 'bg-slate-50 border border-slate-200 text-slate-400 cursor-not-allowed'
+                      : (active
+                          ? 'bg-teal-700 text-white'
+                          : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50')
                   }">
                   <span>${esc(t.label)}</span>
                   <span class="rounded-full px-1.5 py-0.5 text-[11px] tabular-nums ${
                     active
                       ? 'bg-teal-800 text-teal-50'
-                      : (t.warn ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600')
+                      : (t.warn && !isInvestmentMode ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600')
                   }">${t.count}</span>
                 </button>
               `;
@@ -214,29 +247,52 @@ window.MinEkonomiTransactions = (() => {
           </div>
 
           <div class="flex flex-wrap items-center gap-2">
-            ${selectedCount > 0 ? `
-              <button type="button" id="batch-approve-btn"
-                class="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700">
-                ✓ Godkänn markerade (${selectedCount})
+            ${isInvestmentMode ? `
+              <span class="inline-flex items-center rounded-full border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-semibold text-teal-800">
+                Investering (skrivskyddad)
+              </span>
+              <a href="/investments" data-spa-link
+                class="rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800">
+                Gå till Investeringar →
+              </a>
+            ` : `
+              ${selectedCount > 0 ? `
+                <button type="button" id="batch-approve-btn"
+                  class="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700">
+                  ✓ Godkänn markerade (${selectedCount})
+                </button>
+              ` : ''}
+              <button type="button" id="tx-recategorize-btn"
+                class="rounded-lg border border-teal-300 bg-teal-50 px-3 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100">
+                Kör om regler
               </button>
-            ` : ''}
-            <button type="button" id="tx-recategorize-btn"
-              class="rounded-lg border border-teal-300 bg-teal-50 px-3 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100">
-              Kör om regler
-            </button>
-            <button type="button" id="rerun-pipeline-btn"
-              class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-              Kör regler &amp; AI på okategoriserade
-            </button>
+              <button type="button" id="rerun-pipeline-btn"
+                class="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                Kör regler &amp; AI på okategoriserade
+              </button>
+            `}
           </div>
         </div>
 
         ${recatBanner}
 
+        ${isInvestmentMode ? `
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50/70 px-4 py-3 text-xs text-teal-900">
+            <div class="flex items-center gap-2.5">
+              <span class="inline-flex items-center rounded-full bg-teal-700 px-2 py-0.5 text-[11px] font-semibold text-white">Investering</span>
+              <span>
+                Visar värdepapperstransaktioner för detta Avanza-konto (<strong>${invAcctLabel}</strong>). För GAV, innehav och avkastning, gå till
+                <a href="/investments" data-spa-link class="font-semibold text-teal-800 underline hover:text-teal-950">Investeringar →</a>
+              </span>
+            </div>
+            <span class="text-[11px] text-teal-700">Skrivskyddat läge · Räknas ej i månadsbudget</span>
+          </div>
+        ` : ''}
+
         <!-- Sök- och filterrad -->
         <form id="tx-filter-form" class="grid grid-cols-12 gap-2.5 rounded-xl border border-slate-200 bg-white p-3.5">
           <div class="col-span-3">
-            <input type="text" id="filter-q" value="${esc(state.filters.q)}" placeholder="Sök beskrivning, kategori, anteckning…"
+            <input type="text" id="filter-q" value="${esc(state.filters.q)}" placeholder="${isInvestmentMode ? 'Sök värdepapper, ISIN, typ…' : 'Sök beskrivning, kategori, anteckning…'}"
               class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none">
           </div>
           <div class="col-span-2">
@@ -250,8 +306,8 @@ window.MinEkonomiTransactions = (() => {
             </select>
           </div>
           <div class="col-span-2">
-            <select id="filter-category" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none">
-              <option value="">Alla kategorier</option>
+            <select id="filter-category" ${isInvestmentMode ? 'disabled' : ''} class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm focus:border-teal-600 focus:outline-none ${isInvestmentMode ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-white text-slate-900'}">
+              <option value="">${isInvestmentMode ? 'Ej tillgängligt (Avanza)' : 'Alla kategorier'}</option>
               ${state.categoryTree.map((g) => `
                 <optgroup label="${esc(g.name)}">
                   ${(g.categories || []).map((c) => `
@@ -268,8 +324,8 @@ window.MinEkonomiTransactions = (() => {
               class="w-1/2 rounded-lg border border-slate-300 px-2 py-1.5 text-xs tabular-nums text-slate-900 focus:border-teal-600 focus:outline-none">
           </div>
           <div class="col-span-2">
-            <select id="filter-source" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none">
-              <option value="">Alla statusar</option>
+            <select id="filter-source" ${isInvestmentMode ? 'disabled' : ''} class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm focus:border-teal-600 focus:outline-none ${isInvestmentMode ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-white text-slate-900'}">
+              <option value="">${isInvestmentMode ? 'Investering (skrivskyddad)' : 'Alla statusar'}</option>
               <option value="UNASSIGNED" ${state.filters.source === 'UNASSIGNED' ? 'selected' : ''}>Okategoriserad</option>
               <option value="AI_PENDING" ${state.filters.source === 'AI_PENDING' ? 'selected' : ''}>AI / Tvetydig</option>
               <option value="AUTO_RULE" ${state.filters.source === 'AUTO_RULE' ? 'selected' : ''}>Regel</option>
@@ -291,9 +347,25 @@ window.MinEkonomiTransactions = (() => {
             </div>
           ` : state.transactions.length === 0 ? `
             <div class="p-12 text-center">
-              <p class="text-sm font-medium text-slate-700">Inga transaktioner matchar aktuellt filter.</p>
-              <p class="mt-1 text-xs text-slate-500">Importera banktransaktioner under <a href="/import" data-spa-link class="text-teal-700 underline">Import &amp; Avstämning</a> eller ändra filter.</p>
+              <p class="text-sm font-medium text-slate-700">${isInvestmentMode ? 'Inga värdepapperstransaktioner hittades för detta Avanza-konto.' : 'Inga transaktioner matchar aktuellt filter.'}</p>
+              <p class="mt-1 text-xs text-slate-500">Importera ${isInvestmentMode ? 'Avanza CSV' : 'banktransaktioner'} under <a href="/import" data-spa-link class="text-teal-700 underline">Import &amp; Avstämning</a> eller ändra filter.</p>
             </div>
+          ` : isInvestmentMode ? `
+            <table class="min-w-full divide-y divide-slate-200 text-sm">
+              <thead class="bg-slate-50 text-xs font-medium uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th class="px-3 py-3 text-left">Datum</th>
+                  <th class="px-3 py-3 text-left">Värdepapper / Beskrivning</th>
+                  <th class="px-3 py-3 text-left">Transaktionstyp</th>
+                  <th class="px-3 py-3 text-right">Antal</th>
+                  <th class="px-3 py-3 text-right">Kurs</th>
+                  <th class="px-3 py-3 text-right">Belopp (SEK)</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100 bg-white">
+                ${state.transactions.map((tx) => renderInvestmentTransactionRow(tx)).join('')}
+              </tbody>
+            </table>
           ` : `
             <table class="min-w-full divide-y divide-slate-200 text-sm">
               <thead class="bg-slate-50 text-xs font-medium uppercase tracking-wider text-slate-500">
@@ -335,6 +407,39 @@ window.MinEkonomiTransactions = (() => {
     `;
 
     bindEvents();
+  }
+
+  function renderInvestmentTransactionRow(tx) {
+    const amtNum = Number.parseFloat(tx.amount_sek || '0');
+    const amtCls = amtNum > 0 ? 'text-emerald-700' : (amtNum < 0 ? 'text-slate-900' : 'text-slate-500');
+    const qtyStr = formatQtySv(tx.quantity);
+    const hasPrice = tx.price_native !== null && Number.parseFloat(String(tx.price_native)) !== 0;
+    const priceStr = hasPrice
+      ? `${formatNumberSv(tx.price_native, 2)} ${esc(tx.currency || 'SEK')}`
+      : '—';
+
+    const titleHtml = tx.family_asset_id
+      ? `<a href="/investments/asset/${tx.family_asset_id}" data-spa-link class="font-medium text-teal-800 hover:underline">${esc(tx.description_clean)}</a>`
+      : `<span class="font-medium text-slate-900">${esc(tx.description_clean)}</span>`;
+
+    return `
+      <tr class="hover:bg-slate-50/70">
+        <td class="whitespace-nowrap px-3 py-2.5 text-xs tabular-nums text-slate-600">${esc(tx.booking_date)}</td>
+        <td class="px-3 py-2.5">
+          <div>${titleHtml}</div>
+          ${tx.asset_isin ? `<div class="text-[11px] tabular-nums text-slate-400">${esc(tx.asset_isin)}</div>` : ''}
+        </td>
+        <td class="px-3 py-2.5">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="inline-flex items-center rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[11px] font-medium text-teal-800">Investering</span>
+            <span class="text-xs font-medium text-slate-700">${esc(tx.broker_type_raw || tx.canonical_behavior_code || '—')}</span>
+          </div>
+        </td>
+        <td class="whitespace-nowrap px-3 py-2.5 text-right text-xs tabular-nums text-slate-700">${qtyStr}</td>
+        <td class="whitespace-nowrap px-3 py-2.5 text-right text-xs tabular-nums text-slate-600">${priceStr}</td>
+        <td class="whitespace-nowrap px-3 py-2.5 text-right font-semibold tabular-nums ${amtCls}">${formatKr(tx.amount_sek, 2)}</td>
+      </tr>
+    `;
   }
 
   function renderTransactionRow(tx) {
@@ -655,10 +760,17 @@ window.MinEkonomiTransactions = (() => {
 
     c.querySelectorAll('[data-tx-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (state.mode === 'INVESTMENT') return;
         state.tab = btn.getAttribute('data-tx-tab') || 'all';
         state.page = 1;
         loadData();
       });
+    });
+
+    document.getElementById('filter-account')?.addEventListener('change', (e) => {
+      state.filters.account_id = e.target.value || '';
+      state.page = 1;
+      loadData();
     });
 
     c.getElementById?.('tx-filter-form');

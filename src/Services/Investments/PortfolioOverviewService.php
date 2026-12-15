@@ -40,6 +40,7 @@ final class PortfolioOverviewService
         $latestPrices = $this->loadLatestGlobalPrices();
         $latestFx = $this->loadLatestFxRates();
         $snapRows = $this->loadLatestPositionSnapshots($familyId);
+        $latestBalSnaps = $this->loadLatestAccountBalanceSnapshots($familyId);
         $lastTxDates = $this->loadLastActivityDates($familyId);
 
         // Slå samman (account_id, root_asset_id) från transaktionsmotorn med eventuella rena snapshot-innehav
@@ -59,9 +60,11 @@ final class PortfolioOverviewService
             ];
         }
 
+        $snapAccountIds = [];
         $snapByAccRoot = [];
         foreach ($snapRows as $sr) {
             $aid = (int) $sr['account_id'];
+            $snapAccountIds[$aid] = true;
             $fidAsset = (int) $sr['family_asset_id'];
             $rid = $rootMap[$fidAsset] ?? $fidAsset;
             $key = $aid . ':' . $rid;
@@ -87,24 +90,46 @@ final class PortfolioOverviewService
         }
 
         // Beräkna marknadsvärde per (account_id, root_asset_id)
+        // Prioritetsregel: om kontot har importerade investment_transactions eller position_snapshots
+        // överskuggar importerad portföljdata alltid äldre manuella account_balance_snapshots / opening_balance_sek.
         $accStats = [];
         foreach ($accounts as $acc) {
             $aid = (int) $acc['id'];
             $sum = $calc['account_summaries'][$aid] ?? [];
+            $hasTx = ((int) ($sum['tx_count'] ?? 0)) > 0;
+            $hasPosSnap = isset($snapAccountIds[$aid]);
+            $hasImportedData = $hasTx || $hasPosSnap;
+
+            if ($hasImportedData) {
+                $cashSek = $hasTx ? (string) ($sum['cash_balance_sek'] ?? '0.00') : '0.00';
+                $valuationSource = $hasTx ? 'IMPORTED_TRANSACTIONS' : 'IMPORTED_POSITIONS';
+                $lastActivity = $lastTxDates[$aid] ?? null;
+            } elseif (isset($latestBalSnaps[$aid])) {
+                $cashSek = DecimalMath::normalize((string) $latestBalSnaps[$aid]['balance_sek'], 2);
+                $valuationSource = 'MANUAL_SNAPSHOT';
+                $lastActivity = $lastTxDates[$aid] ?? (string) $latestBalSnaps[$aid]['snapshot_date'];
+            } else {
+                $cashSek = DecimalMath::normalize((string) ($acc['opening_balance_sek'] ?? '0.00'), 2);
+                $valuationSource = 'OPENING_BALANCE';
+                $lastActivity = $lastTxDates[$aid] ?? ($acc['opening_balance_date'] !== null ? (string) $acc['opening_balance_date'] : null);
+            }
+
             $accStats[$aid] = [
                 'id'                    => $aid,
                 'display_name'          => (string) $acc['display_name'],
                 'account_number_masked' => (string) ($acc['account_number_masked'] ?? ''),
                 'market_value_sek'      => '0.00',
                 'cost_basis_sek'        => '0.00',
-                'cash_balance_sek'      => (string) ($sum['cash_balance_sek'] ?? '0.00'),
+                'cash_balance_sek'      => $cashSek,
                 'realized_pnl_sek'      => (string) ($sum['realized_pnl_sek'] ?? '0.00'),
                 'dividends_sek'         => (string) ($sum['dividends_sek'] ?? '0.00'),
                 'unrealized_pnl_sek'    => '0.00',
                 'unrealized_pnl_pct'    => '0.00',
                 'total_value_sek'       => '0.00',
                 'holdings_count'        => 0,
-                'last_activity_date'    => $lastTxDates[$aid] ?? null,
+                'has_imported_data'     => $hasImportedData,
+                'valuation_source'      => $valuationSource,
+                'last_activity_date'    => $lastActivity,
             ];
         }
 
@@ -531,13 +556,38 @@ final class PortfolioOverviewService
     private function loadInvestmentAccounts(int $familyId): array
     {
         $stmt = $this->pdo->prepare(
-            "SELECT id, display_name, account_number_masked, institution
+            "SELECT id, display_name, account_number_masked, institution, opening_balance_sek, opening_balance_date
              FROM accounts
              WHERE family_id = :fid AND account_category = 'INVESTMENT' AND is_active = 1
              ORDER BY display_name ASC"
         );
         $stmt->execute([':fid' => $familyId]);
         return $stmt->fetchAll();
+    }
+
+    /**
+     * Hämtar senaste manuella/generella saldosnapshot per konto för fallback innan Avanza-import finns.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function loadLatestAccountBalanceSnapshots(int $familyId): array
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT account_id, snapshot_date, balance_sek, source
+             FROM account_balance_snapshots
+             WHERE family_id = :fid
+             ORDER BY snapshot_date DESC, id DESC'
+        );
+        $stmt->execute([':fid' => $familyId]);
+
+        $map = [];
+        foreach ($stmt->fetchAll() as $r) {
+            $aid = (int) $r['account_id'];
+            if (!isset($map[$aid])) {
+                $map[$aid] = $r;
+            }
+        }
+        return $map;
     }
 
     /**

@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.12)
+# Arkitekturspecifikation: Min Ekonomi (v1.13)
 
-> **Version:** v1.12 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.13 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -106,7 +106,8 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 3. Konton som finns i `ignored_external_accounts` (t.ex. privata pensionskonton eller textnamnet `Mitt pensionsspar`) filtreras bort direkt i minnet — inga rader skrivs till DB.
 4. Därefter matchas godkända familjekonton mot `accounts.account_number_bidx`, sparade alias-kopplingar i `column_header_aliases` (`source_profile = 'AVANZA_ACCOUNT_ALIAS'`) samt skiftlägesokänsligt mot aktiva Avanza-kontons `display_name`.
 5. Om okända konton eller kontonamn hittas pausas importen i `STAGING` och UI visar en dialog där `FAMILY_ADMIN` väljer **Koppla till befintligt konto** (`LINK_EXISTING_ACCOUNT`), **Skapa nytt familjekonto** (`ADD_FAMILY_ACCOUNT`) eller **Ignorera permanent** (`IGNORE_PERMANENT`).
-6. Godkända familjekonton körs genom `AvanzaCsvImporter` + `CorporateActionEngine` (med utökad täckning av Avanzas transaktionstyper inkl. `Prelskatt utdelning`, `Utbetalning aktielån`, `Värdepappersinsättning`, `Teckning likvid`, deduplicering, `FX=1.0`-karantän, GAV-beräkning och statusuppdatering).
+6. Godkända familjekonton körs genom `AvanzaCsvImporter` + `CorporateActionEngine` (med utökad täckning av Avanzas transaktionstyper inkl. `Prelskatt utdelning`, `Utbetalning aktielån`, `Värdepappersinsättning`, `Teckning likvid`, deduplicering, `FX=1.0`-karantän, GAV-beräkning från grunden och statusuppdatering).
+7. **Prioritetsregel mot dubbelräkning (`PortfolioOverviewService` / `AccountService`):** Har ett `INVESTMENT`-konto importerade `investment_transactions` eller `position_snapshots`, används enbart importerad portföljdata (`kontantsaldo` beräknat deterministiskt från `0.00` i `CorporateActionEngine`, plus innehavens marknadsvärde) — äldre manuella `account_balance_snapshots` och `opening_balance_sek` överskuggas alltid och används endast som fallback innan någon Avanza-import har körts. Samtliga Avanza-batcher stödjer även transaktionell rollback via `POST /api/import/rollback.php`.
 
 ### 4.2 Hybrid 4-stegs Kategoriseringspipeline (`CategorizationPipeline.php`)
 1. **Steg 1 — Intern överföring (`TransferMatcher`):** Matchar uttag/insättning mellan familjens konton (t.ex. Allkonto → Kreditkort eller Allkonto → Avanza) inom 0–3 bankdagar → `is_internal_transfer = 1`.
@@ -143,8 +144,8 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
     /accounts/                # index (CRUD 6 kontoklasser), snapshots (saldosnapshots & kontrollpunkter)
     /categories/              # index (CRUD huvud-/underkategorier & svensk standardmall 13/43)
     /family/                  # members (familjemedlemmar & inbjudningar)
-    /import/                  # excel-seed, reset-seed, bank (Skandiabanken/Generisk CSV/XLSX/text-PDF + kolumninspektion), avanza (transaktioner/positioner med Account Gate), avanza-gate (FAMILY_ADMIN beslut/avbryt), ignored-accounts (GET/DELETE), quarantine (rätta/importera eller avfärda), rollback (POST FAMILY_ADMIN + CSRF)
-    /transactions/            # index (lista/filter + manuell pipeline-omkörning), recategorize (regelomkörning + dry_run + valfri AI), review (VERIFIED/MANUAL + skapa regel), split (CRUD transaction_splits med bcmath-validering), update (is_extraordinary + note)
+    /import/                  # excel-seed, reset-seed, bank (Skandiabanken/Generisk CSV/XLSX/text-PDF + kolumninspektion), avanza (transaktioner/positioner med Account Gate), avanza-gate (FAMILY_ADMIN beslut/avbryt), ignored-accounts (GET/DELETE), quarantine (rätta/importera eller avfärda), rollback (POST FAMILY_ADMIN + CSRF, bank + Avanza)
+    /transactions/            # index (lista/filter + skrivskyddat INVESTMENT-läge för Avanza-konton + manuell pipeline-omkörning), recategorize (regelomkörning + dry_run + valfri AI), review (VERIFIED/MANUAL + skapa regel), split (CRUD transaction_splits med bcmath-validering), update (is_extraordinary + note)
     /rules/                   # index (CRUD categorization_rules inkl. kontextuella villkor)
     /budget/                  # index (matris & helårsprognos), revisions (v2+ & kopiera föregående år)
     /investments/             # overview (kontomatris, innehav & OMXSPI-serie), asset (detaljvy + parent_asset_id-historik), sync-prices (POST ADMIN + CSRF)
@@ -206,3 +207,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.10 | 2026-12-15 | Lade till omkörning av kategoriseringsregler på befintliga transaktioner via `CategorizationPipeline::reprocessTransactions()` (stöd för `include_manual`, `account_id`, `date_from`/`date_to`, `rule_id`, `dry_run`, `run_ai = false` som standard och strikt skydd av `transaction_splits`), endpointen `POST /api/transactions/recategorize.php` samt delade frontend-modalen `recategorize-modal.js`. |
 | v1.11 | 2026-12-15 | Dokumenterade Fas 1.4-moduler (`AvanzaAccountGate`, `AvanzaCsvImporter`, `AvanzaPositionsImporter`, `CorporateActionEngine`, `PriceSyncService`, `PortfolioOverviewService`), `/cron/sync_prices.php`, API-endpoints under `/api/import/{avanza,avanza-gate,ignored-accounts}.php` och `/api/investments/*`, `investments.js` samt `tests/verify_phase1_4.php`. |
 | v1.12 | 2026-12-15 | Utökade `CryptoService` (`buildAvanzaAccountBlindIndex`, `formatAvanzaAccountLabel`), `AvanzaAccountGate` och `AvanzaCsvImporter` för textbaserade Avanza-kontonamn i CSV, `LINK_EXISTING_ACCOUNT`-koppling via `column_header_aliases` (`AVANZA_ACCOUNT_ALIAS`) samt full täckning av Avanzas svenska transaktionstyper. |
+| v1.13 | 2026-12-15 | Införde prioritetsregel i `PortfolioOverviewService` och `AccountService` (samt ren `0.00`-initiering i `CorporateActionEngine`) som förhindrar dubbelräkning mellan manuella saldosnapshots och Avanza-import, stöd för Avanza-rollback i `BankImportService`/`rollback.php` samt skrivskyddat `INVESTMENT`-läge i `TransactionService`/`transactions.js`. |

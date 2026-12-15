@@ -10,8 +10,10 @@ use MinEkonomi\Core\CryptoService;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Investments\PortfolioOverviewService;
 use PDO;
 use RuntimeException;
+use Throwable;
 
 /**
  * Kontoregister, kryptering av kontonummer samt saldosnapshots och avstämningspunkter
@@ -83,12 +85,36 @@ final class AccountService
 
         $txSums = $this->loadTransactionSumsByAccount($familyId);
 
+        // För INVESTMENT-konton med importerade transaktioner/positioner överskuggas manuella saldosnapshots av portföljvärdet
+        $portfolioByAccount = [];
+        $hasInvestmentAccount = false;
+        foreach ($rows as $row) {
+            if ((string) $row['account_category'] === 'INVESTMENT') {
+                $hasInvestmentAccount = true;
+                break;
+            }
+        }
+        if ($hasInvestmentAccount) {
+            try {
+                $overview = (new PortfolioOverviewService($this->pdo))->getOverview($familyId);
+                foreach ($overview['accounts_matrix'] ?? [] as $mat) {
+                    $portfolioByAccount[(int) $mat['id']] = $mat;
+                }
+            } catch (Throwable) {
+                // Ignorera i minimalt testschema utan investeringstabeller
+            }
+        }
+
         $result = [];
         foreach ($rows as $row) {
             $accountId = (int) $row['id'];
             $openingSek = DecimalMath::normalize((string) $row['opening_balance_sek'], 2);
 
-            if ($row['latest_snapshot_sek'] !== null) {
+            if (isset($portfolioByAccount[$accountId]) && !empty($portfolioByAccount[$accountId]['has_imported_data'])) {
+                $currentBalance = DecimalMath::normalize((string) $portfolioByAccount[$accountId]['total_value_sek'], 2);
+                $balanceDate = $portfolioByAccount[$accountId]['last_activity_date'] ?? ($row['latest_snapshot_date'] !== null ? (string) $row['latest_snapshot_date'] : null);
+                $balanceSource = 'PORTFOLIO';
+            } elseif ($row['latest_snapshot_sek'] !== null) {
                 $currentBalance = DecimalMath::normalize((string) $row['latest_snapshot_sek'], 2);
                 $balanceDate = (string) $row['latest_snapshot_date'];
                 $balanceSource = (string) $row['latest_snapshot_source'];

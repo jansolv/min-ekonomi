@@ -706,7 +706,7 @@ window.MinEkonomiImport = (() => {
                   }
                 </td>
                 <td class="px-4 py-3 text-right">
-                  ${!isAvanza && state.canRollback && b.status === 'COMMITTED' ? `
+                  ${state.canRollback && b.status === 'COMMITTED' ? `
                     <button type="button" data-rollback-batch="${b.id}"
                       class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100">
                       Rulla tillbaka batch
@@ -730,12 +730,16 @@ window.MinEkonomiImport = (() => {
   function renderRollbackModal() {
     const b = state.rollbackModalBatch;
     if (!b) return '';
+    const isAvanza = b.source_type === 'AVANZA_TRANSACTIONS' || b.source_type === 'AVANZA_POSITIONS' || b.source_type === 'AVANZA_CSV';
     return `
       <div class="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
         <div class="w-full max-w-md rounded-xl border border-rose-200 bg-white p-6 shadow-xl">
           <h3 class="text-base font-semibold text-rose-900">Bekräfta rollback av Batch #${b.id}</h3>
           <p class="mt-2 text-xs leading-relaxed text-slate-600">
-            Detta raderar samtliga <strong>${b.inserted_new}</strong> transaktioner, eventuella splittar, AI-förslag och transfer-länkar från filen <strong>${esc(b.original_filename)}</strong>. Åtgärden sker i en databastransaktion och kan inte ångras.
+            ${isAvanza
+              ? `Detta raderar samtliga <strong>${b.inserted_new}</strong> importerade Avanza-rader (investeringstransaktioner, positionssnapshots och ev. karantänposter) från filen <strong>${esc(b.original_filename)}</strong> samt räknar om portfölj- och kontovärden.`
+              : `Detta raderar samtliga <strong>${b.inserted_new}</strong> transaktioner, eventuella splittar, AI-förslag och transfer-länkar från filen <strong>${esc(b.original_filename)}</strong>.`
+            } Åtgärden sker i en databastransaktion och kan inte ångras.
           </p>
           <div class="mt-5 flex justify-end gap-2">
             <button type="button" id="cancel-rollback-btn" class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
@@ -906,7 +910,7 @@ window.MinEkonomiImport = (() => {
     c.querySelectorAll('[data-rollback-batch]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const bid = Number(btn.getAttribute('data-rollback-batch'));
-        state.rollbackModalBatch = state.batches.find((b) => Number(b.id) === bid) || null;
+        state.rollbackModalBatch = [...state.batches, ...state.avanzaBatches].find((b) => Number(b.id) === bid) || null;
         render();
       });
     });

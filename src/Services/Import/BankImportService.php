@@ -11,6 +11,7 @@ use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\PiiScrubber;
 use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Investments\CorporateActionEngine;
 use MinEkonomi\Services\Transactions\CategorizationPipeline;
 use MinEkonomi\Services\Transactions\TransferMatcher;
 use PDO;
@@ -460,10 +461,11 @@ final class BankImportService
     public function rollbackBatch(TenantContext $ctx, int $batchId): array
     {
         $familyId = $ctx->requireFamilyId();
+        $isAvanzaBatch = false;
 
-        $result = Database::transaction(function (PDO $tx) use ($familyId, $batchId): array {
+        $result = Database::transaction(function (PDO $tx) use ($familyId, $batchId, &$isAvanzaBatch): array {
             $bStmt = $tx->prepare(
-                'SELECT id, status, original_filename FROM import_batches WHERE id = :id AND family_id = :fid LIMIT 1'
+                'SELECT id, status, source_type, original_filename FROM import_batches WHERE id = :id AND family_id = :fid LIMIT 1'
             );
             $bStmt->execute([':id' => $batchId, ':fid' => $familyId]);
             $batch = $bStmt->fetch();
@@ -473,6 +475,55 @@ final class BankImportService
             }
             if ((string) $batch['status'] === 'ROLLED_BACK') {
                 throw new RuntimeException('Import-batchen är redan tillbakarullad.');
+            }
+
+            $sourceType = strtoupper((string) $batch['source_type']);
+            $isAvanzaBatch = in_array($sourceType, ['AVANZA_TRANSACTIONS', 'AVANZA_CSV', 'AVANZA_POSITIONS'], true);
+
+            if ($isAvanzaBatch) {
+                $delInvTx = $tx->prepare(
+                    'DELETE FROM investment_transactions WHERE family_id = :fid AND import_batch_id = :bid'
+                );
+                $delInvTx->execute([':fid' => $familyId, ':bid' => $batchId]);
+                $deletedInvestmentTx = $delInvTx->rowCount();
+
+                $delPosSnap = $tx->prepare(
+                    'DELETE FROM position_snapshots WHERE family_id = :fid AND import_batch_id = :bid'
+                );
+                $delPosSnap->execute([':fid' => $familyId, ':bid' => $batchId]);
+                $deletedPositionSnaps = $delPosSnap->rowCount();
+
+                $delBalSnap = $tx->prepare(
+                    'DELETE FROM account_balance_snapshots WHERE family_id = :fid AND import_batch_id = :bid'
+                );
+                $delBalSnap->execute([':fid' => $familyId, ':bid' => $batchId]);
+                $deletedBalanceSnaps = $delBalSnap->rowCount();
+
+                $delStaging = $tx->prepare(
+                    'DELETE FROM import_staging_rows WHERE family_id = :fid AND import_batch_id = :bid'
+                );
+                $delStaging->execute([':fid' => $familyId, ':bid' => $batchId]);
+                $deletedStaging = $delStaging->rowCount();
+
+                $tx->prepare(
+                    "UPDATE import_batches
+                     SET status = 'ROLLED_BACK', rolled_back_at = CURRENT_TIMESTAMP
+                     WHERE id = :bid AND family_id = :fid"
+                )->execute([':bid' => $batchId, ':fid' => $familyId]);
+
+                return [
+                    'batch_id'                        => $batchId,
+                    'source_type'                     => $sourceType,
+                    'status'                          => 'ROLLED_BACK',
+                    'deleted_transactions'            => $deletedInvestmentTx + $deletedPositionSnaps,
+                    'deleted_investment_transactions' => $deletedInvestmentTx,
+                    'deleted_position_snapshots'      => $deletedPositionSnaps,
+                    'deleted_balance_snapshots'       => $deletedBalanceSnaps,
+                    'deleted_splits'                  => 0,
+                    'deleted_suggestions'             => 0,
+                    'deleted_transfer_links'          => 0,
+                    'deleted_staging_rows'            => $deletedStaging,
+                ];
             }
 
             $txIdStmt = $tx->prepare(
@@ -561,6 +612,7 @@ final class BankImportService
 
             return [
                 'batch_id'               => $batchId,
+                'source_type'            => $sourceType,
                 'status'                 => 'ROLLED_BACK',
                 'deleted_transactions'   => $deletedTransactions,
                 'deleted_splits'         => $deletedSplits,
@@ -569,6 +621,10 @@ final class BankImportService
                 'deleted_staging_rows'   => $deletedStaging,
             ];
         });
+
+        if ($isAvanzaBatch) {
+            (new CorporateActionEngine($this->pdo))->recalculateForFamily($familyId, true);
+        }
 
         Auth::auditLog(
             $familyId,
