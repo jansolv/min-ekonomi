@@ -11,13 +11,17 @@ use ZipArchive;
 /**
  * Ren PHP .xlsx/.xlsm-läsare byggd enbart på inbyggda ZipArchive + SimpleXML (0 vendor/-beroenden).
  *
- * Mappar varje <c>-nod strikt via dess r-attribut (t.ex. r="E10" -> rad 10, kolumn 'E')
- * så att utelämnade tomma celler i Excel-XML aldrig förskjuter kolumner.
+ * - Stöder både Transitional OOXML och Strict OOXML namespaces.
+ * - Mappar varje <c>-nod strikt via dess r-attribut (t.ex. r="E10" -> rad 10, kolumn 'E').
+ * - Hanterar samtliga Excel-celltyper inkl. formelresultat:
+ *     t="s" (sharedStrings inkl. rich-text <r><t>), t="str" (formelsträng i <v>),
+ *     t="inlineStr" (<is><t> / <is><r><t>), t="b" (1/0), t="n"/utebliven t (cachat <v> även med <f>-nod).
  */
 final class XlsxReader
 {
-    private const NS_MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
-    private const NS_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    private const NS_MAIN_TRANSITIONAL = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    private const NS_REL_TRANSITIONAL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    private const NS_REL_STRICT = 'http://purl.oclc.org/ooxml/officeDocument/2006/relationships';
     private const NS_PKG_REL = 'http://schemas.openxmlformats.org/package/2006/relationships';
 
     /** @var array<string, string> Fliknamn => normaliserad intern ZIP-sökväg */
@@ -51,10 +55,17 @@ final class XlsxReader
     }
 
     /**
-     * Hittar fliknamn skiftläges- och blankstegsokänsligt (t.ex. "Hjälp data" / "Inmatning budget").
+     * Hittar fliknamn via exakt trimmad matchning först, sedan skiftläges-/blankstegsokänslig fallback.
      */
     public function findSheetName(string $targetName): ?string
     {
+        $exactTrimmed = trim($targetName);
+        foreach (array_keys($this->sheetPaths) as $name) {
+            if (trim($name) === $exactTrimmed) {
+                return $name;
+            }
+        }
+
         $needle = $this->normalizeSheetName($targetName);
         foreach (array_keys($this->sheetPaths) as $name) {
             if ($this->normalizeSheetName($name) === $needle) {
@@ -82,28 +93,24 @@ final class XlsxReader
         }
 
         try {
-            $xmlContent = $zip->getFromName($this->sheetPaths[$sheetName]);
+            $sheetPath = $this->sheetPaths[$sheetName];
+            $xmlContent = $zip->getFromName($sheetPath);
             if ($xmlContent === false) {
-                throw new RuntimeException(sprintf('Kunde inte läsa XML-data för fliken "%s".', $sheetName));
+                throw new RuntimeException(sprintf('Kunde inte läsa XML-data för fliken "%s" (%s).', $sheetName, $sheetPath));
             }
         } finally {
             $zip->close();
         }
 
         $sheetXml = $this->parseXml($xmlContent);
-        $sheetData = $sheetXml->children(self::NS_MAIN)->sheetData;
-        if (count($sheetData) === 0) {
-            $sheetData = $sheetXml->sheetData;
-        }
+        $mainNs = $this->detectMainNamespace($sheetXml);
+
+        $sheetData = $this->childNodes($sheetXml, 'sheetData', $mainNs);
         if (count($sheetData) === 0) {
             return [];
         }
 
-        $rowNodes = $sheetData->children(self::NS_MAIN)->row;
-        if (count($rowNodes) === 0) {
-            $rowNodes = $sheetData->row;
-        }
-
+        $rowNodes = $this->childNodes($sheetData[0], 'row', $mainNs);
         $rows = [];
         $fallbackRowNum = 0;
 
@@ -114,11 +121,7 @@ final class XlsxReader
                 : ($fallbackRowNum + 1);
             $fallbackRowNum = $rowNum;
 
-            $cellNodes = $rowNode->children(self::NS_MAIN)->c;
-            if (count($cellNodes) === 0) {
-                $cellNodes = $rowNode->c;
-            }
-
+            $cellNodes = $this->childNodes($rowNode, 'c', $mainNs);
             $rowMap = [];
             $hasNonEmpty = false;
 
@@ -126,7 +129,6 @@ final class XlsxReader
                 $attrs = $cell->attributes();
                 $ref = isset($attrs['r']) ? trim((string) $attrs['r']) : '';
                 if ($ref === '' || preg_match('/^([A-Z]+)(\d+)$/i', $ref, $m) !== 1) {
-                    // Strikt: utan giltigt cell-r-attribut (t.ex. "E10") kan vi inte lita på kolumnpositionen
                     continue;
                 }
 
@@ -137,7 +139,7 @@ final class XlsxReader
                 }
 
                 $type = isset($attrs['t']) ? (string) $attrs['t'] : '';
-                $value = $this->extractCellValue($cell, $type);
+                $value = $this->extractCellValue($cell, $type, $mainNs);
 
                 if ($value !== '') {
                     $hasNonEmpty = true;
@@ -201,18 +203,6 @@ final class XlsxReader
         return $index - 1;
     }
 
-    public static function indexToColumnLetter(int $index): string
-    {
-        $n = $index + 1;
-        $letters = '';
-        while ($n > 0) {
-            $rem = ($n - 1) % 26;
-            $letters = chr(ord('A') + $rem) . $letters;
-            $n = intdiv($n - 1, 26);
-        }
-        return $letters;
-    }
-
     private function loadWorkbookMetadata(): void
     {
         $zip = new ZipArchive();
@@ -234,41 +224,35 @@ final class XlsxReader
                 $this->parseSharedStrings($sharedXmlStr);
             }
 
-            // Mappa rId => normaliserad ZIP-sökväg oavsett om Target är relativ eller absolut
+            // Mappa rId => normaliserad ZIP-sökväg (hanterar både /xl/worksheets/sheet7.xml, xl/worksheets/sheet7.xml och worksheets/sheet7.xml)
             $relsXml = $this->parseXml($relsXmlStr);
+            $relNs = $this->detectMainNamespace($relsXml, self::NS_PKG_REL);
+            $relNodes = $this->childNodes($relsXml, 'Relationship', $relNs);
+
             $relMap = [];
-            $relNodes = $relsXml->children(self::NS_PKG_REL)->Relationship;
-            if (count($relNodes) === 0) {
-                $relNodes = $relsXml->Relationship;
-            }
             foreach ($relNodes as $rel) {
                 $attrs = $rel->attributes();
                 $id = (string) ($attrs['Id'] ?? '');
                 $target = (string) ($attrs['Target'] ?? '');
                 if ($id !== '' && $target !== '') {
-                    $relMap[$id] = $this->resolveZipTarget('xl', $target);
+                    $relMap[$id] = $this->resolveWorksheetZipPath($zip, $target);
                 }
             }
 
             $wbXml = $this->parseXml($workbookXmlStr);
-            $sheetsContainer = $wbXml->children(self::NS_MAIN)->sheets;
-            if (count($sheetsContainer) === 0) {
-                $sheetsContainer = $wbXml->sheets;
-            }
+            $wbMainNs = $this->detectMainNamespace($wbXml);
+            $sheetsContainer = $this->childNodes($wbXml, 'sheets', $wbMainNs);
             if (count($sheetsContainer) === 0) {
                 throw new RuntimeException('Inga arbetsblad hittades i Excel-filen.');
             }
 
-            $sheetNodes = $sheetsContainer->children(self::NS_MAIN)->sheet;
-            if (count($sheetNodes) === 0) {
-                $sheetNodes = $sheetsContainer->sheet;
-            }
+            $sheetNodes = $this->childNodes($sheetsContainer[0], 'sheet', $wbMainNs);
+            $docNamespaces = $wbXml->getNamespaces(true);
 
             foreach ($sheetNodes as $sheet) {
                 $attrs = $sheet->attributes();
-                $relAttrs = $sheet->attributes(self::NS_REL);
                 $name = (string) ($attrs['name'] ?? '');
-                $rId = (string) ($relAttrs['id'] ?? $attrs['id'] ?? '');
+                $rId = $this->extractRelationshipId($sheet, $docNamespaces);
 
                 if ($name !== '' && $rId !== '' && isset($relMap[$rId])) {
                     $this->sheetPaths[$name] = $relMap[$rId];
@@ -280,65 +264,115 @@ final class XlsxReader
     }
 
     /**
+     * @param array<string, string> $docNamespaces
+     */
+    private function extractRelationshipId(SimpleXMLElement $sheet, array $docNamespaces): string
+    {
+        foreach ([self::NS_REL_TRANSITIONAL, self::NS_REL_STRICT] as $nsUri) {
+            $relAttrs = $sheet->attributes($nsUri);
+            if (isset($relAttrs['id']) && (string) $relAttrs['id'] !== '') {
+                return (string) $relAttrs['id'];
+            }
+        }
+
+        foreach ($docNamespaces as $nsUri) {
+            if (str_contains($nsUri, 'relationships')) {
+                $relAttrs = $sheet->attributes($nsUri);
+                if (isset($relAttrs['id']) && (string) $relAttrs['id'] !== '') {
+                    return (string) $relAttrs['id'];
+                }
+            }
+        }
+
+        $attrs = $sheet->attributes();
+        return (string) ($attrs['id'] ?? '');
+    }
+
+    /**
+     * Normaliserar Target-sökvägar (ltrim '/' samt både xl/worksheets/sheet7.xml och worksheets/sheet7.xml)
+     * och verifierar direkt mot ZIP-arkivet.
+     */
+    private function resolveWorksheetZipPath(ZipArchive $zip, string $target): string
+    {
+        $normalized = ltrim(str_replace('\\', '/', trim($target)), '/');
+
+        // Normalisera ev. ".." och "." segment
+        $cleanPath = static function (string $path): string {
+            $parts = explode('/', $path);
+            $stack = [];
+            foreach ($parts as $part) {
+                if ($part === '' || $part === '.') {
+                    continue;
+                }
+                if ($part === '..') {
+                    array_pop($stack);
+                    continue;
+                }
+                $stack[] = $part;
+            }
+            return implode('/', $stack);
+        };
+
+        $candidates = [];
+        if (str_starts_with($normalized, 'xl/')) {
+            $candidates[] = $cleanPath($normalized);
+        } else {
+            $candidates[] = $cleanPath('xl/' . $normalized);
+            $candidates[] = $cleanPath($normalized);
+        }
+
+        foreach ($candidates as $cand) {
+            if ($cand !== '' && $zip->locateName($cand) !== false) {
+                return $cand;
+            }
+        }
+
+        // Fall back till case-insensitive sökning i ZIP-arkivet
+        foreach ($candidates as $cand) {
+            if ($cand !== '' && $zip->locateName($cand, ZipArchive::FL_NOCASE) !== false) {
+                $idx = $zip->locateName($cand, ZipArchive::FL_NOCASE);
+                if ($idx !== false) {
+                    $actual = $zip->getNameIndex($idx);
+                    if (is_string($actual)) {
+                        return $actual;
+                    }
+                }
+            }
+        }
+
+        return $candidates[0] ?? $normalized;
+    }
+
+    /**
      * Parsar xl/sharedStrings.xml med strikt stöd för både vanliga <t>-noder och rich-text <r><t>-noder.
      */
     private function parseSharedStrings(string $xmlContent): void
     {
         $xml = $this->parseXml($xmlContent);
-        $siNodes = $xml->children(self::NS_MAIN)->si;
-        if (count($siNodes) === 0) {
-            $siNodes = $xml->si;
-        }
+        $mainNs = $this->detectMainNamespace($xml);
+        $siNodes = $this->childNodes($xml, 'si', $mainNs);
 
         foreach ($siNodes as $si) {
-            $this->sharedStrings[] = $this->extractRichTextContainer($si);
+            $this->sharedStrings[] = $this->extractRichTextContainer($si, $mainNs);
         }
     }
 
-    private function extractRichTextContainer(SimpleXMLElement $container): string
+    private function extractRichTextContainer(SimpleXMLElement $container, string $mainNs): string
     {
-        $main = $container->children(self::NS_MAIN);
-
-        // Vanlig enkel sträng: <si><t>Text</t></si> eller <is><t>Text</t></is>
-        if (count($main->t) > 0) {
+        $tNodes = $this->childNodes($container, 't', $mainNs);
+        if (count($tNodes) > 0) {
             $parts = [];
-            foreach ($main->t as $tNode) {
+            foreach ($tNodes as $tNode) {
                 $parts[] = (string) $tNode;
             }
             return implode('', $parts);
         }
 
-        // Rich-text-runs: <si><r><rPr>...</rPr><t>Del 1</t></r><r><t>Del 2</t></r></si>
-        if (count($main->r) > 0) {
+        $rNodes = $this->childNodes($container, 'r', $mainNs);
+        if (count($rNodes) > 0) {
             $parts = [];
-            foreach ($main->r as $run) {
-                $runMain = $run->children(self::NS_MAIN);
-                if (count($runMain->t) > 0) {
-                    foreach ($runMain->t as $tNode) {
-                        $parts[] = (string) $tNode;
-                    }
-                } elseif (count($run->t) > 0) {
-                    foreach ($run->t as $tNode) {
-                        $parts[] = (string) $tNode;
-                    }
-                }
-            }
-            return implode('', $parts);
-        }
-
-        // Fallback utan namespace
-        if (count($container->t) > 0) {
-            $parts = [];
-            foreach ($container->t as $tNode) {
-                $parts[] = (string) $tNode;
-            }
-            return implode('', $parts);
-        }
-
-        if (count($container->r) > 0) {
-            $parts = [];
-            foreach ($container->r as $run) {
-                foreach ($run->t as $tNode) {
+            foreach ($rNodes as $run) {
+                foreach ($this->childNodes($run, 't', $mainNs) as $tNode) {
                     $parts[] = (string) $tNode;
                 }
             }
@@ -348,58 +382,81 @@ final class XlsxReader
         return '';
     }
 
-    private function extractCellValue(SimpleXMLElement $cell, string $type): string
+    /**
+     * Läser cellvärdet ur en <c>-nod oavsett om cellen är sharedString (s), formelsträng (str),
+     * inlineStr, boolean (b) eller numeriskt/cachat formelvärde (n / utan t-attribut med syskonnoden <f>).
+     */
+    private function extractCellValue(SimpleXMLElement $cell, string $type, string $mainNs): string
     {
-        $main = $cell->children(self::NS_MAIN);
-        $vNode = count($main->v) > 0 ? $main->v : (count($cell->v) > 0 ? $cell->v : null);
+        $vNodes = $this->childNodes($cell, 'v', $mainNs);
+        $vVal = count($vNodes) > 0 ? (string) $vNodes[0] : null;
 
         if ($type === 's') {
-            $idx = $vNode !== null ? (int) (string) $vNode : -1;
+            $idx = $vVal !== null && is_numeric(trim($vVal)) ? (int) trim($vVal) : -1;
             return trim($this->sharedStrings[$idx] ?? '');
         }
 
         if ($type === 'inlineStr') {
-            $isNode = count($main->is) > 0 ? $main->is : (count($cell->is) > 0 ? $cell->is : null);
-            return $isNode !== null ? trim($this->extractRichTextContainer($isNode)) : '';
+            $isNodes = $this->childNodes($cell, 'is', $mainNs);
+            return count($isNodes) > 0 ? trim($this->extractRichTextContainer($isNodes[0], $mainNs)) : '';
         }
 
         if ($type === 'str') {
-            return $vNode !== null ? trim((string) $vNode) : '';
+            return $vVal !== null ? trim($vVal) : '';
         }
 
         if ($type === 'b') {
-            return ((string) $vNode) === '1' ? 'TRUE' : 'FALSE';
+            return $vVal !== null && trim($vVal) === '1' ? '1' : '0';
         }
 
         if ($type === 'e') {
-            // Formel-felvärden som #N/A eller #REF! ignoreras som tomma
             return '';
         }
 
-        return $vNode !== null ? trim((string) $vNode) : '';
+        // Utan t-attribut eller t="n" (inkl. formelceller där <f> och cachat <v> samexisterar)
+        return $vVal !== null ? trim($vVal) : '';
     }
 
-    private function resolveZipTarget(string $baseDir, string $target): string
+    private function detectMainNamespace(SimpleXMLElement $xml, string $default = self::NS_MAIN_TRANSITIONAL): string
     {
-        $normalized = str_replace('\\', '/', trim($target));
-        if (str_starts_with($normalized, '/')) {
-            return ltrim($normalized, '/');
+        $namespaces = $xml->getDocNamespaces(false);
+        if (isset($namespaces['']) && $namespaces[''] !== '') {
+            return $namespaces[''];
+        }
+        $all = $xml->getDocNamespaces(true);
+        foreach ($all as $uri) {
+            if (is_string($uri) && $uri !== '' && !str_contains($uri, 'relationships')) {
+                return $uri;
+            }
+        }
+        return $default;
+    }
+
+    /**
+     * @return list<SimpleXMLElement>
+     */
+    private function childNodes(SimpleXMLElement $parent, string $localName, string $mainNs): array
+    {
+        $nodes = [];
+
+        if ($mainNs !== '') {
+            $nsChildren = $parent->children($mainNs)->{$localName};
+            if (count($nsChildren) > 0) {
+                foreach ($nsChildren as $child) {
+                    $nodes[] = $child;
+                }
+                return $nodes;
+            }
         }
 
-        $segments = explode('/', trim($baseDir, '/') . '/' . $normalized);
-        $resolved = [];
-        foreach ($segments as $seg) {
-            if ($seg === '' || $seg === '.') {
-                continue;
+        $plain = $parent->{$localName};
+        if (count($plain) > 0) {
+            foreach ($plain as $child) {
+                $nodes[] = $child;
             }
-            if ($seg === '..') {
-                array_pop($resolved);
-                continue;
-            }
-            $resolved[] = $seg;
         }
 
-        return implode('/', $resolved);
+        return $nodes;
     }
 
     private function parseXml(string $xmlContent): SimpleXMLElement
@@ -419,7 +476,7 @@ final class XlsxReader
 
     private function normalizeSheetName(string $name): string
     {
-        $lower = mb_strtolower(trim($name), 'UTF-8');
-        return preg_replace('/\s+/u', ' ', $lower) ?? $lower;
+        $collapsed = preg_replace('/\s+/u', ' ', str_replace("\u{00A0}", ' ', trim($name))) ?? trim($name);
+        return mb_strtolower($collapsed, 'UTF-8');
     }
 }

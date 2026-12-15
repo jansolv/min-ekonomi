@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.3)
+# Användarguide: Min Ekonomi (v1.4)
 
-> **Version:** v1.3 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.4 | **Senast uppdaterad:** 2026-12-15
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -43,8 +43,8 @@
   - Bygg familjens två-nivåers kategoriträd (Huvudkategorier med flödestyp + Underkategorier), eller klicka på **Ladda svensk standardmall (13 / 43)** för att komma igång på ett klick.
 - **Engångsimport från Excel (`FAMILY_ADMIN` under `/admin` → *Excel Seed-import*):**
   1. Ladda upp `Ekonomiuppföljning v4.xlsm` (fliken *Hjälp data*, rad 2 rubriker, data fr.o.m. rad 3): kolumn **A–C** (konton) ignoreras helt; kolumn **E** (*Underkategori*) och **F** (*Huvudkategori*) importerar samtliga 13 huvudkategorier och 43 underkategorier, medan kolumn **H** (*Innehåller*) och **I** (*Kategori*) importerar de 232 prioriterade reglerna (där *Ellevio* och *Fortum* flaggas automatiskt med `always_review = 1`).
-  2. Ladda upp `Budgetuträkning 2026 ny.xlsx` (fliken *Inmatning budget*, rad 1 rubriker, data fr.o.m. rad 2): kolumn **A** (*Typ*), **B** (*Huvudkategori*), **C** (*Kategori*), **D** (*År* 2025/2026) samt **E–P** (*Januari–December*). Saknade kategorier skapas automatiskt under sin huvudkategori så ingen budgetrad hoppas över.
-  3. Importkvittot visar totalt antal huvud-/underkategorier, regler, budgetrader per år samt eventuella ommatchade rader. Vid behov kan du klicka på **Rensa oanvända felimporterade kategorier** (eller låta rutan för automatisk rensning vara ikryssad) för att säkert ta bort oanvända kontonamn utan transaktioner eller aktiva budgetbelopp.
+  2. Ladda upp `Budgetuträkning 2026 ny.xlsx` (fliken *Inmatning budget*, rad 1 rubriker, data fr.o.m. rad 2): kolumn **A** (*Typ*), **B** (*Huvudkategori*), **C** (*Kategori*), **D** (*År* 2025/2026) samt **E–P** (*Januari–December*). Även formelceller och rader med `0 kr` i alla månader importeras, och saknade kategorier skapas automatiskt under sin huvudkategori så att de syns i både kategorilistan och budgetmatrisen.
+  3. Importkvittot visar vilken flik som lästes, antal skannade datarader, nya respektive befintliga huvud- och underkategorier, antal regler, budgetrader per år samt eventuella överhoppade rader (radnummer + anledning). Vid behov kan du klicka på **Rensa oanvända felimporterade kategorier** (eller låta automatisk rensning vara ikryssad) för att säkert ta bort oanvända kontonamn.
   4. Uppladdade källfiler raderas automatiskt och omedelbart efter importen; inga banktransaktioner importeras från Excel.
 - **Arbeta i 12-månaders budgetmatrisen (`/budget` — redigering `FAMILY_ADMIN`, läsning `FAMILY_MEMBER`):**
   - Navigera mellan celler med piltangenter, `Tab` och `Enter`; ändringar sparas automatiskt när du lämnar cellen.
@@ -97,3 +97,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.1 | 2026-12-15 | Dokumenterade visning av applikationsversion i gränssnittet samt införde standardiserad dokumentversionshantering. |
 | v1.2 | 2026-12-15 | Fyllde i Avsnitt 3 (Konton, Skulder, Fordringar & Familjemedlemmar) och Avsnitt 4 (Kategorier, Excel Seed-import, Budgetmatris, Revidering & Helårsprognos) för Fas 1.2. |
 | v1.3 | 2026-12-15 | Dokumenterade låst kolumnmappning för Excel Seed (`Hjälp data` E/F & H/I, `Inmatning budget` A–P), utökat importkvitto per år samt säker rensning av oanvända felimporterade kontokategorier. |
+| v1.4 | 2026-12-15 | Uppdaterade Excel Seed-guiden med stöd för formelceller, 0-kr-rader samt utökad importdiagnostik (läst flik, skannade rader, nya/befintliga kategorier och överhoppade rader). |

@@ -157,6 +157,18 @@ $assert($elCat['variance_ytd_sek'] === '-1500.00', 'YTD-avvikelse Hus - el = -15
 $assert($result['summary']['saving']['annual_budget_sek'] === '132000.00', 'Totalt sparande årsbudget = 132000.00');
 $assert($result['summary']['savings_rate_pct']['annual_budget_pct'] === '21.0', 'Sparkvot årsbudget = 21.0 %');
 
+// Verifiera att BudgetAndForecastEngine visar aktiva kategorier även helt utan budget_lines / med 0 kr
+$treeWithZero = array_merge($tree, [[
+    'id' => 4, 'name' => 'Båt', 'flow_type' => 'EXPENSE', 'color_hex' => '#2563EB',
+    'categories' => [['id' => 40, 'name' => 'Båt - underhåll']],
+]]);
+$resWithZero = BudgetAndForecastEngine::computeMatrixAndForecast($treeWithZero, $versions, $lines, $actuals, 3);
+$boatCat = $resWithZero['groups'][3]['categories'][0] ?? null;
+$assert(
+    $boatCat !== null && $boatCat['annual_budget_sek'] === '0.00' && count($boatCat['months']) === 12,
+    'BudgetAndForecastEngine visar aktiva kategorier med 0,00 kr / utan budget_lines i alla 12 månader'
+);
+
 // -----------------------------------------------------------------------------
 // 4. ExcelSeedImporter + XlsxReader (exakt kolumnlayout + glesa XML-rader + rich-text sharedStrings)
 // -----------------------------------------------------------------------------
@@ -222,6 +234,31 @@ $assert(($budget2026[1]['months'][1] ?? '') === '2500.00', '2026 gles budgetrad 
 $assert(($budget2026[1]['months'][6] ?? '') === '0.00', '2026 utelämnad cell (Jun) = 0.00');
 $assert(($budget2026[1]['months'][7] ?? '') === '0.00', '2026 vetenskaplig notation (1.1368E-13) normaliseras säkert till 0.00');
 $assert(($budget2026[1]['months'][12] ?? '') === '3100.00', '2026 gles budgetrad kolumn P (Dec) = 3100.00');
+
+// -----------------------------------------------------------------------------
+// 5. Formelceller (t="str" & <f>+<v>), sheet7-sökväg utan '/', saknad P1-rubrik samt 0-kr-rader
+// -----------------------------------------------------------------------------
+$tmpFormulaXlsx = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'minekonomi_formula_test_' . bin2hex(random_bytes(6)) . '.xlsx';
+createFormulaAndZeroBudgetXlsx($tmpFormulaXlsx);
+
+$parsedFormula = $importer->parseAndCleanupFile($tmpFormulaXlsx, ExcelSeedImporter::MODE_BUDGET, null, 'Budgetuträkning 2026 ny.xlsx');
+$assert(!is_file($tmpFormulaXlsx), 'Formeltest-.xlsx raderades omedelbart (unlink)');
+$assert($parsedFormula['sheet_name'] === 'Inmatning budget', 'Diagnostik rapporterar läst fliknamn "Inmatning budget"');
+$assert($parsedFormula['rows_scanned'] === 4, 'Diagnostik rapporterar exakt antal skannade datarader (4)');
+
+$f2026 = $parsedFormula['budget_data']['years'][2026] ?? [];
+$assert(count($f2026) === 3, 'Alla 3 giltiga rader i Inmatning budget importerades (inkl. två rader med 0 kr i alla 12 månader)');
+
+$byCatName = [];
+foreach ($f2026 as $entry) {
+    $byCatName[$entry['category']] = $entry;
+}
+$assert(isset($byCatName['Båt']) && count($byCatName['Båt']['months']) === 12, '0-kr-rad "Båt" (t="str" formelcell) importerades med alla 12 månader');
+$assert(($byCatName['Båt']['months'][12] ?? '') === '0.00', '0-kr-rad "Båt" har 0.00 i december (trots saknad P1-rubrik)');
+$assert(isset($byCatName['Vitvaror och hemelektronik']) && ($byCatName['Vitvaror och hemelektronik']['months'][1] ?? '') === '0.00', '0-kr-rad "Vitvaror och hemelektronik" importerades');
+$assert(isset($byCatName['Nfj - el']) && ($byCatName['Nfj - el']['months'][1] ?? '') === '1250.00', 'Cachat formelvärde (<f>+<v> utan t) i kolumn E lästes som 1250.00');
+$assert(($byCatName['Nfj - el']['months'][12] ?? '') === '1800.00', 'Kolumn P (december) lästes som 1800.00 även utan rubriktext i P1');
+$assert(count($parsedFormula['budget_data']['skipped_rows']) === 1, 'Ogiltig rad utan 4-siffrigt årtal i kolumn D rapporteras i skipped_rows');
 
 echo "\nResultat Fas 1.2: {$passed} godkända, {$failed} misslyckade.\n";
 exit($failed > 0 ? 1 : 0);
@@ -393,6 +430,89 @@ function createRealisticSeedXlsx(string $path): void
       <c r="E4"><v>-2500</v></c>
       <c r="K4"><v>1.13686837721616E-13</v></c>
       <c r="P4"><v>-3100</v></c>
+    </row>
+  </sheetData>
+</worksheet>');
+
+    $zip->close();
+}
+
+/**
+ * Skapar test-.xlsx med fliken "Inmatning budget" på xl/worksheets/sheet7.xml (utan inledande '/'),
+ * t="str"-formelceller, numeriska <f>+<v>-formler, saknad rubrik i P1 samt rader med 0 kr i alla 12 månader.
+ */
+function createFormulaAndZeroBudgetXlsx(string $path): void
+{
+    $zip = new ZipArchive();
+    if ($zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+        throw new RuntimeException('Kunde inte skapa formeltest-.xlsx');
+    }
+
+    $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet7.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+</Types>');
+
+    $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>');
+
+    $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="Inmatning budget" sheetId="7" r:id="rId7"/>
+  </sheets>
+</workbook>');
+
+    // Target="xl/worksheets/sheet7.xml" UTAN inledande snedstreck (verkligt Excel-kantfall!)
+    $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="xl/worksheets/sheet7.xml"/>
+</Relationships>');
+
+    // P1 saknas medvetet i rubrikraden; t="str" formler + <f>+<v> numerisk formel + 0-kr-rader + 1 ogiltig rad
+    $zip->addFromString('xl/worksheets/sheet7.xml', '<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>Typ</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>Huvudkategori</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>Kategori</t></is></c>
+      <c r="D1" t="inlineStr"><is><t>År</t></is></c>
+      <c r="E1" t="inlineStr"><is><t>Januari</t></is></c>
+      <c r="O1" t="inlineStr"><is><t>November</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" t="str"><f>IF(TRUE,"Kostnad","")</f><v>Kostnad</v></c>
+      <c r="B2" t="str"><f>VLOOKUP(C2,Ref!A:B,2,0)</f><v>Båt</v></c>
+      <c r="C2" t="str"><f>Ref!A10</f><v>Båt</v></c>
+      <c r="D2" t="n"><v>2026</v></c>
+      <c r="E2"><f>0</f><v>0</v></c>
+      <c r="P2"><f>0</f><v>0</v></c>
+    </row>
+    <row r="3">
+      <c r="A3" t="inlineStr"><is><t>Kostnad</t></is></c>
+      <c r="B3" t="inlineStr"><is><t>Sällan  köp</t></is></c>
+      <c r="C3" t="inlineStr"><is><t>Vitvaror och  hemelektronik</t></is></c>
+      <c r="D3"><v>2026.0</v></c>
+    </row>
+    <row r="4">
+      <c r="A4" t="inlineStr"><is><t>Kostnad</t></is></c>
+      <c r="B4" t="str"><f>Ref!B12</f><v>Norrfjärd</v></c>
+      <c r="C4" t="str"><f>Ref!A12</f><v>Nfj - el</v></c>
+      <c r="D4"><v>2026</v></c>
+      <c r="E4"><f>1000+250</f><v>1250</v></c>
+      <c r="P4"><f>1500+300</f><v>1800</v></c>
+    </row>
+    <row r="5">
+      <c r="A5" t="inlineStr"><is><t>Summa</t></is></c>
+      <c r="B5" t="inlineStr"><is><t>Totalt</t></is></c>
+      <c r="C5" t="inlineStr"><is><t>Totalt alla</t></is></c>
+      <c r="D5" t="inlineStr"><is><t>—</t></is></c>
     </row>
   </sheetData>
 </worksheet>');

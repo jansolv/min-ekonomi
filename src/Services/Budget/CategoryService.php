@@ -44,7 +44,12 @@ final class CategoryService
                  FROM category_groups
                  WHERE family_id = :fid';
         if (!$includeInactive) {
-            $gSql .= ' AND is_active = 1';
+            $gSql .= ' AND (is_active = 1 OR EXISTS (
+                SELECT 1 FROM categories c
+                WHERE c.family_id = category_groups.family_id
+                  AND c.category_group_id = category_groups.id
+                  AND c.is_active = 1
+            ))';
         }
         $gSql .= ' ORDER BY sort_order ASC, name ASC';
 

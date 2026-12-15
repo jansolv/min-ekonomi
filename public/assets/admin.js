@@ -383,13 +383,13 @@ window.MinEkonomiAdmin = (() => {
             </div>`
           : '';
 
-      const unmatched = s.unmatched_rows || [];
-      const unmatchedHtml =
-        unmatched.length > 0
+      const skipped = s.skipped_rows || s.unmatched_rows || [];
+      const skippedHtml =
+        skipped.length > 0
           ? `<div class="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
-              <div class="font-semibold">Ommatchade rader (${s.unmatched_count || unmatched.length} st):</div>
-              <ul class="mt-1.5 list-disc pl-5 space-y-0.5 max-h-36 overflow-y-auto">
-                ${unmatched
+              <div class="font-semibold">Överhoppade rader (${s.skipped_count ?? s.unmatched_count ?? skipped.length} st):</div>
+              <ul class="mt-1.5 list-disc pl-5 space-y-0.5 max-h-40 overflow-y-auto">
+                ${skipped
                   .map(
                     (u) =>
                       `<li><span class="tabular-nums">Rad ${esc(u.row)}</span> (${esc(u.sheet || '')}): <strong>${esc(u.value)}</strong> — ${esc(u.reason)}</li>`
@@ -399,35 +399,47 @@ window.MinEkonomiAdmin = (() => {
             </div>`
           : '';
 
+      const sheetDiag = receipt.sheet_name || s.sheet_name || '—';
+      const rowsScanned = receipt.rows_scanned ?? s.rows_scanned ?? 0;
+
       receiptHtml = `
         <div class="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-950">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="font-semibold">Import slutförd — ${esc(receipt.filename)} (Batch #${receipt.batch_id})</span>
+            <div>
+              <span class="font-semibold">Import slutförd — ${esc(receipt.filename)} (Batch #${receipt.batch_id})</span>
+              <div class="mt-0.5 text-xs text-emerald-800 tabular-nums">
+                Läst flik: <strong>${esc(sheetDiag)}</strong> · Skannade datarader: <strong>${rowsScanned}</strong>
+              </div>
+            </div>
             <span class="rounded-full bg-emerald-100 border border-emerald-300 px-2 py-0.5 text-xs font-medium text-emerald-800">
               ${receipt.source_deleted ? '✓ Källfil raderad omedelbart' : 'Källfil rensad'}
             </span>
           </div>
-          <div class="mt-2.5 grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+          <div class="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
             <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
               <div class="text-slate-500">Huvudkategorier</div>
-              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.groups_total ?? s.groups_created ?? 0} <span class="text-xs font-normal text-emerald-700">(+${s.groups_created ?? 0} nya)</span></div>
+              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.groups_total ?? 0}</div>
+              <div class="text-[11px] text-slate-600 tabular-nums">+${s.groups_created ?? 0} nya · ${s.groups_existing ?? 0} befintliga</div>
             </div>
             <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
               <div class="text-slate-500">Underkategorier</div>
-              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.categories_total ?? s.categories_created ?? 0} <span class="text-xs font-normal text-emerald-700">(+${s.categories_created ?? 0} nya)</span></div>
+              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.categories_total ?? 0}</div>
+              <div class="text-[11px] text-slate-600 tabular-nums">+${s.categories_created ?? 0} nya · ${s.categories_existing ?? 0} befintliga</div>
             </div>
             <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
               <div class="text-slate-500">Kategoriregler</div>
-              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.rules_upserted ?? 0} <span class="text-xs font-normal text-emerald-700">(${s.rules_created ?? 0} nya)</span></div>
+              <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.rules_upserted ?? 0}</div>
+              <div class="text-[11px] text-slate-600 tabular-nums">+${s.rules_created ?? 0} nya · ${s.rules_updated ?? 0} uppdaterade</div>
             </div>
             <div class="rounded-lg bg-white/80 p-2.5 border border-emerald-200">
               <div class="text-slate-500">Budgetceller</div>
               <div class="mt-0.5 text-base font-bold tabular-nums text-slate-900">${s.budget_lines_upserted ?? 0}</div>
+              <div class="text-[11px] text-slate-600 tabular-nums">${yearKeys.length > 0 ? yearKeys.join(', ') : '—'}</div>
             </div>
           </div>
           ${budgetPerYearHtml}
           ${cleanupNote}
-          ${unmatchedHtml}
+          ${skippedHtml}
         </div>
       `;
     }
@@ -509,13 +521,9 @@ window.MinEkonomiAdmin = (() => {
             <div>
               <span class="inline-flex rounded bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">Steg 2 · Fliken "Inmatning budget" (kolumn A–P)</span>
               <h3 class="mt-2 text-base font-semibold text-slate-900">Månadsbudgetar (2025–2026)</h3>
-              <p class="mt-1 text-xs text-slate-500">Ladda upp <code>Budgetuträkning 2026 ny.xlsx</code>. Läser A=Typ, B=Huvudkategori, C=Kategori, D=År, E–P=Jan–Dec. Saknade kategorier skapas automatiskt under sin huvudkategori.</p>
+              <p class="mt-1 text-xs text-slate-500">Ladda upp <code>Budgetuträkning 2026 ny.xlsx</code>. Läser A=Typ, B=Huvudkategori, C=Kategori, D=År, E–P=Jan–Dec (även 0-kr-rader och formelceller). Saknade kategorier skapas automatiskt.</p>
             </div>
             <input type="hidden" name="mode" value="BUDGET">
-            <div class="flex items-center gap-2">
-              <label for="seed-fallback-year" class="text-xs text-slate-600 shrink-0">Reservår (om kolumn D är tom):</label>
-              <input id="seed-fallback-year" type="number" name="budget_year" value="2026" min="2020" max="2035" class="w-24 rounded-md border border-slate-300 px-2.5 py-1 text-xs tabular-nums">
-            </div>
             <input type="file" name="file" accept=".xlsx,.xlsm" required class="block w-full rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3 text-xs text-slate-700 file:mr-3 file:rounded-md file:border-0 file:bg-teal-700 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-teal-800">
             <button type="submit" class="w-full rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
               Importera månadsbudgetar

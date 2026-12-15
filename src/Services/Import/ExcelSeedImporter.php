@@ -24,7 +24,8 @@ use Throwable;
  *     * E = Underkategori (Kategorier), F = Huvudkategori (Huvud kategori)
  *     * H = Innehåller (pattern), I = Kategori (matchas mot underkategori i kolumn E/DB)
  * - Inmatning budget (rad 1 = rubriker, data fr.o.m. rad 2):
- *     * A = Typ, B = Huvudkategori, C = Kategori, D = År, E–P = Januari..December
+ *     * A = Typ, B = Huvudkategori, C = Kategori, D = År (4-siffrigt heltal), E–P = Januari (1)..December (12)
+ *     * Hoppar ALDRIG över rader bara för att månadsbeloppen är 0 kr.
  *
  * Säkerhetskrav:
  * - Importerar ALDRIG historiska transaktioner från Excel-filerna.
@@ -64,7 +65,7 @@ final class ExcelSeedImporter
         'vattenfall',
     ];
 
-    /** Strikt månadsmappning för Inmatning budget: kolumn E (mån 1) till P (mån 12) */
+    /** Strikt månadsmappning för Inmatning budget: kolumn E (mån 1) till P (mån 12), oberoende av rubriktext i rad 1 */
     private const BUDGET_MONTH_COLUMNS = [
         'E' => 1,
         'F' => 2,
@@ -95,19 +96,7 @@ final class ExcelSeedImporter
      * Parsar en temporär .xlsx/.xlsm-fil och RADERAR den omedelbart i try ... finally.
      * Kan användas fristående i CLI-tester utan databas.
      *
-     * @return array{
-     *   sheets_found: list<string>,
-     *   rules_data: array{
-     *     categories: list<array{row: int, group: string, flow_type: string, category: string}>,
-     *     rules: list<array{row: int, priority: int, pattern: string, category: string, group: ?string, always_review: bool}>,
-     *     detected_account_names: list<string>,
-     *     unmatched_rows: list<array<string, mixed>>
-     *   },
-     *   budget_data: array{
-     *     years: array<int, list<array{row: int, type: string, group: string, flow_type: string, category: string, months: array<int, string>}>>,
-     *     unmatched_rows: list<array<string, mixed>>
-     *   }
-     * }
+     * @return array<string, mixed>
      */
     public function parseAndCleanupFile(
         string $tmpFilePath,
@@ -123,16 +112,20 @@ final class ExcelSeedImporter
         try {
             $reader = new XlsxReader($tmpFilePath);
             $sheetsFound = $reader->getSheetNames();
+            $sheetsRead = [];
+            $rowsScanned = 0;
 
             $rulesData = [
                 'categories'             => [],
                 'rules'                  => [],
                 'detected_account_names' => [],
-                'unmatched_rows'         => [],
+                'skipped_rows'           => [],
+                'rows_scanned'           => 0,
             ];
             $budgetData = [
-                'years'          => [],
-                'unmatched_rows' => [],
+                'years'        => [],
+                'skipped_rows' => [],
+                'rows_scanned' => 0,
             ];
 
             $helpSheet = $reader->findSheetName('Hjälp data')
@@ -145,16 +138,25 @@ final class ExcelSeedImporter
                     throw new RuntimeException('Kunde inte hitta fliken "Hjälp data" i uppladdad Excel-fil.');
                 }
                 $rowsByCol = $reader->readSheetRowsByColumnLetter($helpSheet);
-                $rulesData = self::parseHelpDataSheet($rowsByCol);
+                $rulesData = self::parseHelpDataSheet($rowsByCol, $helpSheet);
+                $sheetsRead[] = [
+                    'sheet_name'   => $helpSheet,
+                    'rows_scanned' => $rulesData['rows_scanned'],
+                ];
+                $rowsScanned += $rulesData['rows_scanned'];
             }
 
             if ($resolvedMode === self::MODE_BUDGET || ($resolvedMode === self::MODE_AUTO && $budgetSheet !== null)) {
                 if ($budgetSheet === null) {
                     throw new RuntimeException('Kunde inte hitta fliken "Inmatning budget" i uppladdad Excel-fil.');
                 }
-                $inferredYear = $fallbackBudgetYear ?? self::inferYearFromFilename($originalFilename) ?? (int) date('Y');
                 $rowsByCol = $reader->readSheetRowsByColumnLetter($budgetSheet);
-                $budgetData = self::parseBudgetInputSheet($rowsByCol, $inferredYear);
+                $budgetData = self::parseBudgetInputSheet($rowsByCol, $budgetSheet);
+                $sheetsRead[] = [
+                    'sheet_name'   => $budgetSheet,
+                    'rows_scanned' => $budgetData['rows_scanned'],
+                ];
+                $rowsScanned += $budgetData['rows_scanned'];
             }
 
             if (
@@ -167,7 +169,12 @@ final class ExcelSeedImporter
                 );
             }
 
+            $sheetNamesRead = array_map(static fn (array $s): string => (string) $s['sheet_name'], $sheetsRead);
+
             return [
+                'sheet_name'   => implode(', ', $sheetNamesRead),
+                'sheets_read'  => $sheetsRead,
+                'rows_scanned' => $rowsScanned,
                 'sheets_found' => $sheetsFound,
                 'rules_data'   => $rulesData,
                 'budget_data'  => $budgetData,
@@ -263,6 +270,9 @@ final class ExcelSeedImporter
             return [
                 'batch_id'       => $batchId,
                 'filename'       => $safeFilename,
+                'sheet_name'     => $parsed['sheet_name'],
+                'sheets_read'    => $parsed['sheets_read'],
+                'rows_scanned'   => $parsed['rows_scanned'],
                 'source_deleted' => !is_file($tmpFilePath),
                 'sheets_found'   => $parsed['sheets_found'],
                 'stats'          => $stats,
@@ -288,7 +298,7 @@ final class ExcelSeedImporter
 
     /**
      * Säker rensning av felimporterade kontokategorier för verifierad familj.
-     * Raderar ENDAST kategorier vars namn matchar kända kontonamn eller familjens accounts.display_name
+     * Raderar ENDAST kategorier vars namn eller föräldragrupp matchar kända kontonamn eller familjens accounts.display_name
      * OCH som helt saknar kopplade banktransaktioner, splittar eller budgetrader med belopp != 0.
      *
      * @param list<string> $extraAccountNames
@@ -339,7 +349,6 @@ final class ExcelSeedImporter
                 }
             }
 
-            // Hämta familjens kategorier (inkl. huvudkategorins namn) och kontrollera om kategori eller föräldragrupp är ett kontonamn
             $catStmt = $tx->prepare(
                 'SELECT c.id, c.name, g.name AS group_name
                  FROM categories c
@@ -387,7 +396,6 @@ final class ExcelSeedImporter
                     : $cname;
             }
 
-            // Rensa tomma huvudkategorier som matchar kontonamn/banknamn (och helt saknar underkategorier)
             $grpStmt = $tx->prepare(
                 'SELECT g.id, g.name, (SELECT COUNT(*) FROM categories c WHERE c.family_id = g.family_id AND c.category_group_id = g.id) AS cat_count
                  FROM category_groups g
@@ -444,37 +452,39 @@ final class ExcelSeedImporter
      * - Kolumn E = Underkategori (Kategorier), Kolumn F = Huvudkategori (Huvud kategori)
      * - Kolumn H = Innehåller (pattern), Kolumn I = Kategori (matchas mot underkategori i kolumn E)
      *
-     * @param array<int, array<string, string>> $rowsByCol [excelRowNumber => ['E' => '...', 'F' => '...', 'H' => '...', 'I' => '...']]
+     * @param array<int, array<string, string>> $rowsByCol
      * @return array{
      *   categories: list<array{row: int, group: string, flow_type: string, category: string}>,
      *   rules: list<array{row: int, priority: int, pattern: string, category: string, group: ?string, always_review: bool}>,
      *   detected_account_names: list<string>,
-     *   unmatched_rows: list<array<string, mixed>>
+     *   skipped_rows: list<array<string, mixed>>,
+     *   rows_scanned: int
      * }
      */
-    public static function parseHelpDataSheet(array $rowsByCol): array
+    public static function parseHelpDataSheet(array $rowsByCol, string $sheetLabel = 'Hjälp data'): array
     {
         $categories = [];
-        $categoriesByLower = []; // norm(category) => group
+        $categoriesByLower = [];
         $seenCatPairs = [];
         $rules = [];
         $detectedAccounts = [];
-        $unmatchedRows = [];
+        $skippedRows = [];
+        $rowsScanned = 0;
 
-        // Steg 1: Läs kategorilistan strikt från kolumn E (underkategori) & F (huvudkategori), fr.o.m. rad 3
         foreach ($rowsByCol as $rowNum => $row) {
             if ($rowNum < 3) {
                 continue;
             }
+            $rowsScanned++;
 
             // Samla kontonamn från kolumn B enbart för att kunna städa ev. tidigare felimporter (aldrig som kategorier!)
-            $colB = trim((string) ($row['B'] ?? ''));
+            $colB = self::cleanLabel((string) ($row['B'] ?? ''));
             if ($colB !== '' && !self::isHeaderLiteral($colB)) {
                 $detectedAccounts[self::normalizeKey($colB)] = $colB;
             }
 
-            $subCat = trim((string) ($row['E'] ?? ''));
-            $mainGroup = trim((string) ($row['F'] ?? ''));
+            $subCat = self::cleanLabel((string) ($row['E'] ?? ''));
+            $mainGroup = self::cleanLabel((string) ($row['F'] ?? ''));
 
             if ($subCat === '' && $mainGroup === '') {
                 continue;
@@ -484,8 +494,8 @@ final class ExcelSeedImporter
             }
 
             if ($subCat !== '' && $mainGroup === '') {
-                $unmatchedRows[] = [
-                    'sheet'  => 'Hjälp data',
+                $skippedRows[] = [
+                    'sheet'  => $sheetLabel,
                     'row'    => $rowNum,
                     'type'   => 'category',
                     'value'  => $subCat,
@@ -513,14 +523,14 @@ final class ExcelSeedImporter
             }
         }
 
-        // Steg 2: Läs automatisk kategorimappning strikt från kolumn H (Innehåller) & I (Kategori), fr.o.m. rad 3
+        // Läs regler strikt från kolumn H (Innehåller) & I (Kategori), fr.o.m. rad 3
         foreach ($rowsByCol as $rowNum => $row) {
             if ($rowNum < 3) {
                 continue;
             }
 
-            $pattern = trim((string) ($row['H'] ?? ''));
-            $targetCat = trim((string) ($row['I'] ?? ''));
+            $pattern = self::cleanLabel((string) ($row['H'] ?? ''));
+            $targetCat = self::cleanLabel((string) ($row['I'] ?? ''));
 
             if ($pattern === '' && $targetCat === '') {
                 continue;
@@ -530,8 +540,8 @@ final class ExcelSeedImporter
             }
 
             if ($pattern === '' || $targetCat === '') {
-                $unmatchedRows[] = [
-                    'sheet'  => 'Hjälp data',
+                $skippedRows[] = [
+                    'sheet'  => $sheetLabel,
                     'row'    => $rowNum,
                     'type'   => 'rule',
                     'value'  => $pattern !== '' ? $pattern : $targetCat,
@@ -557,75 +567,81 @@ final class ExcelSeedImporter
             'categories'             => $categories,
             'rules'                  => $rules,
             'detected_account_names' => array_values($detectedAccounts),
-            'unmatched_rows'         => $unmatchedRows,
+            'skipped_rows'           => $skippedRows,
+            'rows_scanned'           => $rowsScanned,
         ];
     }
 
     /**
      * Låst parser för Budgetuträkning 2026 ny.xlsx → fliken "Inmatning budget".
-     * - Rad 1 = rubriker, data fr.o.m. rad 2
-     * - Kolumn A = Typ (Intäkt, Kostnad m.fl.)
+     * - Rad 1 = rubriker (förlitar sig INTE på rubriktext i P1), data fr.o.m. rad 2
+     * - Kolumn A = Typ (Intäkt, Kostnad, Sparande, etc.)
      * - Kolumn B = Huvudkategori
      * - Kolumn C = Kategori (underkategori)
-     * - Kolumn D = År (t.ex. 2025, 2026)
-     * - Kolumn E–P = Januari (mån 1) till December (mån 12)
+     * - Kolumn D = År (giltigt 4-siffrigt heltal, t.ex. 2025 eller 2026)
+     * - Kolumn E–P = Januari (1) till December (12)
+     * - Hoppar ALDRIG över en giltig rad bara för att Jan–Dec är 0 kr.
      *
      * @param array<int, array<string, string>> $rowsByCol
      * @return array{
      *   years: array<int, list<array{row: int, type: string, group: string, flow_type: string, category: string, months: array<int, string>}>>,
-     *   unmatched_rows: list<array<string, mixed>>
+     *   skipped_rows: list<array<string, mixed>>,
+     *   rows_scanned: int
      * }
      */
-    public static function parseBudgetInputSheet(array $rowsByCol, int $fallbackYear): array
+    public static function parseBudgetInputSheet(array $rowsByCol, string $sheetLabel = 'Inmatning budget'): array
     {
         $years = [];
-        $unmatchedRows = [];
+        $skippedRows = [];
+        $rowsScanned = 0;
 
         foreach ($rowsByCol as $rowNum => $row) {
             if ($rowNum < 2) {
                 continue;
             }
+            $rowsScanned++;
 
-            $typeCol = trim((string) ($row['A'] ?? ''));
-            $groupCol = trim((string) ($row['B'] ?? ''));
-            $catCol = trim((string) ($row['C'] ?? ''));
+            $typeCol = self::cleanLabel((string) ($row['A'] ?? ''));
+            $groupCol = self::cleanLabel((string) ($row['B'] ?? ''));
+            $catCol = self::cleanLabel((string) ($row['C'] ?? ''));
             $yearRaw = trim((string) ($row['D'] ?? ''));
 
-            if ($groupCol === '' && $catCol === '') {
-                continue;
-            }
-            if (self::isHeaderLiteral($groupCol) || self::isHeaderLiteral($catCol) || self::isSummaryRowLabel($catCol) || self::isSummaryRowLabel($groupCol)) {
+            // Helt tom datarad i A–D: hoppa tyst om inga meningsfulla kolumner finns
+            if ($typeCol === '' && $groupCol === '' && $catCol === '' && $yearRaw === '') {
                 continue;
             }
 
-            if ($groupCol === '' || $catCol === '') {
-                $unmatchedRows[] = [
-                    'sheet'  => 'Inmatning budget',
+            if (self::isHeaderLiteral($groupCol) || self::isHeaderLiteral($catCol)) {
+                continue;
+            }
+
+            // Validera att både Kategori (kolumn C) och giltigt 4-siffrigt årtal (kolumn D) finns
+            if ($catCol === '') {
+                $skippedRows[] = [
+                    'sheet'  => $sheetLabel,
                     'row'    => $rowNum,
                     'type'   => 'budget',
-                    'value'  => $catCol !== '' ? $catCol : $groupCol,
-                    'reason' => $groupCol === '' ? 'Saknar huvudkategori i kolumn B' : 'Saknar underkategori i kolumn C',
+                    'value'  => $groupCol !== '' ? $groupCol : ($typeCol !== '' ? $typeCol : "Rad {$rowNum}"),
+                    'reason' => 'Saknar underkategori i kolumn C',
                 ];
                 continue;
             }
 
-            // Läs år från kolumn D (hantera ev. Excel-decimal "2026.0")
-            $year = $fallbackYear;
-            if ($yearRaw !== '') {
-                if (preg_match('/^(20\d{2})(?:\.0+)?$/', $yearRaw, $ym) === 1) {
-                    $year = (int) $ym[1];
-                } else {
-                    $unmatchedRows[] = [
-                        'sheet'  => 'Inmatning budget',
-                        'row'    => $rowNum,
-                        'type'   => 'budget',
-                        'value'  => "{$groupCol} / {$catCol} (År: {$yearRaw})",
-                        'reason' => 'Ogiltigt årtal i kolumn D',
-                    ];
-                    continue;
-                }
+            if (preg_match('/^(20\d{2})(?:\.0+)?$/', $yearRaw, $ym) !== 1) {
+                $skippedRows[] = [
+                    'sheet'  => $sheetLabel,
+                    'row'    => $rowNum,
+                    'type'   => 'budget',
+                    'value'  => ($groupCol !== '' ? "{$groupCol} / " : '') . $catCol . ($yearRaw !== '' ? " (År: {$yearRaw})" : ''),
+                    'reason' => 'Saknar giltigt 4-siffrigt årtal i kolumn D',
+                ];
+                continue;
             }
 
+            $year = (int) $ym[1];
+            $resolvedGroup = $groupCol !== '' ? $groupCol : 'Övrigt';
+
+            // Läs alltid samtliga 12 månader E (1) .. P (12) — även om beloppen är 0 kr
             $months = [];
             for ($m = 1; $m <= 12; $m++) {
                 $months[$m] = '0.00';
@@ -639,7 +655,7 @@ final class ExcelSeedImporter
                 $months[$monthNo] = self::parseExcelMoneyValue($rawVal);
             }
 
-            $cleanGroup = mb_substr($groupCol, 0, 100);
+            $cleanGroup = mb_substr($resolvedGroup, 0, 100);
             $cleanCat = mb_substr($catCol, 0, 100);
 
             $years[$year][] = [
@@ -655,25 +671,26 @@ final class ExcelSeedImporter
         ksort($years);
 
         return [
-            'years'          => $years,
-            'unmatched_rows' => $unmatchedRows,
+            'years'        => $years,
+            'skipped_rows' => $skippedRows,
+            'rows_scanned' => $rowsScanned,
         ];
     }
 
     /**
-     * Härleder flow_type för huvudkategori:
-     * Intäkter -> INCOME, Sparande -> SAVING, Överföring -> INTERNAL_TRANSFER,
-     * Tjänsteutgifter -> REIMBURSABLE, övriga -> EXPENSE.
+     * Härleder flow_type för huvudkategori utifrån huvudkategorinamn och kolumn A (Typ):
+     * Intäkt/Intäkter -> INCOME, Sparande -> SAVING, Överföring -> INTERNAL_TRANSFER,
+     * Tjänsteutgifter -> REIMBURSABLE, annars EXPENSE.
      */
     public static function inferGroupFlowType(string $groupName, string $typeHint = ''): string
     {
-        $gLower = mb_strtolower(trim($groupName), 'UTF-8');
-        $tLower = mb_strtolower(trim($typeHint), 'UTF-8');
+        $gLower = mb_strtolower(self::cleanLabel($groupName), 'UTF-8');
+        $tLower = mb_strtolower(self::cleanLabel($typeHint), 'UTF-8');
 
-        if (preg_match('/^intäkt|inkomst/u', $gLower) === 1 || preg_match('/^intäkt|inkomst/u', $tLower) === 1) {
+        if (preg_match('/^intäkt|inkomst/u', $tLower) === 1 || preg_match('/^intäkt|inkomst/u', $gLower) === 1) {
             return 'INCOME';
         }
-        if (preg_match('/^sparande|investering/u', $gLower) === 1 || preg_match('/^sparande/u', $tLower) === 1) {
+        if (preg_match('/^sparande|investering/u', $tLower) === 1 || preg_match('/^sparande|investering/u', $gLower) === 1) {
             return 'SAVING';
         }
         if (preg_match('/^överföring|interna överföringar/u', $gLower) === 1) {
@@ -697,6 +714,13 @@ final class ExcelSeedImporter
         return false;
     }
 
+    public static function cleanLabel(string $text): string
+    {
+        $noNbsp = str_replace("\u{00A0}", ' ', $text);
+        $collapsed = preg_replace('/\s+/u', ' ', trim($noNbsp)) ?? trim($noNbsp);
+        return $collapsed;
+    }
+
     /**
      * @param array<string, mixed> $parsed
      * @return array<string, mixed>
@@ -707,7 +731,9 @@ final class ExcelSeedImporter
 
         return Database::transaction(static function (PDO $tx) use ($familyId, $ctx, $parsed): array {
             $groupsCreated = 0;
+            $groupsExistingMatched = [];
             $categoriesCreated = 0;
+            $categoriesExistingMatched = [];
             $categoriesUpserted = 0;
             $rulesCreated = 0;
             $rulesUpdated = 0;
@@ -716,30 +742,34 @@ final class ExcelSeedImporter
             $budgetLinesPerYear = [];
             $budgetLinesUpserted = 0;
 
-            $unmatchedRows = array_merge(
-                $parsed['rules_data']['unmatched_rows'] ?? [],
-                $parsed['budget_data']['unmatched_rows'] ?? []
+            $skippedRows = array_merge(
+                $parsed['rules_data']['skipped_rows'] ?? [],
+                $parsed['budget_data']['skipped_rows'] ?? []
             );
 
-            // Ladda befintliga huvudkategorier för familjen
-            $groupCache = []; // norm(name) => id
-            $gStmt = $tx->prepare('SELECT id, name FROM category_groups WHERE family_id = :fid');
+            // Ladda befintliga huvudkategorier för familjen (inkl. ev. arkiverade så vi kan återaktivera)
+            $groupCache = []; // norm(name) => ['id' => int, 'is_active' => int]
+            $gStmt = $tx->prepare('SELECT id, name, is_active FROM category_groups WHERE family_id = :fid');
             $gStmt->execute([':fid' => $familyId]);
             foreach ($gStmt->fetchAll() as $g) {
-                $groupCache[self::normalizeKey((string) $g['name'])] = (int) $g['id'];
+                $groupCache[self::normalizeKey((string) $g['name'])] = [
+                    'id'        => (int) $g['id'],
+                    'is_active' => (int) $g['is_active'],
+                ];
             }
 
             // Ladda befintliga underkategorier för familjen
-            $catByLower = []; // norm(name) => ['id' => int, 'group_id' => int]
-            $catByGroupAndLower = []; // group_id . '::' . norm(name) => id
-            $cStmt = $tx->prepare('SELECT id, category_group_id, name FROM categories WHERE family_id = :fid');
+            $catByLower = []; // norm(name) => ['id' => int, 'group_id' => int, 'is_active' => int]
+            $catByGroupAndLower = []; // group_id . '::' . norm(name) => ['id' => int, 'is_active' => int]
+            $cStmt = $tx->prepare('SELECT id, category_group_id, name, is_active FROM categories WHERE family_id = :fid');
             $cStmt->execute([':fid' => $familyId]);
             foreach ($cStmt->fetchAll() as $c) {
                 $normName = self::normalizeKey((string) $c['name']);
                 $gid = (int) $c['category_group_id'];
                 $cid = (int) $c['id'];
-                $catByLower[$normName] = ['id' => $cid, 'group_id' => $gid];
-                $catByGroupAndLower[$gid . '::' . $normName] = $cid;
+                $isActive = (int) $c['is_active'];
+                $catByLower[$normName] = ['id' => $cid, 'group_id' => $gid, 'is_active' => $isActive];
+                $catByGroupAndLower[$gid . '::' . $normName] = ['id' => $cid, 'is_active' => $isActive];
             }
 
             $maxSortStmt = $tx->prepare('SELECT COALESCE(MAX(sort_order), 0) FROM category_groups WHERE family_id = :fid');
@@ -747,14 +777,19 @@ final class ExcelSeedImporter
             $maxGroupSort = (int) $maxSortStmt->fetchColumn();
             $paletteIdx = count($groupCache);
 
-            $insertGroup = $tx->prepare(
+            $upsertGroup = $tx->prepare(
                 'INSERT INTO category_groups (family_id, name, flow_type, color_hex, sort_order, is_active)
-                 VALUES (:fid, :name, :flow, :color, :sort, 1)'
+                 VALUES (:fid, :name, :flow, :color, :sort, 1)
+                 ON DUPLICATE KEY UPDATE is_active = 1, id = LAST_INSERT_ID(id)'
             );
-            $insertCategory = $tx->prepare(
+            $reactivateGroup = $tx->prepare('UPDATE category_groups SET is_active = 1 WHERE id = :id AND family_id = :fid');
+
+            $upsertCategory = $tx->prepare(
                 'INSERT INTO categories (family_id, category_group_id, name, sort_order, is_active)
-                 VALUES (:fid, :gid, :name, :sort, 1)'
+                 VALUES (:fid, :gid, :name, :sort, 1)
+                 ON DUPLICATE KEY UPDATE is_active = 1, id = LAST_INSERT_ID(id)'
             );
+            $reactivateCategory = $tx->prepare('UPDATE categories SET is_active = 1 WHERE id = :id AND family_id = :fid');
 
             $ensureGroup = static function (string $groupName, string $flowType) use (
                 $tx,
@@ -763,28 +798,44 @@ final class ExcelSeedImporter
                 &$maxGroupSort,
                 &$paletteIdx,
                 &$groupsCreated,
-                $insertGroup
+                &$groupsExistingMatched,
+                $upsertGroup,
+                $reactivateGroup
             ): int {
-                $cleanGroup = trim($groupName);
+                $cleanGroup = self::cleanLabel($groupName);
                 $normGroup = self::normalizeKey($cleanGroup);
 
-                if (!isset($groupCache[$normGroup])) {
-                    $maxGroupSort += 10;
-                    $color = self::NORDIC_PALETTE[$paletteIdx % count(self::NORDIC_PALETTE)];
-                    $paletteIdx++;
-
-                    $insertGroup->execute([
-                        ':fid'   => $familyId,
-                        ':name'  => $cleanGroup,
-                        ':flow'  => $flowType,
-                        ':color' => $color,
-                        ':sort'  => $maxGroupSort,
-                    ]);
-                    $groupCache[$normGroup] = (int) $tx->lastInsertId();
-                    $groupsCreated++;
+                if (isset($groupCache[$normGroup])) {
+                    $gid = $groupCache[$normGroup]['id'];
+                    if ($groupCache[$normGroup]['is_active'] !== 1) {
+                        $reactivateGroup->execute([':id' => $gid, ':fid' => $familyId]);
+                        $groupCache[$normGroup]['is_active'] = 1;
+                    }
+                    $groupsExistingMatched[$gid] = true;
+                    return $gid;
                 }
 
-                return $groupCache[$normGroup];
+                $maxGroupSort += 10;
+                $color = self::NORDIC_PALETTE[$paletteIdx % count(self::NORDIC_PALETTE)];
+                $paletteIdx++;
+
+                $upsertGroup->execute([
+                    ':fid'   => $familyId,
+                    ':name'  => $cleanGroup,
+                    ':flow'  => $flowType,
+                    ':color' => $color,
+                    ':sort'  => $maxGroupSort,
+                ]);
+                $gid = (int) $tx->lastInsertId();
+                $rowCount = $upsertGroup->rowCount();
+                if ($rowCount === 1) {
+                    $groupsCreated++;
+                } else {
+                    $groupsExistingMatched[$gid] = true;
+                }
+
+                $groupCache[$normGroup] = ['id' => $gid, 'is_active' => 1];
+                return $gid;
             };
 
             $ensureCategoryUnderGroup = static function (string $groupName, string $catName, string $flowType) use (
@@ -794,29 +845,45 @@ final class ExcelSeedImporter
                 &$catByLower,
                 &$catByGroupAndLower,
                 &$categoriesCreated,
+                &$categoriesExistingMatched,
                 &$categoriesUpserted,
-                $insertCategory
+                $upsertCategory,
+                $reactivateCategory
             ): int {
                 $groupId = $ensureGroup($groupName, $flowType);
-                $cleanCat = trim($catName);
+                $cleanCat = self::cleanLabel($catName);
                 $normCat = self::normalizeKey($cleanCat);
                 $compositeKey = $groupId . '::' . $normCat;
 
-                if (!isset($catByGroupAndLower[$compositeKey])) {
-                    $insertCategory->execute([
-                        ':fid'  => $familyId,
-                        ':gid'  => $groupId,
-                        ':name' => $cleanCat,
-                        ':sort' => (count($catByGroupAndLower) + 1) * 10,
-                    ]);
-                    $cid = (int) $tx->lastInsertId();
-                    $catByGroupAndLower[$compositeKey] = $cid;
-                    $catByLower[$normCat] = ['id' => $cid, 'group_id' => $groupId];
-                    $categoriesCreated++;
+                if (isset($catByGroupAndLower[$compositeKey])) {
+                    $cid = $catByGroupAndLower[$compositeKey]['id'];
+                    if ($catByGroupAndLower[$compositeKey]['is_active'] !== 1) {
+                        $reactivateCategory->execute([':id' => $cid, ':fid' => $familyId]);
+                        $catByGroupAndLower[$compositeKey]['is_active'] = 1;
+                    }
+                    $categoriesExistingMatched[$cid] = true;
+                    $categoriesUpserted++;
+                    return $cid;
                 }
 
+                $upsertCategory->execute([
+                    ':fid'  => $familyId,
+                    ':gid'  => $groupId,
+                    ':name' => $cleanCat,
+                    ':sort' => (count($catByGroupAndLower) + 1) * 10,
+                ]);
+                $cid = (int) $tx->lastInsertId();
+                if ($upsertCategory->rowCount() === 1) {
+                    $categoriesCreated++;
+                } else {
+                    $categoriesExistingMatched[$cid] = true;
+                }
+
+                $catByGroupAndLower[$compositeKey] = ['id' => $cid, 'is_active' => 1];
+                $catByLower[$normCat] = ['id' => $cid, 'group_id' => $groupId, 'is_active' => 1];
                 $categoriesUpserted++;
-                return $catByGroupAndLower[$compositeKey];
+
+                return $cid;
             };
 
             // 1. Kategorier från Hjälp data (strikt kolumn E & F)
@@ -849,7 +916,7 @@ final class ExcelSeedImporter
                 $matched = $catByLower[$normTarget] ?? null;
 
                 if ($matched === null) {
-                    $unmatchedRows[] = [
+                    $skippedRows[] = [
                         'sheet'  => 'Hjälp data',
                         'row'    => $rule['row'],
                         'type'   => 'rule',
@@ -887,7 +954,7 @@ final class ExcelSeedImporter
                 }
             }
 
-            // 3. Månadsbudgetar från Inmatning budget (strikt kolumn A–P)
+            // 3. Månadsbudgetar från Inmatning budget (strikt kolumn A–P, inkl. 0-kr-rader)
             $findVersion = $tx->prepare(
                 'SELECT id FROM budget_versions WHERE family_id = :fid AND budget_year = :yr AND version_no = 1 LIMIT 1'
             );
@@ -921,7 +988,6 @@ final class ExcelSeedImporter
                 $linesThisYear = 0;
 
                 foreach ($entries as $entry) {
-                    // Skapa saknad huvud- eller underkategori så att ingen budgetrad hoppas över
                     $catId = $ensureCategoryUnderGroup($entry['group'], $entry['category'], $entry['flow_type']);
                     $rowsThisYear++;
 
@@ -952,10 +1018,17 @@ final class ExcelSeedImporter
             $totCatsStmt->execute([':fid' => $familyId]);
             $totalCatsAfter = (int) $totCatsStmt->fetchColumn();
 
+            $skippedSlice = array_slice($skippedRows, 0, 100);
+
             return [
+                'sheet_name'            => $parsed['sheet_name'],
+                'sheets_read'           => $parsed['sheets_read'],
+                'rows_scanned'          => $parsed['rows_scanned'],
                 'groups_created'        => $groupsCreated,
+                'groups_existing'       => count($groupsExistingMatched),
                 'groups_total'          => $totalGroupsAfter,
                 'categories_created'    => $categoriesCreated,
+                'categories_existing'   => count($categoriesExistingMatched),
                 'categories_upserted'   => $categoriesUpserted,
                 'categories_total'      => $totalCatsAfter,
                 'rules_created'         => $rulesCreated,
@@ -965,8 +1038,10 @@ final class ExcelSeedImporter
                 'budget_rows_per_year'  => $budgetRowsPerYear,
                 'budget_lines_per_year' => $budgetLinesPerYear,
                 'budget_lines_upserted' => $budgetLinesUpserted,
-                'unmatched_rows'        => array_slice($unmatchedRows, 0, 50),
-                'unmatched_count'       => count($unmatchedRows),
+                'skipped_rows'          => $skippedSlice,
+                'skipped_count'         => count($skippedRows),
+                'unmatched_rows'        => $skippedSlice,
+                'unmatched_count'       => count($skippedRows),
             ];
         });
     }
@@ -988,8 +1063,7 @@ final class ExcelSeedImporter
 
     private static function normalizeKey(string $text): string
     {
-        $collapsed = preg_replace('/\s+/u', ' ', trim($text)) ?? trim($text);
-        return mb_strtolower($collapsed, 'UTF-8');
+        return mb_strtolower(self::cleanLabel($text), 'UTF-8');
     }
 
     private static function isHeaderLiteral(string $text): bool
@@ -1007,19 +1081,5 @@ final class ExcelSeedImporter
             'typ',
             'år',
         ], true);
-    }
-
-    private static function isSummaryRowLabel(string $label): bool
-    {
-        $lower = self::normalizeKey($label);
-        return preg_match('/^(summa|totalt|total|resultat|netto|sparkvot|kvar\s+efter)/u', $lower) === 1;
-    }
-
-    private static function inferYearFromFilename(string $filename): ?int
-    {
-        if (preg_match('/\b(202[0-9]|203[0-9])\b/', $filename, $m) === 1) {
-            return (int) $m[1];
-        }
-        return null;
     }
 }
