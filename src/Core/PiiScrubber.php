@@ -50,6 +50,13 @@ final class PiiScrubber
             $result
         ) ?? $result;
 
+        // 3b. Svenska personnummer (YYYYMMDD-XXXX / YYMMDD-XXXX / YYMMDD+XXXX; undviker ISO-datum YYYY-MM-DD)
+        $result = preg_replace(
+            '/(?<!\d)(?:19|20)?\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[\-\+]\d{4}(?!\d)/',
+            '[PERSONNR-MASKERAT]',
+            $result
+        ) ?? $result;
+
         // 4. Sammanhängande kontonummer / kundnummer med 7+ siffror (undviker ISO-datum 2026-12-04 och belopp)
         $result = preg_replace(
             '/(?<!\d)\d{7,19}(?!\d)/',

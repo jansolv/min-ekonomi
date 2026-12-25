@@ -52,7 +52,58 @@ final class AiUsageLogger
     }
 
     /**
-     * @return array{id: int, cost_usd: string, cost_sek: string, fx_usd_sek: string}
+     * Parsar MindStudio API v2 billingCost (t.ex. "$0.01125585", "$0.001425", " $ 0.001425 ")
+     * eller numeriskt USD-värde till en normaliserad decimalsträng med 6 decimaler.
+     */
+    public static function parseBillingCostUsd(mixed $raw): string
+    {
+        if ($raw === null) {
+            return '0.000000';
+        }
+
+        if (is_int($raw) || is_float($raw)) {
+            if (is_float($raw) && !is_finite($raw)) {
+                return '0.000000';
+            }
+            if ($raw < 0) {
+                return '0.000000';
+            }
+            return DecimalMath::normalize($raw, 6);
+        }
+
+        if (!is_string($raw)) {
+            return '0.000000';
+        }
+
+        $cleaned = str_ireplace(['$', 'USD', "\u{00A0}", "\u{202F}", ' '], '', trim($raw));
+        if ($cleaned === '') {
+            return '0.000000';
+        }
+
+        if (str_contains($cleaned, 'e') || str_contains($cleaned, 'E')) {
+            if (!is_numeric($cleaned)) {
+                return '0.000000';
+            }
+            $num = (float) $cleaned;
+            if (!is_finite($num) || $num < 0) {
+                return '0.000000';
+            }
+            $cleaned = sprintf('%.10F', $num);
+        }
+
+        if (preg_match('/^\d+(?:[.,]\d+)?$/', $cleaned) !== 1) {
+            return '0.000000';
+        }
+
+        try {
+            return DecimalMath::normalize($cleaned, 6);
+        } catch (Throwable) {
+            return '0.000000';
+        }
+    }
+
+    /**
+     * @return array{id: int, workflow_type: string, cost_usd: string, cost_sek: string, fx_usd_sek: string}
      */
     public function log(
         int $familyId,
@@ -67,7 +118,7 @@ final class AiUsageLogger
         ?string $errorCode = null
     ): array {
         $fxRate = $this->resolveUsdToSekRate();
-        $normUsd = DecimalMath::normalize($costUsd, 6);
+        $normUsd = self::parseBillingCostUsd($costUsd);
         $costSek = DecimalMath::mul($normUsd, $fxRate, 2);
 
         $allowedTypes = [
@@ -110,10 +161,11 @@ final class AiUsageLogger
         ]);
 
         return [
-            'id'         => (int) $this->pdo->lastInsertId(),
-            'cost_usd'   => $normUsd,
-            'cost_sek'   => $costSek,
-            'fx_usd_sek' => $fxRate,
+            'id'            => (int) $this->pdo->lastInsertId(),
+            'workflow_type' => $wf,
+            'cost_usd'      => $normUsd,
+            'cost_sek'      => $costSek,
+            'fx_usd_sek'    => $fxRate,
         ];
     }
 }

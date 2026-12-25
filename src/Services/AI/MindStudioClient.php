@@ -19,6 +19,7 @@ use Throwable;
  */
 final class MindStudioClient
 {
+    private ?PDO $pdo;
     private AiUsageLogger $usageLogger;
 
     /** @var callable|null Valfritt test-transport för deterministisk verifiering utan nätverk */
@@ -26,18 +27,20 @@ final class MindStudioClient
 
     public function __construct(?PDO $pdo = null, ?callable $transport = null)
     {
+        $this->pdo = $pdo;
         $this->usageLogger = new AiUsageLogger($pdo);
         $this->transport = $transport;
     }
 
     /**
-     * Anropar MindStudio-flödet `categorize_batch` för en batch om max 30 transaktioner.
+     * Anropar MindStudio-flödet `categorize_batch` för en batch om max `categorize_batch_size` (30) transaktioner.
      *
      * @param list<array<string, mixed>> $transactions
      * @param list<array<string, mixed>> $categories
      * @param list<array<string, mixed>> $examples
      * @return array{
      *   suggestions: list<array{
+     *     tx_id: int,
      *     bank_transaction_id: int,
      *     category_id: int,
      *     confidence_pct: int,
@@ -53,24 +56,44 @@ final class MindStudioClient
         array $categories,
         array $examples = []
     ): array {
+        $familyId = $ctx->requireFamilyId();
+
         if ($transactions === []) {
             return [
                 'suggestions' => [],
                 'model_name'  => 'none',
-                'usage'       => ['tokens_in' => 0, 'tokens_out' => 0, 'cost_usd' => '0.000000', 'cost_sek' => '0.00'],
+                'usage'       => [
+                    'workflow_type' => 'CATEGORIZE_BATCH',
+                    'tokens_in'     => 0,
+                    'tokens_out'    => 0,
+                    'cost_usd'      => '0.000000',
+                    'cost_sek'      => '0.00',
+                ],
             ];
         }
 
-        // Tvätta all data strikt från kontonummer/kortnummer/IBAN innan payload byggs
-        $scrubbedTx = array_map(static function (array $tx): array {
-            return [
-                'id'               => (int) $tx['id'],
-                'booking_date'     => (string) ($tx['booking_date'] ?? ''),
-                'description'      => PiiScrubber::scrubString((string) ($tx['description_clean'] ?? '')),
-                'amount_sek'       => (string) ($tx['amount_sek'] ?? '0.00'),
-                'account_label'    => PiiScrubber::scrubString((string) ($tx['account_display_name'] ?? '')),
+        $batchSize = Config::isLoaded()
+            ? max(1, min(50, (int) Config::get('mindstudio.categorize_batch_size', 30)))
+            : 30;
+        $batch = array_slice($transactions, 0, $batchSize);
+
+        // Tvätta all data strikt från kontonummer/kortnummer/personnummer/IBAN innan payload byggs
+        $scrubbedTx = [];
+        $sentTxIds = [];
+        foreach ($batch as $tx) {
+            $txId = (int) ($tx['tx_id'] ?? $tx['id'] ?? 0);
+            if ($txId > 0) {
+                $sentTxIds[$txId] = true;
+            }
+            $scrubbedTx[] = [
+                'tx_id'              => $txId,
+                'booking_date'       => (string) ($tx['booking_date'] ?? ''),
+                'amount_sek'         => (string) ($tx['amount_sek'] ?? '0.00'),
+                'description_clean'  => PiiScrubber::scrubString((string) ($tx['description_clean'] ?? $tx['description'] ?? '')),
+                'account_name'       => PiiScrubber::scrubString((string) ($tx['account_name'] ?? $tx['account_display_name'] ?? '')),
+                'always_review_hint' => (bool) ($tx['always_review_hint'] ?? false),
             ];
-        }, $transactions);
+        }
 
         $scrubbedCategories = array_map(static function (array $cat): array {
             return [
@@ -83,18 +106,26 @@ final class MindStudioClient
 
         $scrubbedExamples = PiiScrubber::scrubArray($examples);
 
+        $categoriesJson = json_encode($scrubbedCategories, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $examplesJson = json_encode($scrubbedExamples, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $transactionsJson = json_encode($scrubbedTx, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($categoriesJson === false || $examplesJson === false || $transactionsJson === false) {
+            throw new RuntimeException('Kunde inte JSON-koda indata till MindStudio categorize_batch.');
+        }
+
         $workflow = Config::isLoaded()
-            ? (string) Config::get('mindstudio.workflows.categorize_batch', 'categorize_transactions.flow')
-            : 'categorize_transactions.flow';
+            ? (string) Config::get('mindstudio.workflows.categorize_batch', 'categorize_batch')
+            : 'categorize_batch';
         $appId = Config::isLoaded() ? (string) Config::get('mindstudio.app_id', '') : '';
 
         $payload = [
-            'appId'     => $appId,
-            'workflow'  => $workflow,
-            'variables' => [
-                'transactions' => $scrubbedTx,
-                'categories'   => $scrubbedCategories,
-                'examples'     => $scrubbedExamples,
+            'appId'              => $appId,
+            'workflow'           => $workflow,
+            'includeBillingCost' => true,
+            'variables'          => [
+                'categories_json'   => $categoriesJson,
+                'examples_json'     => $examplesJson,
+                'transactions_json' => $transactionsJson,
             ],
         ];
 
@@ -103,15 +134,34 @@ final class MindStudioClient
             $response = $this->postJson('/apps/run', $payload);
             $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
 
-            $modelName = (string) ($response['model'] ?? $response['model_name'] ?? 'mindstudio-fast');
+            if (($response['success'] ?? null) !== true) {
+                $errMsg = 'MindStudio returnerade success=false';
+                if (isset($response['error']['message']) && is_string($response['error']['message'])) {
+                    $errMsg = $response['error']['message'];
+                } elseif (isset($response['error']) && is_string($response['error']) && $response['error'] !== '') {
+                    $errMsg = $response['error'];
+                } elseif (isset($response['message']) && is_string($response['message']) && $response['message'] !== '') {
+                    $errMsg = $response['message'];
+                }
+                throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
+            }
+
+            $modelName = (string) ($response['model'] ?? $response['model_name'] ?? ('mindstudio:' . $workflow));
             $tokensIn = (int) ($response['usage']['tokensIn'] ?? $response['usage']['tokens_in'] ?? 0);
             $tokensOut = (int) ($response['usage']['tokensOut'] ?? $response['usage']['tokens_out'] ?? 0);
-            $costUsd = (string) ($response['usage']['costUsd'] ?? $response['usage']['cost_usd'] ?? '0.000000');
+            $rawCost = $response['billingCost']
+                ?? $response['usage']['costUsd']
+                ?? $response['usage']['cost_usd']
+                ?? '0.000000';
+            $costUsd = AiUsageLogger::parseBillingCostUsd($rawCost);
+
+            $rawResults = $this->extractSuggestionsFromResponse($response);
+            $validCategoryIds = $this->loadValidCategoryIds($familyId, $scrubbedCategories);
 
             $logged = $this->usageLogger->log(
-                $ctx->requireFamilyId(),
+                $familyId,
                 $ctx->userId,
-                'CATEGORIZE_BATCH',
+                'categorize_batch',
                 $modelName,
                 $tokensIn,
                 $tokensOut,
@@ -121,30 +171,35 @@ final class MindStudioClient
                 null
             );
 
-            $rawResults = $response['result']['suggestions']
-                ?? $response['suggestions']
-                ?? $response['output']['suggestions']
-                ?? [];
-
             $suggestions = [];
-            if (is_array($rawResults)) {
-                foreach ($rawResults as $item) {
-                    if (!is_array($item)) {
-                        continue;
-                    }
-                    $txId = (int) ($item['bank_transaction_id'] ?? $item['id'] ?? 0);
-                    $catId = (int) ($item['category_id'] ?? 0);
-                    $conf = max(0, min(100, (int) ($item['confidence_pct'] ?? $item['confidence'] ?? 0)));
-                    $reason = mb_substr(PiiScrubber::scrubString((string) ($item['reason'] ?? '')), 0, 255);
-                    if ($txId > 0 && $catId > 0) {
-                        $suggestions[] = [
-                            'bank_transaction_id' => $txId,
-                            'category_id'         => $catId,
-                            'confidence_pct'      => $conf,
-                            'reason'              => $reason,
-                        ];
-                    }
+            $seenTxIds = [];
+            foreach ($rawResults as $item) {
+                if (!is_array($item)) {
+                    continue;
                 }
+                $txId = (int) ($item['tx_id'] ?? $item['bank_transaction_id'] ?? $item['id'] ?? 0);
+                $catId = (int) ($item['category_id'] ?? 0);
+                if (
+                    $txId <= 0
+                    || $catId <= 0
+                    || !isset($sentTxIds[$txId])
+                    || !isset($validCategoryIds[$catId])
+                    || isset($seenTxIds[$txId])
+                ) {
+                    continue;
+                }
+
+                $seenTxIds[$txId] = true;
+                $conf = max(0, min(100, (int) round((float) ($item['confidence_pct'] ?? $item['confidence'] ?? 0))));
+                $reason = mb_substr(PiiScrubber::scrubString(trim((string) ($item['reason'] ?? ''))), 0, 255);
+
+                $suggestions[] = [
+                    'tx_id'               => $txId,
+                    'bank_transaction_id' => $txId,
+                    'category_id'         => $catId,
+                    'confidence_pct'      => $conf,
+                    'reason'              => $reason,
+                ];
             }
 
             return [
@@ -155,9 +210,9 @@ final class MindStudioClient
         } catch (Throwable $e) {
             $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
             $this->usageLogger->log(
-                $ctx->requireFamilyId(),
+                $familyId,
                 $ctx->userId,
-                'CATEGORIZE_BATCH',
+                'categorize_batch',
                 null,
                 0,
                 0,
@@ -168,6 +223,70 @@ final class MindStudioClient
             );
             throw $e;
         }
+    }
+
+    /**
+     * @param array<string, mixed> $response
+     * @return list<mixed>
+     */
+    private function extractSuggestionsFromResponse(array $response): array
+    {
+        if (!isset($response['result']) || !is_array($response['result']) || !array_key_exists('categorization_result', $response['result'])) {
+            throw new RuntimeException('Saknar result.categorization_result i svar från MindStudio.');
+        }
+
+        $raw = $response['result']['categorization_result'];
+        if (is_string($raw)) {
+            $clean = trim($raw);
+            if (preg_match('/^```(?:json)?\s*(.*?)\s*```$/is', $clean, $m) === 1) {
+                $clean = trim($m[1]);
+            }
+            $decoded = json_decode($clean, true);
+            if (!is_array($decoded)) {
+                throw new RuntimeException('Kunde inte JSON-avkoda result.categorization_result från MindStudio.');
+            }
+            $raw = $decoded;
+        }
+
+        if (!is_array($raw)) {
+            throw new RuntimeException('Ogiltigt format på result.categorization_result från MindStudio.');
+        }
+
+        if (isset($raw['suggestions']) && is_array($raw['suggestions'])) {
+            return array_values($raw['suggestions']);
+        }
+
+        if (array_is_list($raw)) {
+            return $raw;
+        }
+
+        return [];
+    }
+
+    /**
+     * @param list<array<string, mixed>> $fallbackCategories
+     * @return array<int, true>
+     */
+    private function loadValidCategoryIds(int $familyId, array $fallbackCategories): array
+    {
+        $valid = [];
+
+        if ($this->pdo !== null) {
+            $stmt = $this->pdo->prepare('SELECT id FROM categories WHERE family_id = :fid');
+            $stmt->execute([':fid' => $familyId]);
+            foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $id) {
+                $valid[(int) $id] = true;
+            }
+            return $valid;
+        }
+
+        foreach ($fallbackCategories as $cat) {
+            $id = (int) ($cat['id'] ?? 0);
+            if ($id > 0) {
+                $valid[$id] = true;
+            }
+        }
+        return $valid;
     }
 
     public function isConfigured(): bool
@@ -194,7 +313,10 @@ final class MindStudioClient
     {
         if ($this->transport !== null) {
             $res = ($this->transport)($path, $payload);
-            return is_array($res) ? $res : [];
+            if (!is_array($res)) {
+                throw new RuntimeException('Ogiltigt JSON-svar från MindStudio API.');
+            }
+            return $res;
         }
 
         if (!extension_loaded('curl')) {
@@ -242,14 +364,25 @@ final class MindStudioClient
             }
 
             $decoded = json_decode((string) $raw, true);
-            if ($httpCode < 200 || $httpCode >= 300) {
-                $errMsg = is_array($decoded) && isset($decoded['error']['message'])
-                    ? (string) $decoded['error']['message']
-                    : ('HTTP ' . $httpCode);
+            if ($httpCode !== 200) {
+                $errMsg = 'HTTP ' . $httpCode;
+                if (is_array($decoded)) {
+                    if (isset($decoded['error']['message']) && is_string($decoded['error']['message'])) {
+                        $errMsg = $decoded['error']['message'];
+                    } elseif (isset($decoded['error']) && is_string($decoded['error']) && $decoded['error'] !== '') {
+                        $errMsg = $decoded['error'];
+                    } elseif (isset($decoded['message']) && is_string($decoded['message']) && $decoded['message'] !== '') {
+                        $errMsg = $decoded['message'];
+                    }
+                }
                 throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
             }
 
-            return is_array($decoded) ? $decoded : [];
+            if (!is_array($decoded)) {
+                throw new RuntimeException('Ogiltigt JSON-svar från MindStudio API.');
+            }
+
+            return $decoded;
         } finally {
             curl_close($ch);
         }

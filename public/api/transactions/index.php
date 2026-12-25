@@ -40,13 +40,17 @@ $txIds = isset($body['transaction_ids']) && is_array($body['transaction_ids'])
     ? array_map('intval', $body['transaction_ids'])
     : null;
 
-$matcher = new TransferMatcher();
-$transferRes = $matcher->matchForFamily($ctx, $txIds);
+try {
+    $matcher = new TransferMatcher();
+    $transferRes = $matcher->matchForFamily($ctx, $txIds);
 
-$pipeline = new CategorizationPipeline();
-$catRes = $pipeline->runForTransactions($ctx, $txIds, $useAi);
+    $pipeline = new CategorizationPipeline();
+    $catRes = $pipeline->runForTransactions($ctx, $txIds, $useAi);
 
-Response::ok([
-    'transfers'      => $transferRes,
-    'categorization' => $catRes,
-]);
+    Response::ok([
+        'transfers'      => $transferRes,
+        'categorization' => $catRes,
+    ]);
+} catch (RuntimeException|InvalidArgumentException $e) {
+    Response::error($e->getMessage(), 422, 'PIPELINE_ERROR');
+}

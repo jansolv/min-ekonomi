@@ -41,6 +41,7 @@ window.MinEkonomiRecategorizeModal = (() => {
               Skyddade (manuell/split): <strong>${result.skipped_locked_or_split_count ?? 0}</strong>
             </p>
             ${result.ai_skipped ? '<p class="mt-1 text-amber-800">Obs: AI-kategorisering hoppades över eftersom MindStudio API inte är konfigurerat.</p>' : ''}
+            ${result.ai_error ? `<p class="mt-1 text-rose-700 font-medium">AI-fel: ${esc(result.ai_error)}</p>` : ''}
           </div>
           ${dismissBtnId ? `<button type="button" id="${esc(dismissBtnId)}" class="rounded px-2 py-1 text-xs font-medium text-emerald-800 hover:bg-emerald-100">Stäng</button>` : ''}
         </div>

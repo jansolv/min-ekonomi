@@ -848,20 +848,43 @@ window.MinEkonomiTransactions = (() => {
       render();
     });
 
-    document.getElementById('rerun-pipeline-btn')?.addEventListener('click', async () => {
+    document.getElementById('rerun-pipeline-btn')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const origLabel = btn ? btn.textContent : '';
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Kör regler & AI…';
+      }
       try {
         const res = await window.MinEkonomiApp.apiFetch('/api/transactions/index.php', {
           method: 'POST',
           body: { use_ai: true },
         });
         const cat = res.data.categorization || {};
-        window.MinEkonomiApp.toast(
-          `Kategorisering klar: ${cat.static_matched || 0} statiska, ${cat.context_matched || 0} kontextuella, ${(cat.ai_auto || 0) + (cat.ai_pending || 0)} AI.`,
-          'success'
-        );
-        loadData();
+        if (cat.ai_error) {
+          window.MinEkonomiApp.toast(
+            `AI-kategorisering misslyckades: ${cat.ai_error}`,
+            'error'
+          );
+        } else if (cat.ai_skipped) {
+          window.MinEkonomiApp.toast(
+            'MindStudio API är inte konfigurerat i config/.env.php. Endast regler kördes.',
+            'info'
+          );
+        } else {
+          window.MinEkonomiApp.toast(
+            `Kategorisering klar: ${cat.static_matched || 0} statiska, ${cat.context_matched || 0} kontextuella, ${cat.ai_auto || 0} AI-auto, ${cat.ai_pending || 0} att granska.`,
+            'success'
+          );
+        }
+        await loadData();
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Kunde inte köra kategorisering.', 'error');
+      } finally {
+        if (btn && btn.isConnected) {
+          btn.disabled = false;
+          btn.textContent = origLabel;
+        }
       }
     });
 

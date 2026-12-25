@@ -84,14 +84,15 @@ return [
         'api_key'               => 'BYT_UT_MOT_MINDSTUDIO_API_NYCKEL',
         'app_id'                => 'BYT_UT_MOT_MINDSTUDIO_APP_ID',
         'workflows'             => [
-            'categorize_batch' => 'categorize_transactions.flow', // Snabb/billig modell
-            'vision_ocr'       => 'extract_screenshot_pdf.flow',  // Multimodal Vision/OCR
-            'chat_simple'      => 'finance_chat_fast.flow',       // Enkel fråga (Tier 1)
-            'chat_deep'        => 'finance_chat_deep.flow',       // Djupanalys (Tier 2)
+            'categorize_batch' => 'categorize_batch',            // Verifierat MindStudio-workflow
+            'vision_ocr'       => 'extract_screenshot_pdf.flow', // Multimodal Vision/OCR
+            'chat_simple'      => 'finance_chat_fast.flow',      // Enkel fråga (Tier 1)
+            'chat_deep'        => 'finance_chat_deep.flow',      // Djupanalys (Tier 2)
         ],
-        'categorize_batch_size' => 30,    // Max antal transaktioner per AI-anrop
-        'timeout_seconds'       => 60,
-        'fallback_usd_sek_rate' => 10.50, // Reservkurs om fx_rates saknar aktuell USD/SEK
+        'categorize_batch_size'   => 30,    // Max antal transaktioner per AI-anrop
+        'auto_approve_confidence' => 90,    // Lägsta konfidens (%) för AI_AUTO när always_review ej matchar
+        'timeout_seconds'         => 60,
+        'fallback_usd_sek_rate'   => 10.50, // Reservkurs om fx_rates saknar aktuell USD/SEK
     ],
 
     // -------------------------------------------------------------------------

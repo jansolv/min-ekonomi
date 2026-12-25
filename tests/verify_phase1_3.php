@@ -71,13 +71,14 @@ Config::loadArray([
         'APP_BIDX_KEY'          => 'base64:' . base64_encode(random_bytes(32)),
     ],
     'mindstudio' => [
-        'api_base_url'          => 'https://api.mindstudio.ai/developer/v2',
-        'api_key'               => 'test-key',
-        'app_id'                => 'test-app',
-        'workflows'             => ['categorize_batch' => 'categorize_transactions.flow'],
-        'categorize_batch_size' => 30,
-        'timeout_seconds'       => 10,
-        'fallback_usd_sek_rate' => 10.50,
+        'api_base_url'            => 'https://api.mindstudio.ai/developer/v2',
+        'api_key'                 => 'test-key',
+        'app_id'                  => 'test-app',
+        'workflows'               => ['categorize_batch' => 'categorize_batch'],
+        'categorize_batch_size'   => 30,
+        'auto_approve_confidence' => 90,
+        'timeout_seconds'         => 10,
+        'fallback_usd_sek_rate'   => 10.50,
     ],
 ]);
 
@@ -252,11 +253,15 @@ $capturedAiPayload = null;
 $mockTransport = static function (string $path, array $payload) use (&$capturedAiPayload): array {
     $capturedAiPayload = $payload;
     return [
-        'model' => 'gpt-4o-mini',
-        'usage' => ['tokensIn' => 420, 'tokensOut' => 85, 'costUsd' => '0.001200'],
-        'result' => [
-            'suggestions' => [
-                ['bank_transaction_id' => 9010, 'category_id' => 106, 'confidence_pct' => 92, 'reason' => 'Restaurangbesök'],
+        'success'     => true,
+        'model'       => 'gpt-4o-mini',
+        'billingCost' => '$0.001200',
+        'usage'       => ['tokensIn' => 420, 'tokensOut' => 85],
+        'result'      => [
+            'categorization_result' => [
+                'suggestions' => [
+                    ['tx_id' => 9010, 'category_id' => 106, 'confidence_pct' => 92, 'reason' => 'Restaurangbesök'],
+                ],
             ],
         ],
     ];
@@ -277,8 +282,8 @@ $assert($pipeRes['ai_auto'] === 1, 'Steg 3: AI-förslag med 92 % konfidens satte
 $aiPayloadJson = json_encode($capturedAiPayload);
 $assert(is_string($aiPayloadJson) && !str_contains($aiPayloadJson, '9159-123.456-4') && str_contains($aiPayloadJson, '[KONTONR-MASKERAT]'), 'PiiScrubber maskerade kontonummer innan payload skickades till MindStudioClient');
 
-$aiLog = $pdo->query("SELECT tokens_in, tokens_out, cost_usd, cost_sek, fx_usd_sek FROM ai_usage_logs WHERE family_id = 1 ORDER BY id DESC LIMIT 1")->fetch();
-$assert(is_array($aiLog) && (int) $aiLog['tokens_in'] === 420 && DecimalMath::normalize((string) $aiLog['cost_sek'], 2) === '0.01', 'AiUsageLogger loggade tokens och omräknad kostnad i SEK i ai_usage_logs');
+$aiLog = $pdo->query("SELECT workflow_type, tokens_in, tokens_out, cost_usd, cost_sek, fx_usd_sek FROM ai_usage_logs WHERE family_id = 1 ORDER BY id DESC LIMIT 1")->fetch();
+$assert(is_array($aiLog) && $aiLog['workflow_type'] === 'CATEGORIZE_BATCH' && (int) $aiLog['tokens_in'] === 420 && $aiLog['cost_usd'] === '0.001200' && DecimalMath::normalize((string) $aiLog['cost_sek'], 2) === '0.01', 'AiUsageLogger loggade workflow_type, tokens, billingCost (USD) och omräknad kostnad i SEK i ai_usage_logs');
 
 // =============================================================================
 // 4. SplitService & Extraordinära poster i BudgetAndForecastEngine
@@ -399,7 +404,17 @@ $assert(
 $reprocessAiCallCount = 0;
 $reprocessAiClient = new MindStudioClient($pdo, static function () use (&$reprocessAiCallCount): array {
     $reprocessAiCallCount++;
-    return ['model' => 'gpt-4o-mini', 'usage' => ['tokensIn' => 10, 'tokensOut' => 5, 'costUsd' => '0.000100'], 'result' => ['suggestions' => []]];
+    return [
+        'success'     => true,
+        'model'       => 'gpt-4o-mini',
+        'billingCost' => '$0.000100',
+        'usage'       => ['tokensIn' => 10, 'tokensOut' => 5],
+        'result'      => [
+            'categorization_result' => [
+                'suggestions' => [],
+            ],
+        ],
+    ];
 });
 $reprocessPipeline = new CategorizationPipeline($pdo, $reprocessAiClient);
 
@@ -519,6 +534,232 @@ $assert(
     && (int) $tx9026AfterSingle['category_id'] === 106
     && $tx9026AfterSingle['categorization_source'] === 'AUTO_RULE',
     'rule_id-läge applicerade endast den valda regeln (9026) utan att nollställa övriga AUTO_RULE-rader (9025)'
+);
+
+// =============================================================================
+// 7. MindStudio API v2 categorize_batch mock-test (exakt verifierat svarsformat)
+// =============================================================================
+$pdoV2 = createInMemoryPhase13Db();
+Database::setConnection($pdoV2);
+
+$pdoV2->exec("INSERT INTO families (id, name) VALUES (2, 'Annan Familj')");
+$pdoV2->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, is_active)
+              VALUES (1, 1, 'LIQUID_BANK', 'Skandiabanken', 'Allkonto', '****-4', 1)");
+$pdoV2->exec("INSERT INTO category_groups (id, family_id, name, flow_type, color_hex, sort_order) VALUES
+    (1, 1, 'Mat & Hushåll', 'EXPENSE', '#0F766E', 1),
+    (2, 1, 'Huset', 'EXPENSE', '#2563EB', 2),
+    (3, 2, 'Övrigt Familj 2', 'EXPENSE', '#64748B', 1)");
+$pdoV2->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order) VALUES
+    (10, 1, 1, 'Mat', 1),
+    (11, 1, 2, 'Hus - el', 1),
+    (12, 1, 1, 'Övrigt', 2),
+    (13, 1, 1, 'Restaurang', 3),
+    (200, 2, 3, 'Hemlig Kategori F2', 1)");
+$pdoV2->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate) VALUES ('USD', 'SEK', '2026-12-20', '10.800000')");
+
+// always_review = 1 för tvetydiga elleverantörer (tx 2, 3, 5)
+$ruleSvcV2 = new RuleService($pdoV2);
+$ruleSvcV2->createRule($ctx, ['priority' => 10, 'match_type' => 'CONTAINS', 'pattern' => 'Ellevio', 'target_category_id' => 11, 'always_review' => true]);
+$ruleSvcV2->createRule($ctx, ['priority' => 11, 'match_type' => 'CONTAINS', 'pattern' => 'Fortum', 'target_category_id' => 11, 'always_review' => true]);
+$ruleSvcV2->createRule($ctx, ['priority' => 12, 'match_type' => 'CONTAINS', 'pattern' => 'Vattenfall', 'target_category_id' => 11, 'always_review' => true]);
+
+// Godkänt historiskt exempel med känslig data som måste tvättas av PiiScrubber
+$pdoV2->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, intra_day_seq, row_hash, category_id, categorization_source, review_status)
+              VALUES
+              (100, 1, 1, '2026-12-01', 'ICA Kvantum personnr 19800101-1234', '-299.00', 1, 'v2_ex_100', 10, 'MANUAL', 'APPROVED'),
+              (1, 1, 1, '2026-12-10', 'Willys Märsta kort 4539 1234 5678 9012', '-520.00', 1, 'v2_tx_1', NULL, 'UNASSIGNED', 'NEEDS_REVIEW'),
+              (2, 1, 1, '2026-12-11', 'Ellevio AB konto 9159-123.456-4', '-1250.00', 1, 'v2_tx_2', NULL, 'UNASSIGNED', 'NEEDS_REVIEW'),
+              (3, 1, 1, '2026-12-12', 'Fortum Sverige AB 19800101-1234', '-980.00', 1, 'v2_tx_3', NULL, 'UNASSIGNED', 'NEEDS_REVIEW'),
+              (4, 1, 1, '2026-12-13', 'Okänd Kortbutik AB', '-199.00', 1, 'v2_tx_4', NULL, 'UNASSIGNED', 'NEEDS_REVIEW'),
+              (5, 1, 1, '2026-12-14', 'Vattenfall Försäljning AB', '-1400.00', 1, 'v2_tx_5', NULL, 'UNASSIGNED', 'NEEDS_REVIEW'),
+              (6, 1, 1, '2026-12-15', 'Butik med kors-tenant kategori', '-75.00', 1, 'v2_tx_6', NULL, 'UNASSIGNED', 'NEEDS_REVIEW')");
+
+$v2CapturedPath = null;
+$v2CapturedPayload = null;
+$v2MockClient = new MindStudioClient($pdoV2, static function (string $path, array $payload) use (&$v2CapturedPath, &$v2CapturedPayload): array {
+    $v2CapturedPath = $path;
+    $v2CapturedPayload = $payload;
+    return [
+        'success'     => true,
+        'billingCost' => '$0.001425',
+        'result'      => [
+            'categorization_result' => [
+                'suggestions' => [
+                    ['tx_id' => 1, 'category_id' => 10, 'confidence_pct' => 95, 'reason' => 'Dagligvaror'],
+                    ['tx_id' => 2, 'category_id' => 11, 'confidence_pct' => 62, 'reason' => 'Elräkning (tvetydig bostad)'],
+                    ['tx_id' => 3, 'category_id' => 11, 'confidence_pct' => 55, 'reason' => 'Elräkning (tvetydig bostad)'],
+                    ['tx_id' => 4, 'category_id' => 12, 'confidence_pct' => 30, 'reason' => 'Osäker transaktionstext'],
+                    ['tx_id' => 5, 'category_id' => 11, 'confidence_pct' => 95, 'reason' => 'Hög konfidens men always_review'],
+                    ['tx_id' => 999, 'category_id' => 10, 'confidence_pct' => 99, 'reason' => 'Hallucinerat tx_id'],
+                    ['tx_id' => 6, 'category_id' => 200, 'confidence_pct' => 99, 'reason' => 'Annan familjs kategori'],
+                ],
+            ],
+        ],
+    ];
+});
+
+$v2Pipeline = new CategorizationPipeline($pdoV2, $v2MockClient);
+$v2Res = $v2Pipeline->runForTransactions($ctx, null, true);
+
+// Request-payload assertions
+$sentTxDecoded = is_array($v2CapturedPayload) && is_string($v2CapturedPayload['variables']['transactions_json'] ?? null)
+    ? json_decode($v2CapturedPayload['variables']['transactions_json'], true)
+    : null;
+$sentCatDecoded = is_array($v2CapturedPayload) && is_string($v2CapturedPayload['variables']['categories_json'] ?? null)
+    ? json_decode($v2CapturedPayload['variables']['categories_json'], true)
+    : null;
+$sentExDecoded = is_array($v2CapturedPayload) && is_string($v2CapturedPayload['variables']['examples_json'] ?? null)
+    ? json_decode($v2CapturedPayload['variables']['examples_json'], true)
+    : null;
+$v2PayloadStr = (string) json_encode($v2CapturedPayload, JSON_UNESCAPED_UNICODE);
+
+$assert(
+    $v2CapturedPath === '/apps/run'
+    && ($v2CapturedPayload['workflow'] ?? null) === 'categorize_batch'
+    && ($v2CapturedPayload['includeBillingCost'] ?? null) === true
+    && is_array($sentTxDecoded)
+    && is_array($sentCatDecoded)
+    && is_array($sentExDecoded),
+    'MindStudio v2 request använde /apps/run, workflow=categorize_batch, includeBillingCost=true och JSON-kodade variabler'
+);
+
+$hintByTxId = [];
+$hasExpectedKeys = true;
+foreach ($sentTxDecoded ?? [] as $sentRow) {
+    $expectedKeys = ['tx_id', 'booking_date', 'amount_sek', 'description_clean', 'account_name', 'always_review_hint'];
+    if (array_keys($sentRow) !== $expectedKeys) {
+        $hasExpectedKeys = false;
+    }
+    $hintByTxId[(int) $sentRow['tx_id']] = (bool) $sentRow['always_review_hint'];
+}
+$assert(
+    $hasExpectedKeys
+    && ($hintByTxId[1] ?? null) === false
+    && ($hintByTxId[2] ?? null) === true
+    && ($hintByTxId[3] ?? null) === true
+    && ($hintByTxId[4] ?? null) === false
+    && ($hintByTxId[5] ?? null) === true
+    && ($hintByTxId[6] ?? null) === false,
+    'transactions_json innehöll exakta fält och korrekta always_review_hint-flaggor (true för 2, 3, 5)'
+);
+
+$assert(
+    !str_contains($v2PayloadStr, '9159-123.456-4')
+    && !str_contains($v2PayloadStr, '4539 1234 5678 9012')
+    && !str_contains($v2PayloadStr, '19800101-1234')
+    && str_contains($v2PayloadStr, '[KONTONR-MASKERAT]')
+    && str_contains($v2PayloadStr, '[KORTNR-MASKERAT]')
+    && str_contains($v2PayloadStr, '[PERSONNR-MASKERAT]'),
+    'PiiScrubber maskerade kontonummer, kortnummer och personnummer i både transaktioner och exempel'
+);
+
+// Status- och förslagsassertions
+$fetchTxAndSugg = static function (PDO $db, int $id): array {
+    $tx = $db->query("SELECT category_id, categorization_source, review_status FROM bank_transactions WHERE id = {$id}")->fetch() ?: [];
+    $sg = $db->query("SELECT suggested_category_id, confidence_pct, reason, status FROM ai_categorization_suggestions WHERE bank_transaction_id = {$id} ORDER BY id DESC LIMIT 1")->fetch() ?: null;
+    return ['tx' => $tx, 'sg' => $sg];
+};
+
+$r1 = $fetchTxAndSugg($pdoV2, 1);
+$r2 = $fetchTxAndSugg($pdoV2, 2);
+$r3 = $fetchTxAndSugg($pdoV2, 3);
+$r4 = $fetchTxAndSugg($pdoV2, 4);
+$r5 = $fetchTxAndSugg($pdoV2, 5);
+$r6 = $fetchTxAndSugg($pdoV2, 6);
+$sugg999Count = (int) $pdoV2->query('SELECT COUNT(*) FROM ai_categorization_suggestions WHERE bank_transaction_id = 999')->fetchColumn();
+
+$assert(
+    $v2Res['ai_auto'] === 1
+    && $v2Res['ai_pending'] === 4
+    && $v2Res['unassigned'] === 1
+    && $v2Res['ai_error'] === null
+    && (int) $r1['tx']['category_id'] === 10
+    && $r1['tx']['categorization_source'] === 'AI_AUTO'
+    && $r1['tx']['review_status'] === 'APPROVED'
+    && is_array($r1['sg'])
+    && $r1['sg']['status'] === 'ACCEPTED',
+    'tx_id 1 (95 %, ej always_review) sattes till AI_AUTO / APPROVED och förslaget till ACCEPTED'
+);
+
+$assert(
+    $r2['tx']['categorization_source'] === 'AI_PENDING' && $r2['tx']['review_status'] === 'NEEDS_REVIEW' && (int) ($r2['sg']['confidence_pct'] ?? 0) === 62 && ($r2['sg']['status'] ?? '') === 'PENDING'
+    && $r3['tx']['categorization_source'] === 'AI_PENDING' && $r3['tx']['review_status'] === 'NEEDS_REVIEW' && (int) ($r3['sg']['confidence_pct'] ?? 0) === 55 && ($r3['sg']['status'] ?? '') === 'PENDING'
+    && $r4['tx']['categorization_source'] === 'AI_PENDING' && $r4['tx']['review_status'] === 'NEEDS_REVIEW' && (int) ($r4['sg']['confidence_pct'] ?? 0) === 30 && ($r4['sg']['status'] ?? '') === 'PENDING',
+    'tx_id 2 (62 %), 3 (55 %) och 4 (30 %) landade i AI_PENDING / NEEDS_REVIEW med PENDING-förslag'
+);
+
+$assert(
+    (int) $r5['tx']['category_id'] === 11
+    && $r5['tx']['categorization_source'] === 'AI_PENDING'
+    && $r5['tx']['review_status'] === 'NEEDS_REVIEW'
+    && is_array($r5['sg'])
+    && (int) $r5['sg']['confidence_pct'] === 95
+    && $r5['sg']['status'] === 'PENDING',
+    'tx_id 5 (95 % men always_review_hint = true) landade i AI_PENDING / NEEDS_REVIEW (aldrig AI_AUTO)'
+);
+
+$assert(
+    $sugg999Count === 0
+    && $r6['tx']['category_id'] === null
+    && $r6['tx']['categorization_source'] === 'UNASSIGNED'
+    && $r6['sg'] === null,
+    'Hallucinerat tx_id (999) och kors-tenant category_id (200) ignorerades strikt'
+);
+
+$v2Log = $pdoV2->query("SELECT family_id, user_id, workflow_type, cost_usd, cost_sek, fx_usd_sek, status FROM ai_usage_logs ORDER BY id DESC LIMIT 1")->fetch();
+$assert(
+    is_array($v2Log)
+    && (int) $v2Log['family_id'] === 1
+    && (int) $v2Log['user_id'] === 1
+    && $v2Log['workflow_type'] === 'CATEGORIZE_BATCH'
+    && $v2Log['cost_usd'] === '0.001425'
+    && $v2Log['cost_sek'] === '0.02'
+    && $v2Log['fx_usd_sek'] === '10.800000'
+    && $v2Log['status'] === 'SUCCESS',
+    'ai_usage_logs fick rätt USD ($0.001425 -> 0.001425), SEK (0.02 vid 10.80), workflow_type, family_id och user_id'
+);
+
+// Fallback USD/SEK-kurs (10.50) + JSON-sträng-fallback med markdown-kodstängsel
+$pdoV2->exec('DELETE FROM fx_rates');
+$pdoV2->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, intra_day_seq, row_hash, category_id, categorization_source, review_status)
+              VALUES (7, 1, 1, '2026-12-16', 'Espresso House Kungsgatan', '-65.00', 1, 'v2_tx_7', NULL, 'UNASSIGNED', 'NEEDS_REVIEW')");
+$strFallbackClient = new MindStudioClient($pdoV2, static fn (): array => [
+    'success'     => true,
+    'billingCost' => '$0.001425',
+    'result'      => [
+        'categorization_result' => "```json\n{\"suggestions\":[{\"tx_id\":7,\"category_id\":13,\"confidence_pct\":91,\"reason\":\"Cafébesök\"}]}\n```",
+    ],
+]);
+$strFallbackRes = (new CategorizationPipeline($pdoV2, $strFallbackClient))->runForTransactions($ctx, [7], true);
+$r7 = $fetchTxAndSugg($pdoV2, 7);
+$fallbackLog = $pdoV2->query('SELECT cost_usd, cost_sek, fx_usd_sek FROM ai_usage_logs ORDER BY id DESC LIMIT 1')->fetch();
+$assert(
+    $strFallbackRes['ai_auto'] === 1
+    && (int) $r7['tx']['category_id'] === 13
+    && $r7['tx']['categorization_source'] === 'AI_AUTO'
+    && is_array($fallbackLog)
+    && $fallbackLog['cost_usd'] === '0.001425'
+    && $fallbackLog['cost_sek'] === '0.01'
+    && $fallbackLog['fx_usd_sek'] === '10.500000',
+    'Fallback-parsning av markdown-fenced JSON-sträng och fallback_usd_sek_rate (10.50 -> 0.01 SEK) fungerade'
+);
+
+// Felhantering: success = false kraschar inte pipelinen och loggar ERROR i ai_usage_logs
+$pdoV2->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, intra_day_seq, row_hash, category_id, categorization_source, review_status)
+              VALUES (8, 1, 1, '2026-12-17', 'Felhanteringsbutik AB', '-120.00', 1, 'v2_tx_8', NULL, 'UNASSIGNED', 'NEEDS_REVIEW')");
+$errClient = new MindStudioClient($pdoV2, static fn (): array => [
+    'success' => false,
+    'error'   => ['message' => 'Simulated MindStudio outage'],
+]);
+$errRes = (new CategorizationPipeline($pdoV2, $errClient))->runForTransactions($ctx, [8], true);
+$errLog = $pdoV2->query('SELECT status, error_code FROM ai_usage_logs ORDER BY id DESC LIMIT 1')->fetch();
+$assert(
+    $errRes['ai_auto'] === 0
+    && is_string($errRes['ai_error'])
+    && str_contains($errRes['ai_error'], 'Simulated MindStudio outage')
+    && is_array($errLog)
+    && $errLog['status'] === 'ERROR',
+    'MindStudio success=false kraschade inte pipelinen, returnerade ai_error och loggade status=ERROR'
 );
 
 Database::setConnection(null);

@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.14)
+# Användarguide: Min Ekonomi (v1.15)
 
-> **Version:** v1.14 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.15 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -85,7 +85,7 @@
 - **4-stegs Hybrid Kategorisering & Tvetydiga leverantörer (t.ex. Ellevio/Fortum):**
   1. **Interna överföringar (`⇄`):** Överföringar mellan familjens egna konton och kreditkortsbetalningar inom ±3 bankdagar kopplas automatiskt och exkluderas från budgetutfallet.
   2. **Statiska & kontextuella regler (`Regel`):** Prioriterade nyckelordsregler samt kontextuella regler med beloppsintervall, konto och/eller månadsmask (t.ex. för att skilja *Ellevio* mellan *Hus - el* och *Nfj - el*).
-  3. **Batchad AI-kategorisering (`AI XX %`):** Okategoriserade rader (tvättade från kontonummer via `PiiScrubber`) skickas i batch om max 30 st. Håll muspekaren över `AI XX %`-badgen för att läsa AI:ns korta motivering. Poster med konfidens `< 85 %` eller flaggan `Tvetydig` (`always_review = 1`) hamnar i **Att granska**.
+  3. **Batchad AI-kategorisering (`AI XX %`):** Okategoriserade rader (tvättade från kontonummer, kortnummer och personnummer via `PiiScrubber`) skickas i batch om max 30 st till MindStudio (`categorize_batch`). Håll muspekaren över `AI XX %`-badgen för att läsa AI:ns korta motivering. Förslag med konfidens `≥ 90 %` utan `always_review`-regel godkänns automatiskt (`AI_AUTO`), medan poster med konfidens `< 90 %` eller flaggan `Tvetydig` (`always_review = 1`) alltid hamnar i **Att granska**. När du klickar på **Kör regler & AI på okategoriserade** visas laddningsläge under anropet och tydlig återkoppling vid resultat, saknad API-konfiguration eller ev. AI-fel (regelträffar sparas ändå).
   4. **Snabbåtgärder per rad:** Klicka på **✓** (1-klicksgodkännande), **✎** (sökbar kategoriväljare), **⚡** (markera som extraordinär med anteckning), **✂** (splitta) eller **+** (skapa regel direkt av transaktionen; kryssrutan *Applicera den nya regeln direkt på befintliga liknande transaktioner* är förbockad så regeln slår igenom direkt utan AI-kostnad). Du kan även kryssa i flera rader och klicka på **Godkänn markerade**.
 - **Köra om kategoriseringsregler på befintliga transaktioner (`/transactions` & `/admin` — `FAMILY_ADMIN`, `FAMILY_MEMBER` i `/transactions`, endast `FAMILY_ADMIN` i `/admin`):**
   - Klicka på **Kör om regler** i verktygsfältet under `/transactions` eller **Kör om regler på transaktioner** under `/admin` → *Kategoriseringsregler*.
@@ -165,3 +165,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.12 | 2026-12-15 | Dokumenterade Avsnitt 6 (skrivskyddad visning av Avanza-transaktioner vid filtrering på `INVESTMENT`-konto i `/transactions`) samt Avsnitt 7 (prioritetsregel mot dubbelräkning av manuella saldosnapshots + One-Click Rollback för Avanza-batcher). |
 | v1.13 | 2026-12-15 | Uppdaterade Avsnitt 7 med stöd för fonder (`FUND`) och automatisk NAV-beräkning från Avanza `positioner.csv` samt skydd mot `0 kr`-överskrivning vid kurssynk. |
 | v1.14 | 2026-12-15 | Uppdaterade Avsnitt 4 med permanent radering av oanvända kategorier/grupper, **Rulla tillbaka standardmall** samt bekräftelsedialog för **Ladda svensk standardmall** i `/admin`. |
+| v1.15 | 2026-12-25 | Uppdaterade Avsnitt 6 punkt 3 med ny gräns för AI-autogodkännande (`≥ 90 %`, `< 90 %` eller `always_review = 1` till **Att granska**), PII-tvätt inkl. personnummer samt laddningsläge och felåterkoppling på AI-knappen i `/transactions`. |

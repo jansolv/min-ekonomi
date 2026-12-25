@@ -24,7 +24,7 @@ use PDOStatement;
  */
 final class CategorizationPipeline
 {
-    public const AI_AUTO_CONFIDENCE_THRESHOLD = 85;
+    public const AI_AUTO_CONFIDENCE_THRESHOLD = 90;
 
     private PDO $pdo;
     private ?MindStudioClient $aiClient;
@@ -48,7 +48,7 @@ final class CategorizationPipeline
     ): array {
         $familyId = $ctx->requireFamilyId();
 
-        $transactions = $this->loadCandidateTransactions($familyId, $transactionIds);
+        $transactions = $this->loadCandidateTransactions($familyId, $transactionIds, $useAi);
         if ($transactions === []) {
             return [
                 'processed'        => 0,
@@ -58,6 +58,7 @@ final class CategorizationPipeline
                 'ai_pending'       => 0,
                 'unassigned'       => 0,
                 'ai_skipped'       => false,
+                'ai_error'         => null,
             ];
         }
 
@@ -140,9 +141,14 @@ final class CategorizationPipeline
                 $bumpHit->execute([':id' => (int) $staticMatch['id'], ':fid' => $familyId]);
                 $ambiguousStaticHits[$txId] = $staticMatch;
                 $staticMatched++;
+                if ($useAi) {
+                    $tx['always_review_hint'] = true;
+                    $aiCandidates[] = $tx;
+                }
                 continue;
             }
 
+            $tx['always_review_hint'] = $this->findFirstMatchingRule($tx, $alwaysReviewPatterns) !== null;
             $aiCandidates[] = $tx;
         }
 
@@ -155,11 +161,37 @@ final class CategorizationPipeline
             $updateTx,
             false
         );
+        $matchedIds = $aiResult['matched_ids'];
+        $unmatchedAmbiguous = 0;
+        foreach (array_keys($ambiguousStaticHits) as $ambId) {
+            if (!isset($matchedIds[$ambId])) {
+                $unmatchedAmbiguous++;
+            }
+        }
         $aiAuto = $aiResult['ai_auto'];
-        $aiPending = count($ambiguousStaticHits) + $aiResult['ai_pending'];
+        $aiPending = $unmatchedAmbiguous + $aiResult['ai_pending'];
         $aiSkipped = $aiResult['ai_skipped'];
+        $aiError = $aiResult['ai_error'];
 
-        $unassigned = max(0, count($aiCandidates) - ($aiAuto + ($aiPending - count($ambiguousStaticHits))));
+        $unassigned = 0;
+        foreach ($aiCandidates as $cand) {
+            $cid = (int) $cand['id'];
+            if (!isset($ambiguousStaticHits[$cid]) && !isset($matchedIds[$cid])) {
+                $unassigned++;
+            }
+        }
+
+        $auditMeta = [
+            'processed'       => count($transactions),
+            'static_matched'  => $staticMatched,
+            'context_matched' => $contextMatched,
+            'ai_auto'         => $aiAuto,
+            'ai_pending'      => $aiPending,
+            'ai_skipped'      => $aiSkipped,
+        ];
+        if ($aiError !== null) {
+            $auditMeta['ai_error'] = mb_substr($aiError, 0, 200);
+        }
 
         Auth::auditLog(
             $familyId,
@@ -168,14 +200,7 @@ final class CategorizationPipeline
             'CATEGORIZATION_PIPELINE_RUN',
             'bank_transaction',
             null,
-            [
-                'processed'       => count($transactions),
-                'static_matched'  => $staticMatched,
-                'context_matched' => $contextMatched,
-                'ai_auto'         => $aiAuto,
-                'ai_pending'      => $aiPending,
-                'ai_skipped'      => $aiSkipped,
-            ]
+            $auditMeta
         );
 
         return [
@@ -186,6 +211,7 @@ final class CategorizationPipeline
             'ai_pending'      => $aiPending,
             'unassigned'      => $unassigned,
             'ai_skipped'      => $aiSkipped,
+            'ai_error'        => $aiError,
         ];
     }
 
@@ -292,6 +318,7 @@ final class CategorizationPipeline
         $skippedLockedOrSplitCount = 0;
         $unchangedCount = 0;
         $aiSkipped = false;
+        $aiError = null;
 
         $ruleUpdates = [];
         $unmatchedResets = [];
@@ -445,6 +472,7 @@ final class CategorizationPipeline
             );
             $aiCategorizedCount = $aiResult['ai_auto'] + $aiResult['ai_pending'];
             $aiSkipped = $aiResult['ai_skipped'];
+            $aiError = $aiResult['ai_error'];
         }
 
         $stats = [
@@ -459,6 +487,7 @@ final class CategorizationPipeline
             'transfers_linked_count'       => $transfersLinkedCount,
             'ai_candidates_count'          => count($aiCandidates),
             'ai_skipped'                   => $aiSkipped,
+            'ai_error'                     => $aiError,
         ];
 
         if (!$dryRun) {
@@ -481,7 +510,7 @@ final class CategorizationPipeline
      *
      * @param list<array<string, mixed>> $aiCandidates
      * @param list<array<string, mixed>> $alwaysReviewPatterns
-     * @return array{ai_auto: int, ai_pending: int, ai_skipped: bool}
+     * @return array{ai_auto: int, ai_pending: int, ai_skipped: bool, ai_error: ?string, matched_ids: array<int, true>}
      */
     private function runAiCategorizationForCandidates(
         TenantContext $ctx,
@@ -494,14 +523,28 @@ final class CategorizationPipeline
         $aiAuto = 0;
         $aiPending = 0;
         $aiSkipped = false;
+        $aiErrors = [];
+        $matchedIds = [];
 
         if ($aiCandidates === []) {
-            return ['ai_auto' => 0, 'ai_pending' => 0, 'ai_skipped' => false];
+            return [
+                'ai_auto'     => 0,
+                'ai_pending'  => 0,
+                'ai_skipped'  => false,
+                'ai_error'    => null,
+                'matched_ids' => [],
+            ];
         }
 
         $client = $this->aiClient ?? new MindStudioClient($this->pdo);
         if (!$client->isConfigured()) {
-            return ['ai_auto' => 0, 'ai_pending' => 0, 'ai_skipped' => true];
+            return [
+                'ai_auto'     => 0,
+                'ai_pending'  => 0,
+                'ai_skipped'  => true,
+                'ai_error'    => null,
+                'matched_ids' => [],
+            ];
         }
 
         $categories = $this->loadCategoriesForAi($familyId);
@@ -509,6 +552,9 @@ final class CategorizationPipeline
         $batchSize = Config::isLoaded()
             ? max(1, min(50, (int) Config::get('mindstudio.categorize_batch_size', 30)))
             : 30;
+        $autoApproveThreshold = Config::isLoaded()
+            ? max(0, min(100, (int) Config::get('mindstudio.auto_approve_confidence', self::AI_AUTO_CONFIDENCE_THRESHOLD)))
+            : self::AI_AUTO_CONFIDENCE_THRESHOLD;
 
         $validCatIds = [];
         foreach ($categories as $c) {
@@ -517,7 +563,7 @@ final class CategorizationPipeline
 
         $deleteSuggestion = $deleteExistingSuggestions
             ? $this->pdo->prepare('DELETE FROM ai_categorization_suggestions WHERE family_id = :fid AND bank_transaction_id = :tx_id')
-            : null;
+            : $this->pdo->prepare("DELETE FROM ai_categorization_suggestions WHERE family_id = :fid AND bank_transaction_id = :tx_id AND status = 'PENDING'");
         $insertSuggestion = $this->pdo->prepare(
             'INSERT INTO ai_categorization_suggestions (
                 family_id, bank_transaction_id, suggested_category_id,
@@ -528,35 +574,50 @@ final class CategorizationPipeline
              )'
         );
 
-        $txById = [];
+        $preparedCandidates = [];
         foreach ($aiCandidates as $cand) {
-            $txById[(int) $cand['id']] = $cand;
+            $hasAlwaysReview = !empty($cand['always_review_hint'])
+                || $this->findFirstMatchingRule($cand, $alwaysReviewPatterns) !== null;
+            $cand['always_review_hint'] = $hasAlwaysReview;
+            $preparedCandidates[] = $cand;
         }
 
-        foreach (array_chunk($aiCandidates, $batchSize) as $chunk) {
-            $aiRes = $client->categorizeBatch($ctx, $chunk, $categories, $examples);
+        foreach (array_chunk($preparedCandidates, $batchSize) as $chunk) {
+            $chunkTxById = [];
+            foreach ($chunk as $cand) {
+                $chunkTxById[(int) $cand['id']] = $cand;
+            }
+
+            try {
+                $aiRes = $client->categorizeBatch($ctx, $chunk, $categories, $examples);
+            } catch (\Throwable $e) {
+                $msg = $e->getMessage();
+                error_log('[MinEkonomi AI] ' . $msg);
+                $aiErrors[] = $msg;
+                continue;
+            }
+
             $modelName = (string) ($aiRes['model_name'] ?? 'mindstudio');
 
             foreach ($aiRes['suggestions'] as $sugg) {
-                $txId = (int) $sugg['bank_transaction_id'];
+                $txId = (int) ($sugg['tx_id'] ?? $sugg['bank_transaction_id'] ?? 0);
                 $catId = (int) $sugg['category_id'];
                 $conf = (int) $sugg['confidence_pct'];
                 $reason = (string) $sugg['reason'];
 
-                if (!isset($txById[$txId], $validCatIds[$catId])) {
+                if (!isset($chunkTxById[$txId], $validCatIds[$catId])) {
                     continue;
                 }
 
-                $txRow = $txById[$txId];
-                $matchesAlwaysReview = $this->findFirstMatchingRule($txRow, $alwaysReviewPatterns) !== null;
-                $isAutoApproved = $conf >= self::AI_AUTO_CONFIDENCE_THRESHOLD && !$matchesAlwaysReview;
+                $txRow = $chunkTxById[$txId];
+                $matchesAlwaysReview = !empty($txRow['always_review_hint'])
+                    || $this->findFirstMatchingRule($txRow, $alwaysReviewPatterns) !== null;
+                $isAutoApproved = $conf >= $autoApproveThreshold && !$matchesAlwaysReview;
 
-                if ($deleteSuggestion !== null) {
-                    $deleteSuggestion->execute([
-                        ':fid'   => $familyId,
-                        ':tx_id' => $txId,
-                    ]);
-                }
+                $deleteSuggestion->execute([
+                    ':fid'   => $familyId,
+                    ':tx_id' => $txId,
+                ]);
 
                 $insertSuggestion->execute([
                     ':fid'     => $familyId,
@@ -578,6 +639,7 @@ final class CategorizationPipeline
                     ':fid' => $familyId,
                 ]);
 
+                $matchedIds[$txId] = true;
                 if ($isAutoApproved) {
                     $aiAuto++;
                 } else {
@@ -587,9 +649,11 @@ final class CategorizationPipeline
         }
 
         return [
-            'ai_auto'    => $aiAuto,
-            'ai_pending' => $aiPending,
-            'ai_skipped' => $aiSkipped,
+            'ai_auto'     => $aiAuto,
+            'ai_pending'  => $aiPending,
+            'ai_skipped'  => $aiSkipped,
+            'ai_error'    => $aiErrors !== [] ? implode(' | ', array_unique($aiErrors)) : null,
+            'matched_ids' => $matchedIds,
         ];
     }
 
@@ -740,8 +804,18 @@ final class CategorizationPipeline
      * @param list<int>|null $transactionIds
      * @return list<array<string, mixed>>
      */
-    private function loadCandidateTransactions(int $familyId, ?array $transactionIds): array
+    private function loadCandidateTransactions(int $familyId, ?array $transactionIds, bool $includeUnresolvedAiPending = false): array
     {
+        $sourceCondition = $includeUnresolvedAiPending
+            ? "(bt.categorization_source = 'UNASSIGNED'
+                OR (bt.categorization_source = 'AI_PENDING'
+                    AND bt.review_status = 'NEEDS_REVIEW'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM ai_categorization_suggestions s
+                        WHERE s.family_id = bt.family_id AND s.bank_transaction_id = bt.id
+                    )))"
+            : "bt.categorization_source = 'UNASSIGNED'";
+
         $sql = "SELECT bt.id, bt.account_id, bt.booking_date, bt.description_clean, bt.amount_sek,
                        a.display_name AS account_display_name
                 FROM bank_transactions bt
@@ -750,7 +824,7 @@ final class CategorizationPipeline
                   AND bt.is_internal_transfer = 0
                   AND bt.is_split = 0
                   AND bt.review_status <> 'QUARANTINE'
-                  AND bt.categorization_source = 'UNASSIGNED'";
+                  AND {$sourceCondition}";
         $params = [':fid' => $familyId];
 
         if ($transactionIds !== null) {
@@ -767,7 +841,7 @@ final class CategorizationPipeline
                       AND bt.is_internal_transfer = 0
                       AND bt.is_split = 0
                       AND bt.review_status <> 'QUARANTINE'
-                      AND bt.categorization_source = 'UNASSIGNED'
+                      AND {$sourceCondition}
                       AND bt.id IN ({$ph})
                     ORDER BY bt.booking_date ASC, bt.id ASC";
             $stmt = $this->pdo->prepare($sql);
