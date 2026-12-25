@@ -1,8 +1,8 @@
-# Implementeringsplan: Min Ekonomi (v1.5)
+# Implementeringsplan: Min Ekonomi (v1.6)
 
-> **Version:** v1.5 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.6 | **Senast uppdaterad:** 2026-12-25
 
-Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation v1.0** och **Arkitekturspecifikation v1.0**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
+Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation** och **Arkitekturspecifikation**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
 ## 1. Kravspårbarhetsmatris (RTM)
 
@@ -15,7 +15,8 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | **FR-4.2 & FR-4.5** | Skandiabanken CSV/Excel, generisk bankadapter, `Row_Hash`, karantän, rollback & filradering | **Fas 1.3** | 
 | **FR-5.1 – FR-5.3** | 4-stegs hybrid kategorisering (regler + AI), granskningskö, extraordinära poster & splittar | **Fas 1.3** | 
 | **FR-4.3 & FR-6.1** | Avanza Pre-Import Account Gate (pensionsfilter), Avanza CSV, 20-beteendens GAV & kurssynk | **Fas 1.4** | 
-| **FR-4.4** | AI Vision/OCR-staging för skärmdumpar & ostrukturerade PDF:er | **Fas 1.5** | 
+| **FR-4.6 – FR-4.8** | Generell självlärande importmotor (4 kanoniska måldomäner, `import_profiles`, MindStudio `analyze_import_format`, Universal Pre-Import Gate & `ACCOUNT_BALANCES`-rollback) | **Fas 1.4.5** | 
+| **FR-4.4** | AI Vision/OCR-staging för skärmdumpar & ostrukturerade PDF:er (ansluts till `UniversalImportGate` & `CanonicalImportDispatcher`) | **Fas 1.5** | 
 | **FR-6.2 & FR-7.1–7.2** | PC-dashboard (KPI:er, Budget vs. Utfall, Balans), 3-nivåers drill-down & AI-chatt | **Fas 1.5** | 
 | **FR-6.3** | Avancerad investerings-AI (6-sektions rapportanalys, PDF-export, nyhetssvep, veckobrev) | **Fas 2.1** | 
 | **FR-7.3** | Komprimerad mobilversion (4-fliks PWA-vy) | **Fas 2.2** | 
@@ -87,6 +88,20 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
   * [x] **Investeringsvy (`/investments`, `/investments/asset/{id}`, `PortfolioOverviewService.php`, `/api/investments/{overview,asset}.php`, `investments.js`):** Kontomatris för familjens Avanza-konton, innehavstabell (`Parent_Asset_ID`-hopslagning, `ACTIVE`/`EXITED`-filter), avkastningsgraf mot OMXSPI samt drill-down till enskilt värdepapper och CLI-verifiering (`tests/verify_phase1_4.php`).
 
+### Fas 1.4.5: Generell & Självlärande Importmotor (Formatprofiler, Universal Gate & MindStudio `analyze_import_format`) *(Planerad)*
+
+**Mål:** Generalisera importlagret så användaren kan ladda upp filer från valfri bank, kortutgivare, mäklare, fondplattform eller långivare via en enhetlig uppladdningsyta — med självlärande SHA-256-formatprofiler (0 AI-tokens vid återigenkänning), AI-assisterad formatanalys vid nytt/ändrat format och obligatorisk bekräftelsegate vid osäkerheter.
+
+* **Delmål:**
+
+  * [ ] **Databasmigrering (34 → 37 tabeller):** Skapa `import_profiles`, `account_import_aliases` och `import_staging_sessions`; utöka `import_batches` (`import_profile_id`, stöd för `ACCOUNT_BALANCES`), `ignored_external_accounts` (generell `source_name`) och `ai_usage_logs` (`workflow_type = 'ANALYZE_IMPORT_FORMAT'`); bakåtkompatibel migrering av befintliga `Skandiabanken`- och `Avanza`-mallar/alias samt generalisering av `CryptoService::buildSourceAccountBlindIndex()`.
+
+  * [ ] **Backend-pipeline & API:** Implementera `TabularFileExtractor`, typade platshållare i `PiiScrubber` (`<ACCOUNT_NO_1>`, `<CARD_NO_1>`, `<IBAN_1>`, `<SSN_1>`), `ImportProfileMatcher` (SHA-256-fingeravtryck), `ImportFormatAnalyzer` (`MindStudioClient` → `analyze_import_format`), `UniversalImportGate` (krypterad staging-session med 24 h TTL och omedelbar `@unlink()`), `CanonicalImportDispatcher`, `BalanceImportService` (inkl. rollback-stöd i `rollback.php`), endpoints `/api/import/{universal,universal-confirm,profiles}.php`, config-nycklar (`analyze_import_workflow`, `import_auto_confidence`) samt städning av utgångna staging-sessioner i `/cron/cleanup_tmp_uploads.php`.
+
+  * [ ] **Frontend i `/import` (& ev. `/admin`):** Enhetlig drag-and-drop-uppladdning utan krav på bankflik, 2-stegs Universal Pre-Import Gate-modal (Steg A: Format & live-förhandsvisning av 5 tolkade rader direkt från PHP-parsern, Steg B: Konton & källa med *Koppla* / *Skapa nytt* / *Ignorera permanent* / *Standardkonto*) samt översiktsvy/flik för **Formatprofiler**.
+
+  * [ ] **CLI-verifiering (`tests/verify_phase1_4_5.php`):** Testa mockat MindStudio-svar (`analyze_import_format`), schema-drift (75–99 % rubrikmatchning), återigenkänning med 0 AI-tokens, teckenvändning (+/−), kontokoppling/ignorering, saldosnapshot-import + rollback, RBAC för `FAMILY_MEMBER` → `STAGING`-vänteläge och omedelbar radering av källfil.
+
 ### Fas 1.5: PC-Dashboard, 3-nivåers Drill-down, OCR-staging & AI-Chatt
 
 **Mål:** Knyta ihop hela familjeekonomin på en blixtsnabb PC-landningssida med full drill-down, bild-/PDF-import och AI-chatt.
@@ -97,7 +112,7 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
   * **3-nivåers Drill-down:** Klick från huvudkategori → underkategorier → filtrerade transaktioner med direktredigering.
 
-  * **OCR/Vision-staging (`VisionOcrStagingAdapter.php`):** Uppladdning av skärmdumpar (PNG/JPG/WebP) och ostrukturerade PDF:er → MindStudio Vision → granskningsvy → sparande + omedelbar filradering.
+  * **OCR/Vision-staging (`VisionOcrStagingAdapter.php`):** Uppladdning av skärmdumpar (PNG/JPG/WebP) och ostrukturerade PDF:er → MindStudio Vision → matar in samma kanoniska struktur direkt i `UniversalImportGate` och `CanonicalImportDispatcher` (så även skärmdumpar får kontomatchning, `ACCOUNT_BALANCES` och one-click rollback) → omedelbar filradering.
 
   * **AI-Chatt (`ChatContextBuilder.php`, `ChatService.php`):** Slide-over-drawer + `/chat` med familjens budget-, likviditets-, skuld- och portföljkontext, 3-läges modellväljare, 8-meddelandens fönster, upp till 4 inline ApexCharts per svar samt live AI-kostnadsvy i `/admin`.
 
@@ -123,3 +138,4 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | v1.3 | 2026-12-15 | Uppdaterade Fas 1.2 Excel Seed Importer-beskrivningen till att spegla läsning från `Budget utgifter`, `Budget inkomster`, `Budget Diagram` och `Avstämning!C1` istället för `Inmatning budget`. |
 | v1.4 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.3 (Bankimport, Karantän, Rollback, TransferMatcher, 4-stegs CategorizationPipeline, SplitService, Extraordinära poster & PC-vyer) som levererade. |
 | v1.5 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.4 (AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, CorporateActionEngine, PriceSyncService, PortfolioOverviewService, `/investments`-vyer & `tests/verify_phase1_4.php`) som levererade. |
+| v1.6 | 2026-12-25 | Lade till ny delfas **Fas 1.4.5** (Generell & Självlärande Importmotor: `FR-4.6 – FR-4.8`, `import_profiles`, `account_import_aliases`, `import_staging_sessions`, MindStudio `analyze_import_format`, Universal Pre-Import Gate & `BalanceImportService`) i RTM och fasplan samt kopplade Fas 1.5 OCR/Vision-staging till samma gate och dispatcher. |

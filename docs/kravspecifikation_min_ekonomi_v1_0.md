@@ -1,6 +1,6 @@
-# Kravspecifikation: Min Ekonomi (v1.1)
+# Kravspecifikation: Min Ekonomi (v1.2)
 
-> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.2 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Projektöversikt & Mål
 * **Syfte:** En webbapplikation för att budgetera, följa upp kassaflöde, hantera skulder/fordringar samt spåra familjens sparande och investeringar.
@@ -16,6 +16,7 @@
   * AES-256-GCM-kryptering av bankkontonummer + Blind Index.
   * Komplett balansräkning: Bankkonton (Skandiabanken m.fl.), Kreditkort, Investeringskonton (Avanza med pensionsfilter), Fordringar/Utlägg samt Bolån/Skulder.
   * Engångsimport av kategoriregler (232 st) och budgetar (2025–2026) från befintliga Excel-filer; ren transaktionsimport direkt från bank och Avanza.
+  * **Generell & självlärande importmotor (Fas 1.4.5):** Källoberoende import till 4 kanoniska måldomäner (`BANK_TRANSACTIONS`, `INVESTMENT_TRANSACTIONS`, `INVESTMENT_POSITIONS`, `ACCOUNT_BALANCES`), SHA-256-formatprofiler (`import_profiles`), AI-assisterad formatanalys via `analyze_import_format` vid nytt/ändrat format samt Universal Pre-Import Gate för format- och kontobekräftelse.
   * Månadsbudget med löpande revidering, extraordinära poster, splittade transaktioner och helårsprognos.
   * Hybrid 4-stegs kategorisering (interna överföringar → statiska regler → kontextuella belopps-/kontoregler → batchad AI + granskningskö).
   * Deterministisk investeringsmodul (Okalen-kärna: Avanza CSV, 20-beteendens corporate actions, GAV, daglig kurssynk) + interaktiv AI-chatt.
@@ -57,20 +58,43 @@
   $$\text{Helårsprognos} = \text{Utfall YTD} + \sum \text{Budget för återstående månader}$$
   inklusive ackumulerad budgetavvikelse (kr och %) samt sparkvot.
 
-### 3.4 Multi-format Import, Avanza-pensionsfilter & Filradering
+### 3.4 Multi-format Import, Generell Importmotor, Kontofilter & Filradering
 * **FR-4.1 (Engångsimport av regler & budgetar från befintlig Excel):** Ren PHP `.xlsx`/`.xlsm`-importerare som laddar in kategoriträd, 232 prioriterade kategoriregler från `Ekonomiuppföljning v4.xlsm` samt 2025–2026-budgetar från `Budgetuträkning 2026 ny.xlsx`. Själva transaktionerna importeras rent direkt från bank och Avanza.
 * **FR-4.2 (Deterministisk bank- & mäklarimport — 0 AI-tokens):**
-  * **Skandiabanken:** Import av `.xlsx` och `.csv` för bankkonton och kreditkort samt förberedd modul för text-PDF.
-  * **Generisk bankadapter:** Konfigurerbar kolumnmappning (`column_header_aliases`) så andra familjer/banker (SHB, SEB, Swedbank, Nordea m.fl.) kan importera CSV/Excel utan kodändring.
+  * Verifierade globala och familjespecifika formatprofiler (`import_profiles`) körs helt deterministiskt i PHP med 0 AI-tokens.
+  * **Skandiabanken:** Import av `.xlsx` och `.csv` för bankkonton och kreditkort samt förberedd modul för text-PDF (fungerar som verifierad global systemprofil).
+  * **Generisk bankadapter:** Konfigurerbar kolumnmappning (`column_header_aliases`, som gradvis ersätts/kompletteras av `import_profiles`) så andra familjer/banker (SHB, SEB, Swedbank, Nordea m.fl.) kan importera CSV/Excel utan kodändring.
   * **Avanza:** Import av `transaktioner.csv` och `positioner.csv` med Okalens 20-beteendens corporate action-motor (splits med ISIN-byte, nyemissioner, inlösen, källskatt, utdelning, preliminär utlandsaffär-karantän vid `FX = 1.0`).
 * **FR-4.3 (Avanza Kontofiltrering — Familj vs. Privat Pension):**
   * Varje Avanza-fil passerar en **Pre-Import Account Gate** innan data skrivs till databasen.
   * Kontonummer hashas i minnet (Blind Index) och klassificeras som:
     1. **Registrerat familjekonto (`accounts`):** Importeras normalt.
     2. **Permanent ignorerat konto (`ignored_external_accounts`, t.ex. privata pensionskonton):** Hoppas över helt — ingen transaktion, position eller `raw_row_json` sparas i databasen.
-    3. **Okänt konto:** Importen pausar och låter `FAMILY_ADMIN` välja **[Lägg till som familjekonto]** eller **[Ignorera permanent]**.
-* **FR-4.4 (Skärmdumpar & ostrukturerade PDF:er via AI Vision/OCR):** Uppladdning av PNG/JPG/WebP eller skannad PDF skickas till ett multimodalt AI-flöde som extraherar transaktioner eller kontosaldon till en **Staging-granskningsvy** där användaren verifierar innan sparande.
-* **FR-4.5 (Idempotens, Karantän, Rollback & Omedelbar filradering):** `Intra_Day_Sequence` + SHA-256 `Row_Hash` förhindrar dubbletter; okända format hamnar i karantän; hela batcher kan rullas tillbaka med ett klick. **Uppladdade källfiler raderas omedelbart (`unlink()`)** efter slutförd eller avbruten import (med nattlig städ-cron efter 24 h som skyddsnät).
+    3. **Okänt konto:** Importen pausar och låter `FAMILY_ADMIN` välja **[Lägg till som familjekonto]** eller **[Ignorera permanent]** (generaliseras till alla källor via **Universal Pre-Import Gate**, se `FR-4.8`).
+* **FR-4.4 (Skärmdumpar & ostrukturerade PDF:er via AI Vision/OCR):** Uppladdning av PNG/JPG/WebP eller skannad PDF skickas till ett multimodalt AI-flöde som extraherar transaktioner eller kontosaldon till en **Staging-granskningsvy** där användaren verifierar innan sparande. I Fas 1.5 ansluts denna extraktion direkt till samma **Universal Pre-Import Gate** och de 4 kanoniska måldomänerna (`FR-4.6` och `FR-4.8`).
+* **FR-4.5 (Idempotens, Karantän, Rollback & Omedelbar filradering):** `Intra_Day_Sequence` + SHA-256 `Row_Hash` förhindrar dubbletter; okända format hamnar i karantän; hela batcher (inklusive `ACCOUNT_BALANCES`-batcher) kan rullas tillbaka med ett klick. **Uppladdade källfiler raderas omedelbart (`unlink()`)** efter slutförd, avbruten eller i **Universal Pre-Import Gate** pausad import — pausad staging-data hålls krypterad per tenant i en kortlivad staging-session med automatisk städning efter 24 h (nattlig städ-cron fungerar som extra skyddsnät).
+* **FR-4.6 (Enhetlig, källoberoende import till 4 kanoniska måldomäner):**
+  * Användaren ska kunna ladda upp transaktions- eller saldofiler (`.csv`, `.xlsx`/`.xlsm`, text-`.pdf`, samt skärmdumpar/skannade PDF:er i Fas 1.5) från **valfri bank, kortutgivare, aktiemäklare, fondplattform eller långivare** via en gemensam uppladdningsyta (`/import`) utan att behöva välja bankflik i förväg.
+  * Varje importerad fil mappas deterministiskt mot en av appens fyra existerande interna måldomäner:
+    1. `BANK_TRANSACTIONS` → `bank_transactions` + `TransferMatcher` + `CategorizationPipeline` (lönekonto, sparkonto, kreditkort).
+    2. `INVESTMENT_TRANSACTIONS` → `investment_transactions` + `CorporateActionEngine` (GAV, splits, utdelningar, mäklarspecifik mappning till `transaction_type_mappings`).
+    3. `INVESTMENT_POSITIONS` → `position_snapshots` (inkl. automatisk implicerad NAV om kurskolumn saknas).
+    4. `ACCOUNT_BALANCES` → `account_balance_snapshots` / `reconciliation_checkpoints` (kontosaldon, bolån/CSN-skulder, fordringar, sparkonton; respekterar befintlig prioritetsregel mot dubbelräkning på `INVESTMENT`-konton).
+* **FR-4.7 (Självlärande formatigenkänning & AI-assisterad formatanalys — "Lär en gång, kör deterministiskt för alltid"):**
+  * Varje godkänt källformat lagras som en strukturerad profil (`import_profiles`) kopplad till ett SHA-256-fingeravtryck över filtyp, normaliserade rubriker och strukturmarkörer.
+  * **Automatisk igenkänning (0 AI-tokens):** Nästa gång en fil med samma fingeravtryck laddas upp känns källa, måldomän, kolumnmappning och parsningsregler igen automatiskt utan AI-anrop.
+  * **Nytt format eller schema-drift (MindStudio AI-stöd):** Om fingeravtrycket är okänt eller delvis avviker (t.ex. 75–99 % rubrikmatchning), skickas **endast ett PII-tvättat strukturutdrag** (metadata + rubriker + max 8 exempelrader med maskerade kontonummer, kortnummer, IBAN och personnummer som typade platshållare) till MindStudio-flödet `analyze_import_format`. AI returnerar ett föreslaget formatschema, konfidensgrad (`0–100 %`) och eventuella osäkerhetsflaggor. Själva dataparsningen och all matematik på filens samtliga rader utförs alltid deterministiskt i PHP (`DecimalMath`/`bcmath`, *Zero AI Math*).
+* **FR-4.8 (Universal Pre-Import Gate — obligatorisk bekräftelse & justering vid nytt eller tveksamt):**
+  * Automatisk direktimport utan paus tillåts **endast** när samtliga 4 villkor är uppfyllda:
+    1. Exakt träff på verifierad formatprofil (`is_verified = 1`).
+    2. Samtliga källor och konton i filen är kända eller permanent ignorerade.
+    3. Inga okända mäklartransaktionstyper förekommer.
+    4. Minnesparsningen har hög giltighetsgrad (≥ 95 % giltiga rader) utan tecken- eller valutakonflikter.
+  * **Alltid paus vid nytt eller tveksamt:** Vid ny källa, nytt/ändrat format, nytt konto, saknad kontoidentifierare, okänd transaktionstyp eller AI-konfidens `< 90 %` / rapporterade osäkerheter pausas importen innan något skrivs till huvudtabellerna.
+  * Användaren får en interaktiv bekräftelse- och justeringsvy där hen kan:
+    * Granska och ändra föreslagen **Källa/Institut**, **Måldomän**, **Kolumnmappning**, **Datum-/talformat**, **Teckenvändning (+/−)** och ev. transaktionstypsmappning — med **live-förhandsvisning av 5 tolkade rader** direkt från PHP-parsern.
+    * För varje nytt/okänt konto (numeriskt nummer eller textalias) eller saknat konto välja: **Koppla till befintligt konto** (sparar alias/Blind Index), **Skapa nytt konto** (med val av kontoklass och institut), **Ignorera permanent** (t.ex. privata pensionskonton från valfri bank/mäklare), eller ange ett **standardkonto för profilen**.
+  * **Behörighet (RBAC):** `FAMILY_ADMIN` godkänner/sparar nya formatprofiler samt skapar/kopplar/ignorerar konton. `FAMILY_MEMBER` kan importera direkt mot redan verifierade profiler och kända konton; om en fil från `FAMILY_MEMBER` kräver ny profil eller nytt konto sparas den säkert i `STAGING`-vänteläge för `FAMILY_ADMIN`-bekräftelse. `SYSTEM_ADMIN` kan underhålla globala standardmallar (`family_id IS NULL`, t.ex. Skandiabanken och Avanza).
 
 ### 3.5 Transaktionshantering, Hybrid Kategorisering & Extraordinära Poster
 * **FR-5.1 (Fyrstegs Hybrid Kategoriseringsmotor):**
@@ -114,3 +138,4 @@
 | :--- | :--- | :--- |
 | v1.0 | 2026-12-15 | Ursprunglig kravspecifikation för Min Ekonomi (Fas 1 & Fas 2, FR-1.1–FR-7.3, NFR-1–NFR-6). |
 | v1.1 | 2026-12-15 | Införde standardiserad dokumentversionshantering (metadata-rad och ändringshistorik). |
+| v1.2 | 2026-12-25 | Lade till krav för Generell & Självlärande Importmotor (Fas 1.4.5): `FR-4.6` (4 kanoniska måldomäner), `FR-4.7` (SHA-256-formatprofiler + MindStudio `analyze_import_format`) och `FR-4.8` (Universal Pre-Import Gate inkl. RBAC) samt uppdaterade Avsnitt 2, `FR-4.2`, `FR-4.3`, `FR-4.4` och `FR-4.5` (`ACCOUNT_BALANCES`-rollback och omedelbar filradering vid paus). |

@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.5)
+# UI Design Guidelines: Min Ekonomi (v1.6)
 
-> **Version:** v1.5 | **Senast uppdaterad:** 2026-12-15
+> **Version:** v1.6 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -110,14 +110,20 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 * **Visuell indikation av budgetrevidering:** Vid aktiv revidering (t.ex. `v2` från 1 juli) visas en tunn vertikal streckad linje (`border-l-2 border-dashed border-teal-500`) mellan `Jun` och `Jul` samt en diskret versionsbadge (`v2 fr.o.m. jul`). En toggle överst låter användaren växla mellan *Aktuell budget* och *Jämför med ursprunglig budget (v1)*.
 * **Inställningar (`/admin`):** Flikindelad PC-vy för `FAMILY_ADMIN` (*Konton & Saldon*, *Kategorier*, *Kategoriseringsregler*, *Excel Seed-import*, *Familjemedlemmar*, *Session & Säkerhet*), där konton grupperas efter de 6 kontoklasserna med maskade suffix och grön/gul avstämningsindikator, och regler kan filtreras och konfigureras med beloppsintervall, konto, månadsmask och `always_review`.
 
-### 5.5 Import, Avanza Account Gate & OCR-Staging (`/import`)
-* **Flik *Avanza (Investeringar)*:** Laddar upp `transaktioner.csv` och `positioner.csv` (med snapshot-datum), visar importkvitto inkl. antal ignorerade pensionsrader och karantänrader (`FX = 1.0`) samt hantering av permanent ignorerade konton (`FAMILY_ADMIN`).
-* **Drag-and-drop-zon:** Accepterar CSV, `.xlsx`/`.xlsm`, PDF och PNG/JPG/WebP med automatisk typdetektering.
-* **Avanza Pre-Import Account Gate (Modal):** Visas innan några rader skrivs när okända konton hittas. Varje okänt konto presenteras som ett kort med maskat kontonummer (`****8912`), antal rader i filen och två tydliga radio-/knappval:
-  * **[Lägg till som familjekonto]** (kräver visningsnamn + kontotyp)
-  * **[Ignorera permanent (t.ex. privat pension)]** (dämpad röd/grå ton, tydlig hjälptext om att inga rader lagras).
-* **OCR/Vision-staging:** Delad vy (vänster: tillfällig förhandsvisning av skärmdumpen/PDF:en; höger: redigerbar tabell med extraherade rader och konfidensindikator). En tydlig informationslist påminner om att källfilen raderas automatiskt så snart importen godkänns eller avbryts.
-* **Importkvitto & Rollback:** Efter import visas ett koncist kvitto (`Nya rader`, `Överhoppade dubbletter`, `Ignorerade konton`, `Karantän`) och i batchhistoriken finns en skyddad knapp **Rulla tillbaka batch** (med bekräftelsedialog).
+### 5.5 Enhetlig Import, Universal Pre-Import Gate, Formatprofiler & OCR-Staging (`/import`)
+* **Enhetlig drag-and-drop-zon överst på `/import` *(Fas 1.4.5)*:** Accepterar CSV, `.xlsx`/`.xlsm`, PDF och (i Fas 1.5) PNG/JPG/WebP utan krav på manuell bankflik. När ett känt format känns igen direkt visas en diskret grön badge (t.ex. `Känd profil: Nordnet · Investeringstransaktioner · 0 AI-tokens`). Befintliga dedikerade flikar för *Avanza (Investeringar)* (med `transaktioner.csv`, `positioner.csv`, `FX = 1.0`-karantän och hantering av ignorerade pensionskonton) och *Bankimport* kvarstår tills den enhetliga ytan är utrullad.
+* **Universal Pre-Import Gate — 2-stegs modal/arbetsyta vid nytt eller tveksamt *(Fas 1.4.5)*:**
+  * **Steg A — Format & Källa** *(visas vid nytt/ändrat/tveksamt format eller AI-konfidens `< 90 %`)*:
+    * Tydlig amber varningslist med orsaker (t.ex. `"Nytt format upptäckt"`, `"AI-konfidens 82 % — kontrollera beloppstecken"`).
+    * Redigerbara fält för **Källa/Institut**, **Måldomän**, **Kolumnmappning**, **Datumformat** samt toggle **Invertera belopp (+/−)**.
+    * **Live-förhandsvisning (5 tolkade rader)** i `tabular-nums` med färgkodade `−`/`+`-belopp som uppdateras direkt via PHP-backend när användaren justerar en inställning.
+    * Kryssruta *"Spara som verifierad formatprofil för automatisk igenkänning"*.
+  * **Steg B — Konton & Källa** *(generaliserar Avanza Pre-Import Account Gate; visas vid nya/okända konton eller saknad kontokolumn)*:
+    * Ett kort per upptäckt konto med maskad etikett (t.ex. `****8912`), radantal och 3 tydliga åtgärdsval: **[Koppla till befintligt konto]**, **[Skapa nytt konto]** (kräver visningsnamn + kontoklass/institut) och **[Ignorera permanent (t.ex. privat pension)]** (dämpad röd/grå ton med hjälptext om att inga rader lagras).
+    * Saknar filen en kontokolumn visas istället en målkontoväljare + kryssruta *"Spara som standardkonto för denna formatprofil"*.
+* **Formatprofiler & Alias-vy *(Fas 1.4.5)*:** En överskådlig tabell där `FAMILY_ADMIN` ser sparade källprofiler (*Källa*, *Måldomän*, *Senast använd*, *Status: Verifierad*, *Antal kopplade kontoalias*) med åtgärder för att redigera, inaktivera eller radera.
+* **OCR/Vision-staging *(Fas 1.5)*:** Delad vy (vänster: tillfällig förhandsvisning av skärmdumpen/PDF:en; höger: redigerbar tabell med extraherade rader och konfidensindikator) som ansluter till samma **Universal Pre-Import Gate**. En tydlig informationslist påminner om att källfilen raderas automatiskt så snart importen pausas, godkänns eller avbryts.
+* **Importkvitto & Rollback:** Efter import visas ett koncist kvitto (`Nya rader`, `Överhoppade dubbletter`, `Ignorerade konton`, `Karantän`) och i batchhistoriken finns en skyddad knapp **Rulla tillbaka batch** (med bekräftelsedialog; omfattar `BANK_TRANSACTIONS`, Avanza samt `ACCOUNT_BALANCES` i Fas 1.4.5).
 
 ### 5.6 Investeringsportfölj (`/investments` & `/investments/asset/{id}` via `investments.js`)
 * **4 KPI-kort:** *Totalt portföljvärde*, *Orealiserat resultat (kr/%)*, *Realiserat + Utdelningar* och *Kontant saldo* samt knappen **Synka kurser nu**.
@@ -164,3 +170,4 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 | v1.3 | 2026-12-15 | Lade till fliken *Kategoriseringsregler* under `/admin` i avsnitt 5.4 samt verifierade UI-komponenter för `/transactions` (`transactions.js`) och `/import` (`import.js`) i Fas 1.3. |
 | v1.4 | 2026-12-15 | Dokumenterade delad modal för regelomkörning (`recategorize-modal.js`) med Dry-run-förhandsgranskning och resultatbanner i `/transactions` och `/admin` samt direktapplicering i **+ Skapa regel**. |
 | v1.5 | 2026-12-15 | Dokumenterade investeringsvyerna `/investments` & `/investments/asset/{id}` (`investments.js`, ApexCharts mot OMXSPI, `Parent_Asset_ID`-indikator, `EXITED`-växlare) samt fliken *Avanza (Investeringar)* i `/import`. |
+| v1.6 | 2026-12-25 | Uppdaterade avsnitt 5.5 för enhetlig drag-and-drop-import, 2-stegs **Universal Pre-Import Gate** (Steg A: Format & live-förhandsvisning av 5 rader, Steg B: Konton & källa med 3 åtgärdsval) samt tabellvy för **Formatprofiler & Alias** (Fas 1.4.5). |

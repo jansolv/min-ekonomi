@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.16)
+# Arkitekturspecifikation: Min Ekonomi (v1.17)
 
-> **Version:** v1.16 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.17 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -8,7 +8,7 @@ Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för *
 * **Driftmiljö:** Miss Hosting cPanel (Apache/LiteSpeed, PHP 8.2+, MySQL 8.0 / MariaDB 10.6+, Cron, SMTP).
 * **Backend:** Ren **PHP 8.2+ med 0 `vendor/`-beroenden** (inbyggd `openssl`, `hash_hkdf`, `hash_hmac`, `bcmath`, `ZipArchive`, `SimpleXML`, `zlib`, `curl`, `PDO`).
 * **Frontend:** HTML5, **Tailwind CSS** (Nordisk Fintech-stil, `tabular-nums`, svensk tal-/datumformatering), Vanilla JS (SPA med rotrelativa sökvägar) och **ApexCharts.js**. Optimerad för PC (≥ 1280px) i Fas 1; separat mobilvy i Fas 2.
-* **AI-lager:** MindStudio API v2 (cURL) för tre avgränsade uppgifter i Fas 1: (1) batchad transaktionskategorisering, (2) multimodal OCR/Vision för skärmdumpar och ostrukturerade PDF:er samt (3) interaktiv ekonomi- och portföljchatt.
+* **AI-lager:** MindStudio API v2 (cURL) för fyra avgränsade uppgifter i Fas 1: (1) batchad transaktionskategorisering (`categorize_batch`), (2) självlärande importformatanalys vid nytt eller ändrat filformat (`analyze_import_format`, Fas 1.4.5), (3) multimodal OCR/Vision för skärmdumpar och ostrukturerade PDF:er (Fas 1.5) samt (4) interaktiv ekonomi- och portföljchatt (Fas 1.5).
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
@@ -26,19 +26,22 @@ Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för *
 │  [PiiScrubber]          Maskar kontonr/kortnr ur raw_row_json & AI-anrop   │
 │                                                                            │
 │  ┌─ INGESTION PIPELINE ──────────────┐  ┌─ DOMÄNMOTORER (Zero AI Math) ──┐ │
-│  │ • ExcelSeedImporter (.xlsx/.xlsm) │  │ • BudgetAndForecastEngine      │ │
-│  │ • SkandiabankenImporter           │  │ • CategorizationPipeline       │ │
-│  │ • GenericBankCsvImporter          │  │ • TransferMatcher              │ │
-│  │ • AvanzaImporter + AccountGate    │  │ • NetWorth & BalanceEngine     │ │
-│  │ • VisionOcrStagingAdapter (AI)    │  │ • CorporateActionEngine (GAV)  │ │
-│  │ • TempFileJanitor (omedelbar del) │  │ • ReconciliationEngine         │ │
-│  └───────────────────────────────────┘  └────────────────────────────────┘ │
+│  │ • TabularFileExtractor (1.4.5)    │  │ • BudgetAndForecastEngine      │ │
+│  │ • ImportProfileMatcher (1.4.5)    │  │ • CategorizationPipeline       │ │
+│  │ • ImportFormatAnalyzer (AI 1.4.5) │  │ • TransferMatcher              │ │
+│  │ • UniversalImportGate (1.4.5)     │  │ • NetWorth & BalanceEngine     │ │
+│  │ • CanonicalImportDispatcher       │  │ • CorporateActionEngine (GAV)  │ │
+│  │ • Skandia / Avanza / Balance Svc  │  │ • ReconciliationEngine         │ │
+│  │ • VisionOcrStagingAdapter (AI)    │  │ • ExcelSeedImporter (.xlsx)    │ │
+│  │ • TempFileJanitor (omedelbar del) │  └────────────────────────────────┘ │
+│  └───────────────────────────────────┘                                     │
 └──────────────────┬───────────────────────────────────┬─────────────────────┘
                    ▼                                   ▼
 ┌────────────────────────────────────┐  ┌────────────────────────────────────┐
 │  MySQL 8.0+ / MariaDB (InnoDB)     │  │  EXTERNA TJÄNSTER                  │
 │  • Multi-tenant (family_id)        │  │  • MindStudio API v2               │
 │  • Krypterade kontonummer          │  │    - Batch-kategorisering          │
+│  • Formatprofiler & staging (1.4.5)│  │    - Formatanalys (1.4.5)          │
 │  • Global marknadsdata (delad)     │  │    - Vision/OCR (Skärmdump/PDF)    │
 │  • /storage/backups (ren PHP cron) │  │    - Ekonomi- & Portföljchatt      │
 └────────────────────────────────────┘  │  • Google Sheets / Yahoo / FT      │
@@ -64,10 +67,12 @@ Bankkontonummer, clearingnummer, kortnummer och lånenummer lagras **aldrig** i 
 3. **Blind Index för importmatchning:**
    * Kontonummer normaliseras (endast siffror, utan mellanslag/bindestreck/clearingprefix) och hashas med:
      `account_number_bidx = hash_hmac('sha256', "$familyId:$institution:$normalized", $bidxKey)`
-   * Vid CSV/Excel-import matchar backend kontot mot `accounts.account_number_bidx` och `ignored_external_accounts.account_number_bidx` via index — helt utan att dekryptera andra konton.
+   * Vid CSV/Excel-import matchar backend kontot mot `accounts.account_number_bidx`, `account_import_aliases.alias_bidx` *(Fas 1.4.5)* och `ignored_external_accounts.account_number_bidx` via index — helt utan att dekryptera andra konton.
+   * **Generalisering i Fas 1.4.5:** `CryptoService::buildAvanzaAccountBlindIndex()` generaliseras till källoberoende `CryptoService::buildSourceAccountBlindIndex(int $familyId, string $sourceKey, string $rawIdentifier): string` (fullt bakåtkompatibel med befintliga Skandiabanken- och Avanza-hashar så ingen migrering av existerande Blind Index krävs).
 4. **PII-tvätt (`PiiScrubber.php`) & Filradering:**
-   * Rådata (`raw_row_json`), felloggar och AI-payloads tvättas alltid från kontonummer och kortnummer före lagring eller överföring.
-   * Uppladdade källfiler sparas tillfälligt i `/storage/tmp_uploads/<uuid>.tmp` (skyddat med `.htaccess Require all denied`) och raderas omedelbart via `try ... finally { @unlink($tmpPath); }` (eller vid godkännande/avbryt i staging). En nattlig städ-cron raderar övergivna filer äldre än 24 timmar.
+   * Rådata (`raw_row_json`), felloggar och AI-payloads tvättas alltid från kontonummer, kortnummer, IBAN och svenska personnummer före lagring eller överföring.
+   * **Typade platshållare för formatanalys *(Fas 1.4.5)*:** Inför anrop till MindStudio `analyze_import_format` ersätter en utökad `PiiScrubber`-funktion kontonummer, kortnummer, IBAN och personnummer med stabila typade platshållare (`<ACCOUNT_NO_1>`, `<CARD_NO_1>`, `<IBAN_1>`, `<SSN_1>`) så att AI ser *var* kontoidentifieraren finns i filstrukturen utan att någonsin se rådata.
+   * Uppladdade källfiler sparas tillfälligt i `/storage/tmp_uploads/<uuid>.tmp` (skyddat med `.htaccess Require all denied`) och raderas omedelbart via `try ... finally { @unlink($tmpPath); }` — **även** när importen pausas i `UniversalImportGate`. Pausad staging-data lagras istället krypterad per tenant med AES-256-GCM i `import_staging_sessions.payload_enc` (TTL 24 timmar). En nattlig städ-cron raderar övergivna temporära filer och utgångna staging-sessioner.
 
 ### 2.2 Multi-Tenant & 3-nivåers RBAC (`TenantGuard.php`, `Auth.php`)
 * **Session & Tenant-kontext:** Efter Magic Link-inloggning lagras `user_id`, `is_system_admin`, `active_family_id` och `family_role` i serverns privata PHP-session (`/storage/sessions`, `chmod 700`).
@@ -82,17 +87,17 @@ Bankkontonummer, clearingnummer, kortnummer och lånenummer lagras **aldrig** i 
 
 Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) och **Tenant-isolerade tabeller** (samtliga har `family_id INT UNSIGNED NOT NULL` med FK till `families.id` och sammansatta index som inleds med `family_id`).
 
-### 3.1 Tabellöversikt (34 kärntabeller i Fas 1)
+### 3.1 Tabellöversikt (37 kärntabeller i Fas 1; 34 levererade + 3 planerade i Fas 1.4.5)
 
 | Domän | Tabeller | Centrala fält & ansvar |
 | :--- | :--- | :--- |
 | **1. Tenant, Auth & RBAC** *(7)* | `families`, `users`, `family_memberships`, `invitations`, `login_tokens`, `user_sessions`, `audit_logs` | `users.is_system_admin`, `family_memberships.role ENUM('FAMILY_ADMIN','FAMILY_MEMBER')`, inbjudningstokens (SHA-256), Magic Link med kontrollkod, sessionslogg och revisionsspår. |
-| **2. Konton, Skulder & Filter** *(4)* | `accounts`, `ignored_external_accounts`, `account_balance_snapshots`, `reconciliation_checkpoints` | `accounts`: `account_category` (`LIQUID_BANK`, `CREDIT_CARD`, `INVESTMENT`, `RECEIVABLE`, `LIABILITY`, `MANUAL_ASSET`), `institution`, `display_name`, `account_number_enc`, `account_number_bidx`, `account_number_masked`, `is_active`. `ignored_external_accounts`: `family_id`, `institution`, `account_number_bidx`, `label_masked` (pensionsfilter). |
+| **2. Konton, Skulder & Filter** *(5)* | `accounts`, `account_import_aliases` *(1.4.5)*, `ignored_external_accounts`, `account_balance_snapshots`, `reconciliation_checkpoints` | `accounts`: `account_category` (`LIQUID_BANK`, `CREDIT_CARD`, `INVESTMENT`, `RECEIVABLE`, `LIABILITY`, `MANUAL_ASSET`), `institution`, `display_name`, `account_number_enc`, `account_number_bidx`, `account_number_masked`, `is_active`. `account_import_aliases`: `id`, `family_id`, `account_id`, `source_name`, `alias_bidx CHAR(64)`, `alias_label_masked`, `created_at` (multi-format-matchning utan klartext). `ignored_external_accounts`: `family_id`, `source_name` (generell för valfri bank/mäklare; bakåtkompatibel med Avanza), `account_number_bidx`, `label_masked` (pensionsfilter). |
 | **3. Kategorier & Budget** *(4)* | `category_groups`, `categories`, `budget_versions`, `budget_lines` | `category_groups` (`flow_type`: `INCOME`, `EXPENSE`, `SAVING`, `INTERNAL_TRANSFER`, `REIMBURSABLE`, `DEBT_AMORTIZATION`); `categories`; `budget_versions` (`budget_year`, `version_no`, `effective_from_month`); `budget_lines` (`budget_version_id`, `category_id`, `month_no`, `amount_sek`). |
 | **4. Banktransaktioner & Regler** *(5)* | `bank_transactions`, `transaction_splits`, `categorization_rules`, `ai_categorization_suggestions`, `transfer_links` | `bank_transactions`: `account_id`, `import_batch_id`, `booking_date`, `description_clean`, `amount_sek`, `running_balance_sek`, `intra_day_seq`, `row_hash CHAR(64)`, `category_id`, `is_extraordinary`, `extraordinary_note`, `is_internal_transfer`, `review_status`, `raw_row_json` (PII-tvättad). `categorization_rules`: `priority`, `match_type`, `pattern`, `account_id`, `min_amount`, `max_amount`, `month_mask`, `target_category_id`, `always_review`. |
-| **5. Import & Staging** *(3)* | `import_batches`, `import_staging_rows`, `column_header_aliases` | Hanterar CSV, Excel, PDF, Excel Seed och AI-extraherade skärmdumpar; räknar `inserted_new`, `skipped_duplicates`, `skipped_ignored_accounts`, `quarantined_rows` och stödjer one-click rollback. |
+| **5. Import & Staging** *(5)* | `import_batches`, `import_staging_rows`, `column_header_aliases`, `import_profiles` *(1.4.5)*, `import_staging_sessions` *(1.4.5)* | `import_batches` utökas i Fas 1.4.5 med `import_profile_id` (`INT UNSIGNED NULL`, FK till `import_profiles.id`) samt stöd för `ACCOUNT_BALANCES` i `source_type` och `POST /api/import/rollback.php`. `import_profiles`: `id`, `family_id` (`NULL` = global systemmall), `source_name`, `file_kind` (`ENUM('CSV','XLSX','PDF_TEXT','OCR_VISION')`), `target_domain` (`ENUM('BANK_TRANSACTIONS','INVESTMENT_TRANSACTIONS','INVESTMENT_POSITIONS','ACCOUNT_BALANCES')`), `format_fingerprint CHAR(64)`, `profile_json` (deklarativ JSON med `header_row_index`, `column_map`, `date_format`, `decimal_separator`, `invert_amount_sign`, `account_source`, `value_mappings`), `default_account_id NULL`, `is_verified TINYINT(1)`, `created_by_user_id`, `last_used_at`, `created_at`, `updated_at` (ersätter gradvis `column_header_aliases` som behålls bakåtkompatibel). `import_staging_sessions`: `id`, `token_hash CHAR(64)`, `family_id`, `created_by_user_id`, `original_filename_clean`, `file_kind`, `proposed_profile_json`, `payload_enc MEDIUMTEXT` (AES-256-GCM via `CryptoService`), `gate_reasons_json`, `status` (`ENUM('AWAITING_CONFIRMATION','COMMITTED','CANCELLED','EXPIRED')`), `expires_at`, `created_at`. |
 | **6. Investeringar (Familj)** *(5)* | `family_assets`, `investment_transactions`, `position_snapshots`, `investment_performance_snapshots`, `transaction_type_mappings` | Okalens 20-beteendens modell (`parent_asset_id`, `canonical_behavior_code`, `row_hash`, `raw_row_json`) isolerad per `family_id` och kopplad till familjens inkluderade `accounts.id`. |
-| **7. Global Marknadsdata & AI** *(6)* | `global_assets`, `daily_prices`, `fx_rates`, `ai_usage_logs`, `chat_sessions`, `chat_messages` | `global_assets`, `daily_prices` och `fx_rates` delas mellan alla familjer (1 kurssynk per ISIN/ticker). `ai_usage_logs` spårar kostnad i USD & SEK per `family_id`, `user_id` och `workflow_type`. |
+| **7. Global Marknadsdata & AI** *(6)* | `global_assets`, `daily_prices`, `fx_rates`, `ai_usage_logs`, `chat_sessions`, `chat_messages` | `global_assets`, `daily_prices` och `fx_rates` delas mellan alla familjer (1 kurssynk per ISIN/ticker). `ai_usage_logs` spårar kostnad i USD & SEK per `family_id`, `user_id` och `workflow_type` (utökas i Fas 1.4.5 med `ANALYZE_IMPORT_FORMAT`). |
 
 *(I Fas 2 tillkommer Okalens tabeller för djupanalys och nyheter: `reports`, `report_files`, `asset_news`, `asset_news_links`, `weekly_newsletters` — samtliga med `family_id`.)*
 
@@ -100,7 +105,29 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 
 ## 4. Kärnmoduler & Dataflöden
 
-### 4.1 Avanza Pre-Import Account Gate (`AvanzaAccountGate.php`)
+### 4.1 Generell & Självlärande Importmotor *(Fas 1.4.5)* samt Avanza-flöde
+
+#### 4.1.1 Enhetlig 4-stegs importpipeline *(Planerad i Fas 1.4.5)*
+Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar samtidigt som befintliga kärnmotorer och specialparsrar återanvänds fullt ut:
+1. **Steg 1 — Filavkodare (`TabularFileExtractor.php`):** Ren PHP-avkodning för CSV (auto-detektering av UTF-8 BOM, teckenkodning UTF-8/Windows-1252 och avgränsare `;`/`,`/`\t`), `.xlsx`/`.xlsm` (via `XlsxReader`) och text-`.pdf` (via `zlib`) till en enhetlig råtabell (`metadata_rows`, `rows`, `file_kind`, `sheet_names`). *(I Fas 1.5 matar `VisionOcrStagingAdapter` in samma kanoniska struktur för skärmdumpar och skannade PDF:er.)*
+2. **Steg 2 — Formatigenkänning (`ImportProfileMatcher.php` + `ImportFormatAnalyzer.php`):**
+   * Beräknar deterministiskt `format_fingerprint = SHA-256(file_kind + '|' + normalized_headers + '|' + structure_marker)`.
+   * Söker först familjens verifierade profiler (`import_profiles` där `family_id = :fid`), därefter globala systemmallar (`family_id IS NULL`, t.ex. Skandiabanken & Avanza). Vid exakt träff: **0 AI-tokens**.
+   * Vid okänt format eller schema-drift (75–99 % rubriköverlapp): anropar MindStudio API v2 (`POST {api_base_url}/apps/run`, `workflow: 'analyze_import_format'`, `includeBillingCost: true`) med max 15 rader **efter utökad `PiiScrubber`** med typade platshållare (`<ACCOUNT_NO_1>`, `<CARD_NO_1>`, `<IBAN_1>`, `<SSN_1>`). Returnerar föreslaget formatschema, konfidensgrad (`0–100 %`) och osäkerhetsflaggor, och loggas i `ai_usage_logs` (`workflow_type = 'ANALYZE_IMPORT_FORMAT'`).
+3. **Steg 3 — Universal Pre-Import Gate (`UniversalImportGate.php`):**
+   * Generaliserar `AvanzaAccountGate` till alla källor och två kontrollplan:
+     * **Format-gate:** Pausar vid ny/ändrad/osäker profil, AI-konfidens `< 90 %` (`mindstudio.import_auto_confidence`), okända mäklartransaktionstyper eller parsningstest `< 95 %` giltiga rader.
+     * **Konto-gate:** Pausar vid okända kontonummer/textalias, saknad kontokolumn eller ny källa.
+   * Vid paus krypteras det normaliserade staging-underlaget per tenant via `CryptoService` (AES-256-GCM) i `import_staging_sessions` (TTL 24 h) så att originalfilen på disk ändå raderas omedelbart via `try ... finally { @unlink($tmpPath); }`.
+4. **Steg 4 — Kanonisk inläsning (`CanonicalImportDispatcher.php`):**
+   * Routar deterministiskt (0 AI-tokens, `DecimalMath`/`bcmath`, *Zero AI Math*) till:
+     * `BankImportService` (`BANK_TRANSACTIONS`),
+     * `InvestmentImportService` / `CorporateActionEngine` (`INVESTMENT_TRANSACTIONS`),
+     * `PositionImportService` (`INVESTMENT_POSITIONS`),
+     * `BalanceImportService` (`ACCOUNT_BALANCES`, med idempotent `Row_Hash`/datum+konto-hantering och one-click rollback via `POST /api/import/rollback.php`).
+   * Befintliga specialparsrar (`SkandiabankenImporter`, `AvanzaCsvImporter`, `AvanzaPositionsImporter`) behålls som verifierade globala systemprofiler/adaptrar bakom samma dispatcher så noll befintlig funktionalitet bryts.
+
+#### 4.1.2 Avanza Pre-Import Account Gate (`AvanzaAccountGate.php` — Levererad i Fas 1.4)
 1. Filen (`transaktioner.csv` eller `positioner.csv`) skannas i minnet efter unika kontoidentifierare (både numeriska kontonummer som `6328575` och textbaserade kontonamn utan siffror som `Mitt pensionsspar` / `Bilspar`).
 2. Varje kontoidentifierare omvandlas via `CryptoService::buildAvanzaAccountBlindIndex()` till deterministiskt Blind Index: rena sifferkonton använder `family_id:Avanza:<siffror>`, medan textbaserade kontonamn normaliseras skiftläges- och blankstegsokänsligt med `family_id:Avanza:alias:<namn>`.
 3. Konton som finns i `ignored_external_accounts` (t.ex. privata pensionskonton eller textnamnet `Mitt pensionsspar`) filtreras bort direkt i minnet — inga rader skrivs till DB.
@@ -126,14 +153,14 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 /VERSION                      # Applikationens SemVer-version (Single Source of Truth, följer med FTPS-deploy)
 /config/
   .env.php                    # DB, MindStudio, SMTP, APP_ENC_ACTIVE_KEY_ID, APP_ENC_KEYS, APP_BIDX_KEY (chmod 600)
-  .env.example.php
+  .env.example.php            # Inkl. mindstudio.analyze_import_workflow = 'analyze_import_format' & import_auto_confidence = 90 (Fas 1.4.5)
 /cron/
   .htaccess                   # Require all denied
   bootstrap_sysadmin.php      # Engångsskript (CLI/Cron) för att skapa första SYSTEM_ADMIN
   backup_db.php               # Veckovis ren PHP/PDO .sql.gz backup (12 veckor)
-  cleanup_tmp_uploads.php     # Nattlig städning av temporära filer > 24h
+  cleanup_tmp_uploads.php     # Nattlig städning av temporära filer > 24h (och utgångna import_staging_sessions i Fas 1.4.5)
 /database/
-  schema.sql                  # 34 tabeller (InnoDB, utf8mb4_unicode_ci, multi-tenant)
+  schema.sql                  # 37 tabeller i Fas 1 (34 levererade + 3 i Fas 1.4.5; InnoDB, utf8mb4_unicode_ci, multi-tenant)
   seed.sql                    # 23 Avanza-mappningar, Skandiabanken/Avanza kolumnalias, OMXSPI
 /public/                      # Webbrot
   .htaccess                   # SPA-routing + riktig 404 för saknade /api/ och /assets/ + skydd av dolda filer
@@ -145,7 +172,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
     /accounts/                # index (CRUD 6 kontoklasser), snapshots (saldosnapshots & kontrollpunkter)
     /categories/              # index (GET med användningsstatistik/can_delete, POST/PATCH, DELETE permanent radering av oanvända poster, action=rollback_standard_template & svensk standardmall 13/43)
     /family/                  # members (familjemedlemmar & inbjudningar)
-    /import/                  # excel-seed, reset-seed, bank (Skandiabanken/Generisk CSV/XLSX/text-PDF + kolumninspektion), avanza (transaktioner/positioner med Account Gate), avanza-gate (FAMILY_ADMIN beslut/avbryt), ignored-accounts (GET/DELETE), quarantine (rätta/importera eller avfärda), rollback (POST FAMILY_ADMIN + CSRF, bank + Avanza)
+    /import/                  # excel-seed, reset-seed, bank, avanza, avanza-gate, ignored-accounts, quarantine, rollback (bank + Avanza + ACCOUNT_BALANCES i 1.4.5); Fas 1.4.5: universal.php (enhetlig uppladdning/analys), universal-confirm.php (live-förhandsvisning/bekräfta/avbryt staging), profiles.php (CRUD import_profiles & account_import_aliases)
     /transactions/            # index (lista/filter + skrivskyddat INVESTMENT-läge för Avanza-konton + manuell pipeline-omkörning), recategorize (regelomkörning + dry_run + valfri AI), review (VERIFIED/MANUAL + skapa regel), split (CRUD transaction_splits med bcmath-validering), update (is_extraordinary + note)
     /rules/                   # index (CRUD categorization_rules inkl. kontextuella villkor)
     /budget/                  # index (matris & helårsprognos), revisions (v2+ & kopiera föregående år)
@@ -159,7 +186,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
     /Accounts/                # AccountService (6 kontoklasser, kryptering, snapshots & avstämning)
     /Budget/                  # BudgetAndForecastEngine, CategoryService
     /Transactions/            # CategorizationPipeline, TransferMatcher, SplitService, TransactionService, RuleService
-    /Import/                  # XlsxReader, ExcelSeedImporter, BankRowNormalizer, SkandiabankenImporter, GenericBankCsvImporter, BankImportService, AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, VisionOcrStagingAdapter
+    /Import/                  # XlsxReader, ExcelSeedImporter, BankRowNormalizer, SkandiabankenImporter, GenericBankCsvImporter, BankImportService, AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, VisionOcrStagingAdapter; Fas 1.4.5: TabularFileExtractor, ImportProfileMatcher, ImportFormatAnalyzer, UniversalImportGate, CanonicalImportDispatcher, BalanceImportService
     /Investments/             # CorporateActionEngine, PriceSyncService, PortfolioOverviewService
     /Chat/                    # ChatContextBuilder, ChatService
     /AI/                      # MindStudioClient, AiUsageLogger
@@ -173,6 +200,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
   verify_phase1_2.php         # CLI-verifiering av kontokryptering, standardmall, BudgetAndForecastEngine & ExcelSeedImporter
   verify_phase1_3.php         # CLI-verifiering av Bankimport, Intra_Day_Sequence, Row_Hash, Karantän, Rollback, TransferMatcher, 4-stegs CategorizationPipeline & SplitService
   verify_phase1_4.php         # CLI-verifiering av AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, CorporateActionEngine, PriceSyncService & PortfolioOverviewService
+  verify_phase1_4_5.php       # (Planerad Fas 1.4.5) CLI-verifiering av TabularFileExtractor, ImportProfileMatcher, ImportFormatAnalyzer (mock), UniversalImportGate, CanonicalImportDispatcher & BalanceImportService
 ```
 
 ### 4.5 Cron-konvention på Miss Hosting (cPanel)
@@ -212,3 +240,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.14 | 2026-12-15 | Säkrat fondimport (`Typ = FUND`) i `AvanzaPositionsImporter` med `Kortnamn`-skydd och implicerad NAV-beräkning (`AVANZA_POSITION`), FT NAV-prioritet för fonder i `PriceSyncService` samt strikt `close_price > 0`-spärr och fallback-kedja i `PortfolioOverviewService` och `CorporateActionEngine`. |
 | v1.15 | 2026-12-15 | Utökat `CategoryService` och `/api/categories/index.php` med användningsräknare (`can_delete`), permanent `DELETE`-radering med 409-spärr mot kopplade poster, transaktionell `rollbackStandardTemplate()` samt bekräftelsedialoger i `admin.js`. |
 | v1.16 | 2026-12-25 | Kopplat `MindStudioClient`, `AiUsageLogger`, `CategorizationPipeline` och `config/.env.example.php` mot verifierat MindStudio API v2-flöde (`POST /apps/run`, `workflow = 'categorize_batch'`, `includeBillingCost = true`, JSON-kodade variabler inkl. `always_review_hint`, strikt HTTP 200/`success === true`, `result.categorization_result`-parsning med sträng-fallback, `billingCost`-parsning, strikt `tx_id`/`family_id`-validering, `auto_approve_confidence = 90` och icke-kraschande felhantering) samt utökat `PiiScrubber` med maskning av svenska personnummer. |
+| v1.17 | 2026-12-25 | Arkitekturtillägg för Generell & Självlärande Importmotor (Fas 1.4.5): 4-stegs enhetlig importpipeline (`TabularFileExtractor`, `ImportProfileMatcher`, `ImportFormatAnalyzer` via MindStudio `analyze_import_format`, `UniversalImportGate`, `CanonicalImportDispatcher`, `BalanceImportService`), utökning från 34 till 37 tabeller (`import_profiles`, `account_import_aliases`, `import_staging_sessions`), `CryptoService::buildSourceAccountBlindIndex()`, typade platshållare i `PiiScrubber`, nya API-endpoints (`/api/import/{universal,universal-confirm,profiles}.php`), utökad `ai_usage_logs.workflow_type` (`ANALYZE_IMPORT_FORMAT`) samt config-nycklar (`analyze_import_workflow`, `import_auto_confidence`). |
