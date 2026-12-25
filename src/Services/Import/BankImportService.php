@@ -249,7 +249,7 @@ final class BankImportService
              FROM import_batches b
              LEFT JOIN accounts a ON a.id = b.account_id AND a.family_id = b.family_id
              WHERE b.family_id = :fid
-               AND b.source_type IN ('SKANDIABANKEN_XLSX', 'SKANDIABANKEN_CSV', 'GENERIC_CSV', 'PDF_TEXT')
+               AND b.source_type IN ('SKANDIABANKEN_XLSX', 'SKANDIABANKEN_CSV', 'GENERIC_CSV', 'PDF_TEXT', 'ACCOUNT_BALANCES', 'UNIVERSAL_IMPORT')
              ORDER BY b.created_at DESC, b.id DESC
              LIMIT {$limit}"
         );
@@ -479,20 +479,10 @@ final class BankImportService
 
             $sourceType = strtoupper((string) $batch['source_type']);
             $isAvanzaBatch = in_array($sourceType, ['AVANZA_TRANSACTIONS', 'AVANZA_CSV', 'AVANZA_POSITIONS'], true);
+            $isBalanceBatch = ($sourceType === 'ACCOUNT_BALANCES');
+            $isUniversalBatch = ($sourceType === 'UNIVERSAL_IMPORT');
 
-            if ($isAvanzaBatch) {
-                $delInvTx = $tx->prepare(
-                    'DELETE FROM investment_transactions WHERE family_id = :fid AND import_batch_id = :bid'
-                );
-                $delInvTx->execute([':fid' => $familyId, ':bid' => $batchId]);
-                $deletedInvestmentTx = $delInvTx->rowCount();
-
-                $delPosSnap = $tx->prepare(
-                    'DELETE FROM position_snapshots WHERE family_id = :fid AND import_batch_id = :bid'
-                );
-                $delPosSnap->execute([':fid' => $familyId, ':bid' => $batchId]);
-                $deletedPositionSnaps = $delPosSnap->rowCount();
-
+            if ($isBalanceBatch) {
                 $delBalSnap = $tx->prepare(
                     'DELETE FROM account_balance_snapshots WHERE family_id = :fid AND import_batch_id = :bid'
                 );
@@ -512,18 +502,78 @@ final class BankImportService
                 )->execute([':bid' => $batchId, ':fid' => $familyId]);
 
                 return [
-                    'batch_id'                        => $batchId,
-                    'source_type'                     => $sourceType,
-                    'status'                          => 'ROLLED_BACK',
-                    'deleted_transactions'            => $deletedInvestmentTx + $deletedPositionSnaps,
-                    'deleted_investment_transactions' => $deletedInvestmentTx,
-                    'deleted_position_snapshots'      => $deletedPositionSnaps,
-                    'deleted_balance_snapshots'       => $deletedBalanceSnaps,
-                    'deleted_splits'                  => 0,
-                    'deleted_suggestions'             => 0,
-                    'deleted_transfer_links'          => 0,
-                    'deleted_staging_rows'            => $deletedStaging,
+                    'batch_id'                  => $batchId,
+                    'source_type'               => $sourceType,
+                    'status'                    => 'ROLLED_BACK',
+                    'deleted_transactions'      => $deletedBalanceSnaps,
+                    'deleted_balance_snapshots' => $deletedBalanceSnaps,
+                    'deleted_splits'            => 0,
+                    'deleted_suggestions'       => 0,
+                    'deleted_transfer_links'    => 0,
+                    'deleted_staging_rows'      => $deletedStaging,
                 ];
+            }
+
+            if ($isAvanzaBatch || $isUniversalBatch) {
+                $deletedInvestmentTx = 0;
+                $deletedPositionSnaps = 0;
+                $deletedBalanceSnaps = 0;
+                try {
+                    $delInvTx = $tx->prepare(
+                        'DELETE FROM investment_transactions WHERE family_id = :fid AND import_batch_id = :bid'
+                    );
+                    $delInvTx->execute([':fid' => $familyId, ':bid' => $batchId]);
+                    $deletedInvestmentTx = $delInvTx->rowCount();
+                } catch (\Throwable) {
+                }
+                try {
+                    $delPosSnap = $tx->prepare(
+                        'DELETE FROM position_snapshots WHERE family_id = :fid AND import_batch_id = :bid'
+                    );
+                    $delPosSnap->execute([':fid' => $familyId, ':bid' => $batchId]);
+                    $deletedPositionSnaps = $delPosSnap->rowCount();
+                } catch (\Throwable) {
+                }
+                try {
+                    $delBalSnap = $tx->prepare(
+                        'DELETE FROM account_balance_snapshots WHERE family_id = :fid AND import_batch_id = :bid'
+                    );
+                    $delBalSnap->execute([':fid' => $familyId, ':bid' => $batchId]);
+                    $deletedBalanceSnaps = $delBalSnap->rowCount();
+                } catch (\Throwable) {
+                }
+
+                if ($isAvanzaBatch) {
+                    $delStaging = $tx->prepare(
+                        'DELETE FROM import_staging_rows WHERE family_id = :fid AND import_batch_id = :bid'
+                    );
+                    $delStaging->execute([':fid' => $familyId, ':bid' => $batchId]);
+                    $deletedStaging = $delStaging->rowCount();
+
+                    $tx->prepare(
+                        "UPDATE import_batches
+                         SET status = 'ROLLED_BACK', rolled_back_at = CURRENT_TIMESTAMP
+                         WHERE id = :bid AND family_id = :fid"
+                    )->execute([':bid' => $batchId, ':fid' => $familyId]);
+
+                    return [
+                        'batch_id'                        => $batchId,
+                        'source_type'                     => $sourceType,
+                        'status'                          => 'ROLLED_BACK',
+                        'deleted_transactions'            => $deletedInvestmentTx + $deletedPositionSnaps,
+                        'deleted_investment_transactions' => $deletedInvestmentTx,
+                        'deleted_position_snapshots'      => $deletedPositionSnaps,
+                        'deleted_balance_snapshots'       => $deletedBalanceSnaps,
+                        'deleted_splits'                  => 0,
+                        'deleted_suggestions'             => 0,
+                        'deleted_transfer_links'          => 0,
+                        'deleted_staging_rows'            => $deletedStaging,
+                    ];
+                }
+
+                if ($deletedInvestmentTx > 0 || $deletedPositionSnaps > 0) {
+                    $isAvanzaBatch = true;
+                }
             }
 
             $txIdStmt = $tx->prepare(
@@ -614,7 +664,7 @@ final class BankImportService
                 'batch_id'               => $batchId,
                 'source_type'            => $sourceType,
                 'status'                 => 'ROLLED_BACK',
-                'deleted_transactions'   => $deletedTransactions,
+                'deleted_transactions'   => $deletedTransactions + ($deletedInvestmentTx ?? 0) + ($deletedPositionSnaps ?? 0),
                 'deleted_splits'         => $deletedSplits,
                 'deleted_suggestions'    => $deletedSuggestions,
                 'deleted_transfer_links' => $deletedTransferLinks,

@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.15)
+# Användarguide: Min Ekonomi (v1.16)
 
-> **Version:** v1.15 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.16 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -61,20 +61,25 @@
   - Klicka på **+ Skapa budgetrevidering** (`FAMILY_ADMIN`) och välj startmånad (t.ex. `Jul`) — historiska månader (`Jan–Jun`) förblir oförändrade medan framtida månader förifylls i den nya versionen (`v2`) och avgränsas visuellt med en vertikal streckad linje.
   - Växla mellan **Aktuell budget** och **Jämför med ursprunglig (v1)** samt styr om extraordinära poster ska ingå i **Utfall YTD** och **Helårsprognos** (`Utfall YTD + återstående budget`). Längst ned visas summor för intäkter, utgifter, resultat, sparande och sparkvot (%).
 
-## 5. Import av transaktioner (`/import` — `FAMILY_ADMIN`, `FAMILY_MEMBER`)
-- **Ladda upp bankfil (`Skandiabanken` & `Generisk bank-CSV`):**
-  1. Gå till **Import & Avstämning** (`/import`) och välj fliken **Ladda upp bankfil**.
-  2. Välj **Skandiabanken (.xlsx / .csv / text-PDF)** för Skandiabankens bankkonton (Allkonto, lönekonto, sparkonto) och kreditkort, eller **Generisk bank-CSV / Excel** för övriga banker (SHB, SEB, Swedbank, Nordea m.fl.).
-  3. Lämna målkonto på **Automatisk kontoidentifiering (Blind Index)** om filen innehåller kontonummer, eller välj målkonto manuellt i listan.
-  4. Vid generisk bank-CSV: klicka på **Förhandsgranska & mappa kolumner** för att mappa kolumnerna (*Bokföringsdag*, *Beskrivning*, *Belopp*, ev. *Saldo*) och spara mappningen automatiskt för bankprofilen inför framtida importer.
-  5. Släpp filen i uppladdningszonen och klicka på **Importera transaktioner**. Uppladdade källfiler raderas alltid omedelbart efter slutförd eller misslyckad import.
+## 5. Import av transaktioner, innehav & saldon (`/import` — `FAMILY_ADMIN`, `FAMILY_MEMBER`)
+- **Enhetlig självlärande import (`FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  1. Gå till **Import & Avstämning** (`/import`) och släpp valfri `.csv`, `.xlsx`, `.xlsm` eller text-`.pdf` från vilken bank, kortutgivare, mäklare eller långivare som helst i uppladdningszonen överst på sidan — du behöver inte välja bankflik i förväg.
+  2. **Kända format (0 AI-tokens):** Om filen matchar en sparad verifierad formatprofil (t.ex. Skandiabanken, Avanza eller en tidigare godkänd Nordnet-/Amex-/SBAB-profil) och alla konton känns igen importeras den direkt och en grön badge visas i kvittot (t.ex. *Känd profil: Nordnet · INVESTMENT_TRANSACTIONS · 0 AI-tokens*).
+  3. **Universal Pre-Import Gate (nytt eller ändrat format):** Vid nya/ändrade kolumner, osäker AI-analys (`< 90 %` eller osäkerhetsflaggor), okända konton eller saknat standardkonto pausas importen innan något skrivs till databasen (originalfilen raderas alltid omedelbart från disk och hålls krypterad i 24 timmar).
+     - **Steg A — Format & förhandsvisning:** Kontrollera och justera *Källa/Institut*, *Måldomän* (`BANK_TRANSACTIONS`, `INVESTMENT_TRANSACTIONS`, `INVESTMENT_POSITIONS`, `ACCOUNT_BALANCES`), rubrikrad, decimaltecken, *Invertera belopp (+/−)* och kolumnmappning med live-förhandsvisning av 5 tolkade rader. Kryssa i **Spara som verifierad formatprofil** så känns formatet igen automatiskt framöver.
+     - **Steg B — Konton & källa:** För varje nytt/okänt konto väljer du **Koppla till befintligt**, **Skapa nytt konto** (med kontoklass & institut) eller **Ignorera permanent** (t.ex. privat pension). Saknar filen kontokolumn väljer du målkonto och kan spara det som standardkonto för profilen.
+     - **Behörighet:** `FAMILY_ADMIN` bekräftar nya formatprofiler och kontobeslut. Om en `FAMILY_MEMBER` laddar upp en fil som kräver ny profil eller nytt konto sparas den krypterad i vänteläge tills `FAMILY_ADMIN` godkänner den.
+- **Formatprofiler & Alias (`/import` → *Formatprofiler & Alias* — `FAMILY_ADMIN`):**
+  - Här ser du familjens sparade formatprofiler, globala systemmallar (Skandiabanken & Avanza), kopplade maskade kontoalias samt eventuella väntande importsessioner, och kan radera profiler eller alias som inte längre används.
+- **Avancerad / klassisk bankimport (`Skandiabanken` & `Generisk bank-CSV`):**
+  - Finns kvar under den ihopfällbara sektionen *Avancerad / klassisk bankimport* för direkt val av bankprofil och manuell kolumnmappning. Uppladdade källfiler raderas alltid omedelbart efter slutförd eller misslyckad import.
 - **Dubblettskydd (`Intra_Day_Sequence` + `Row_Hash`):**
   - Överlappande datumintervall från tidigare exporter hoppas automatiskt över, medan flera identiska köp samma dag (t.ex. två köp på samma belopp hos samma butik) behålls via löpnummer per dag.
 - **Karantän (`/import` → *Karantän* — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Rader med oläsbart datum, saknat belopp eller formatavvikelse hamnar i **Karantän** med tydligt felmeddelande. Du kan rätta datum, beskrivning och belopp direkt i listan och klicka på **Importera rad**, eller **Avfärda** raden.
 - **Batchhistorik & One-Click Rollback (`/import` → *Batchhistorik* — rollback endast `FAMILY_ADMIN`):**
-  - I fliken **Batchhistorik** visas alla importer med antal nya rader, överhoppade dubbletter, karantänrader och status (`COMMITTED` / `ROLLED_BACK`).
-  - `FAMILY_ADMIN` kan klicka på **Rulla tillbaka batch** (med bekräftelsedialog) för att i en databastransaktion radera samtliga transaktioner, splittar, AI-förslag och transfer-länkar som hör till den batchen.
+  - I fliken **Batchhistorik** visas alla importer (`BANK_TRANSACTIONS`, Avanza, `UNIVERSAL_IMPORT` och `ACCOUNT_BALANCES`) med antal nya rader, överhoppade dubbletter, karantänrader och status (`COMMITTED` / `ROLLED_BACK`).
+  - `FAMILY_ADMIN` kan klicka på **Rulla tillbaka batch** (med bekräftelsedialog) för att i en databastransaktion radera samtliga transaktioner, splittar, AI-förslag, transfer-länkar eller saldosnapshots som hör till den batchen.
 - *(Avanza-pensionsfilter & AI Vision/OCR för skärmdumpar tillkommer i Fas 1.4–1.5.)*
 
 ## 6. Transaktioner, Granskningskö, Splittar & Extraordinära poster (`/transactions` & `/admin`)
@@ -166,3 +171,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.13 | 2026-12-15 | Uppdaterade Avsnitt 7 med stöd för fonder (`FUND`) och automatisk NAV-beräkning från Avanza `positioner.csv` samt skydd mot `0 kr`-överskrivning vid kurssynk. |
 | v1.14 | 2026-12-15 | Uppdaterade Avsnitt 4 med permanent radering av oanvända kategorier/grupper, **Rulla tillbaka standardmall** samt bekräftelsedialog för **Ladda svensk standardmall** i `/admin`. |
 | v1.15 | 2026-12-25 | Uppdaterade Avsnitt 6 punkt 3 med ny gräns för AI-autogodkännande (`≥ 90 %`, `< 90 %` eller `always_review = 1` till **Att granska**), PII-tvätt inkl. personnummer samt laddningsläge och felåterkoppling på AI-knappen i `/transactions`. |
+| v1.16 | 2026-12-25 | Uppdaterade Avsnitt 5 med den enhetliga självlärande importmotorn (Fas 1.4.5): drag-and-drop utan bankflik, 2-stegs Universal Pre-Import Gate, RBAC för `FAMILY_ADMIN`/`FAMILY_MEMBER`, fliken **Formatprofiler & Alias** samt rollback för `ACCOUNT_BALANCES`. |

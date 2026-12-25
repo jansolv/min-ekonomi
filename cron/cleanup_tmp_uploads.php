@@ -89,3 +89,31 @@ $writeOut(sprintf(
     $deleted,
     $kept
 ));
+
+// Utökning Fas 1.4.5: markera/rensa utgångna krypterade import_staging_sessions
+try {
+    $pdo = \MinEkonomi\Core\Database::connection();
+    $expStmt = $pdo->prepare(
+        "UPDATE import_staging_sessions
+         SET status = 'EXPIRED', payload_enc = ''
+         WHERE status = 'AWAITING_CONFIRMATION' AND expires_at < CURRENT_TIMESTAMP"
+    );
+    $expStmt->execute();
+    $expiredCount = $expStmt->rowCount();
+
+    $delStmt = $pdo->prepare(
+        "DELETE FROM import_staging_sessions
+         WHERE status IN ('EXPIRED', 'CANCELLED', 'COMMITTED')
+           AND expires_at < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 7 DAY)"
+    );
+    $delStmt->execute();
+    $purgedCount = $delStmt->rowCount();
+
+    $writeOut(sprintf(
+        'Städning av import_staging_sessions klar: %d utgångna markerade, %d äldre raderade.',
+        $expiredCount,
+        $purgedCount
+    ));
+} catch (\Throwable $e) {
+    $writeOut('Städning av import_staging_sessions hoppades över: ' . $e->getMessage());
+}

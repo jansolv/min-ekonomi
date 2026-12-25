@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.17)
+# Arkitekturspecifikation: Min Ekonomi (v1.18)
 
-> **Version:** v1.17 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.18 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -87,7 +87,7 @@ Bankkontonummer, clearingnummer, kortnummer och lånenummer lagras **aldrig** i 
 
 Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) och **Tenant-isolerade tabeller** (samtliga har `family_id INT UNSIGNED NOT NULL` med FK till `families.id` och sammansatta index som inleds med `family_id`).
 
-### 3.1 Tabellöversikt (37 kärntabeller i Fas 1; 34 levererade + 3 planerade i Fas 1.4.5)
+### 3.1 Tabellöversikt (37 kärntabeller i Fas 1 — samtliga levererade t.o.m. Fas 1.4.5)
 
 | Domän | Tabeller | Centrala fält & ansvar |
 | :--- | :--- | :--- |
@@ -107,7 +107,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 
 ### 4.1 Generell & Självlärande Importmotor *(Fas 1.4.5)* samt Avanza-flöde
 
-#### 4.1.1 Enhetlig 4-stegs importpipeline *(Planerad i Fas 1.4.5)*
+#### 4.1.1 Enhetlig 4-stegs importpipeline *(Levererad i Fas 1.4.5)*
 Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar samtidigt som befintliga kärnmotorer och specialparsrar återanvänds fullt ut:
 1. **Steg 1 — Filavkodare (`TabularFileExtractor.php`):** Ren PHP-avkodning för CSV (auto-detektering av UTF-8 BOM, teckenkodning UTF-8/Windows-1252 och avgränsare `;`/`,`/`\t`), `.xlsx`/`.xlsm` (via `XlsxReader`) och text-`.pdf` (via `zlib`) till en enhetlig råtabell (`metadata_rows`, `rows`, `file_kind`, `sheet_names`). *(I Fas 1.5 matar `VisionOcrStagingAdapter` in samma kanoniska struktur för skärmdumpar och skannade PDF:er.)*
 2. **Steg 2 — Formatigenkänning (`ImportProfileMatcher.php` + `ImportFormatAnalyzer.php`):**
@@ -160,8 +160,10 @@ Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar sam
   backup_db.php               # Veckovis ren PHP/PDO .sql.gz backup (12 veckor)
   cleanup_tmp_uploads.php     # Nattlig städning av temporära filer > 24h (och utgångna import_staging_sessions i Fas 1.4.5)
 /database/
-  schema.sql                  # 37 tabeller i Fas 1 (34 levererade + 3 i Fas 1.4.5; InnoDB, utf8mb4_unicode_ci, multi-tenant)
-  seed.sql                    # 23 Avanza-mappningar, Skandiabanken/Avanza kolumnalias, OMXSPI
+  schema.sql                  # 37 tabeller i Fas 1 (InnoDB, utf8mb4_unicode_ci, multi-tenant)
+  seed.sql                    # 23 Avanza-mappningar, kolumnalias, globala import_profiles (Skandiabanken & Avanza), OMXSPI
+  /migrations/
+    2026_12_25_phase1_4_5_universal_import.sql # Idempotent migrering 34 -> 37 tabeller (phpMyAdmin)
 /public/                      # Webbrot
   .htaccess                   # SPA-routing + riktig 404 för saknade /api/ och /assets/ + skydd av dolda filer
   index.html
@@ -200,7 +202,7 @@ Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar sam
   verify_phase1_2.php         # CLI-verifiering av kontokryptering, standardmall, BudgetAndForecastEngine & ExcelSeedImporter
   verify_phase1_3.php         # CLI-verifiering av Bankimport, Intra_Day_Sequence, Row_Hash, Karantän, Rollback, TransferMatcher, 4-stegs CategorizationPipeline & SplitService
   verify_phase1_4.php         # CLI-verifiering av AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, CorporateActionEngine, PriceSyncService & PortfolioOverviewService
-  verify_phase1_4_5.php       # (Planerad Fas 1.4.5) CLI-verifiering av TabularFileExtractor, ImportProfileMatcher, ImportFormatAnalyzer (mock), UniversalImportGate, CanonicalImportDispatcher & BalanceImportService
+  verify_phase1_4_5.php       # CLI-verifiering av TabularFileExtractor, ImportProfileMatcher, ImportFormatAnalyzer (mock), UniversalImportGate, CanonicalImportDispatcher & BalanceImportService
 ```
 
 ### 4.5 Cron-konvention på Miss Hosting (cPanel)
@@ -241,3 +243,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.15 | 2026-12-15 | Utökat `CategoryService` och `/api/categories/index.php` med användningsräknare (`can_delete`), permanent `DELETE`-radering med 409-spärr mot kopplade poster, transaktionell `rollbackStandardTemplate()` samt bekräftelsedialoger i `admin.js`. |
 | v1.16 | 2026-12-25 | Kopplat `MindStudioClient`, `AiUsageLogger`, `CategorizationPipeline` och `config/.env.example.php` mot verifierat MindStudio API v2-flöde (`POST /apps/run`, `workflow = 'categorize_batch'`, `includeBillingCost = true`, JSON-kodade variabler inkl. `always_review_hint`, strikt HTTP 200/`success === true`, `result.categorization_result`-parsning med sträng-fallback, `billingCost`-parsning, strikt `tx_id`/`family_id`-validering, `auto_approve_confidence = 90` och icke-kraschande felhantering) samt utökat `PiiScrubber` med maskning av svenska personnummer. |
 | v1.17 | 2026-12-25 | Arkitekturtillägg för Generell & Självlärande Importmotor (Fas 1.4.5): 4-stegs enhetlig importpipeline (`TabularFileExtractor`, `ImportProfileMatcher`, `ImportFormatAnalyzer` via MindStudio `analyze_import_format`, `UniversalImportGate`, `CanonicalImportDispatcher`, `BalanceImportService`), utökning från 34 till 37 tabeller (`import_profiles`, `account_import_aliases`, `import_staging_sessions`), `CryptoService::buildSourceAccountBlindIndex()`, typade platshållare i `PiiScrubber`, nya API-endpoints (`/api/import/{universal,universal-confirm,profiles}.php`), utökad `ai_usage_logs.workflow_type` (`ANALYZE_IMPORT_FORMAT`) samt config-nycklar (`analyze_import_workflow`, `import_auto_confidence`). |
+| v1.18 | 2026-12-25 | Markerade Fas 1.4.5 som levererad i `schema.sql` (37 tabeller), `seed.sql` (5 globala verifierade `import_profiles` med exakta SHA-256-fingeravtryck), idempotent migrationsskript `database/migrations/2026_12_25_phase1_4_5_universal_import.sql`, tjänster under `src/Services/Import/`, endpoints under `public/api/import/` samt `tests/verify_phase1_4_5.php`. |

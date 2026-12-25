@@ -128,3 +128,62 @@ ON DUPLICATE KEY UPDATE
     `name`         = VALUES(`name`),
     `yahoo_symbol` = VALUES(`yahoo_symbol`),
     `is_active`    = VALUES(`is_active`);
+
+-- -----------------------------------------------------------------------------
+-- 4. Globala verifierade importprofiler (Fas 1.4.5: Skandiabanken & Avanza)
+-- -----------------------------------------------------------------------------
+
+INSERT INTO `import_profiles`
+    (`family_id`, `source_name`, `file_kind`, `target_domain`, `format_fingerprint`, `profile_json`, `is_verified`)
+SELECT NULL, 'Skandiabanken', 'CSV', 'BANK_TRANSACTIONS',
+       'fc47e81ec0197f78b7d6bbd9dfe3afe4b5ce1853ef10f02392842e6e6ef369a7',
+       '{"adapter":"SKANDIABANKEN","header_row_index":1,"expected_headers":["Bokföringsdag","Valutadag","Beskrivning","Belopp","Saldo"],"column_map":{"booking_date":"Bokföringsdag","value_date":"Valutadag","description":"Beskrivning","amount":"Belopp","running_balance_sek":"Saldo"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"METADATA_CELL","metadata_row_index":0},"value_mappings":[]}',
+       1
+WHERE NOT EXISTS (
+    SELECT 1 FROM `import_profiles`
+    WHERE `family_id` IS NULL AND `format_fingerprint` = 'fc47e81ec0197f78b7d6bbd9dfe3afe4b5ce1853ef10f02392842e6e6ef369a7'
+);
+
+INSERT INTO `import_profiles`
+    (`family_id`, `source_name`, `file_kind`, `target_domain`, `format_fingerprint`, `profile_json`, `is_verified`)
+SELECT NULL, 'Skandiabanken', 'XLSX', 'BANK_TRANSACTIONS',
+       '652ec10f98a8d212b56a1c72811963feeade09ddca3b4aba59c7314e622b2a02',
+       '{"adapter":"SKANDIABANKEN","header_row_index":3,"expected_headers":["Bokf. datum","Beskrivning","Belopp","Saldo"],"column_map":{"booking_date":"Bokf. datum","description":"Beskrivning","amount":"Belopp","running_balance_sek":"Saldo"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"METADATA_CELL","metadata_row_index":0},"value_mappings":[]}',
+       1
+WHERE NOT EXISTS (
+    SELECT 1 FROM `import_profiles`
+    WHERE `family_id` IS NULL AND `format_fingerprint` = '652ec10f98a8d212b56a1c72811963feeade09ddca3b4aba59c7314e622b2a02'
+);
+
+INSERT INTO `import_profiles`
+    (`family_id`, `source_name`, `file_kind`, `target_domain`, `format_fingerprint`, `profile_json`, `is_verified`)
+SELECT NULL, 'Skandiabanken Kreditkort', 'XLSX', 'BANK_TRANSACTIONS',
+       '8703bc656e2f6cc8bf311ea7ecc0452f63a0f7efe736541f6c6c7f5e84761690',
+       '{"adapter":"SKANDIABANKEN","header_row_index":0,"expected_headers":["Köpdatum","Inköpsställe","Belopp"],"column_map":{"booking_date":"Köpdatum","description":"Inköpsställe","amount":"Belopp"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"NONE"},"value_mappings":[]}',
+       1
+WHERE NOT EXISTS (
+    SELECT 1 FROM `import_profiles`
+    WHERE `family_id` IS NULL AND `format_fingerprint` = '8703bc656e2f6cc8bf311ea7ecc0452f63a0f7efe736541f6c6c7f5e84761690'
+);
+
+INSERT INTO `import_profiles`
+    (`family_id`, `source_name`, `file_kind`, `target_domain`, `format_fingerprint`, `profile_json`, `is_verified`)
+SELECT NULL, 'Avanza', 'CSV', 'INVESTMENT_TRANSACTIONS',
+       '2d7ec1f9594d285a0351c099570f67e2315cf6fa566f122ebe79f26b198242a1',
+       '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Datum","Konto","Typ av transaktion","Värdepapper/beskrivning","Antal","Kurs","Belopp","Courtage","Valuta","ISIN"],"column_map":{"transaction_date":"Datum","account":"Konto","broker_type_raw":"Typ av transaktion","instrument_name":"Värdepapper/beskrivning","quantity":"Antal","price_native":"Kurs","amount_sek":"Belopp","fee_sek":"Courtage","currency":"Valuta","isin":"ISIN"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}',
+       1
+WHERE NOT EXISTS (
+    SELECT 1 FROM `import_profiles`
+    WHERE `family_id` IS NULL AND `format_fingerprint` = '2d7ec1f9594d285a0351c099570f67e2315cf6fa566f122ebe79f26b198242a1'
+);
+
+INSERT INTO `import_profiles`
+    (`family_id`, `source_name`, `file_kind`, `target_domain`, `format_fingerprint`, `profile_json`, `is_verified`)
+SELECT NULL, 'Avanza', 'CSV', 'INVESTMENT_POSITIONS',
+       'be3c9a2adad2f66258aa6f155947521a665e26b95b6e75aeae6748ac12662e72',
+       '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Konto","Namn","Volym","GAV","Marknadsvärde","Valuta","ISIN","Typ"],"column_map":{"account":"Konto","instrument_name":"Namn","quantity":"Volym","avg_cost_sek":"GAV","market_value_sek":"Marknadsvärde","currency":"Valuta","isin":"ISIN","asset_type":"Typ"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}',
+       1
+WHERE NOT EXISTS (
+    SELECT 1 FROM `import_profiles`
+    WHERE `family_id` IS NULL AND `format_fingerprint` = 'be3c9a2adad2f66258aa6f155947521a665e26b95b6e75aeae6748ac12662e72'
+);

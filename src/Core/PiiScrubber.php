@@ -108,4 +108,118 @@ final class PiiScrubber
         $json = json_encode($scrubbed, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         return $json !== false ? $json : '{}';
     }
+
+    /**
+     * Tvättar exempelrader inför MindStudio formatanalys (`analyze_import_format`).
+     *
+     * Ersätter kontonummer/clearingnummer, kortnummer, IBAN och svenska personnummer
+     * konsekvent med typade, numrerade platshållare (<ACCOUNT_NO_1>, <CARD_NO_1>,
+     * <IBAN_1>, <SSN_1>) så att AI ser strukturen utan att någonsin se riktiga nummer.
+     * Bevarar 12-teckens ISIN (t.ex. SE0000108656), ISO-datum och belopp.
+     *
+     * @param array<mixed> $rows
+     * @return array<mixed>
+     */
+    public static function scrubForFormatAnalysis(array $rows): array
+    {
+        /** @var array<string, array<string, string>> $maps */
+        $maps = [
+            'IBAN'       => [],
+            'CARD_NO'    => [],
+            'ACCOUNT_NO' => [],
+            'SSN'        => [],
+        ];
+
+        $assign = static function (string $type, string $rawMatch) use (&$maps): string {
+            $norm = strtoupper(preg_replace('/[\s.\-\+]+/', '', $rawMatch) ?? $rawMatch);
+            if ($norm === '') {
+                return "<{$type}_1>";
+            }
+            if (!isset($maps[$type][$norm])) {
+                $idx = count($maps[$type]) + 1;
+                $maps[$type][$norm] = sprintf('<%s_%d>', $type, $idx);
+            }
+            return $maps[$type][$norm];
+        };
+
+        $scrubCell = static function (string $input) use ($assign): string {
+            if ($input === '') {
+                return '';
+            }
+
+            $result = $input;
+
+            // 1. IBAN: minst 15 alfanumeriska tecken ({3,7} grupper) så 12-teckens ISIN (SE0000108656) aldrig matchas
+            $result = preg_replace_callback(
+                '/\b[A-Z]{2}\d{2}(?:[\s\-]?[A-Z0-9]{4}){3,7}(?:[\s\-]?[A-Z0-9]{1,4})?\b/i',
+                static function (array $m) use ($assign): string {
+                    $compact = preg_replace('/[\s\-]+/', '', $m[0]) ?? $m[0];
+                    if (strlen($compact) < 15) {
+                        return $m[0];
+                    }
+                    return $assign('IBAN', $m[0]);
+                },
+                $result
+            ) ?? $result;
+
+            // 2. Betal-/kreditkort (13–19 siffror, ej föregånget/följt av siffra/bokstav)
+            $result = preg_replace_callback(
+                '/(?<![A-Za-z0-9])(?:\d{4}[\s\-]?){3}\d{1,7}(?![A-Za-z0-9])/',
+                static function (array $m) use ($assign): string {
+                    $digits = preg_replace('/\D+/', '', $m[0]) ?? '';
+                    if (strlen($digits) < 13 || strlen($digits) > 19) {
+                        return $m[0];
+                    }
+                    return $assign('CARD_NO', $digits);
+                },
+                $result
+            ) ?? $result;
+
+            // 3. Svenska personnummer (YYYYMMDD-XXXX / YYMMDD-XXXX / YYYYMMDD+XXXX / YYMMDD+XXXX)
+            $result = preg_replace_callback(
+                '/(?<![A-Za-z0-9])(?:19|20)?\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[\-\+]\d{4}(?![A-Za-z0-9])/',
+                static fn (array $m): string => $assign('SSN', $m[0]),
+                $result
+            ) ?? $result;
+
+            // 4. Svenska clearing- + bankkontonummer (t.ex. 9159-123.456-4, 8327-9,904 123 456-7, 1234 56 78901)
+            $result = preg_replace_callback(
+                '/(?<![A-Za-z0-9])\d{4}(?:-\d)?[\s\-,]\d{2,4}[\s.\-]?\d{3,4}(?:[\s.\-]?\d{1,4}){0,2}(?![A-Za-z0-9])/',
+                static function (array $m) use ($assign): string {
+                    // Undvik vanliga svenska datum-/beloppsformat med enbart decimaler
+                    $digits = preg_replace('/\D+/', '', $m[0]) ?? '';
+                    if (strlen($digits) < 7) {
+                        return $m[0];
+                    }
+                    return $assign('ACCOUNT_NO', $digits);
+                },
+                $result
+            ) ?? $result;
+
+            // 5. Sammanhängande kontonummer / kundnummer (7–19 siffror; undviker ISIN som har bokstäver före och decimaltal)
+            $result = preg_replace_callback(
+                '/(?<![A-Za-z0-9.,])\d{7,19}(?![A-Za-z0-9.,])/',
+                static fn (array $m): string => $assign('ACCOUNT_NO', $m[0]),
+                $result
+            ) ?? $result;
+
+            return $result;
+        };
+
+        $walk = static function (array $node) use (&$walk, $scrubCell): array {
+            $out = [];
+            foreach ($node as $k => $v) {
+                if (is_array($v)) {
+                    $out[$k] = $walk($v);
+                } elseif (is_string($v)) {
+                    $out[$k] = $scrubCell($v);
+                } else {
+                    $out[$k] = $v;
+                }
+            }
+            return $out;
+        };
+
+        return $walk($rows);
+    }
 }

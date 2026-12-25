@@ -209,7 +209,7 @@ final class CryptoService
     }
 
     /**
-     * Avgör om en rå Avanza-kontoidentifierare är rent numerisk (innehåller siffror och inga bokstäver).
+     * Avgör om en rå kontoidentifierare är rent numerisk (innehåller siffror och inga bokstäver).
      */
     public function isNumericAccountIdentifier(string $rawAccountIdentifier): bool
     {
@@ -221,35 +221,57 @@ final class CryptoService
     }
 
     /**
-     * Beräknar deterministiskt HMAC-SHA256 Blind Index för Avanza-kontoidentifierare,
-     * med stöd för både numeriska kontonummer ("6328575") och textbaserade kontonamn ("Bilspar").
+     * Beräknar deterministiskt, källoberoende HMAC-SHA256 Blind Index för kontonummer
+     * eller textbaserade kontonamn (t.ex. "Barnspar ISK").
+     *
+     * Fullt bakåtkompatibel med befintliga Skandiabanken- och Avanza-hashar.
      */
-    public function buildAvanzaAccountBlindIndex(int $familyId, string $rawAccountIdentifier): string
+    public function buildSourceAccountBlindIndex(int $familyId, string $sourceKey, string $rawIdentifier): string
     {
         $this->assertValidFamilyId($familyId);
 
-        $trimmed = trim($rawAccountIdentifier);
+        $sourceTrimmed = trim($sourceKey);
+        if ($sourceTrimmed === '') {
+            throw new InvalidArgumentException('Källnamn (sourceKey) får inte vara tomt.');
+        }
+
+        $trimmed = trim($rawIdentifier);
         if ($trimmed === '') {
-            throw new InvalidArgumentException('Avanza-kontoidentifierare får inte vara tom.');
+            throw new InvalidArgumentException('Kontoidentifierare får inte vara tom.');
         }
 
         if ($this->isNumericAccountIdentifier($trimmed)) {
-            return $this->computeBlindIndex($familyId, 'Avanza', $trimmed);
+            return $this->computeBlindIndex($familyId, $sourceTrimmed, $trimmed);
         }
 
         $collapsed = preg_replace('/\s+/u', ' ', $trimmed) ?? $trimmed;
         $normalizedAlias = mb_strtolower($collapsed, 'UTF-8');
-        $message = sprintf('%d:Avanza:alias:%s', $familyId, $normalizedAlias);
+
+        // Bevara exakt format för befintliga Avanza textalias
+        if (strcasecmp($sourceTrimmed, 'Avanza') === 0) {
+            $message = sprintf('%d:Avanza:alias:%s', $familyId, $normalizedAlias);
+        } else {
+            $message = sprintf('%d:%s:alias:%s', $familyId, strtoupper($sourceTrimmed), $normalizedAlias);
+        }
 
         return hash_hmac('sha256', $message, $this->bidxKey);
     }
 
     /**
-     * Formaterar säker UI-etikett för en Avanza-kontoidentifierare ("****8575" eller "Bilspar").
+     * Beräknar deterministiskt HMAC-SHA256 Blind Index för Avanza-kontoidentifierare,
+     * med stöd för både numeriska kontonummer ("6328575") och textbaserade kontonamn ("Bilspar").
      */
-    public function formatAvanzaAccountLabel(string $rawAccountIdentifier): string
+    public function buildAvanzaAccountBlindIndex(int $familyId, string $rawAccountIdentifier): string
     {
-        $trimmed = trim($rawAccountIdentifier);
+        return $this->buildSourceAccountBlindIndex($familyId, 'Avanza', $rawAccountIdentifier);
+    }
+
+    /**
+     * Formaterar säker UI-etikett för valfri kontoidentifierare ("****8575", "****-4" eller "Barnspar ISK").
+     */
+    public function formatAccountIdentifierLabel(string $rawIdentifier): string
+    {
+        $trimmed = trim($rawIdentifier);
         if ($trimmed === '') {
             return 'Okänt konto';
         }
@@ -264,6 +286,108 @@ final class CryptoService
 
         $collapsed = preg_replace('/\s+/u', ' ', $trimmed) ?? $trimmed;
         return mb_substr($collapsed, 0, 80, 'UTF-8');
+    }
+
+    /**
+     * Formaterar säker UI-etikett för en Avanza-kontoidentifierare ("****8575" eller "Bilspar").
+     */
+    public function formatAvanzaAccountLabel(string $rawAccountIdentifier): string
+    {
+        return $this->formatAccountIdentifierLabel($rawAccountIdentifier);
+    }
+
+    /**
+     * Krypterar en strukturerad JSON-payload (t.ex. pausad import-staging) med AES-256-GCM + HKDF + AAD
+     * bunden till både family_id och syfte.
+     *
+     * @param array<mixed> $payload
+     */
+    public function encryptJsonPayload(int $familyId, array $payload, string $purpose = 'import_staging'): string
+    {
+        $this->assertValidFamilyId($familyId);
+
+        $json = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($json === false) {
+            throw new RuntimeException('Kunde inte JSON-koda payload för kryptering.');
+        }
+
+        $masterKey = $this->encKeys[$this->activeKeyId];
+        $tenantKey = $this->deriveTenantKey($masterKey, $familyId);
+        $iv = random_bytes(self::IV_LENGTH);
+        $aad = sprintf('family:%d:%s', $familyId, $purpose);
+        $tag = '';
+
+        $ciphertext = openssl_encrypt(
+            $json,
+            self::CIPHER,
+            $tenantKey,
+            OPENSSL_RAW_DATA,
+            $iv,
+            $tag,
+            $aad,
+            self::TAG_LENGTH
+        );
+
+        if ($ciphertext === false || strlen($tag) !== self::TAG_LENGTH) {
+            throw new RuntimeException('AES-256-GCM payload-kryptering misslyckades.');
+        }
+
+        return $this->activeKeyId . ':' . base64_encode($iv . $tag . $ciphertext);
+    }
+
+    /**
+     * Dekrypterar en lagrad AES-256-GCM JSON-payload och returnerar avkodad array.
+     *
+     * @return array<mixed>
+     */
+    public function decryptJsonPayload(int $familyId, string $storedCiphertext, string $purpose = 'import_staging'): array
+    {
+        $this->assertValidFamilyId($familyId);
+
+        $colonPos = strpos($storedCiphertext, ':');
+        if ($colonPos === false || $colonPos === 0) {
+            throw new RuntimeException('Ogiltigt chiffertextformat för staging-payload.');
+        }
+
+        $keyId = substr($storedCiphertext, 0, $colonPos);
+        $encodedPayload = substr($storedCiphertext, $colonPos + 1);
+
+        if (!isset($this->encKeys[$keyId])) {
+            throw new RuntimeException(sprintf('Okänt krypteringsnyckel-ID: %s.', $keyId));
+        }
+
+        $payload = base64_decode($encodedPayload, true);
+        if ($payload === false || strlen($payload) < self::IV_LENGTH + self::TAG_LENGTH) {
+            throw new RuntimeException('Ogiltig krypterad staging-payload.');
+        }
+
+        $iv = substr($payload, 0, self::IV_LENGTH);
+        $tag = substr($payload, self::IV_LENGTH, self::TAG_LENGTH);
+        $ciphertext = substr($payload, self::IV_LENGTH + self::TAG_LENGTH);
+
+        $tenantKey = $this->deriveTenantKey($this->encKeys[$keyId], $familyId);
+        $aad = sprintf('family:%d:%s', $familyId, $purpose);
+
+        $plaintext = openssl_decrypt(
+            $ciphertext,
+            self::CIPHER,
+            $tenantKey,
+            OPENSSL_RAW_DATA,
+            $iv,
+            $tag,
+            $aad
+        );
+
+        if ($plaintext === false) {
+            throw new RuntimeException('Kunde inte dekryptera staging-payload (fel tenant eller skadad data).');
+        }
+
+        $decoded = json_decode($plaintext, true);
+        if (!is_array($decoded)) {
+            throw new RuntimeException('Dekrypterad staging-payload innehåller ogiltig JSON.');
+        }
+
+        return $decoded;
     }
 
     /**

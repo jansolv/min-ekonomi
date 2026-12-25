@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.6)
+# Implementeringsplan: Min Ekonomi (v1.7)
 
-> **Version:** v1.6 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.7 | **Senast uppdaterad:** 2026-12-25
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation** och **Arkitekturspecifikation**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -88,19 +88,19 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
   * [x] **Investeringsvy (`/investments`, `/investments/asset/{id}`, `PortfolioOverviewService.php`, `/api/investments/{overview,asset}.php`, `investments.js`):** Kontomatris för familjens Avanza-konton, innehavstabell (`Parent_Asset_ID`-hopslagning, `ACTIVE`/`EXITED`-filter), avkastningsgraf mot OMXSPI samt drill-down till enskilt värdepapper och CLI-verifiering (`tests/verify_phase1_4.php`).
 
-### Fas 1.4.5: Generell & Självlärande Importmotor (Formatprofiler, Universal Gate & MindStudio `analyze_import_format`) *(Planerad)*
+### Fas 1.4.5: Generell & Självlärande Importmotor (Formatprofiler, Universal Gate & MindStudio `analyze_import_format`) *(Levererad)*
 
 **Mål:** Generalisera importlagret så användaren kan ladda upp filer från valfri bank, kortutgivare, mäklare, fondplattform eller långivare via en enhetlig uppladdningsyta — med självlärande SHA-256-formatprofiler (0 AI-tokens vid återigenkänning), AI-assisterad formatanalys vid nytt/ändrat format och obligatorisk bekräftelsegate vid osäkerheter.
 
-* **Delmål:**
+* **Leveranser:**
 
-  * [ ] **Databasmigrering (34 → 37 tabeller):** Skapa `import_profiles`, `account_import_aliases` och `import_staging_sessions`; utöka `import_batches` (`import_profile_id`, stöd för `ACCOUNT_BALANCES`), `ignored_external_accounts` (generell `source_name`) och `ai_usage_logs` (`workflow_type = 'ANALYZE_IMPORT_FORMAT'`); bakåtkompatibel migrering av befintliga `Skandiabanken`- och `Avanza`-mallar/alias samt generalisering av `CryptoService::buildSourceAccountBlindIndex()`.
+  * [x] **Databasmigrering (34 → 37 tabeller):** Skapat `import_profiles`, `account_import_aliases` och `import_staging_sessions` i `database/schema.sql`, idempotent migrationsskript `database/migrations/2026_12_25_phase1_4_5_universal_import.sql` samt global seed i `database/seed.sql` för Skandiabanken och Avanza; utökat `import_batches` (`import_profile_id`, `ACCOUNT_BALANCES`, `UNIVERSAL_IMPORT`) och `ai_usage_logs` (`ANALYZE_IMPORT_FORMAT`) samt generaliserat `CryptoService::buildSourceAccountBlindIndex()` & `encryptJsonPayload()`.
 
-  * [ ] **Backend-pipeline & API:** Implementera `TabularFileExtractor`, typade platshållare i `PiiScrubber` (`<ACCOUNT_NO_1>`, `<CARD_NO_1>`, `<IBAN_1>`, `<SSN_1>`), `ImportProfileMatcher` (SHA-256-fingeravtryck), `ImportFormatAnalyzer` (`MindStudioClient` → `analyze_import_format`), `UniversalImportGate` (krypterad staging-session med 24 h TTL och omedelbar `@unlink()`), `CanonicalImportDispatcher`, `BalanceImportService` (inkl. rollback-stöd i `rollback.php`), endpoints `/api/import/{universal,universal-confirm,profiles}.php`, config-nycklar (`analyze_import_workflow`, `import_auto_confidence`) samt städning av utgångna staging-sessioner i `/cron/cleanup_tmp_uploads.php`.
+  * [x] **Backend-pipeline & API:** Implementerat `TabularFileExtractor`, typade platshållare i `PiiScrubber::scrubForFormatAnalysis()` (`<ACCOUNT_NO_1>`, `<CARD_NO_1>`, `<IBAN_1>`, `<SSN_1>`), `ImportProfileMatcher` (SHA-256-fingeravtryck + schema-drift 75–99 %), `ImportFormatAnalyzer` (`MindStudioClient::analyzeImportFormat()` + defensiv sanitisering), `UniversalImportGate` (krypterad staging-session 24 h TTL + omedelbar `@unlink()`), `CanonicalImportDispatcher`, `BalanceImportService` (inkl. rollback-stöd i `BankImportService::rollbackBatch()`), endpoints `/api/import/{universal,universal-confirm,profiles}.php`, config-nycklar (`analyze_import_workflow`, `import_auto_confidence`) samt städning av utgångna staging-sessioner i `/cron/cleanup_tmp_uploads.php`.
 
-  * [ ] **Frontend i `/import` (& ev. `/admin`):** Enhetlig drag-and-drop-uppladdning utan krav på bankflik, 2-stegs Universal Pre-Import Gate-modal (Steg A: Format & live-förhandsvisning av 5 tolkade rader direkt från PHP-parsern, Steg B: Konton & källa med *Koppla* / *Skapa nytt* / *Ignorera permanent* / *Standardkonto*) samt översiktsvy/flik för **Formatprofiler**.
+  * [x] **Frontend i `/import` (`import.js`):** Enhetlig drag-and-drop-uppladdning utan krav på bankflik, grön profil-badge vid direktträff, 2-stegs Universal Pre-Import Gate-modal (Steg A: Format & live-förhandsvisning av 5 tolkade rader direkt från PHP-parsern, Steg B: Konton & källa med *Koppla* / *Skapa nytt* / *Ignorera permanent* / *Standardkonto* + RBAC för `FAMILY_MEMBER`) samt fliken **Formatprofiler & Alias**.
 
-  * [ ] **CLI-verifiering (`tests/verify_phase1_4_5.php`):** Testa mockat MindStudio-svar (`analyze_import_format`), schema-drift (75–99 % rubrikmatchning), återigenkänning med 0 AI-tokens, teckenvändning (+/−), kontokoppling/ignorering, saldosnapshot-import + rollback, RBAC för `FAMILY_MEMBER` → `STAGING`-vänteläge och omedelbar radering av källfil.
+  * [x] **CLI-verifiering (`tests/verify_phase1_4_5.php`):** Testat PII-platshållare (inkl. bevarat ISIN), Blind Index-bakåtkompatibilitet, mockade MindStudio-svar (Nordnet `INVESTMENT_TRANSACTIONS`, Amex `BANK_TRANSACTIONS` med teckenvändning och `mode: NONE`, SBAB `ACCOUNT_BALANCES` med defensiv sanitisering av `"balance_date": "Exportdatum:"`, hallucinerad placeholder & konfidensspärr vid `uncertainties`), schema-drift, återigenkänning med 0 AI-tokens, saldosnapshot-rollback, RBAC och omedelbar filradering.
 
 ### Fas 1.5: PC-Dashboard, 3-nivåers Drill-down, OCR-staging & AI-Chatt
 
@@ -139,3 +139,4 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | v1.4 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.3 (Bankimport, Karantän, Rollback, TransferMatcher, 4-stegs CategorizationPipeline, SplitService, Extraordinära poster & PC-vyer) som levererade. |
 | v1.5 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.4 (AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, CorporateActionEngine, PriceSyncService, PortfolioOverviewService, `/investments`-vyer & `tests/verify_phase1_4.php`) som levererade. |
 | v1.6 | 2026-12-25 | Lade till ny delfas **Fas 1.4.5** (Generell & Självlärande Importmotor: `FR-4.6 – FR-4.8`, `import_profiles`, `account_import_aliases`, `import_staging_sessions`, MindStudio `analyze_import_format`, Universal Pre-Import Gate & `BalanceImportService`) i RTM och fasplan samt kopplade Fas 1.5 OCR/Vision-staging till samma gate och dispatcher. |
+| v1.7 | 2026-12-25 | Markerade samtliga leveranser i **Fas 1.4.5** (37-tabellers schema + migrationsfil, `TabularFileExtractor`, `ImportProfileMatcher`, `ImportFormatAnalyzer`, `UniversalImportGate`, `CanonicalImportDispatcher`, `BalanceImportService`, endpoints `/api/import/{universal,universal-confirm,profiles}.php`, `import.js` & `tests/verify_phase1_4_5.php`) som levererade. |

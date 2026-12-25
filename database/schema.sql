@@ -139,8 +139,8 @@ CREATE TABLE IF NOT EXISTS `audit_logs` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
--- DOMÄN 2: Konton, Skulder & Filter (4 tabeller)
--- (import_batches skapas före account_balance_snapshots för FK-stöd)
+-- DOMÄN 2: Konton, Skulder & Filter (5 tabeller; inkl. account_import_aliases i Fas 1.4.5)
+-- (import_profiles och import_batches skapas före account_balance_snapshots för FK-stöd)
 -- -----------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS `accounts` (
@@ -168,6 +168,21 @@ CREATE TABLE IF NOT EXISTS `accounts` (
     CONSTRAINT `fk_accounts_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS `account_import_aliases` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `account_id` INT UNSIGNED NOT NULL,
+    `source_name` VARCHAR(80) NOT NULL,
+    `alias_bidx` CHAR(64) NOT NULL,
+    `alias_label_masked` VARCHAR(80) NOT NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_acct_imp_alias_family_src_bidx` (`family_id`, `source_name`, `alias_bidx`),
+    KEY `idx_acct_imp_alias_family_acct` (`family_id`, `account_id`),
+    CONSTRAINT `fk_acct_imp_alias_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_acct_imp_alias_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS `ignored_external_accounts` (
     `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
     `family_id` INT UNSIGNED NOT NULL,
@@ -188,11 +203,34 @@ CREATE TABLE IF NOT EXISTS `ignored_external_accounts` (
 -- DOMÄN 5 (del 1): Import-batcher (skapas här p.g.a. FK från snapshots/transaktioner)
 -- -----------------------------------------------------------------------------
 
+CREATE TABLE IF NOT EXISTS `import_profiles` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NULL COMMENT 'NULL = global systemmall, INT = familjespecifik profil',
+    `source_name` VARCHAR(80) NOT NULL,
+    `file_kind` ENUM('CSV', 'XLSX', 'PDF_TEXT', 'OCR_VISION') NOT NULL DEFAULT 'CSV',
+    `target_domain` ENUM('BANK_TRANSACTIONS', 'INVESTMENT_TRANSACTIONS', 'INVESTMENT_POSITIONS', 'ACCOUNT_BALANCES') NOT NULL,
+    `format_fingerprint` CHAR(64) NOT NULL,
+    `profile_json` JSON NOT NULL,
+    `default_account_id` INT UNSIGNED NULL,
+    `is_verified` TINYINT(1) NOT NULL DEFAULT 0,
+    `created_by_user_id` INT UNSIGNED NULL,
+    `last_used_at` DATETIME NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_import_profiles_family_fp` (`family_id`, `format_fingerprint`),
+    KEY `idx_import_profiles_domain` (`family_id`, `target_domain`, `is_verified`),
+    CONSTRAINT `fk_import_profiles_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_import_profiles_default_acct` FOREIGN KEY (`default_account_id`) REFERENCES `accounts` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_import_profiles_user` FOREIGN KEY (`created_by_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS `import_batches` (
     `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
     `family_id` INT UNSIGNED NOT NULL,
     `account_id` INT UNSIGNED NULL,
-    `source_type` ENUM('SKANDIABANKEN_XLSX', 'SKANDIABANKEN_CSV', 'GENERIC_CSV', 'AVANZA_TRANSACTIONS', 'AVANZA_POSITIONS', 'EXCEL_SEED', 'VISION_OCR', 'PDF_TEXT') NOT NULL,
+    `import_profile_id` INT UNSIGNED NULL,
+    `source_type` ENUM('SKANDIABANKEN_XLSX', 'SKANDIABANKEN_CSV', 'GENERIC_CSV', 'AVANZA_TRANSACTIONS', 'AVANZA_POSITIONS', 'EXCEL_SEED', 'VISION_OCR', 'PDF_TEXT', 'ACCOUNT_BALANCES', 'UNIVERSAL_IMPORT') NOT NULL,
     `original_filename` VARCHAR(255) NOT NULL,
     `file_hash_sha256` CHAR(64) NULL,
     `status` ENUM('STAGING', 'AWAITING_ACCOUNT_GATE', 'COMMITTED', 'ROLLED_BACK', 'FAILED', 'CANCELLED') NOT NULL DEFAULT 'STAGING',
@@ -210,8 +248,10 @@ CREATE TABLE IF NOT EXISTS `import_batches` (
     PRIMARY KEY (`id`),
     KEY `idx_import_batches_family_status` (`family_id`, `status`, `created_at`),
     KEY `idx_import_batches_family_account` (`family_id`, `account_id`, `created_at`),
+    KEY `idx_import_batches_family_profile` (`family_id`, `import_profile_id`),
     CONSTRAINT `fk_import_batches_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_import_batches_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_import_batches_profile` FOREIGN KEY (`import_profile_id`) REFERENCES `import_profiles` (`id`) ON DELETE SET NULL,
     CONSTRAINT `fk_import_batches_user` FOREIGN KEY (`uploaded_by_user_id`) REFERENCES `users` (`id`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -441,8 +481,29 @@ CREATE TABLE IF NOT EXISTS `transfer_links` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
--- DOMÄN 5 (del 2): Import Staging & Kolumnalias (2 återstående tabeller)
+-- DOMÄN 5 (del 2): Import Staging, Kolumnalias & Staging-sessioner (Fas 1.4.5)
 -- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `import_staging_sessions` (
+    `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `token_hash` CHAR(64) NOT NULL,
+    `family_id` INT UNSIGNED NOT NULL,
+    `created_by_user_id` INT UNSIGNED NOT NULL,
+    `original_filename_clean` VARCHAR(255) NOT NULL,
+    `file_kind` ENUM('CSV', 'XLSX', 'PDF_TEXT', 'OCR_VISION') NOT NULL DEFAULT 'CSV',
+    `proposed_profile_json` JSON NOT NULL,
+    `payload_enc` MEDIUMTEXT NOT NULL,
+    `gate_reasons_json` JSON NOT NULL,
+    `status` ENUM('AWAITING_CONFIRMATION', 'COMMITTED', 'CANCELLED', 'EXPIRED') NOT NULL DEFAULT 'AWAITING_CONFIRMATION',
+    `expires_at` DATETIME NOT NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_import_staging_sessions_token` (`token_hash`),
+    KEY `idx_import_staging_sessions_family_status` (`family_id`, `status`, `expires_at`),
+    KEY `idx_import_staging_sessions_status_exp` (`status`, `expires_at`),
+    CONSTRAINT `fk_import_staging_sessions_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_import_staging_sessions_user` FOREIGN KEY (`created_by_user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `import_staging_rows` (
     `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -660,7 +721,7 @@ CREATE TABLE IF NOT EXISTS `ai_usage_logs` (
     `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     `family_id` INT UNSIGNED NOT NULL,
     `user_id` INT UNSIGNED NULL,
-    `workflow_type` ENUM('CATEGORIZE_BATCH', 'VISION_OCR', 'CHAT_SIMPLE', 'CHAT_DEEP', 'REPORT_ANALYSIS', 'NEWS_SWEEP') NOT NULL,
+    `workflow_type` ENUM('CATEGORIZE_BATCH', 'ANALYZE_IMPORT_FORMAT', 'VISION_OCR', 'CHAT_SIMPLE', 'CHAT_DEEP', 'REPORT_ANALYSIS', 'NEWS_SWEEP') NOT NULL,
     `model_name` VARCHAR(80) NULL,
     `tokens_in` INT UNSIGNED NOT NULL DEFAULT 0,
     `tokens_out` INT UNSIGNED NOT NULL DEFAULT 0,

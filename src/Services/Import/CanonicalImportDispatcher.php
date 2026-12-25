@@ -1,0 +1,1353 @@
+<?php
+
+declare(strict_types=1);
+
+namespace MinEkonomi\Services\Import;
+
+use MinEkonomi\Core\Auth;
+use MinEkonomi\Core\CryptoService;
+use MinEkonomi\Core\Database;
+use MinEkonomi\Core\DecimalMath;
+use MinEkonomi\Core\PiiScrubber;
+use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Investments\CorporateActionEngine;
+use MinEkonomi\Services\Transactions\CategorizationPipeline;
+use MinEkonomi\Services\Transactions\TransferMatcher;
+use PDO;
+use RuntimeException;
+
+/**
+ * Deterministisk router och radparsare för alla 4 kanoniska måldomäner (Fas 1.4.5, Zero AI Math):
+ *   1. BANK_TRANSACTIONS       -> bank_transactions + TransferMatcher + CategorizationPipeline
+ *   2. INVESTMENT_TRANSACTIONS -> investment_transactions + CorporateActionEngine
+ *   3. INVESTMENT_POSITIONS    -> position_snapshots + daily_prices (implicerad NAV) + CorporateActionEngine
+ *   4. ACCOUNT_BALANCES        -> BalanceImportService (account_balance_snapshots)
+ *
+ * Stöder även ren minnesparsning (`parseRowsForPreview`) utan DB-skrivning för Universal Pre-Import Gate.
+ */
+final class CanonicalImportDispatcher
+{
+    private const FX_SENSITIVE_BEHAVIORS = [
+        'BUY',
+        'SELL',
+        'DIVIDEND',
+        'WITHHOLDING_TAX',
+        'PRELIMINARY_TAX',
+        'REDEMPTION',
+        'SUBSCRIPTION',
+        'RIGHTS_ISSUE',
+    ];
+
+    private const BUILTIN_TYPE_MAPPINGS = [
+        'köp'                            => ['code' => 'BUY', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'buy'                            => ['code' => 'BUY', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'sälj'                           => ['code' => 'SELL', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'sell'                           => ['code' => 'SELL', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'utdelning'                      => ['code' => 'DIVIDEND', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'dividend'                       => ['code' => 'DIVIDEND', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'utländsk källskatt'             => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'källskatt'                      => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'prelskatt utdelning'            => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'preliminärskatt utdelning'       => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'preliminärskatt kapitalränta'   => ['code' => 'PRELIMINARY_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'preliminärskatt'               => ['code' => 'PRELIMINARY_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'avkastningsskatt'               => ['code' => 'ACCOUNT_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'utbetalning aktielån'           => ['code' => 'LENDING_INTEREST', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'utlåningsränta'                 => ['code' => 'LENDING_INTEREST', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'kreditränta'                    => ['code' => 'MARGIN_INTEREST', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'ränta'                          => ['code' => 'INTEREST_INCOME', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'swish insättning'               => ['code' => 'CASH_DEPOSIT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'insättning'                     => ['code' => 'CASH_DEPOSIT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'deposit'                        => ['code' => 'CASH_DEPOSIT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'uttag'                          => ['code' => 'CASH_WITHDRAWAL', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'withdrawal'                     => ['code' => 'CASH_WITHDRAWAL', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'intern överföring'              => ['code' => 'INTERNAL_TRANSFER', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'flytt från annat pensionsbolag' => ['code' => 'INTERNAL_TRANSFER', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'värdepappersinsättning'         => ['code' => 'SECURITY_TRANSFER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'värdepappersuttag'              => ['code' => 'SECURITY_TRANSFER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'inbokning'                      => ['code' => 'SECURITY_TRANSFER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'värdepappersöverföring'         => ['code' => 'SECURITY_TRANSFER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'split'                          => ['code' => 'SPLIT', 'qty' => 1, 'cost' => 0, 'cash' => 0],
+        'omvänd split'                   => ['code' => 'REVERSE_SPLIT', 'qty' => 1, 'cost' => 0, 'cash' => 0],
+        'inlösen'                        => ['code' => 'REDEMPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'inlösenlikvid'                  => ['code' => 'REDEMPTION_CASH', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'tilldelning nyemission'         => ['code' => 'RIGHTS_ISSUE', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'nyemission'                     => ['code' => 'RIGHTS_ISSUE', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'teckning likvid'                => ['code' => 'SUBSCRIPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'teckning rätter'                => ['code' => 'SUBSCRIPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'teckning inlägg'                => ['code' => 'SUBSCRIPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'teckning'                       => ['code' => 'SUBSCRIPTION', 'qty' => 1, 'cost' => 1, 'cash' => 1],
+        'avknoppning'                    => ['code' => 'SPINOFF', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'fusion'                         => ['code' => 'MERGER', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'byte värdepapper'               => ['code' => 'NAME_OR_ISIN_CHANGE', 'qty' => 1, 'cost' => 0, 'cash' => 0],
+        'namnbyte'                       => ['code' => 'NAME_OR_ISIN_CHANGE', 'qty' => 1, 'cost' => 0, 'cash' => 0],
+        'fondbyte'                       => ['code' => 'FUND_SWITCH', 'qty' => 1, 'cost' => 1, 'cash' => 0],
+        'kontoavgift'                    => ['code' => 'OTHER_FEE_OR_ADJUSTMENT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'övrigt'                         => ['code' => 'OTHER_FEE_OR_ADJUSTMENT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+    ];
+
+    private PDO $pdo;
+    private CryptoService $crypto;
+
+    public function __construct(?PDO $pdo = null, ?CryptoService $crypto = null)
+    {
+        $this->pdo = $pdo ?? Database::connection();
+        $this->crypto = $crypto ?? new CryptoService();
+    }
+
+    /**
+     * Parsar råtabellen i minnet enligt en deklarativ profil utan att skriva till DB.
+     *
+     * @param array<string, mixed> $extracted
+     * @param array<string, mixed> $profile
+     * @param array<string, int> $accountResolutionMap bidx => account_id (0 = ignored)
+     * @return array{
+     *   rows: list<array<string, mixed>>,
+     *   valid_count: int,
+     *   invalid_count: int,
+     *   ignored_count: int,
+     *   total_data_rows: int,
+     *   validity_pct: int,
+     *   unknown_transaction_types: list<string>,
+     *   detected_accounts: list<array{bidx: string, label_masked: string, raw_identifier: string, row_count: int}>,
+     *   snapshot_date_resolved: ?string
+     * }
+     */
+    public function parseWithProfile(
+        int $familyId,
+        array $extracted,
+        array $profile,
+        array $accountResolutionMap = [],
+        ?int $fallbackAccountId = null,
+        ?string $overrideSnapshotDate = null
+    ): array {
+        $rows = is_array($extracted['rows'] ?? null) ? $extracted['rows'] : [];
+        $targetDomain = strtoupper(trim((string) ($profile['target_domain'] ?? 'BANK_TRANSACTIONS')));
+        $sourceName = trim((string) ($profile['source_name'] ?? 'Okänd källa'));
+        $pJson = is_array($profile['profile_json'] ?? null) ? $profile['profile_json'] : [];
+
+        $headerRowIdx = isset($pJson['header_row_index']) ? (int) $pJson['header_row_index'] : 0;
+        $headers = ImportProfileMatcher::extractHeadersAtRow($rows, $headerRowIdx);
+        $colIdxByName = [];
+        foreach ($headers as $idx => $h) {
+            if ($h !== '' && !isset($colIdxByName[$h])) {
+                $colIdxByName[$h] = $idx;
+            }
+            $norm = BankRowNormalizer::normalizeHeader($h);
+            if ($norm !== '' && !isset($colIdxByName['__norm:' . $norm])) {
+                $colIdxByName['__norm:' . $norm] = $idx;
+            }
+        }
+
+        $colMap = is_array($pJson['column_map'] ?? null) ? $pJson['column_map'] : [];
+        $rules = is_array($pJson['parsing_rules'] ?? null) ? $pJson['parsing_rules'] : [];
+        $accountSource = is_array($pJson['account_source'] ?? null) ? $pJson['account_source'] : ['mode' => 'NONE'];
+        $valueMappings = is_array($pJson['value_mappings']['transaction_type'] ?? null)
+            ? $pJson['value_mappings']['transaction_type']
+            : [];
+
+        $invertSign = !empty($rules['invert_amount_sign']);
+        $dateFormat = (string) ($rules['date_format'] ?? 'YYYY-MM-DD');
+        $decimalSep = (($rules['decimal_separator'] ?? ',') === '.') ? '.' : ',';
+
+        $resolvedSnapshotDate = $this->resolveSnapshotDate($rows, $rules, $overrideSnapshotDate);
+        $typeLookup = $this->loadTypeMappings($familyId, $sourceName, $valueMappings);
+
+        // Metadata-cell för konto om mode === 'METADATA_CELL'
+        $metadataRawAccount = null;
+        if (($accountSource['mode'] ?? '') === 'METADATA_CELL') {
+            $metadataRawAccount = $this->extractMetadataAccount($rows, $accountSource);
+        }
+
+        $acctMode = strtoupper((string) ($accountSource['mode'] ?? 'NONE'));
+        $acctColIdx = ($acctMode === 'COLUMN' && isset($accountSource['column_name']))
+            ? $this->resolveColIndex((string) $accountSource['column_name'], $colIdxByName)
+            : null;
+
+        $detectedAccountsMap = [];
+        $unknownTxTypes = [];
+        $parsedRows = [];
+        $validCount = 0;
+        $invalidCount = 0;
+        $ignoredCount = 0;
+        $totalDataRows = 0;
+
+        $rowCount = count($rows);
+        for ($i = $headerRowIdx + 1; $i < $rowCount; $i++) {
+            $cells = $rows[$i]['cells'] ?? [];
+            $nonEmpty = false;
+            foreach ($cells as $c) {
+                if (trim((string) $c) !== '') {
+                    $nonEmpty = true;
+                    break;
+                }
+            }
+            if (!$nonEmpty) {
+                continue;
+            }
+
+            // Hoppa över uppenbara summa-/totalrader i slutet
+            $firstCellLower = mb_strtolower(trim((string) ($cells[0] ?? '')), 'UTF-8');
+            if (in_array($firstCellLower, ['summa', 'totalt', 'total', 'summa:'], true)) {
+                continue;
+            }
+
+            $totalDataRows++;
+            $assocRaw = $this->buildAssocRaw($headers, $cells);
+
+            // Hämta ev. kontoidentifierare på raden / metadata
+            $rawAcctId = null;
+            if ($acctColIdx !== null) {
+                $candidate = trim((string) ($cells[$acctColIdx] ?? ''));
+                if ($candidate !== '') {
+                    $rawAcctId = $candidate;
+                }
+            } elseif ($metadataRawAccount !== null) {
+                $rawAcctId = $metadataRawAccount;
+            }
+
+            $acctBidx = null;
+            $resolvedAcctId = $fallbackAccountId;
+            $isIgnored = false;
+            if ($rawAcctId !== null) {
+                $acctBidx = $this->crypto->buildSourceAccountBlindIndex($familyId, $sourceName, $rawAcctId);
+                if (!isset($detectedAccountsMap[$acctBidx])) {
+                    $detectedAccountsMap[$acctBidx] = [
+                        'bidx'           => $acctBidx,
+                        'label_masked'   => $this->crypto->formatAccountIdentifierLabel($rawAcctId),
+                        'raw_identifier' => $rawAcctId,
+                        'row_count'      => 1,
+                    ];
+                } else {
+                    $detectedAccountsMap[$acctBidx]['row_count']++;
+                }
+
+                if (array_key_exists($acctBidx, $accountResolutionMap)) {
+                    $mapped = (int) $accountResolutionMap[$acctBidx];
+                    if ($mapped === 0) {
+                        $isIgnored = true;
+                    } elseif ($mapped > 0) {
+                        $resolvedAcctId = $mapped;
+                    }
+                }
+            }
+
+            if ($isIgnored) {
+                $ignoredCount++;
+                $parsedRows[] = [
+                    'row_index' => $i + 1,
+                    'valid'     => false,
+                    'ignored'   => true,
+                    'raw_row'   => $assocRaw,
+                ];
+                continue;
+            }
+
+            $getCell = fn (string ...$keys): string => $this->readMappedCell($cells, $colMap, $colIdxByName, $keys);
+
+            if ($targetDomain === 'BANK_TRANSACTIONS') {
+                $rawDate = $getCell('booking_date', 'transaction_date', 'date');
+                $rawValDate = $getCell('value_date');
+                $rawDesc = $getCell('description', 'text', 'merchant');
+                $rawAmt = $getCell('amount', 'amount_sek');
+                $rawDebit = $getCell('amount_debit', 'debit');
+                $rawCredit = $getCell('amount_credit', 'credit');
+                $rawBal = $getCell('running_balance_sek', 'balance');
+
+                $bookingDate = $this->normalizeDateWithFormat($rawDate, $dateFormat);
+                $valDate = $rawValDate !== '' ? $this->normalizeDateWithFormat($rawValDate, $dateFormat) : null;
+                $descClean = BankRowNormalizer::cleanDescription($rawDesc);
+
+                $amountSek = null;
+                if ($rawAmt !== '') {
+                    $amountSek = $this->normalizeNumber($rawAmt, $decimalSep, 2);
+                } elseif ($rawDebit !== '' || $rawCredit !== '') {
+                    $d = $rawDebit !== '' ? $this->normalizeNumber($rawDebit, $decimalSep, 2) : '0.00';
+                    $cr = $rawCredit !== '' ? $this->normalizeNumber($rawCredit, $decimalSep, 2) : '0.00';
+                    if ($d !== null && $cr !== null) {
+                        $amountSek = DecimalMath::sub(DecimalMath::abs($cr, 2), DecimalMath::abs($d, 2), 2);
+                    }
+                }
+
+                if ($amountSek !== null && $invertSign) {
+                    $amountSek = DecimalMath::negate($amountSek, 2);
+                }
+                $balSek = $rawBal !== '' ? $this->normalizeNumber($rawBal, $decimalSep, 2) : null;
+
+                $isValid = $bookingDate !== null && $descClean !== '' && $amountSek !== null;
+                $err = $isValid ? null : $this->buildValidationError($bookingDate === null, $descClean === '', $amountSek === null);
+
+                $parsedRows[] = [
+                    'row_index'           => $i + 1,
+                    'valid'               => $isValid,
+                    'ignored'             => false,
+                    'account_id'          => $resolvedAcctId,
+                    'account_bidx'        => $acctBidx,
+                    'booking_date'        => $bookingDate,
+                    'value_date'          => $valDate,
+                    'description_clean'   => $descClean,
+                    'amount_sek'          => $amountSek,
+                    'running_balance_sek' => $balSek,
+                    'error_message'       => $err,
+                    'raw_row'             => $assocRaw,
+                ];
+            } elseif ($targetDomain === 'INVESTMENT_TRANSACTIONS') {
+                $rawDate = $getCell('transaction_date', 'booking_date', 'settlement_date', 'date');
+                $rawSettle = $getCell('settlement_date');
+                $rawType = trim($getCell('broker_type_raw', 'transaction_type', 'type'));
+                $rawName = BankRowNormalizer::cleanDescription($getCell('instrument_name', 'security_name', 'description', 'name'));
+                $rawIsin = strtoupper(trim($getCell('isin')));
+                $rawQty = $getCell('quantity', 'units');
+                $rawPrice = $getCell('price_native', 'price');
+                $rawAmt = $getCell('amount_sek', 'amount', 'total_amount');
+                $rawFee = $getCell('fee_sek', 'fee', 'courtage');
+                $rawCurr = strtoupper(trim($getCell('currency'))) ?: 'SEK';
+                $rawFx = $getCell('fx_rate', 'exchange_rate');
+
+                $txDate = $this->normalizeDateWithFormat($rawDate, $dateFormat);
+                $settleDate = $rawSettle !== '' ? $this->normalizeDateWithFormat($rawSettle, $dateFormat) : null;
+                $qty = $rawQty !== '' ? ($this->normalizeNumber($rawQty, $decimalSep, 6) ?? '0.000000') : '0.000000';
+                $price = $rawPrice !== '' ? $this->normalizeNumber($rawPrice, $decimalSep, 6) : null;
+                $amt = $rawAmt !== '' ? $this->normalizeNumber($rawAmt, $decimalSep, 2) : null;
+                if ($amt !== null && $invertSign) {
+                    $amt = DecimalMath::negate($amt, 2);
+                }
+                $fee = $rawFee !== '' ? ($this->normalizeNumber($rawFee, $decimalSep, 2) ?? '0.00') : '0.00';
+                $fx = $rawFx !== '' ? ($this->normalizeNumber($rawFx, $decimalSep, 6) ?? '1.000000') : '1.000000';
+
+                $lowerType = mb_strtolower($rawType, 'UTF-8');
+                $behaviorCode = $typeLookup[$lowerType]['code'] ?? null;
+                if ($rawType !== '' && $behaviorCode === null) {
+                    $unknownTxTypes[$rawType] = $rawType;
+                }
+
+                $isValid = $txDate !== null && $rawType !== '' && $amt !== null;
+                $parsedRows[] = [
+                    'row_index'               => $i + 1,
+                    'valid'                   => $isValid,
+                    'ignored'                 => false,
+                    'account_id'              => $resolvedAcctId,
+                    'account_bidx'            => $acctBidx,
+                    'transaction_date'        => $txDate,
+                    'settlement_date'         => $settleDate,
+                    'broker_type_raw'         => $rawType,
+                    'canonical_behavior_code' => $behaviorCode ?? 'OTHER_FEE_OR_ADJUSTMENT',
+                    'instrument_name'         => $rawName !== '' ? $rawName : $rawType,
+                    'isin'                    => $rawIsin !== '' ? $rawIsin : null,
+                    'quantity'                => $qty,
+                    'price_native'            => $price,
+                    'amount_sek'              => $amt,
+                    'fee_sek'                 => DecimalMath::abs($fee, 2),
+                    'currency'                => substr($rawCurr, 0, 3),
+                    'fx_rate'                 => $fx,
+                    'error_message'           => $isValid ? null : 'Saknar datum, transaktionstyp eller belopp',
+                    'raw_row'                 => $assocRaw,
+                ];
+            } elseif ($targetDomain === 'INVESTMENT_POSITIONS') {
+                $rawName = BankRowNormalizer::cleanDescription($getCell('instrument_name', 'security_name', 'name', 'description'));
+                $rawIsin = strtoupper(trim($getCell('isin')));
+                $rawQty = $getCell('quantity', 'units');
+                $rawGav = $getCell('avg_cost_sek', 'gav', 'average_price');
+                $rawPrice = $getCell('market_price_native', 'price', 'last_price');
+                $rawMkt = $getCell('market_value_sek', 'market_value', 'value');
+                $rawCurr = strtoupper(trim($getCell('currency'))) ?: 'SEK';
+                $rawType = strtoupper(trim($getCell('asset_type', 'type')));
+                $rawDate = $getCell('snapshot_date', 'date');
+
+                $snapDate = $rawDate !== ''
+                    ? ($this->normalizeDateWithFormat($rawDate, $dateFormat) ?? $resolvedSnapshotDate)
+                    : $resolvedSnapshotDate;
+                $qty = $rawQty !== '' ? $this->normalizeNumber($rawQty, $decimalSep, 6) : null;
+                $gav = $rawGav !== '' ? ($this->normalizeNumber($rawGav, $decimalSep, 6) ?? '0.000000') : '0.000000';
+                $price = $rawPrice !== '' ? $this->normalizeNumber($rawPrice, $decimalSep, 6) : null;
+                $mkt = $rawMkt !== '' ? $this->normalizeNumber($rawMkt, $decimalSep, 2) : null;
+
+                if ($price === null && $qty !== null && $mkt !== null && DecimalMath::compare($qty, '0', 6) > 0) {
+                    $price = DecimalMath::div($mkt, $qty, 6);
+                }
+
+                $assetType = match (true) {
+                    str_contains($rawType, 'FUND') || str_contains($rawType, 'FOND') => 'FUND',
+                    str_contains($rawType, 'ETF')                                    => 'ETF',
+                    str_contains($rawType, 'BOND') || str_contains($rawType, 'OBLIG')=> 'BOND',
+                    str_contains($rawType, 'CERT')                                   => 'CERTIFICATE',
+                    default                                                          => 'STOCK',
+                };
+
+                $isValid = $rawName !== '' && $qty !== null && ($mkt !== null || $price !== null);
+                $parsedRows[] = [
+                    'row_index'           => $i + 1,
+                    'valid'               => $isValid,
+                    'ignored'             => false,
+                    'account_id'          => $resolvedAcctId,
+                    'account_bidx'        => $acctBidx,
+                    'snapshot_date'       => $snapDate ?? date('Y-m-d'),
+                    'instrument_name'     => $rawName,
+                    'isin'                => $rawIsin !== '' ? $rawIsin : null,
+                    'asset_type'          => $assetType,
+                    'quantity'            => $qty,
+                    'avg_cost_sek'        => $gav,
+                    'market_price_native' => $price ?? '0.000000',
+                    'market_value_sek'    => $mkt ?? '0.00',
+                    'currency'            => substr($rawCurr, 0, 3),
+                    'error_message'       => $isValid ? null : 'Saknar värdepappersnamn, antal eller värde',
+                    'raw_row'             => $assocRaw,
+                ];
+            } else {
+                // ACCOUNT_BALANCES
+                $rawDate = $getCell('balance_date', 'snapshot_date', 'date');
+                $rawBal = $getCell('balance_sek', 'balance', 'saldo', 'current_balance');
+                $rawNote = $getCell('account_name', 'description', 'note');
+
+                $snapDate = $rawDate !== ''
+                    ? $this->normalizeDateWithFormat($rawDate, $dateFormat)
+                    : $resolvedSnapshotDate;
+                $balSek = $rawBal !== '' ? $this->normalizeNumber($rawBal, $decimalSep, 2) : null;
+                if ($balSek !== null && $invertSign) {
+                    $balSek = DecimalMath::negate($balSek, 2);
+                }
+
+                $isValid = $snapDate !== null && $balSek !== null;
+                $parsedRows[] = [
+                    'row_index'     => $i + 1,
+                    'valid'         => $isValid,
+                    'ignored'       => false,
+                    'account_id'    => $resolvedAcctId,
+                    'account_bidx'  => $acctBidx,
+                    'snapshot_date' => $snapDate,
+                    'balance_sek'   => $balSek,
+                    'note'          => BankRowNormalizer::cleanDescription($rawNote),
+                    'error_message' => $isValid ? null : ($balSek === null ? 'Ogiltigt saldo' : 'Saknar balansdatum'),
+                    'raw_row'       => $assocRaw,
+                ];
+            }
+
+            if ($isValid) {
+                $validCount++;
+            } else {
+                $invalidCount++;
+            }
+        }
+
+        $nonIgnoredTotal = $validCount + $invalidCount;
+        $validityPct = $nonIgnoredTotal > 0
+            ? (int) round(($validCount / $nonIgnoredTotal) * 100)
+            : 0;
+
+        return [
+            'rows'                      => $parsedRows,
+            'valid_count'               => $validCount,
+            'invalid_count'             => $invalidCount,
+            'ignored_count'             => $ignoredCount,
+            'total_data_rows'           => $totalDataRows,
+            'validity_pct'              => $validityPct,
+            'unknown_transaction_types' => array_values($unknownTxTypes),
+            'detected_accounts'         => array_values($detectedAccountsMap),
+            'snapshot_date_resolved'    => $resolvedSnapshotDate,
+        ];
+    }
+
+    /**
+     * Skriver tolkade rader deterministiskt till rätt kanonisk måldomän.
+     *
+     * @param array<string, mixed> $parsed
+     * @param array<string, mixed> $profile
+     * @param array<string, mixed> $meta
+     * @return array<string, mixed>
+     */
+    public function dispatch(
+        TenantContext $ctx,
+        array $parsed,
+        array $profile,
+        array $meta
+    ): array {
+        $targetDomain = strtoupper(trim((string) ($profile['target_domain'] ?? 'BANK_TRANSACTIONS')));
+
+        if ($targetDomain === 'ACCOUNT_BALANCES') {
+            return (new BalanceImportService($this->pdo))->importRows($ctx, $parsed['rows'], array_merge($meta, [
+                'source_name'              => (string) ($profile['source_name'] ?? 'Saldoimport'),
+                'import_profile_id'        => $profile['id'] ?? null,
+                'skipped_ignored_accounts' => (int) ($parsed['ignored_count'] ?? 0),
+            ]));
+        }
+
+        if ($targetDomain === 'BANK_TRANSACTIONS') {
+            return $this->dispatchBankTransactions($ctx, $parsed, $profile, $meta);
+        }
+
+        if ($targetDomain === 'INVESTMENT_TRANSACTIONS') {
+            return $this->dispatchInvestmentTransactions($ctx, $parsed, $profile, $meta);
+        }
+
+        if ($targetDomain === 'INVESTMENT_POSITIONS') {
+            return $this->dispatchInvestmentPositions($ctx, $parsed, $profile, $meta);
+        }
+
+        throw new RuntimeException('Okänd måldomän: ' . $targetDomain);
+    }
+
+    /**
+     * @param array<string, mixed> $parsed
+     * @param array<string, mixed> $profile
+     * @param array<string, mixed> $meta
+     * @return array<string, mixed>
+     */
+    private function dispatchBankTransactions(TenantContext $ctx, array $parsed, array $profile, array $meta): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        $safeFilename = mb_substr(PiiScrubber::scrubString((string) ($meta['filename'] ?? 'bank.csv')), 0, 255);
+        $fileHash = isset($meta['file_hash_sha256']) ? (string) $meta['file_hash_sha256'] : null;
+        $profileId = isset($profile['id']) && (int) $profile['id'] > 0 ? (int) $profile['id'] : null;
+        $defaultAccountId = isset($meta['account_id']) && (int) $meta['account_id'] > 0
+            ? (int) $meta['account_id']
+            : ($profile['default_account_id'] ?? null);
+        $sourceName = (string) ($profile['source_name'] ?? 'Generisk bank');
+
+        $this->pdo->prepare(
+            "INSERT INTO import_batches (
+                family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
+                status, uploaded_by_user_id
+             ) VALUES (
+                :fid, :aid, :pid, 'UNIVERSAL_IMPORT', :fname, :hash,
+                'STAGING', :uid
+             )"
+        )->execute([
+            ':fid'   => $familyId,
+            ':aid'   => $defaultAccountId !== null ? (int) $defaultAccountId : null,
+            ':pid'   => $profileId,
+            ':fname' => $safeFilename,
+            ':hash'  => $fileHash,
+            ':uid'   => $ctx->userId,
+        ]);
+        $batchId = (int) $this->pdo->lastInsertId();
+
+        $totalRows = 0;
+        $insertedNew = 0;
+        $skippedDuplicates = 0;
+        $skippedIgnored = (int) ($parsed['ignored_count'] ?? 0);
+        $quarantinedRows = 0;
+        $insertedIds = [];
+        $intraDayCounters = [];
+
+        $existsStmt = $this->pdo->prepare(
+            'SELECT id FROM bank_transactions WHERE family_id = :fid AND row_hash = :hash LIMIT 1'
+        );
+        $insertTxStmt = $this->pdo->prepare(
+            "INSERT INTO bank_transactions (
+                family_id, account_id, import_batch_id, booking_date, value_date,
+                description_clean, amount_sek, running_balance_sek, intra_day_seq, row_hash,
+                categorization_source, review_status, raw_row_json
+             ) VALUES (
+                :fid, :aid, :bid, :bdate, :vdate,
+                :desc, :amt, :bal, :seq, :hash,
+                'UNASSIGNED', 'NEEDS_REVIEW', :raw
+             )"
+        );
+        $insertStaging = $this->pdo->prepare(
+            "INSERT INTO import_staging_rows (
+                family_id, import_batch_id, row_index, row_type, status,
+                parsed_json, raw_row_json, error_message
+             ) VALUES (
+                :fid, :bid, :ridx, 'BANK_TX', 'QUARANTINE',
+                :parsed, :raw, :err
+             )"
+        );
+
+        Database::transaction(function () use (
+            $parsed,
+            $familyId,
+            $batchId,
+            $defaultAccountId,
+            $existsStmt,
+            $insertTxStmt,
+            $insertStaging,
+            &$totalRows,
+            &$insertedNew,
+            &$skippedDuplicates,
+            &$quarantinedRows,
+            &$insertedIds,
+            &$intraDayCounters
+        ): void {
+            foreach ($parsed['rows'] as $row) {
+                $totalRows++;
+                if (!empty($row['ignored'])) {
+                    continue;
+                }
+                $rawRow = is_array($row['raw_row'] ?? null) ? $row['raw_row'] : [];
+                $scrubbedRaw = PiiScrubber::scrubToJson($rawRow);
+                $acctId = isset($row['account_id']) && (int) $row['account_id'] > 0
+                    ? (int) $row['account_id']
+                    : ($defaultAccountId !== null ? (int) $defaultAccountId : 0);
+
+                if (empty($row['valid']) || $acctId <= 0) {
+                    $insertStaging->execute([
+                        ':fid'    => $familyId,
+                        ':bid'    => $batchId,
+                        ':ridx'   => (int) ($row['row_index'] ?? 0),
+                        ':parsed' => PiiScrubber::scrubToJson([
+                            'booking_date'      => $row['booking_date'] ?? null,
+                            'description_clean' => $row['description_clean'] ?? '',
+                            'amount_sek'        => $row['amount_sek'] ?? null,
+                        ]),
+                        ':raw'    => $scrubbedRaw,
+                        ':err'    => mb_substr((string) ($row['error_message'] ?? 'Ogiltig rad eller saknat konto'), 0, 255),
+                    ]);
+                    $quarantinedRows++;
+                    continue;
+                }
+
+                $bDate = (string) $row['booking_date'];
+                $vDate = $row['value_date'] !== null ? (string) $row['value_date'] : null;
+                $desc = (string) $row['description_clean'];
+                $amt = DecimalMath::normalize((string) $row['amount_sek'], 2);
+                $bal = $row['running_balance_sek'] !== null ? DecimalMath::normalize((string) $row['running_balance_sek'], 2) : null;
+
+                $dayKey = $acctId . '|' . $bDate . '|' . $amt . '|' . $desc;
+                $intraDayCounters[$dayKey] = ($intraDayCounters[$dayKey] ?? 0) + 1;
+                $seq = $intraDayCounters[$dayKey];
+
+                $hash = BankImportService::computeRowHash($familyId, $acctId, $bDate, $amt, $desc, $seq);
+                $existsStmt->execute([':fid' => $familyId, ':hash' => $hash]);
+                if ($existsStmt->fetchColumn() !== false) {
+                    $skippedDuplicates++;
+                    continue;
+                }
+
+                $insertTxStmt->execute([
+                    ':fid'   => $familyId,
+                    ':aid'   => $acctId,
+                    ':bid'   => $batchId,
+                    ':bdate' => $bDate,
+                    ':vdate' => $vDate,
+                    ':desc'  => $desc,
+                    ':amt'   => $amt,
+                    ':bal'   => $bal,
+                    ':seq'   => $seq,
+                    ':hash'  => $hash,
+                    ':raw'   => $scrubbedRaw,
+                ]);
+                $insertedIds[] = (int) $this->pdo->lastInsertId();
+                $insertedNew++;
+            }
+        });
+
+        $pipelineStats = null;
+        if ($insertedIds !== []) {
+            if (class_exists(TransferMatcher::class)) {
+                (new TransferMatcher($this->pdo))->matchForFamily($ctx, $insertedIds);
+            }
+            if (class_exists(CategorizationPipeline::class)) {
+                $pipelineStats = (new CategorizationPipeline($this->pdo))->runForTransactions($ctx, $insertedIds, false);
+            }
+        }
+
+        $summary = [
+            'source_name'              => $sourceName,
+            'target_domain'            => 'BANK_TRANSACTIONS',
+            'total_rows'               => $totalRows,
+            'inserted_new'             => $insertedNew,
+            'skipped_duplicates'       => $skippedDuplicates,
+            'skipped_ignored_accounts' => $skippedIgnored,
+            'quarantined_rows'         => $quarantinedRows,
+            'pipeline'                 => $pipelineStats,
+        ];
+
+        $this->finalizeBatch($batchId, $familyId, $summary);
+
+        Auth::auditLog($familyId, $ctx->userId, $ctx->actorRole(), 'UNIVERSAL_BANK_IMPORT_COMMITTED', 'import_batch', (string) $batchId, $summary);
+
+        return array_merge([
+            'status'            => 'COMMITTED',
+            'batch_id'          => $batchId,
+            'source_type'       => 'UNIVERSAL_IMPORT',
+            'filename'          => $safeFilename,
+            'import_profile_id' => $profileId,
+        ], $summary);
+    }
+
+    /**
+     * @param array<string, mixed> $parsed
+     * @param array<string, mixed> $profile
+     * @param array<string, mixed> $meta
+     * @return array<string, mixed>
+     */
+    private function dispatchInvestmentTransactions(TenantContext $ctx, array $parsed, array $profile, array $meta): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        $safeFilename = mb_substr(PiiScrubber::scrubString((string) ($meta['filename'] ?? 'investments.csv')), 0, 255);
+        $fileHash = isset($meta['file_hash_sha256']) ? (string) $meta['file_hash_sha256'] : null;
+        $profileId = isset($profile['id']) && (int) $profile['id'] > 0 ? (int) $profile['id'] : null;
+        $defaultAccountId = isset($meta['account_id']) && (int) $meta['account_id'] > 0
+            ? (int) $meta['account_id']
+            : ($profile['default_account_id'] ?? null);
+        $sourceName = (string) ($profile['source_name'] ?? 'Investeringsimport');
+
+        $this->pdo->prepare(
+            "INSERT INTO import_batches (
+                family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
+                status, uploaded_by_user_id
+             ) VALUES (
+                :fid, :aid, :pid, 'UNIVERSAL_IMPORT', :fname, :hash,
+                'STAGING', :uid
+             )"
+        )->execute([
+            ':fid'   => $familyId,
+            ':aid'   => $defaultAccountId !== null ? (int) $defaultAccountId : null,
+            ':pid'   => $profileId,
+            ':fname' => $safeFilename,
+            ':hash'  => $fileHash,
+            ':uid'   => $ctx->userId,
+        ]);
+        $batchId = (int) $this->pdo->lastInsertId();
+
+        $totalRows = 0;
+        $insertedNew = 0;
+        $skippedDuplicates = 0;
+        $skippedIgnored = (int) ($parsed['ignored_count'] ?? 0);
+        $quarantinedRows = 0;
+        $intraDayCounters = [];
+
+        $existsStmt = $this->pdo->prepare(
+            'SELECT id FROM investment_transactions WHERE family_id = :fid AND row_hash = :hash LIMIT 1'
+        );
+        $insertInv = $this->pdo->prepare(
+            'INSERT INTO investment_transactions (
+                family_id, account_id, import_batch_id, family_asset_id,
+                transaction_date, settlement_date, broker_type_raw, canonical_behavior_code,
+                quantity, price_native, amount_native, amount_sek, fee_sek, tax_sek, fx_rate, currency,
+                intra_day_seq, row_hash, is_quarantined, quarantine_reason, raw_row_json
+             ) VALUES (
+                :fid, :aid, :bid, :faid,
+                :tdate, :sdate, :btype, :code,
+                :qty, :price, :amt_nat, :amt_sek, :fee, 0.00, :fx, :curr,
+                :seq, :hash, :quar, :qreason, :raw
+             )'
+        );
+        $insertStaging = $this->pdo->prepare(
+            "INSERT INTO import_staging_rows (
+                family_id, import_batch_id, row_index, row_type, status,
+                parsed_json, raw_row_json, error_message
+             ) VALUES (
+                :fid, :bid, :ridx, 'INVESTMENT_TX', 'QUARANTINE',
+                :parsed, :raw, :err
+             )"
+        );
+
+        Database::transaction(function () use (
+            $parsed,
+            $familyId,
+            $batchId,
+            $defaultAccountId,
+            $existsStmt,
+            $insertInv,
+            $insertStaging,
+            &$totalRows,
+            &$insertedNew,
+            &$skippedDuplicates,
+            &$quarantinedRows,
+            &$intraDayCounters
+        ): void {
+            foreach ($parsed['rows'] as $row) {
+                $totalRows++;
+                if (!empty($row['ignored'])) {
+                    continue;
+                }
+
+                $rawRow = is_array($row['raw_row'] ?? null) ? $row['raw_row'] : [];
+                $scrubbedRaw = PiiScrubber::scrubToJson($rawRow);
+                $acctId = isset($row['account_id']) && (int) $row['account_id'] > 0
+                    ? (int) $row['account_id']
+                    : ($defaultAccountId !== null ? (int) $defaultAccountId : 0);
+
+                if (empty($row['valid']) || $acctId <= 0) {
+                    $insertStaging->execute([
+                        ':fid'    => $familyId,
+                        ':bid'    => $batchId,
+                        ':ridx'   => (int) ($row['row_index'] ?? 0),
+                        ':parsed' => PiiScrubber::scrubToJson(['transaction_date' => $row['transaction_date'] ?? null, 'broker_type_raw' => $row['broker_type_raw'] ?? '']),
+                        ':raw'    => $scrubbedRaw,
+                        ':err'    => mb_substr((string) ($row['error_message'] ?? 'Ogiltig investeringsrad'), 0, 255),
+                    ]);
+                    $quarantinedRows++;
+                    continue;
+                }
+
+                $txDate = (string) $row['transaction_date'];
+                $sDate = $row['settlement_date'] !== null ? (string) $row['settlement_date'] : null;
+                $bType = (string) $row['broker_type_raw'];
+                $code = (string) $row['canonical_behavior_code'];
+                $instName = (string) $row['instrument_name'];
+                $isin = $row['isin'] !== null ? (string) $row['isin'] : null;
+                $qty = DecimalMath::normalize((string) $row['quantity'], 6);
+                $price = $row['price_native'] !== null ? DecimalMath::normalize((string) $row['price_native'], 6) : null;
+                $amtSek = DecimalMath::normalize((string) $row['amount_sek'], 2);
+                $fee = DecimalMath::normalize((string) $row['fee_sek'], 2);
+                $curr = strtoupper((string) ($row['currency'] ?? 'SEK'));
+                $fx = DecimalMath::normalize((string) ($row['fx_rate'] ?? '1.000000'), 6);
+
+                $isQuar = 0;
+                $qReason = null;
+                if ($curr !== 'SEK' && in_array($code, self::FX_SENSITIVE_BEHAVIORS, true) && DecimalMath::compare($fx, '1.000000', 6) === 0) {
+                    $isQuar = 1;
+                    $qReason = 'Utländsk affär (' . $curr . ') saknar fastställd växelkurs (FX = 1.0).';
+                }
+
+                $familyAssetId = null;
+                if ($isin !== null || ($instName !== '' && !in_array($code, ['CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'INTERNAL_TRANSFER', 'ACCOUNT_TAX', 'MARGIN_INTEREST', 'INTEREST_INCOME'], true))) {
+                    $familyAssetId = $this->upsertFamilyAsset($familyId, $isin, $instName, $curr, 'STOCK');
+                }
+
+                $isinOrName = $isin ?? $instName;
+                $dayKey = $acctId . '|' . $txDate . '|' . mb_strtolower($bType, 'UTF-8') . '|' . mb_strtoupper($isinOrName, 'UTF-8') . '|' . $qty . '|' . $amtSek;
+                $intraDayCounters[$dayKey] = ($intraDayCounters[$dayKey] ?? 0) + 1;
+                $seq = $intraDayCounters[$dayKey];
+
+                $rowHash = AvanzaCsvImporter::computeRowHash($familyId, $acctId, $txDate, $bType, $isinOrName, $qty, $amtSek, $seq);
+                $existsStmt->execute([':fid' => $familyId, ':hash' => $rowHash]);
+                if ($existsStmt->fetchColumn() !== false) {
+                    $skippedDuplicates++;
+                    continue;
+                }
+
+                $insertInv->execute([
+                    ':fid'     => $familyId,
+                    ':aid'     => $acctId,
+                    ':bid'     => $batchId,
+                    ':faid'    => $familyAssetId,
+                    ':tdate'   => $txDate,
+                    ':sdate'   => $sDate,
+                    ':btype'   => mb_substr($bType, 0, 120),
+                    ':code'    => $code,
+                    ':qty'     => $qty,
+                    ':price'   => $price,
+                    ':amt_nat' => $amtSek,
+                    ':amt_sek' => $amtSek,
+                    ':fee'     => $fee,
+                    ':fx'      => $fx,
+                    ':curr'    => $curr,
+                    ':seq'     => $seq,
+                    ':hash'    => $rowHash,
+                    ':quar'    => $isQuar,
+                    ':qreason' => $qReason,
+                    ':raw'     => $scrubbedRaw,
+                ]);
+                if ($isQuar === 1) {
+                    $quarantinedRows++;
+                    $insertStaging->execute([
+                        ':fid'    => $familyId,
+                        ':bid'    => $batchId,
+                        ':ridx'   => (int) ($row['row_index'] ?? 0),
+                        ':parsed' => PiiScrubber::scrubToJson(['transaction_date' => $txDate, 'broker_type_raw' => $bType, 'amount_sek' => $amtSek, 'currency' => $curr]),
+                        ':raw'    => $scrubbedRaw,
+                        ':err'    => $qReason,
+                    ]);
+                } else {
+                    $insertedNew++;
+                }
+            }
+        });
+
+        if ($insertedNew > 0) {
+            try {
+                (new CorporateActionEngine($this->pdo))->recalculateForFamily($familyId, true);
+            } catch (\Throwable $e) {
+                error_log('[MinEkonomi CanonicalImportDispatcher] GAV-omräkning: ' . $e->getMessage());
+            }
+        }
+
+        $summary = [
+            'source_name'              => $sourceName,
+            'target_domain'            => 'INVESTMENT_TRANSACTIONS',
+            'total_rows'               => $totalRows,
+            'inserted_new'             => $insertedNew,
+            'skipped_duplicates'       => $skippedDuplicates,
+            'skipped_ignored_accounts' => $skippedIgnored,
+            'quarantined_rows'         => $quarantinedRows,
+        ];
+
+        $this->finalizeBatch($batchId, $familyId, $summary);
+        Auth::auditLog($familyId, $ctx->userId, $ctx->actorRole(), 'UNIVERSAL_INV_IMPORT_COMMITTED', 'import_batch', (string) $batchId, $summary);
+
+        return array_merge([
+            'status'            => 'COMMITTED',
+            'batch_id'          => $batchId,
+            'source_type'       => 'UNIVERSAL_IMPORT',
+            'filename'          => $safeFilename,
+            'import_profile_id' => $profileId,
+        ], $summary);
+    }
+
+    /**
+     * @param array<string, mixed> $parsed
+     * @param array<string, mixed> $profile
+     * @param array<string, mixed> $meta
+     * @return array<string, mixed>
+     */
+    private function dispatchInvestmentPositions(TenantContext $ctx, array $parsed, array $profile, array $meta): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        $safeFilename = mb_substr(PiiScrubber::scrubString((string) ($meta['filename'] ?? 'positions.csv')), 0, 255);
+        $fileHash = isset($meta['file_hash_sha256']) ? (string) $meta['file_hash_sha256'] : null;
+        $profileId = isset($profile['id']) && (int) $profile['id'] > 0 ? (int) $profile['id'] : null;
+        $defaultAccountId = isset($meta['account_id']) && (int) $meta['account_id'] > 0
+            ? (int) $meta['account_id']
+            : ($profile['default_account_id'] ?? null);
+        $sourceName = (string) ($profile['source_name'] ?? 'Positionsimport');
+
+        $this->pdo->prepare(
+            "INSERT INTO import_batches (
+                family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
+                status, uploaded_by_user_id
+             ) VALUES (
+                :fid, :aid, :pid, 'UNIVERSAL_IMPORT', :fname, :hash,
+                'STAGING', :uid
+             )"
+        )->execute([
+            ':fid'   => $familyId,
+            ':aid'   => $defaultAccountId !== null ? (int) $defaultAccountId : null,
+            ':pid'   => $profileId,
+            ':fname' => $safeFilename,
+            ':hash'  => $fileHash,
+            ':uid'   => $ctx->userId,
+        ]);
+        $batchId = (int) $this->pdo->lastInsertId();
+
+        $totalRows = 0;
+        $insertedNew = 0;
+        $skippedDuplicates = 0;
+        $skippedIgnored = (int) ($parsed['ignored_count'] ?? 0);
+        $quarantinedRows = 0;
+
+        $findSnap = $this->pdo->prepare(
+            'SELECT id FROM position_snapshots WHERE family_id = :fid AND account_id = :aid AND family_asset_id = :faid AND snapshot_date = :dt LIMIT 1'
+        );
+        $insertSnap = $this->pdo->prepare(
+            'INSERT INTO position_snapshots (
+                family_id, account_id, family_asset_id, snapshot_date,
+                quantity, avg_cost_sek, market_price_native, fx_rate, market_value_sek, unrealized_pnl_sek, import_batch_id
+             ) VALUES (
+                :fid, :aid, :faid, :dt,
+                :qty, :gav, :price, 1.000000, :mkt, :unreal, :bid
+             )'
+        );
+        $updateSnap = $this->pdo->prepare(
+            'UPDATE position_snapshots
+             SET quantity = :qty, avg_cost_sek = :gav, market_price_native = :price,
+                 market_value_sek = :mkt, unrealized_pnl_sek = :unreal, import_batch_id = :bid
+             WHERE id = :id AND family_id = :fid'
+        );
+
+        Database::transaction(function () use (
+            $parsed,
+            $familyId,
+            $batchId,
+            $defaultAccountId,
+            $findSnap,
+            $insertSnap,
+            $updateSnap,
+            &$totalRows,
+            &$insertedNew,
+            &$skippedIgnored,
+            &$quarantinedRows
+        ): void {
+            foreach ($parsed['rows'] as $row) {
+                $totalRows++;
+                if (!empty($row['ignored'])) {
+                    continue;
+                }
+                $acctId = isset($row['account_id']) && (int) $row['account_id'] > 0
+                    ? (int) $row['account_id']
+                    : ($defaultAccountId !== null ? (int) $defaultAccountId : 0);
+
+                if (empty($row['valid']) || $acctId <= 0) {
+                    $quarantinedRows++;
+                    continue;
+                }
+
+                $assetType = (string) ($row['asset_type'] ?? 'STOCK');
+                $curr = strtoupper((string) ($row['currency'] ?? 'SEK'));
+                $faid = $this->upsertFamilyAsset($familyId, $row['isin'], (string) $row['instrument_name'], $curr, $assetType);
+
+                $snapDate = (string) ($row['snapshot_date'] ?? date('Y-m-d'));
+                $qty = DecimalMath::normalize((string) $row['quantity'], 6);
+                $gav = DecimalMath::normalize((string) ($row['avg_cost_sek'] ?? '0'), 6);
+                $price = DecimalMath::normalize((string) ($row['market_price_native'] ?? '0'), 6);
+                $mkt = DecimalMath::normalize((string) ($row['market_value_sek'] ?? '0'), 2);
+                $costBasis = DecimalMath::mul($qty, $gav, 2);
+                $unreal = DecimalMath::sub($mkt, $costBasis, 2);
+
+                $findSnap->execute([':fid' => $familyId, ':aid' => $acctId, ':faid' => $faid, ':dt' => $snapDate]);
+                $existingId = $findSnap->fetchColumn();
+                if ($existingId !== false) {
+                    $updateSnap->execute([
+                        ':qty'    => $qty,
+                        ':gav'    => $gav,
+                        ':price'  => $price,
+                        ':mkt'    => $mkt,
+                        ':unreal' => $unreal,
+                        ':bid'    => $batchId,
+                        ':id'     => (int) $existingId,
+                        ':fid'    => $familyId,
+                    ]);
+                } else {
+                    $insertSnap->execute([
+                        ':fid'    => $familyId,
+                        ':aid'    => $acctId,
+                        ':faid'   => $faid,
+                        ':dt'     => $snapDate,
+                        ':qty'    => $qty,
+                        ':gav'    => $gav,
+                        ':price'  => $price,
+                        ':mkt'    => $mkt,
+                        ':unreal' => $unreal,
+                        ':bid'    => $batchId,
+                    ]);
+                }
+                $insertedNew++;
+            }
+        });
+
+        $summary = [
+            'source_name'              => $sourceName,
+            'target_domain'            => 'INVESTMENT_POSITIONS',
+            'total_rows'               => $totalRows,
+            'inserted_new'             => $insertedNew,
+            'skipped_duplicates'       => $skippedDuplicates,
+            'skipped_ignored_accounts' => $skippedIgnored,
+            'quarantined_rows'         => $quarantinedRows,
+        ];
+
+        $this->finalizeBatch($batchId, $familyId, $summary);
+        Auth::auditLog($familyId, $ctx->userId, $ctx->actorRole(), 'UNIVERSAL_POS_IMPORT_COMMITTED', 'import_batch', (string) $batchId, $summary);
+
+        return array_merge([
+            'status'            => 'COMMITTED',
+            'batch_id'          => $batchId,
+            'source_type'       => 'UNIVERSAL_IMPORT',
+            'filename'          => $safeFilename,
+            'import_profile_id' => $profileId,
+        ], $summary);
+    }
+
+    /**
+     * @param array<string, mixed> $summary
+     */
+    private function finalizeBatch(int $batchId, int $familyId, array $summary): void
+    {
+        $this->pdo->prepare(
+            "UPDATE import_batches
+             SET status = 'COMMITTED',
+                 total_rows = :total,
+                 inserted_new = :ins,
+                 skipped_duplicates = :dup,
+                 skipped_ignored_accounts = :ign,
+                 quarantined_rows = :quar,
+                 summary_json = :sum,
+                 committed_at = CURRENT_TIMESTAMP
+             WHERE id = :bid AND family_id = :fid"
+        )->execute([
+            ':total' => (int) ($summary['total_rows'] ?? 0),
+            ':ins'   => (int) ($summary['inserted_new'] ?? 0),
+            ':dup'   => (int) ($summary['skipped_duplicates'] ?? 0),
+            ':ign'   => (int) ($summary['skipped_ignored_accounts'] ?? 0),
+            ':quar'  => (int) ($summary['quarantined_rows'] ?? 0),
+            ':sum'   => PiiScrubber::scrubToJson($summary),
+            ':bid'   => $batchId,
+            ':fid'   => $familyId,
+        ]);
+    }
+
+    private function upsertFamilyAsset(int $familyId, ?string $isin, string $name, string $currency, string $assetType): int
+    {
+        $cleanName = mb_substr(trim($name) !== '' ? trim($name) : 'Okänt värdepapper', 0, 160);
+        $cleanIsin = $isin !== null && trim($isin) !== '' ? strtoupper(mb_substr(trim($isin), 0, 20)) : null;
+
+        if ($cleanIsin !== null) {
+            $stmt = $this->pdo->prepare('SELECT id FROM family_assets WHERE family_id = :fid AND isin = :isin LIMIT 1');
+            $stmt->execute([':fid' => $familyId, ':isin' => $cleanIsin]);
+            $id = $stmt->fetchColumn();
+            if ($id !== false) {
+                return (int) $id;
+            }
+        } else {
+            $stmt = $this->pdo->prepare('SELECT id FROM family_assets WHERE family_id = :fid AND isin IS NULL AND LOWER(name) = LOWER(:name) LIMIT 1');
+            $stmt->execute([':fid' => $familyId, ':name' => $cleanName]);
+            $id = $stmt->fetchColumn();
+            if ($id !== false) {
+                return (int) $id;
+            }
+        }
+
+        $globalAssetId = null;
+        if ($cleanIsin !== null) {
+            try {
+                $gStmt = $this->pdo->prepare('SELECT id FROM global_assets WHERE isin = :isin LIMIT 1');
+                $gStmt->execute([':isin' => $cleanIsin]);
+                $gId = $gStmt->fetchColumn();
+                if ($gId !== false) {
+                    $globalAssetId = (int) $gId;
+                } else {
+                    $this->pdo->prepare(
+                        'INSERT INTO global_assets (isin, name, asset_type, currency, is_active) VALUES (:isin, :name, :type, :curr, 1)'
+                    )->execute([
+                        ':isin' => $cleanIsin,
+                        ':name' => $cleanName,
+                        ':type' => $assetType,
+                        ':curr' => substr($currency, 0, 3),
+                    ]);
+                    $globalAssetId = (int) $this->pdo->lastInsertId();
+                }
+            } catch (\Throwable) {
+                $globalAssetId = null;
+            }
+        }
+
+        $this->pdo->prepare(
+            'INSERT INTO family_assets (family_id, global_asset_id, isin, name, asset_type, currency, is_active)
+             VALUES (:fid, :gid, :isin, :name, :type, :curr, 1)'
+        )->execute([
+            ':fid'  => $familyId,
+            ':gid'  => $globalAssetId,
+            ':isin' => $cleanIsin,
+            ':name' => $cleanName,
+            ':type' => $assetType,
+            ':curr' => substr($currency, 0, 3),
+        ]);
+        return (int) $this->pdo->lastInsertId();
+    }
+
+    /**
+     * @param list<array{row_index: int, cells: list<string>}> $rows
+     * @param array<string, mixed> $rules
+     */
+    private function resolveSnapshotDate(array $rows, array $rules, ?string $override): ?string
+    {
+        if ($override !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($override)) === 1) {
+            return trim($override);
+        }
+
+        if (isset($rules['snapshot_date_row_index']) && is_numeric($rules['snapshot_date_row_index'])) {
+            $rIdx = (int) $rules['snapshot_date_row_index'];
+            if (isset($rows[$rIdx])) {
+                $cells = $rows[$rIdx]['cells'] ?? [];
+                if (isset($rules['snapshot_date_col_index']) && is_numeric($rules['snapshot_date_col_index'])) {
+                    $cIdx = (int) $rules['snapshot_date_col_index'];
+                    $val = trim((string) ($cells[$cIdx] ?? ''));
+                    $norm = $this->extractIsoDateFromString($val);
+                    if ($norm !== null) {
+                        return $norm;
+                    }
+                }
+                foreach ($cells as $c) {
+                    $norm = $this->extractIsoDateFromString((string) $c);
+                    if ($norm !== null) {
+                        return $norm;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private function extractIsoDateFromString(string $text): ?string
+    {
+        $direct = BankRowNormalizer::normalizeDate($text);
+        if ($direct !== null) {
+            return $direct;
+        }
+        if (preg_match('/(\d{4}-\d{2}-\d{2})/', $text, $m) === 1) {
+            return BankRowNormalizer::normalizeDate($m[1]);
+        }
+        if (preg_match('/(\d{1,2}[.\-\/]\d{1,2}[.\-\/]\d{4})/', $text, $m) === 1) {
+            return BankRowNormalizer::normalizeDate($m[1]);
+        }
+        return null;
+    }
+
+    /**
+     * @param list<array{row_index: int, cells: list<string>}> $rows
+     * @param array<string, mixed> $accountSource
+     */
+    private function extractMetadataAccount(array $rows, array $accountSource): ?string
+    {
+        $rowIdx = isset($accountSource['metadata_row_index']) && is_numeric($accountSource['metadata_row_index'])
+            ? (int) $accountSource['metadata_row_index']
+            : 0;
+        $colIdx = isset($accountSource['metadata_col_index']) && is_numeric($accountSource['metadata_col_index'])
+            ? (int) $accountSource['metadata_col_index']
+            : null;
+
+        if (isset($rows[$rowIdx])) {
+            $cells = $rows[$rowIdx]['cells'] ?? [];
+            if ($colIdx !== null && isset($cells[$colIdx])) {
+                $v = trim((string) $cells[$colIdx]);
+                if ($v !== '' && preg_match('/[0-9][0-9\s.\-]{4,24}[0-9]/', $v, $m) === 1) {
+                    return trim($m[0]);
+                }
+            }
+            foreach ($cells as $c) {
+                $str = trim((string) $c);
+                if (preg_match('/^\d{4}-\d{2}-\d{2}/', $str) === 1) {
+                    continue;
+                }
+                if (preg_match('/\b(\d{4}(?:-\d)?[\s\-]\d{2,4}[\s.\-]?\d{3,4}(?:[\s.\-]?\d{1,4})?)\b/', $str, $m) === 1) {
+                    return trim($m[1]);
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @param list<string> $cells
+     * @param array<string, mixed> $colMap
+     * @param array<string, int> $colIdxByName
+     * @param list<string> $candidateKeys
+     */
+    private function readMappedCell(array $cells, array $colMap, array $colIdxByName, array $candidateKeys): string
+    {
+        foreach ($candidateKeys as $key) {
+            if (!isset($colMap[$key]) || !is_string($colMap[$key])) {
+                continue;
+            }
+            $idx = $this->resolveColIndex($colMap[$key], $colIdxByName);
+            if ($idx !== null && array_key_exists($idx, $cells)) {
+                return trim((string) $cells[$idx]);
+            }
+        }
+        return '';
+    }
+
+    /**
+     * @param array<string, int> $colIdxByName
+     */
+    private function resolveColIndex(string $headerName, array $colIdxByName): ?int
+    {
+        $trimmed = trim($headerName);
+        if ($trimmed === '') {
+            return null;
+        }
+        if (isset($colIdxByName[$trimmed])) {
+            return $colIdxByName[$trimmed];
+        }
+        $norm = BankRowNormalizer::normalizeHeader($trimmed);
+        return $colIdxByName['__norm:' . $norm] ?? null;
+    }
+
+    private function normalizeDateWithFormat(string $raw, string $dateFormat): ?string
+    {
+        $val = trim($raw);
+        if ($val === '') {
+            return null;
+        }
+        if (strtoupper($dateFormat) === 'MM/DD/YYYY' && preg_match('/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/', $val, $m) === 1) {
+            $mm = (int) $m[1];
+            $dd = (int) $m[2];
+            $yy = (int) $m[3];
+            if (checkdate($mm, $dd, $yy)) {
+                return sprintf('%04d-%02d-%02d', $yy, $mm, $dd);
+            }
+        }
+        return BankRowNormalizer::normalizeDate($val);
+    }
+
+    private function normalizeNumber(string $raw, string $decimalSep, int $scale): ?string
+    {
+        $val = trim($raw);
+        if ($val === '') {
+            return null;
+        }
+        $val = str_replace("\u{2013}", '-', $val);
+        $val = preg_replace('/\s*(?:SEK|kr|USD|EUR|NOK|DKK|GBP)\s*$/iu', '', $val) ?? $val;
+        $val = trim($val);
+        if ($val === '' || $val === '-') {
+            return null;
+        }
+        if ($decimalSep === '.' && !str_contains($val, ',') && preg_match('/^[−\-+]?\d+\.\d+$/u', $val) === 1) {
+            try {
+                return DecimalMath::normalize($val, $scale);
+            } catch (\InvalidArgumentException) {
+                return null;
+            }
+        }
+        try {
+            return DecimalMath::normalize($val, $scale);
+        } catch (\InvalidArgumentException) {
+            return null;
+        }
+    }
+
+    private function buildValidationError(bool $badDate, bool $badDesc, bool $badAmt): string
+    {
+        $parts = [];
+        if ($badDate) {
+            $parts[] = 'ogiltigt datum';
+        }
+        if ($badDesc) {
+            $parts[] = 'saknar beskrivning';
+        }
+        if ($badAmt) {
+            $parts[] = 'ogiltigt belopp';
+        }
+        return 'Rad avvisades: ' . implode(', ', $parts);
+    }
+
+    /**
+     * @param array<string, string> $profileValueMappings
+     * @return array<string, array{code: string}>
+     */
+    private function loadTypeMappings(int $familyId, string $sourceName, array $profileValueMappings): array
+    {
+        $map = [];
+        foreach (self::BUILTIN_TYPE_MAPPINGS as $k => $v) {
+            $map[$k] = ['code' => $v['code']];
+        }
+
+        try {
+            $stmt = $this->pdo->prepare(
+                'SELECT broker_type_raw, canonical_behavior_code, family_id
+                 FROM transaction_type_mappings
+                 WHERE is_active = 1
+                   AND (family_id IS NULL OR family_id = :fid)
+                   AND (UPPER(institution) = :inst OR UPPER(institution) = \'AVANZA\')
+                 ORDER BY CASE WHEN family_id IS NULL THEN 0 ELSE 1 END ASC'
+            );
+            $stmt->execute([':fid' => $familyId, ':inst' => strtoupper(trim($sourceName))]);
+            foreach ($stmt->fetchAll() as $r) {
+                $key = mb_strtolower(trim((string) $r['broker_type_raw']), 'UTF-8');
+                if ($key !== '') {
+                    $map[$key] = ['code' => (string) $r['canonical_behavior_code']];
+                }
+            }
+        } catch (\Throwable) {
+            // Använd inbyggda mappningar om tabellen saknas i isolerade tester
+        }
+
+        foreach ($profileValueMappings as $rawType => $code) {
+            $key = mb_strtolower(trim((string) $rawType), 'UTF-8');
+            if ($key !== '') {
+                $map[$key] = ['code' => strtoupper(trim((string) $code))];
+            }
+        }
+
+        return $map;
+    }
+
+    /**
+     * @param list<string> $headers
+     * @param list<string> $cells
+     * @return array<string, string>
+     */
+    private function buildAssocRaw(array $headers, array $cells): array
+    {
+        $assoc = [];
+        foreach ($cells as $idx => $val) {
+            $key = isset($headers[$idx]) && trim($headers[$idx]) !== ''
+                ? trim($headers[$idx])
+                : ('col_' . ($idx + 1));
+            $assoc[$key] = (string) $val;
+        }
+        return $assoc;
+    }
+}

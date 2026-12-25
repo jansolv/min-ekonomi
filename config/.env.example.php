@@ -84,11 +84,14 @@ return [
         'api_key'               => 'BYT_UT_MOT_MINDSTUDIO_API_NYCKEL',
         'app_id'                => 'BYT_UT_MOT_MINDSTUDIO_APP_ID',
         'workflows'             => [
-            'categorize_batch' => 'categorize_batch',            // Verifierat MindStudio-workflow
-            'vision_ocr'       => 'extract_screenshot_pdf.flow', // Multimodal Vision/OCR
-            'chat_simple'      => 'finance_chat_fast.flow',      // Enkel fråga (Tier 1)
-            'chat_deep'        => 'finance_chat_deep.flow',      // Djupanalys (Tier 2)
+            'categorize_batch'      => 'categorize_batch',            // Verifierat MindStudio-workflow
+            'analyze_import_format' => 'analyze_import_format',       // Självlärande importformatanalys (Fas 1.4.5)
+            'vision_ocr'            => 'extract_screenshot_pdf.flow', // Multimodal Vision/OCR
+            'chat_simple'           => 'finance_chat_fast.flow',      // Enkel fråga (Tier 1)
+            'chat_deep'             => 'finance_chat_deep.flow',      // Djupanalys (Tier 2)
         ],
+        'analyze_import_workflow' => 'analyze_import_format',
+        'import_auto_confidence'  => 90,    // Lägsta AI-konfidens (%) för importprofil utan extra paus
         'categorize_batch_size'   => 30,    // Max antal transaktioner per AI-anrop
         'auto_approve_confidence' => 90,    // Lägsta konfidens (%) för AI_AUTO när always_review ej matchar
         'timeout_seconds'         => 60,

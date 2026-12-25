@@ -226,6 +226,148 @@ final class MindStudioClient
     }
 
     /**
+     * Anropar MindStudio-flödet `analyze_import_format` för att analysera ett okänt eller ändrat
+     * importformat baserat på PII-tvättade strukturrader (max 15 rader).
+     *
+     * @param array<string, mixed> $fileMetadata
+     * @param array<string, mixed> $schemaContext
+     * @param list<array<string, mixed>> $scrubbedSampleRows
+     * @return array{
+     *   import_format_result: array<string, mixed>,
+     *   model_name: string,
+     *   usage: array<string, mixed>
+     * }
+     */
+    public function analyzeImportFormat(
+        TenantContext $ctx,
+        array $fileMetadata,
+        array $schemaContext,
+        array $scrubbedSampleRows
+    ): array {
+        $familyId = $ctx->requireFamilyId();
+
+        $metaJson = json_encode($fileMetadata, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $schemaJson = json_encode($schemaContext, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $sampleJson = json_encode(array_slice($scrubbedSampleRows, 0, 15), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+        if ($metaJson === false || $schemaJson === false || $sampleJson === false) {
+            throw new RuntimeException('Kunde inte JSON-koda indata till MindStudio analyze_import_format.');
+        }
+
+        $workflow = Config::isLoaded()
+            ? (string) Config::get(
+                'mindstudio.analyze_import_workflow',
+                Config::get('mindstudio.workflows.analyze_import_format', 'analyze_import_format')
+            )
+            : 'analyze_import_format';
+        $appId = Config::isLoaded() ? (string) Config::get('mindstudio.app_id', '') : '';
+
+        $payload = [
+            'appId'              => $appId,
+            'workflow'           => $workflow,
+            'includeBillingCost' => true,
+            'variables'          => [
+                'file_metadata_json'  => $metaJson,
+                'schema_context_json' => $schemaJson,
+                'sample_rows_json'    => $sampleJson,
+            ],
+        ];
+
+        $startedAt = microtime(true);
+        try {
+            $response = $this->postJson('/apps/run', $payload);
+            $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
+
+            if (($response['success'] ?? null) !== true) {
+                $errMsg = 'MindStudio returnerade success=false';
+                if (isset($response['error']['message']) && is_string($response['error']['message'])) {
+                    $errMsg = $response['error']['message'];
+                } elseif (isset($response['error']) && is_string($response['error']) && $response['error'] !== '') {
+                    $errMsg = $response['error'];
+                } elseif (isset($response['message']) && is_string($response['message']) && $response['message'] !== '') {
+                    $errMsg = $response['message'];
+                }
+                throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
+            }
+
+            $modelName = (string) ($response['model'] ?? $response['model_name'] ?? ('mindstudio:' . $workflow));
+            $tokensIn = (int) ($response['usage']['tokensIn'] ?? $response['usage']['tokens_in'] ?? 0);
+            $tokensOut = (int) ($response['usage']['tokensOut'] ?? $response['usage']['tokens_out'] ?? 0);
+            $rawCost = $response['billingCost']
+                ?? $response['usage']['costUsd']
+                ?? $response['usage']['cost_usd']
+                ?? '0.000000';
+            $costUsd = AiUsageLogger::parseBillingCostUsd($rawCost);
+
+            $formatResult = $this->extractJsonObjectFromResult($response, 'import_format_result');
+
+            $logged = $this->usageLogger->log(
+                $familyId,
+                $ctx->userId,
+                'ANALYZE_IMPORT_FORMAT',
+                $modelName,
+                $tokensIn,
+                $tokensOut,
+                $costUsd,
+                $latencyMs,
+                'SUCCESS',
+                null
+            );
+
+            return [
+                'import_format_result' => $formatResult,
+                'model_name'           => $modelName,
+                'usage'                => $logged,
+            ];
+        } catch (Throwable $e) {
+            $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
+            $this->usageLogger->log(
+                $familyId,
+                $ctx->userId,
+                'ANALYZE_IMPORT_FORMAT',
+                null,
+                0,
+                0,
+                '0.000000',
+                $latencyMs,
+                'ERROR',
+                mb_substr($e->getMessage(), 0, 64)
+            );
+            throw $e;
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $response
+     * @return array<string, mixed>
+     */
+    private function extractJsonObjectFromResult(array $response, string $key): array
+    {
+        if (!isset($response['result']) || !is_array($response['result']) || !array_key_exists($key, $response['result'])) {
+            throw new RuntimeException(sprintf('Saknar result.%s i svar från MindStudio.', $key));
+        }
+
+        $raw = $response['result'][$key];
+        if (is_string($raw)) {
+            $clean = trim($raw);
+            if (preg_match('/^```(?:json)?\s*(.*?)\s*```$/is', $clean, $m) === 1) {
+                $clean = trim($m[1]);
+            }
+            $decoded = json_decode($clean, true);
+            if (!is_array($decoded)) {
+                throw new RuntimeException(sprintf('Kunde inte JSON-avkoda result.%s från MindStudio.', $key));
+            }
+            $raw = $decoded;
+        }
+
+        if (!is_array($raw)) {
+            throw new RuntimeException(sprintf('Ogiltigt format på result.%s från MindStudio.', $key));
+        }
+
+        return $raw;
+    }
+
+    /**
      * @param array<string, mixed> $response
      * @return list<mixed>
      */
