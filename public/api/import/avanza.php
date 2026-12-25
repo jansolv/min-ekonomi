@@ -5,6 +5,7 @@ declare(strict_types=1);
 require_once dirname(__DIR__, 3) . '/src/bootstrap.php';
 
 use MinEkonomi\Core\Config;
+use MinEkonomi\Core\Database;
 use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantGuard;
 use MinEkonomi\Services\Import\AvanzaAccountGate;
