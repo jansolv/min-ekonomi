@@ -746,7 +746,7 @@ CREATE TABLE IF NOT EXISTS `chat_sessions` (
     `family_id` INT UNSIGNED NOT NULL,
     `user_id` INT UNSIGNED NOT NULL,
     `title` VARCHAR(160) NOT NULL DEFAULT 'Ny chatt',
-    `model_mode` ENUM('fast', 'standard', 'deep', 'AUTO', 'SIMPLE', 'DEEP') NOT NULL DEFAULT 'standard',
+    `model_mode` ENUM('fast', 'standard', 'deep', 'AUTO', 'SIMPLE') NOT NULL DEFAULT 'standard',
     `total_cost_usd` DECIMAL(12,6) NOT NULL DEFAULT 0.000000,
     `total_cost_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
     `last_message_at` DATETIME NULL,

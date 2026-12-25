@@ -30,7 +30,7 @@ DEALLOCATE PREPARE stmt_ai_mode;
 
 -- 3. Utöka chat_sessions.model_mode med fast / standard / deep
 ALTER TABLE `chat_sessions`
-    MODIFY COLUMN `model_mode` ENUM('fast', 'standard', 'deep', 'AUTO', 'SIMPLE', 'DEEP') NOT NULL DEFAULT 'standard';
+    MODIFY COLUMN `model_mode` ENUM('fast', 'standard', 'deep', 'AUTO', 'SIMPLE') NOT NULL DEFAULT 'standard';
 
 -- 4. Lägg till chat_messages.follow_up_json (idempotent)
 SET @col_fu := (
