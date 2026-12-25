@@ -69,13 +69,20 @@ final class PdfTextExtractor
     private array $globalCodeLens = [];
 
     /**
-     * Extraherar strukturerade tabellrader med 0-baserat row_index.
+     * Extraherar strukturerat dokument med tabellrader, separerade sidfotsrader och sidantal.
+     * Sammanfogar radbrutna beskrivningar per sida och filtrerar bort upprepade sidrubriker,
+     * sidnummer, sidfötter och avslutande lagtext.
      *
-     * @return list<array{row_index: int, cells: list<string>}>
+     * @return array{
+     *   rows: list<array{row_index: int, cells: list<string>}>,
+     *   footer_lines: list<string>,
+     *   page_count: int
+     * }
      */
-    public function extractTableRows(string $filePath): array
+    public function extractStructuredDocument(string $filePath): array
     {
-        $rawTableRows = $this->parsePdf($filePath);
+        $parsed = $this->parsePdfStructured($filePath);
+        $rawTableRows = $parsed['rows'];
         if ($rawTableRows === []) {
             throw new RuntimeException(self::NO_TEXT_ERROR);
         }
@@ -120,7 +127,21 @@ final class PdfTextExtractor
             throw new RuntimeException(self::NO_TEXT_ERROR);
         }
 
-        return $result;
+        return [
+            'rows'         => $result,
+            'footer_lines' => $parsed['footer_lines'],
+            'page_count'   => $parsed['page_count'],
+        ];
+    }
+
+    /**
+     * Extraherar strukturerade tabellrader med 0-baserat row_index.
+     *
+     * @return list<array{row_index: int, cells: list<string>}>
+     */
+    public function extractTableRows(string $filePath): array
+    {
+        return $this->extractStructuredDocument($filePath)['rows'];
     }
 
     /**
@@ -142,9 +163,9 @@ final class PdfTextExtractor
     }
 
     /**
-     * @return list<list<string>>
+     * @return array{rows: list<list<string>>, footer_lines: list<string>, page_count: int}
      */
-    private function parsePdf(string $filePath): array
+    private function parsePdfStructured(string $filePath): array
     {
         if (!extension_loaded('zlib')) {
             throw new RuntimeException('PHP-tillägget zlib krävs för att läsa text-PDF.');
@@ -170,9 +191,11 @@ final class PdfTextExtractor
         $this->buildGlobalCmapFallback();
 
         $pages = $this->collectPageObjects();
-        $allRows = [];
+        /** @var list<list<array{page: int, y: float, cells: list<array{text: string, x: float, x_end: float}>}>> $positionedPages */
+        $positionedPages = [];
 
         if ($pages !== []) {
+            $pageIdx = 0;
             foreach ($pages as $pageObjNum) {
                 $page = $this->objects[$pageObjNum] ?? null;
                 if ($page === null) {
@@ -195,14 +218,16 @@ final class PdfTextExtractor
                     );
                 }
 
-                foreach ($this->reconstructTableRows($fragments) as $rowCells) {
-                    $allRows[] = $rowCells;
+                $posRows = $this->reconstructPositionedRows($fragments, $pageIdx);
+                if ($posRows !== []) {
+                    $positionedPages[] = $posRows;
+                    $pageIdx++;
                 }
             }
         }
 
         // Fallback för minimala PDF:er utan /Type /Page-objekt (t.ex. enobjekts test-PDF:er)
-        if ($allRows === []) {
+        if ($positionedPages === []) {
             $fallbackFontMap = $this->buildAllFontsMap();
             $fallbackFragments = [];
             foreach ($this->objects as $obj) {
@@ -253,12 +278,193 @@ final class PdfTextExtractor
                 }
             }
 
-            foreach ($this->reconstructTableRows($fallbackFragments) as $rowCells) {
-                $allRows[] = $rowCells;
+            $posRows = $this->reconstructPositionedRows($fallbackFragments, 0);
+            if ($posRows !== []) {
+                $positionedPages[] = $posRows;
             }
         }
 
-        return $allRows;
+        if ($positionedPages === []) {
+            return [
+                'rows'         => [],
+                'footer_lines' => [],
+                'page_count'   => 0,
+            ];
+        }
+
+        $pageCount = count($positionedPages);
+
+        // 1. Extrahera sidfotsrader & detektera upprepade sidfötter över flera sidor
+        $footerLines = [];
+        $footerSeen = [];
+        $bottomLineCounts = [];
+
+        foreach ($positionedPages as $pIdx => $pRows) {
+            $rowCount = count($pRows);
+            $tailStart = max(0, $rowCount - 5);
+            for ($ri = $tailStart; $ri < $rowCount; $ri++) {
+                $row = $pRows[$ri];
+                $joined = trim(implode(' ', array_map(static fn (array $c): string => $c['text'], $row['cells'])));
+                if ($joined === '' || $this->isPageNumberLine($joined)) {
+                    continue;
+                }
+                $normKey = mb_strtolower(preg_replace('/\s+/u', ' ', $joined) ?? $joined, 'UTF-8');
+                $bottomLineCounts[$normKey][$pIdx] = true;
+
+                if ($pIdx === 0 && ($row['y'] <= 120.0 || $ri >= $tailStart)) {
+                    if ($this->hasInstitutionFooterMarker($joined) && !isset($footerSeen[$normKey]) && count($footerLines) < 8) {
+                        $footerSeen[$normKey] = true;
+                        $footerLines[] = $joined;
+                    }
+                }
+            }
+        }
+
+        $repeatedFooters = [];
+        foreach ($bottomLineCounts as $normKey => $pageSet) {
+            if (count($pageSet) >= 2) {
+                $repeatedFooters[$normKey] = true;
+            }
+        }
+
+        // 2. Hitta huvudsaklig transaktionsrubrikrad (för filtrering av upprepade rubriker på sida 2+)
+        $primaryHeaderTexts = $this->detectPrimaryTransactionHeader($positionedPages);
+
+        // 3. Filtrera sidnummer/sidfötter/upprepade rubriker och slå ihop radbrutna beskrivningar per sida
+        /** @var list<array{page: int, y: float, is_tx: bool, cells: list<array{text: string, x: float, x_end: float}>}> $combinedRows */
+        $combinedRows = [];
+
+        foreach ($positionedPages as $pIdx => $pRows) {
+            $lastTxIdx = null;
+            $lastMergedY = null;
+            $headerSeenOnThisPage = false;
+
+            foreach ($pRows as $row) {
+                $cellTexts = array_map(static fn (array $c): string => $c['text'], $row['cells']);
+                $joined = trim(implode(' ', $cellTexts));
+                if ($joined === '') {
+                    continue;
+                }
+
+                $normJoined = mb_strtolower(preg_replace('/\s+/u', ' ', $joined) ?? $joined, 'UTF-8');
+
+                // Filtrera sidnummer (t.ex. "Sid 1(2)", "Sida 1 av 2")
+                if ($this->isPageNumberLine($joined)) {
+                    continue;
+                }
+
+                // Filtrera upprepade sidfötter över flera sidor
+                if (isset($repeatedFooters[$normJoined]) && !$this->rowLooksLikeTransaction($cellTexts)) {
+                    if (!isset($footerSeen[$normJoined]) && count($footerLines) < 8) {
+                        $footerSeen[$normJoined] = true;
+                        $footerLines[] = $joined;
+                    }
+                    continue;
+                }
+
+                // Filtrera bolags-/sidfotsrader i nedre marginalen utan datum/belopp
+                if ($row['y'] <= 90.0 && $this->hasInstitutionFooterMarker($joined) && !$this->rowLooksLikeTransaction($cellTexts)) {
+                    if (!isset($footerSeen[$normJoined]) && count($footerLines) < 8) {
+                        $footerSeen[$normJoined] = true;
+                        $footerLines[] = $joined;
+                    }
+                    continue;
+                }
+
+                // Filtrera upprepade transaktionsrubrikrader på sida 2+
+                if ($primaryHeaderTexts !== [] && $this->matchesHeaderRow($cellTexts, $primaryHeaderTexts)) {
+                    if ($pIdx > 0 || $headerSeenOnThisPage) {
+                        $lastTxIdx = null;
+                        $lastMergedY = null;
+                        continue;
+                    }
+                    $headerSeenOnThisPage = true;
+                }
+
+                $isTx = $this->rowLooksLikeTransaction($cellTexts);
+
+                // Sammanfoga radbruten beskrivning direkt under föregående transaktionsrad (samma sida)
+                if (
+                    !$isTx
+                    && $lastTxIdx !== null
+                    && $lastMergedY !== null
+                    && abs($lastMergedY - $row['y']) <= 18.0
+                    && mb_strlen($joined, 'UTF-8') <= 80
+                    && !$this->hasRowDate($cellTexts)
+                    && !$this->hasRowAmount($cellTexts)
+                    && !$this->hasInstitutionFooterMarker($joined)
+                ) {
+                    $prevRow = $combinedRows[$lastTxIdx];
+                    if (isset($prevRow['cells'][0], $prevRow['cells'][1])) {
+                        $dateColX = $prevRow['cells'][0]['x'];
+                        $descColX = $prevRow['cells'][1]['x'];
+                        $currX = $row['cells'][0]['x'];
+                        if ($currX > ($dateColX + 20.0) && abs($currX - $descColX) <= 10.0) {
+                            $combinedRows[$lastTxIdx]['cells'][1]['text'] = trim($prevRow['cells'][1]['text'] . ' ' . $joined);
+                            $lastMergedY = $row['y'];
+                            continue;
+                        }
+                    }
+                }
+
+                $combinedRows[] = [
+                    'page'  => $row['page'],
+                    'y'     => $row['y'],
+                    'is_tx' => $isTx,
+                    'cells' => $row['cells'],
+                ];
+                if ($isTx) {
+                    $lastTxIdx = count($combinedRows) - 1;
+                    $lastMergedY = $row['y'];
+                } else {
+                    $lastTxIdx = null;
+                    $lastMergedY = null;
+                }
+            }
+        }
+
+        // 4. Hitta sista transaktionsraden och filtrera bort avslutande lagtext/fotnoter/bolagsrader därefter
+        $finalTxPos = -1;
+        foreach ($combinedRows as $i => $r) {
+            if ($r['is_tx']) {
+                $finalTxPos = $i;
+            }
+        }
+
+        $finalRows = [];
+        $inLegalBlock = false;
+        foreach ($combinedRows as $i => $r) {
+            $texts = array_map(static fn (array $c): string => $c['text'], $r['cells']);
+            $joined = trim(implode(' ', $texts));
+            $normJoined = mb_strtolower(preg_replace('/\s+/u', ' ', $joined) ?? $joined, 'UTF-8');
+
+            if ($finalTxPos >= 0 && $i > $finalTxPos) {
+                if (!$r['is_tx'] && !$this->hasRowDate($texts) && !$this->hasRowAmount($texts)) {
+                    if ($this->hasInstitutionFooterMarker($joined)) {
+                        if (!isset($footerSeen[$normJoined]) && count($footerLines) < 8) {
+                            $footerSeen[$normJoined] = true;
+                            $footerLines[] = $joined;
+                        }
+                        continue;
+                    }
+                    if (mb_strlen($joined, 'UTF-8') > 80 || $this->looksLikeLegalDisclaimer($joined)) {
+                        $inLegalBlock = true;
+                        continue;
+                    }
+                    if ($inLegalBlock) {
+                        continue;
+                    }
+                }
+            }
+
+            $finalRows[] = $texts;
+        }
+
+        return [
+            'rows'         => $finalRows,
+            'footer_lines' => $footerLines,
+            'page_count'   => $pageCount,
+        ];
     }
 
     private function parseIndirectObjects(string $content): void
@@ -1501,12 +1707,13 @@ final class PdfTextExtractor
     }
 
     /**
-     * Grupperar textfragment per visuell Y-rad (±2.0 pt), sorterar på X och delar i kolumner.
+     * Grupperar textfragment per visuell Y-rad (±2.0 pt), sorterar på X och behåller
+     * cellernas start-/slut-X-koordinater för sammanfogning av radbrutna beskrivningar.
      *
      * @param list<array{x: float, y: float, x_end: float, size: float, text: string}> $fragments
-     * @return list<list<string>>
+     * @return list<array{page: int, y: float, cells: list<array{text: string, x: float, x_end: float}>}>
      */
-    private function reconstructTableRows(array $fragments): array
+    private function reconstructPositionedRows(array $fragments, int $pageIndex): array
     {
         if ($fragments === []) {
             return [];
@@ -1546,7 +1753,8 @@ final class PdfTextExtractor
             usort($items, static fn (array $a, array $b): int => $a['x'] <=> $b['x']);
 
             $cells = [];
-            $currentCell = '';
+            $currentText = '';
+            $currentStartX = 0.0;
             $prevEndX = null;
             $prevSize = 10.0;
 
@@ -1556,18 +1764,24 @@ final class PdfTextExtractor
                 $spaceGapThreshold = max(1.5, min($prevSize, $item['size']) * 0.18);
 
                 if ($prevEndX === null) {
-                    $currentCell = $text;
+                    $currentText = $text;
+                    $currentStartX = $item['x'];
                 } else {
                     $gap = $item['x'] - $prevEndX;
                     if ($gap >= $colGapThreshold) {
-                        if (trim($currentCell) !== '') {
-                            $cells[] = trim($currentCell);
+                        if (trim($currentText) !== '') {
+                            $cells[] = [
+                                'text'  => trim($currentText),
+                                'x'     => $currentStartX,
+                                'x_end' => $prevEndX,
+                            ];
                         }
-                        $currentCell = $text;
-                    } elseif ($gap >= $spaceGapThreshold && !str_ends_with($currentCell, ' ') && !str_starts_with($text, ' ')) {
-                        $currentCell .= ' ' . $text;
+                        $currentText = $text;
+                        $currentStartX = $item['x'];
+                    } elseif ($gap >= $spaceGapThreshold && !str_ends_with($currentText, ' ') && !str_starts_with($text, ' ')) {
+                        $currentText .= ' ' . $text;
                     } else {
-                        $currentCell .= $text;
+                        $currentText .= $text;
                     }
                 }
 
@@ -1575,16 +1789,146 @@ final class PdfTextExtractor
                 $prevSize = $item['size'];
             }
 
-            if (trim($currentCell) !== '') {
-                $cells[] = trim($currentCell);
+            if (trim($currentText) !== '') {
+                $cells[] = [
+                    'text'  => trim($currentText),
+                    'x'     => $currentStartX,
+                    'x_end' => $prevEndX ?? $currentStartX,
+                ];
             }
 
             if ($cells !== []) {
-                $rows[] = $cells;
+                $rows[] = [
+                    'page'  => $pageIndex,
+                    'y'     => $line['y'],
+                    'cells' => $cells,
+                ];
             }
         }
 
         return $rows;
+    }
+
+    /**
+     * @param list<list<array{page: int, y: float, cells: list<array{text: string, x: float, x_end: float}>}>> $positionedPages
+     * @return list<string>
+     */
+    private function detectPrimaryTransactionHeader(array $positionedPages): array
+    {
+        $best = [];
+        $bestScore = 0;
+        $firstPage = $positionedPages[0] ?? [];
+
+        foreach ($firstPage as $row) {
+            $texts = array_map(static fn (array $c): string => $c['text'], $row['cells']);
+            if (count($texts) < 2) {
+                continue;
+            }
+            $matchedAliases = [];
+            foreach ($texts as $t) {
+                $alias = BankRowNormalizer::canonicalizeHeaderAlias($t);
+                if ($alias !== null) {
+                    $matchedAliases[$alias] = true;
+                }
+            }
+            $score = count($matchedAliases);
+            if ($score >= 2 && isset($matchedAliases['booking_date']) && $score > $bestScore) {
+                $bestScore = $score;
+                $best = $texts;
+            }
+        }
+
+        return $best;
+    }
+
+    /**
+     * @param list<string> $cells
+     * @param list<string> $targetHeader
+     */
+    private function matchesHeaderRow(array $cells, array $targetHeader): bool
+    {
+        $normA = array_values(array_filter(array_map(static fn (string $c): string => preg_replace('/[\s.:]+/u', '', mb_strtolower(trim($c), 'UTF-8')) ?? '', $cells)));
+        $normB = array_values(array_filter(array_map(static fn (string $c): string => preg_replace('/[\s.:]+/u', '', mb_strtolower(trim($c), 'UTF-8')) ?? '', $targetHeader)));
+        if ($normA === [] || $normB === []) {
+            return false;
+        }
+        if ($normA === $normB) {
+            return true;
+        }
+        if (count($normA) >= 3 && count($normB) >= 3) {
+            $inter = count(array_intersect($normA, $normB));
+            $union = count(array_unique(array_merge($normA, $normB)));
+            return $union > 0 && ($inter / $union) >= 0.8;
+        }
+        return false;
+    }
+
+    /**
+     * @param list<string> $cells
+     */
+    private function rowLooksLikeTransaction(array $cells): bool
+    {
+        if (count($cells) < 2) {
+            return false;
+        }
+        if (BankRowNormalizer::normalizeDate($cells[0]) === null) {
+            return false;
+        }
+        for ($i = 1; $i < count($cells); $i++) {
+            if ($this->cellLooksLikeAmount($cells[$i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @param list<string> $cells
+     */
+    private function hasRowDate(array $cells): bool
+    {
+        if ($cells === []) {
+            return false;
+        }
+        return BankRowNormalizer::normalizeDate($cells[0]) !== null;
+    }
+
+    /**
+     * @param list<string> $cells
+     */
+    private function hasRowAmount(array $cells): bool
+    {
+        foreach ($cells as $c) {
+            if ($this->cellLooksLikeAmount($c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function cellLooksLikeAmount(string $cell): bool
+    {
+        $trimmed = trim(str_replace(["\u{00A0}", "\u{202F}", "\u{2013}", "\u{2212}"], [' ', ' ', '-', '-'], $cell));
+        if ($trimmed === '') {
+            return false;
+        }
+        return preg_match('/^[+\-]?\d{1,3}(?:[ .]?\d{3})*[,.]\d{2}(?:\s*(?:SEK|kr))?$/iu', $trimmed) === 1
+            || preg_match('/^[+\-]?\d+[,.]\d{2}(?:\s*(?:SEK|kr))?$/iu', $trimmed) === 1;
+    }
+
+    private function isPageNumberLine(string $text): bool
+    {
+        return preg_match('/^(?:sid(?:a)?|page)\s*\d+\s*(?:\(\d+\)|(?:av|of|\/)\s*\d+)$/iu', trim($text)) === 1;
+    }
+
+    private function hasInstitutionFooterMarker(string $text): bool
+    {
+        return preg_match('/\b(?:org\.?\s*nr|säte\s*:|aktiebolag|bankaktiebolag|postadress|besöksadress|telefon|www\.|swift|bic\s*:|sparbank|\(publ\))\b/iu', $text) === 1;
+    }
+
+    private function looksLikeLegalDisclaimer(string $text): bool
+    {
+        return preg_match('/\b(?:insättningsgaranti|riksgälden|finansinspektionen|kontovillkor|reklamation|allmänna villkor)\b/iu', $text) === 1;
     }
 
     /**

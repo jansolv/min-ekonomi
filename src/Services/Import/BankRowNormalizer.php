@@ -195,6 +195,36 @@ final class BankRowNormalizer
         return mb_strtolower($clean, 'UTF-8');
     }
 
+    /**
+     * Mappar vanliga svenska/engelska bankrubriker (inkl. punkt-/mellanslagsvarianter som
+     * "Bokf.datum", "Bokf. datum", "Bokföringsdatum" och "Bokföringsdag") till kanoniska nycklar.
+     */
+    public static function canonicalizeHeaderAlias(string $header): ?string
+    {
+        $norm = self::normalizeHeader($header);
+        if ($norm === '') {
+            return null;
+        }
+        $compact = preg_replace('/[\s.:_\-]+/u', '', $norm) ?? $norm;
+
+        return match ($compact) {
+            'bokfdatum', 'bokfdag', 'bokforingsdatum', 'bokföringsdatum',
+            'bokforingsdag', 'bokföringsdag', 'datum', 'transaktionsdag',
+            'transaktionsdatum', 'kopdatum', 'köpdatum', 'date', 'bookingdate' => 'booking_date',
+
+            'valutadag', 'valutadatum', 'reskontradatum', 'valuedate' => 'value_date',
+
+            'beskrivning', 'text', 'inkopsstalle', 'inköpsställe',
+            'mottagare', 'rubrik', 'referens', 'meddelande', 'description' => 'description',
+
+            'belopp', 'beloppsek', 'summa', 'amount', 'amountsek' => 'amount',
+
+            'saldo', 'balans', 'runningbalance', 'runningbalancesek', 'balance' => 'running_balance_sek',
+
+            default => null,
+        };
+    }
+
     private static function validateDate(int $year, int $month, int $day): ?string
     {
         if ($year < 1990 || $year > 2100 || !checkdate($month, $day, $year)) {

@@ -531,6 +531,10 @@ final class UniversalImportGate
         $headerIdx = (int) ($profile['profile_json']['header_row_index'] ?? 0);
         $actualHeaders = ImportProfileMatcher::extractHeadersAtRow($extracted['rows'], $headerIdx);
         $profile['profile_json']['expected_headers'] = $actualHeaders;
+        $profile['profile_json']['parsing_rules'] = is_array($profile['profile_json']['parsing_rules'] ?? null)
+            ? $profile['profile_json']['parsing_rules']
+            : [];
+        $profile['profile_json']['parsing_rules']['data_start_row_index'] = $headerIdx + 1;
         $profile['format_fingerprint'] = ImportProfileMatcher::computeFingerprint(
             (string) $extracted['file_kind'],
             $actualHeaders,
@@ -952,7 +956,7 @@ final class UniversalImportGate
     private function buildHeaderCandidates(array $rows): array
     {
         $out = [];
-        $limit = min(10, count($rows));
+        $limit = min(15, count($rows));
         for ($i = 0; $i < $limit; $i++) {
             $cells = array_slice($rows[$i]['cells'] ?? [], 0, 6);
             $out[] = [

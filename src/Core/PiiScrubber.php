@@ -220,6 +220,199 @@ final class PiiScrubber
             return $out;
         };
 
-        return $walk($rows);
+        $result = $walk($rows);
+
+        // Steg 2: Maska personnamn, gatuadresser och postnummer+ort i brev-/utdragshuvudet
+        // samt cellen direkt under/bredvid rubriker som Innehavare/Kontohavare/Kund.
+        return self::scrubAddressAndHolderLines($result);
+    }
+
+    /**
+     * Post-pass för `scrubForFormatAnalysis()`: ersätter namn- och adressrader i metahuvudet
+     * med typade platshållare (<HOLDER_NAME>, <ADDRESS>, <POSTAL_CITY>).
+     *
+     * @param array<mixed> $rows
+     * @return array<mixed>
+     */
+    private static function scrubAddressAndHolderLines(array $rows): array
+    {
+        $rowCount = count($rows);
+        if ($rowCount === 0) {
+            return $rows;
+        }
+
+        // Hjälpare för att avgöra om en rad ser ut som en riktig transaktions- eller tabellrad
+        $isDataOrDateRow = static function (array $cells): bool {
+            if ($cells === []) {
+                return false;
+            }
+            $first = trim((string) ($cells[0] ?? ''));
+            if (preg_match('/^\d{4}-\d{2}-\d{2}/', $first) === 1 || preg_match('/^\d{1,2}[.\-\/]\d{1,2}[.\-\/]\d{4}/', $first) === 1) {
+                return true;
+            }
+            foreach ($cells as $c) {
+                $s = trim((string) $c);
+                if (preg_match('/^[−\-+]?\d{1,3}(?:[ .]?\d{3})*[,.]\d{2}$/u', $s) === 1) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        $isExcludedFromHolderName = static function (string $text): bool {
+            $t = trim($text);
+            if ($t === '' || str_contains($t, '<') || str_contains($t, '>') || str_contains($t, ':')) {
+                return true;
+            }
+            if (preg_match('/\d/', $t) === 1) {
+                return true;
+            }
+            if (preg_match('/\b(?:kontoutdrag|period|konto|kontonummer|kontonr|saldo|datum|bokf|beskrivning|belopp|bank|aktiebolag|ab|publ|innehavare|kontohavare|kund|utdrag|sida|sid|valuta|ränta|tillgängligt|översikt|sammanfattning|transaktion|depå|isin|antal|kurs|courtage)\b/iu', $t) === 1) {
+                return true;
+            }
+            // Typiskt personnamn: 2–4 ord med bokstäver
+            $words = preg_split('/\s+/u', $t) ?: [];
+            if (count($words) < 2 || count($words) > 4) {
+                return true;
+            }
+            foreach ($words as $w) {
+                if (preg_match('/^[A-ZÅÄÖÉ][a-zåäöéA-ZÅÄÖÉ\-]+$/u', $w) !== 1) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        $looksLikeStreetAddress = static function (string $text): bool {
+            $t = trim($text);
+            if ($t === '' || str_contains($t, '<') || str_contains($t, ':')) {
+                return false;
+            }
+            if (preg_match('/^\d{4}-\d{2}-\d{2}/', $t) === 1) {
+                return false;
+            }
+            if (preg_match('/^c\/o\s+\p{L}+/iu', $t) === 1) {
+                return true;
+            }
+            if (preg_match('/^[A-ZÅÄÖ][a-zåäöA-ZÅÄÖ\s\-]{2,40}\s+\d{1,4}\s*[A-Za-z]?(?:\s+(?:lgh|tr|bv)\s*\d+)?$/u', $t) === 1) {
+                return true;
+            }
+            if (preg_match('/\b\p{L}+(?:gatan|vägen|gränd|allén|torget|stigen|plan|gata|väg|backen|kullen|strand|gärdet)\s+\d+/iu', $t) === 1) {
+                return true;
+            }
+            return false;
+        };
+
+        $headerScanLimit = min(13, $rowCount);
+
+        // 1. Maska postnummer + ort och spåra vilka rader som träffades
+        $postalRowIndices = [];
+        for ($r = 0; $r < $rowCount; $r++) {
+            if (!isset($rows[$r]['cells']) || !is_array($rows[$r]['cells'])) {
+                continue;
+            }
+            if ($isDataOrDateRow($rows[$r]['cells'])) {
+                continue;
+            }
+            foreach ($rows[$r]['cells'] as $cIdx => $val) {
+                if (!is_string($val) || $val === '') {
+                    continue;
+                }
+                $replaced = preg_replace(
+                    '/(?<![A-Za-z0-9])\d{3}\s?\d{2}\s+[A-ZÅÄÖ][a-zåäöA-ZÅÄÖ\-]{1,30}(?:\s+[A-ZÅÄÖ][a-zåäöA-ZÅÄÖ\-]{1,20})?(?![A-Za-z0-9])/u',
+                    '<POSTAL_CITY>',
+                    $val
+                ) ?? $val;
+                if ($replaced !== $val) {
+                    $rows[$r]['cells'][$cIdx] = $replaced;
+                    if ($r < $headerScanLimit) {
+                        $postalRowIndices[$r] = $cIdx;
+                    }
+                }
+            }
+        }
+
+        // 2. Utgå från <POSTAL_CITY>-rader i brev-/utdragshuvudet och maska 1–2 rader ovanför (adress + namn)
+        foreach ($postalRowIndices as $pRow => $pCol) {
+            if ($pRow >= 1 && isset($rows[$pRow - 1]['cells']) && is_array($rows[$pRow - 1]['cells'])) {
+                $prevCells = $rows[$pRow - 1]['cells'];
+                if (!$isDataOrDateRow($prevCells)) {
+                    $candIdx = isset($prevCells[$pCol]) && is_string($prevCells[$pCol]) ? $pCol : 0;
+                    $prevText = trim((string) ($prevCells[$candIdx] ?? ''));
+                    if ($looksLikeStreetAddress($prevText)) {
+                        $rows[$pRow - 1]['cells'][$candIdx] = '<ADDRESS>';
+                        // Kontrollera namnrader ovanför adressen (ev. c/o-rad + namnrad)
+                        for ($up = 2; $up <= 3 && ($pRow - $up) >= 0; $up++) {
+                            $upRow = $pRow - $up;
+                            if (!isset($rows[$upRow]['cells']) || !is_array($rows[$upRow]['cells'])) {
+                                continue;
+                            }
+                            $upCells = $rows[$upRow]['cells'];
+                            if ($isDataOrDateRow($upCells)) {
+                                break;
+                            }
+                            $uIdx = isset($upCells[$candIdx]) && is_string($upCells[$candIdx]) ? $candIdx : 0;
+                            $uText = trim((string) ($upCells[$uIdx] ?? ''));
+                            if ($looksLikeStreetAddress($uText)) {
+                                $rows[$upRow]['cells'][$uIdx] = '<ADDRESS>';
+                            } elseif (!$isExcludedFromHolderName($uText)) {
+                                $rows[$upRow]['cells'][$uIdx] = '<HOLDER_NAME>';
+                                break;
+                            }
+                        }
+                    } elseif (!$isExcludedFromHolderName($prevText)) {
+                        $rows[$pRow - 1]['cells'][$candIdx] = '<HOLDER_NAME>';
+                    }
+                }
+            }
+        }
+
+        // 3. Fristående gatuadressrader i metahuvudet (rader 0..10)
+        $addrLimit = min(11, $rowCount);
+        for ($r = 0; $r < $addrLimit; $r++) {
+            if (!isset($rows[$r]['cells']) || !is_array($rows[$r]['cells'])) {
+                continue;
+            }
+            if ($isDataOrDateRow($rows[$r]['cells'])) {
+                continue;
+            }
+            foreach ($rows[$r]['cells'] as $cIdx => $val) {
+                if (is_string($val) && $looksLikeStreetAddress($val)) {
+                    $rows[$r]['cells'][$cIdx] = '<ADDRESS>';
+                }
+            }
+        }
+
+        // 4. Maska cellen direkt under eller bredvid rubriker som Innehavare / Kontohavare / Kund
+        for ($r = 0; $r < $headerScanLimit; $r++) {
+            if (!isset($rows[$r]['cells']) || !is_array($rows[$r]['cells'])) {
+                continue;
+            }
+            $cells = $rows[$r]['cells'];
+            foreach ($cells as $cIdx => $val) {
+                if (!is_string($val)) {
+                    continue;
+                }
+                if (preg_match('/^(?:innehavare|kontohavare|kontoinnehavare|kund|kundnamn|kortinnehavare):?$/iu', trim($val)) !== 1) {
+                    continue;
+                }
+                // Cell direkt under ($r + 1, samma kolumn)
+                if (isset($rows[$r + 1]['cells'][$cIdx]) && is_string($rows[$r + 1]['cells'][$cIdx])) {
+                    $below = trim($rows[$r + 1]['cells'][$cIdx]);
+                    if ($below !== '' && !str_contains($below, '<') && !$isDataOrDateRow([$below]) && preg_match('/\d{4}-\d{2}-\d{2}/', $below) !== 1) {
+                        $rows[$r + 1]['cells'][$cIdx] = '<HOLDER_NAME>';
+                    }
+                }
+                // Cell direkt bredvid ($r, $cIdx + 1) om den inte ser ut som en annan tabellrubrik
+                if (isset($rows[$r]['cells'][$cIdx + 1]) && is_string($rows[$r]['cells'][$cIdx + 1])) {
+                    $right = trim($rows[$r]['cells'][$cIdx + 1]);
+                    if ($right !== '' && !str_contains($right, '<') && !$isExcludedFromHolderName($right)) {
+                        $rows[$r]['cells'][$cIdx + 1] = '<HOLDER_NAME>';
+                    }
+                }
+            }
+        }
+
+        return $rows;
     }
 }

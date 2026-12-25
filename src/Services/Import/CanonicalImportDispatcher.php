@@ -156,14 +156,22 @@ final class CanonicalImportDispatcher
 
         // Metadata-cell för konto om mode === 'METADATA_CELL'
         $metadataRawAccount = null;
-        if (($accountSource['mode'] ?? '') === 'METADATA_CELL') {
-            $metadataRawAccount = $this->extractMetadataAccount($rows, $accountSource);
+        if (strtoupper((string) ($accountSource['mode'] ?? '')) === 'METADATA_CELL') {
+            $metadataRawAccount = $this->extractMetadataAccount($rows, $accountSource, $headerRowIdx);
         }
 
         $acctMode = strtoupper((string) ($accountSource['mode'] ?? 'NONE'));
         $acctColIdx = ($acctMode === 'COLUMN' && isset($accountSource['column_name']))
             ? $this->resolveColIndex((string) $accountSource['column_name'], $colIdxByName)
             : null;
+
+        $skipFooterPatterns = is_array($rules['skip_footer_patterns'] ?? null)
+            ? array_values(array_filter(array_map(static fn ($p): string => mb_strtolower(trim((string) $p), 'UTF-8'), $rules['skip_footer_patterns'])))
+            : [];
+        $normHeaderList = array_values(array_filter(array_map(
+            static fn (string $h): string => preg_replace('/[\s.:]+/u', '', mb_strtolower(trim($h), 'UTF-8')) ?? '',
+            $headers
+        )));
 
         $detectedAccountsMap = [];
         $unknownTxTypes = [];
@@ -173,8 +181,12 @@ final class CanonicalImportDispatcher
         $ignoredCount = 0;
         $totalDataRows = 0;
 
+        $dataStartIdx = isset($rules['data_start_row_index']) && is_numeric($rules['data_start_row_index'])
+            ? max($headerRowIdx + 1, (int) $rules['data_start_row_index'])
+            : ($headerRowIdx + 1);
+
         $rowCount = count($rows);
-        for ($i = $headerRowIdx + 1; $i < $rowCount; $i++) {
+        for ($i = $dataStartIdx; $i < $rowCount; $i++) {
             $cells = $rows[$i]['cells'] ?? [];
             $nonEmpty = false;
             foreach ($cells as $c) {
@@ -187,9 +199,14 @@ final class CanonicalImportDispatcher
                 continue;
             }
 
-            // Hoppa över uppenbara summa-/totalrader i slutet
+            // Hoppa över uppenbara summa-/saldorader, sidnummer, upprepade sidrubriker, sidfötter och lagtext
+            // före $totalDataRows++ så att de aldrig drar ned valid_ratio / validity_pct
             $firstCellLower = mb_strtolower(trim((string) ($cells[0] ?? '')), 'UTF-8');
-            if (in_array($firstCellLower, ['summa', 'totalt', 'total', 'summa:'], true)) {
+            if (in_array($firstCellLower, ['summa', 'totalt', 'total', 'summa:', 'ingående saldo', 'utgående saldo', 'överfört', 'transport'], true)) {
+                continue;
+            }
+
+            if ($this->shouldSkipNonDataRow($cells, $normHeaderList, $skipFooterPatterns)) {
                 continue;
             }
 
@@ -1190,11 +1207,100 @@ final class CanonicalImportDispatcher
     }
 
     /**
+     * Avgör om en rad är en upprepad tabellrubrik, sidnummer, sidfot, lagtext eller matchar
+     * skip_footer_patterns (och därför ska hoppas över utan att räknas som ogiltig transaktionsrad).
+     *
+     * @param list<string> $cells
+     * @param list<string> $normHeaderList
+     * @param list<string> $skipFooterPatterns
+     */
+    private function shouldSkipNonDataRow(array $cells, array $normHeaderList, array $skipFooterPatterns): bool
+    {
+        $joined = trim(implode(' ', array_map(static fn ($c): string => trim((string) $c), $cells)));
+        if ($joined === '') {
+            return true;
+        }
+        $joinedLower = mb_strtolower($joined, 'UTF-8');
+
+        // 1. Profilerade skip_footer_patterns
+        foreach ($skipFooterPatterns as $pat) {
+            if ($pat !== '' && str_contains($joinedLower, $pat)) {
+                return true;
+            }
+        }
+
+        // 2. Sidnummer ("Sid 1(2)", "Sida 2 av 2", "Page 1 of 2")
+        if (preg_match('/^(?:sid(?:a)?|page)\s*\d+\s*(?:\(\d+\)|(?:av|of|\/)\s*\d+)$/iu', $joined) === 1) {
+            return true;
+        }
+
+        // 3. Upprepad rubrikrad (exakt normaliserad match)
+        if ($normHeaderList !== []) {
+            $normCells = array_values(array_filter(array_map(
+                static fn ($c): string => preg_replace('/[\s.:]+/u', '', mb_strtolower(trim((string) $c), 'UTF-8')) ?? '',
+                $cells
+            )));
+            if ($normCells !== [] && $normCells === $normHeaderList) {
+                return true;
+            }
+        }
+
+        // 4. Om raden börjar med giltigt datum eller innehåller ett belopp är det sannolikt en datarad
+        $first = trim((string) ($cells[0] ?? ''));
+        if (BankRowNormalizer::normalizeDate($first) !== null) {
+            return false;
+        }
+        foreach ($cells as $c) {
+            $s = trim(str_replace(["\u{00A0}", "\u{202F}", "\u{2013}", "\u{2212}"], [' ', ' ', '-', '-'], (string) $c));
+            if (preg_match('/^[+\-]?\d{1,3}(?:[ .]?\d{3})*[,.]\d{2}(?:\s*(?:SEK|kr))?$/iu', $s) === 1
+                || preg_match('/^[+\-]?\d+[,.]\d{2}(?:\s*(?:SEK|kr))?$/iu', $s) === 1) {
+                return false;
+            }
+        }
+
+        // 5. Sidfots- / bolags- / lagtextrader utan datum och utan belopp
+        if (preg_match('/\b(?:org\.?\s*nr|säte\s*:|aktiebolag|bankaktiebolag|insättningsgaranti|riksgälden|postadress|besöksadress)\b/iu', $joined) === 1) {
+            return true;
+        }
+        if (mb_strlen($joined, 'UTF-8') > 80) {
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
      * @param list<array{row_index: int, cells: list<string>}> $rows
      * @param array<string, mixed> $accountSource
      */
-    private function extractMetadataAccount(array $rows, array $accountSource): ?string
+    private function extractMetadataAccount(array $rows, array $accountSource, int $headerRowIdx = 0): ?string
     {
+        $isCandidateAccountNumber = static function (string $val): ?string {
+            $v = trim($val);
+            if ($v === '' || preg_match('/^\d{4}-\d{2}-\d{2}/', $v) === 1) {
+                return null;
+            }
+            if (preg_match('/\b(?:org\.?\s*nr|period|datum)\b/iu', $v) === 1) {
+                return null;
+            }
+            if (preg_match('/^\d{6}-\d{4}$/', $v) === 1) {
+                // Undvik svenskt org.nr/personnr (XXXXXX-XXXX)
+                return null;
+            }
+            if (preg_match('/^[+\-]?\d{1,3}(?:[ .]\d{3})*[,.]\d{2}$/', $v) === 1) {
+                // Undvik rena belopp
+                return null;
+            }
+            if (preg_match('/[0-9][0-9\s.\-]{4,24}[0-9]/', $v, $m) === 1) {
+                $candidate = trim($m[0]);
+                $digits = preg_replace('/\D+/', '', $candidate) ?? '';
+                if (strlen($digits) >= 6 && preg_match('/^\d{4}-\d{2}-\d{2}/', $candidate) !== 1 && preg_match('/^\d{6}-\d{4}$/', $candidate) !== 1) {
+                    return $candidate;
+                }
+            }
+            return null;
+        };
+
         $rowIdx = isset($accountSource['metadata_row_index']) && is_numeric($accountSource['metadata_row_index'])
             ? (int) $accountSource['metadata_row_index']
             : 0;
@@ -1202,12 +1308,13 @@ final class CanonicalImportDispatcher
             ? (int) $accountSource['metadata_col_index']
             : null;
 
+        // 1. Exakt angiven (metadata_row_index, metadata_col_index)
         if (isset($rows[$rowIdx])) {
             $cells = $rows[$rowIdx]['cells'] ?? [];
             if ($colIdx !== null && isset($cells[$colIdx])) {
-                $v = trim((string) $cells[$colIdx]);
-                if ($v !== '' && preg_match('/[0-9][0-9\s.\-]{4,24}[0-9]/', $v, $m) === 1) {
-                    return trim($m[0]);
+                $hit = $isCandidateAccountNumber((string) $cells[$colIdx]);
+                if ($hit !== null) {
+                    return $hit;
                 }
             }
             foreach ($cells as $c) {
@@ -1220,6 +1327,48 @@ final class CanonicalImportDispatcher
                 }
             }
         }
+
+        // 2. Generell dynamisk fallback i raderna ovanför transaktionstabellens rubrikrad (0 .. $headerRowIdx - 1)
+        //    (hanterar t.ex. varierande adressrader i PDF:er med övre kontosammanfattningstabell)
+        $metaLimit = $headerRowIdx > 0 ? min($headerRowIdx, count($rows)) : min(15, count($rows));
+        for ($r = 0; $r < $metaLimit; $r++) {
+            $cells = $rows[$r]['cells'] ?? [];
+            foreach ($cells as $cIdx => $cell) {
+                $text = trim((string) $cell);
+                if ($text === '') {
+                    continue;
+                }
+
+                // Inline i samma cell (t.ex. "Kontonummer: 9169-123.456-7")
+                if (preg_match('/(?:kontonummer|kontonr|konto|account(?:\s*number|\s*no)?|kortnummer|kortnr|depå(?:nummer)?)\s*[:\-]?\s*([0-9][0-9\s.\-]{5,24}[0-9])/iu', $text, $im) === 1) {
+                    $hit = $isCandidateAccountNumber($im[1]);
+                    if ($hit !== null) {
+                        return $hit;
+                    }
+                }
+
+                if (preg_match('/^(?:kontonummer|kontonr|konto|account(?:\s*number|\s*no)?|kortnummer|kortnr|depå(?:nummer)?):?$/iu', $text) !== 1) {
+                    continue;
+                }
+
+                // (a) Cellen direkt under ($r + 1, samma kolumn $cIdx — övre kontosammanfattningstabell)
+                if ($r + 1 < $metaLimit && isset($rows[$r + 1]['cells'][$cIdx])) {
+                    $hit = $isCandidateAccountNumber((string) $rows[$r + 1]['cells'][$cIdx]);
+                    if ($hit !== null) {
+                        return $hit;
+                    }
+                }
+
+                // (b) Cellen direkt bredvid ($r, $cIdx + 1)
+                if (isset($cells[$cIdx + 1])) {
+                    $hit = $isCandidateAccountNumber((string) $cells[$cIdx + 1]);
+                    if ($hit !== null) {
+                        return $hit;
+                    }
+                }
+            }
+        }
+
         return null;
     }
 

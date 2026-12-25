@@ -27,7 +27,9 @@ final class TabularFileExtractor
      *   active_sheet: ?string,
      *   rows: list<array{row_index: int, cells: list<string>}>,
      *   total_rows_in_file: int,
-     *   file_hash_sha256: ?string
+     *   file_hash_sha256: ?string,
+     *   footer_lines: list<string>,
+     *   page_count: int
      * }
      */
     public function extract(string $filePath, string $originalFilename): array
@@ -95,6 +97,8 @@ final class TabularFileExtractor
             'rows'               => $rows,
             'total_rows_in_file' => count($rows),
             'file_hash_sha256'   => $fileHash,
+            'footer_lines'       => [],
+            'page_count'         => 1,
         ];
     }
 
@@ -169,6 +173,8 @@ final class TabularFileExtractor
             'rows'               => $rows,
             'total_rows_in_file' => count($rows),
             'file_hash_sha256'   => $fileHash,
+            'footer_lines'       => [],
+            'page_count'         => 1,
         ];
     }
 
@@ -177,7 +183,7 @@ final class TabularFileExtractor
      */
     private function extractTextPdf(string $filePath, string $safeFilename, ?string $fileHash): array
     {
-        $rows = (new PdfTextExtractor())->extractTableRows($filePath);
+        $doc = (new PdfTextExtractor())->extractStructuredDocument($filePath);
 
         return [
             'file_kind'          => 'PDF_TEXT',
@@ -185,9 +191,11 @@ final class TabularFileExtractor
             'delimiter'          => null,
             'sheet_names'        => [],
             'active_sheet'       => null,
-            'rows'               => $rows,
-            'total_rows_in_file' => count($rows),
+            'rows'               => $doc['rows'],
+            'total_rows_in_file' => count($doc['rows']),
             'file_hash_sha256'   => $fileHash,
+            'footer_lines'       => $doc['footer_lines'],
+            'page_count'         => $doc['page_count'],
         ];
     }
 }

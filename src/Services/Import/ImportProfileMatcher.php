@@ -49,8 +49,9 @@ final class ImportProfileMatcher
     }
 
     /**
-     * Identifierar den mest sannolika rubrikraden (0-baserat row_index) bland de första 15 raderna.
-     * Undviker korta metarader som ["Exportdatum:", "2026-12-20"].
+     * Identifierar den mest sannolika rubrikraden (0-baserat row_index) bland de första 26 raderna.
+     * Undviker korta metarader som ["Exportdatum:", "2026-12-20"] och prioriterar rader med
+     * kanoniska transaktionsrubriker (t.ex. Bokf.datum, Beskrivning, Belopp, Saldo).
      *
      * @param list<array{row_index: int, cells: list<string>}> $rows
      */
@@ -58,13 +59,14 @@ final class ImportProfileMatcher
     {
         $bestIdx = 0;
         $bestScore = -1;
-        $limit = min(15, count($rows));
+        $limit = min(26, count($rows));
 
         for ($i = 0; $i < $limit; $i++) {
             $cells = $rows[$i]['cells'] ?? [];
             $nonEmpty = [];
             $alphaCount = 0;
             $numericOrDateCount = 0;
+            $canonicalHits = [];
 
             foreach ($cells as $c) {
                 $val = trim((string) $c);
@@ -76,6 +78,10 @@ final class ImportProfileMatcher
                     $numericOrDateCount++;
                 } elseif (preg_match('/\p{L}/u', $val) === 1) {
                     $alphaCount++;
+                    $alias = BankRowNormalizer::canonicalizeHeaderAlias($val);
+                    if ($alias !== null) {
+                        $canonicalHits[$alias] = true;
+                    }
                 }
             }
 
@@ -88,6 +94,10 @@ final class ImportProfileMatcher
             $score = ($alphaCount * 3) + $count - ($numericOrDateCount * 4);
             if ($count >= 3 && $alphaCount >= 2) {
                 $score += 5;
+            }
+            // Extra poäng för kända transaktionsrubriker (gör att transaktionstabellen slår övre sammanfattningstabeller)
+            if (count($canonicalHits) >= 2) {
+                $score += count($canonicalHits) * 6;
             }
             // Om första cellen slutar med ':' är det typiskt en metadata-rad ("Kontonummer:", "Exportdatum:")
             if (str_ends_with($nonEmpty[0], ':')) {
@@ -161,24 +171,44 @@ final class ImportProfileMatcher
 
         $profiles = $this->loadCandidateProfiles($familyId, $fileKind);
 
+        // Samla samtliga kandidatrader (0..25) med >= 2 icke-tomma celler för flerrads-fingeravtryck
+        $scanLimit = min(26, count($rows));
+        $allCandidateIndices = [];
+        for ($ri = 0; $ri < $scanLimit; $ri++) {
+            $hdrsAtRow = self::extractHeadersAtRow($rows, $ri);
+            $nonEmptyCnt = 0;
+            foreach ($hdrsAtRow as $hc) {
+                if (trim($hc) !== '') {
+                    $nonEmptyCnt++;
+                }
+            }
+            if ($nonEmptyCnt >= 2) {
+                $allCandidateIndices[] = $ri;
+            }
+        }
+
         // 1. Exakt fingeravtrycksträff (familjens egna först, sedan globala systemmallar)
         foreach ($profiles as $prof) {
             $profJson = $prof['profile_json'];
             $profHeaderIdx = isset($profJson['header_row_index']) ? (int) $profJson['header_row_index'] : $candidateIdx;
             $structureMarker = (string) ($profJson['structure_marker'] ?? '');
 
-            $idxToCheck = array_unique([$profHeaderIdx, $candidateIdx]);
+            $idxToCheck = array_values(array_unique(array_merge([$profHeaderIdx, $candidateIdx], $allCandidateIndices)));
             foreach ($idxToCheck as $idx) {
                 if (!isset($rows[$idx])) {
                     continue;
                 }
                 $hdrs = self::extractHeadersAtRow($rows, $idx);
-                if ($hdrs === []) {
+                if (count($hdrs) < 2) {
                     continue;
                 }
                 $fp = self::computeFingerprint($fileKind, $hdrs, $structureMarker);
                 if (hash_equals((string) $prof['format_fingerprint'], $fp)) {
                     $prof['profile_json']['header_row_index'] = $idx;
+                    $prof['profile_json']['parsing_rules'] = is_array($prof['profile_json']['parsing_rules'] ?? null)
+                        ? $prof['profile_json']['parsing_rules']
+                        : [];
+                    $prof['profile_json']['parsing_rules']['data_start_row_index'] = $idx + 1;
                     return [
                         'match_type'                 => 'EXACT',
                         'profile'                    => $prof,
@@ -192,29 +222,38 @@ final class ImportProfileMatcher
             }
         }
 
-        // 2. Kontrollera schema-drift (75–99 % rubriköverlapp)
+        // 2. Kontrollera schema-drift (75–99 % rubriköverlapp över kandidatrader 0..25)
         $bestDrift = null;
         $bestOverlap = 0;
+        $bestCandIdx = $candidateIdx;
+        $bestCandHeaders = $candidateHeaders;
 
-        $normCand = $this->normalizeHeaderSet($candidateHeaders);
-        if ($normCand !== []) {
-            foreach ($profiles as $prof) {
-                $profHeaders = $prof['profile_json']['expected_headers'] ?? [];
-                if (!is_array($profHeaders) || $profHeaders === []) {
-                    $colMap = $prof['profile_json']['column_map'] ?? [];
-                    if (is_array($colMap)) {
-                        $profHeaders = array_values(array_filter($colMap, static fn ($v): bool => is_string($v) && trim($v) !== ''));
-                    }
+        $driftIndices = array_values(array_unique(array_merge([$candidateIdx], $allCandidateIndices)));
+        foreach ($profiles as $prof) {
+            $profHeaders = $prof['profile_json']['expected_headers'] ?? [];
+            if (!is_array($profHeaders) || $profHeaders === []) {
+                $colMap = $prof['profile_json']['column_map'] ?? [];
+                if (is_array($colMap)) {
+                    $profHeaders = array_values(array_filter($colMap, static fn ($v): bool => is_string($v) && trim($v) !== ''));
                 }
-                $normProf = $this->normalizeHeaderSet(is_array($profHeaders) ? $profHeaders : []);
-                if ($normProf === []) {
+            }
+            $normProf = $this->normalizeHeaderSet(is_array($profHeaders) ? $profHeaders : []);
+            if ($normProf === []) {
+                continue;
+            }
+
+            foreach ($driftIndices as $ri) {
+                $hdrs = self::extractHeadersAtRow($rows, $ri);
+                $normCand = $this->normalizeHeaderSet($hdrs);
+                if ($normCand === []) {
                     continue;
                 }
-
                 $overlap = $this->computeHeaderOverlapPct($normCand, $normProf);
                 if ($overlap >= 75 && $overlap < 100 && $overlap > $bestOverlap) {
                     $bestOverlap = $overlap;
                     $bestDrift = $prof;
+                    $bestCandIdx = $ri;
+                    $bestCandHeaders = $hdrs;
                 }
             }
         }
@@ -231,9 +270,9 @@ final class ImportProfileMatcher
                     'profile_json'  => $bestDrift['profile_json'],
                 ],
                 'overlap_pct'                => $bestOverlap,
-                'candidate_header_row_index' => $candidateIdx,
-                'candidate_headers'          => $candidateHeaders,
-                'computed_fingerprint'       => $candidateFp,
+                'candidate_header_row_index' => $bestCandIdx,
+                'candidate_headers'          => $bestCandHeaders,
+                'computed_fingerprint'       => self::computeFingerprint($fileKind, $bestCandHeaders),
             ];
         }
 
