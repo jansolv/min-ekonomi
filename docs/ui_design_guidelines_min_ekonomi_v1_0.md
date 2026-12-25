@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.6)
+# UI Design Guidelines: Min Ekonomi (v1.7)
 
-> **Version:** v1.6 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.7 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -121,7 +121,7 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
   * **Steg B — Konton & Källa** *(generaliserar Avanza Pre-Import Account Gate; visas vid nya/okända konton eller saknad kontokolumn)*:
     * Ett kort per upptäckt konto med maskad etikett (t.ex. `****8912`), radantal och 3 tydliga åtgärdsval: **[Koppla till befintligt konto]**, **[Skapa nytt konto]** (kräver visningsnamn + kontoklass/institut) och **[Ignorera permanent (t.ex. privat pension)]** (dämpad röd/grå ton med hjälptext om att inga rader lagras).
     * Saknar filen en kontokolumn visas istället en målkontoväljare + kryssruta *"Spara som standardkonto för denna formatprofil"*.
-* **Formatprofiler & Alias-vy *(Fas 1.4.5)*:** En överskådlig tabell där `FAMILY_ADMIN` ser sparade källprofiler (*Källa*, *Måldomän*, *Senast använd*, *Status: Verifierad*, *Antal kopplade kontoalias*) med åtgärder för att redigera, inaktivera eller radera.
+* **Formatprofiler & Alias-vy *(Fas 1.4.5)*:** En överskådlig tabell där `FAMILY_ADMIN` ser sparade källprofiler (*Källa*, *Måldomän*, *Senast använd*, *Status: Verifierad*, *Antal kopplade kontoalias*) med åtgärder för att redigera, inaktivera eller radera. Verifierade familjeprofiler som redan matchar en aktiv global mall bär badgen **Global mall** (`emerald`), och användare med `SYSTEM_ADMIN`-roll får snabbknappen **Publicera globalt** (`amber`) för att befordra mallen direkt via bekräftelsemodal.
 * **OCR/Vision-staging *(Fas 1.5)*:** Delad vy (vänster: tillfällig förhandsvisning av skärmdumpen/PDF:en; höger: redigerbar tabell med extraherade rader och konfidensindikator) som ansluter till samma **Universal Pre-Import Gate**. En tydlig informationslist påminner om att källfilen raderas automatiskt så snart importen pausas, godkänns eller avbryts.
 * **Importkvitto & Rollback:** Efter import visas ett koncist kvitto (`Nya rader`, `Överhoppade dubbletter`, `Ignorerade konton`, `Karantän`) och i batchhistoriken finns en skyddad knapp **Rulla tillbaka batch** (med bekräftelsedialog; omfattar `BANK_TRANSACTIONS`, Avanza samt `ACCOUNT_BALANCES` i Fas 1.4.5).
 
@@ -134,6 +134,11 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 * **Slide-over (`440px` bred på PC):** Glider in från höger ovanpå valfri vy så användaren kan ställa frågor om siffrorna hen tittar på, med knapp för att expandera till helskärm `/chat`.
 * **Kontroller i chatt-huvudet:** 3-läges modellväljare (`Auto` | `Enkel` | `Djupanalys`), ny chatt-knapp och diskret kostnadsindikator för sessionen.
 * **Diagram & Siffror i svar:** Stöd för upp till 4 inline ApexCharts-diagram per svar med samma färgpalett och `tabular-nums`-formatering som övriga appen.
+
+### 5.8 Systemadministration & Globala importmallar (`/sysadmin` via `sysadmin.js`)
+* **Fliknavigering:** Under den mörka `slate-900`-bannern växlas mellan `Familjer & Inbjudningar` och `Globala importmallar` (med antal-badge och `amber`-indikator när nya befordringsbara familjeprofiler finns).
+* **Sektion 1 — Globala mallar (`family_id IS NULL`):** Tabell med *Källa* + förkortat `format_fingerprint`, *Filtyp*, *Måldomän*, *Status* (`Aktiv`/`Inaktiv`), *Familjer* (aggregerad siffra) och *Senast använd*, samt åtgärderna **Visa / Redigera**, **Exportera**, **Inaktivera / Aktivera** och **Radera** (bekräftelsemodal) och knapp **+ Importera global mall (JSON)**.
+* **Sektion 2 — Verifierade familjeprofiler redo att befordras:** Visar anonymiserad teknisk strukturmetadata (aldrig familje-ID, kontonamn eller kontonummer), statusbadge (`Ny globalt`, `Uppdaterad lokalt`, `Matchar global mall`) samt **Befordra till global mall** med förhandsvisnings-/redigeringsmodal (globalt visningsnamn, sanitiserad `profile_json`, överskrivningsval och valfri borttagning av källkopian).
 
 ---
 
@@ -171,3 +176,4 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 | v1.4 | 2026-12-15 | Dokumenterade delad modal för regelomkörning (`recategorize-modal.js`) med Dry-run-förhandsgranskning och resultatbanner i `/transactions` och `/admin` samt direktapplicering i **+ Skapa regel**. |
 | v1.5 | 2026-12-15 | Dokumenterade investeringsvyerna `/investments` & `/investments/asset/{id}` (`investments.js`, ApexCharts mot OMXSPI, `Parent_Asset_ID`-indikator, `EXITED`-växlare) samt fliken *Avanza (Investeringar)* i `/import`. |
 | v1.6 | 2026-12-25 | Uppdaterade avsnitt 5.5 för enhetlig drag-and-drop-import, 2-stegs **Universal Pre-Import Gate** (Steg A: Format & live-förhandsvisning av 5 rader, Steg B: Konton & källa med 3 åtgärdsval) samt tabellvy för **Formatprofiler & Alias** (Fas 1.4.5). |
+| v1.7 | 2026-12-25 | Dokumenterade badgen **Global mall** och snabbknappen **Publicera globalt** i avsnitt 5.5 (`/import`) samt lade till avsnitt 5.8 för fliken **Globala importmallar** i `/sysadmin` (`sysadmin.js`). |

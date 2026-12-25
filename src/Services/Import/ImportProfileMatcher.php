@@ -420,10 +420,17 @@ final class ImportProfileMatcher
                        p.is_verified, p.last_used_at, p.created_at, p.updated_at,
                        a.display_name AS default_account_name, a.account_number_masked AS default_account_masked,
                        (SELECT COUNT(*) FROM account_import_aliases aa
-                        WHERE aa.family_id = :fid_cnt AND LOWER(aa.source_name) = LOWER(p.source_name)) AS alias_count
+                        WHERE aa.family_id = :fid_cnt AND LOWER(aa.source_name) = LOWER(p.source_name)) AS alias_count,
+                       EXISTS (
+                           SELECT 1 FROM import_profiles g
+                           WHERE g.family_id IS NULL
+                             AND g.is_verified = 1
+                             AND g.file_kind = p.file_kind
+                             AND g.format_fingerprint = p.format_fingerprint
+                       ) AS has_global_match
                 FROM import_profiles p
                 LEFT JOIN accounts a ON a.id = p.default_account_id AND a.family_id = p.family_id
-                WHERE ' . ($includeGlobal ? '(p.family_id = :fid OR p.family_id IS NULL)' : 'p.family_id = :fid') . '
+                WHERE ' . ($includeGlobal ? '(p.family_id = :fid OR (p.family_id IS NULL AND p.is_verified = 1))' : 'p.family_id = :fid') . '
                 ORDER BY CASE WHEN p.family_id IS NULL THEN 1 ELSE 0 END ASC, p.last_used_at DESC, p.source_name ASC';
 
         $stmt = $this->pdo->prepare($sql);
@@ -766,16 +773,26 @@ final class ImportProfileMatcher
      */
     private function loadCandidateProfiles(int $familyId, string $fileKind): array
     {
+        // Strikt prioriteringsordning:
+        //   0 = familjens egen verifierade profil (family_id = :fid AND is_verified = 1)
+        //   1 = aktiv global systemmall (family_id IS NULL AND is_verified = 1)
+        //   2 = övriga (overifierad familjeprofil)
+        // Inaktiverade globala mallar (family_id IS NULL AND is_verified = 0) matchas aldrig.
         $stmt = $this->pdo->prepare(
             'SELECT id, family_id, source_name, file_kind, target_domain,
                     format_fingerprint, profile_json, default_account_id,
                     is_verified, last_used_at, created_at, updated_at,
                     NULL AS default_account_name, NULL AS default_account_masked,
-                    0 AS alias_count
+                    0 AS alias_count,
+                    0 AS has_global_match
              FROM import_profiles
-             WHERE (family_id = :fid OR family_id IS NULL)
+             WHERE (family_id = :fid OR (family_id IS NULL AND is_verified = 1))
                AND file_kind = :fk
-             ORDER BY CASE WHEN family_id IS NULL THEN 1 ELSE 0 END ASC, is_verified DESC, last_used_at DESC, id DESC'
+             ORDER BY CASE
+                 WHEN family_id IS NOT NULL AND is_verified = 1 THEN 0
+                 WHEN family_id IS NULL AND is_verified = 1 THEN 1
+                 ELSE 2
+             END ASC, last_used_at DESC, id DESC'
         );
         $stmt->execute([':fid' => $familyId, ':fk' => $fileKind]);
         return array_map([$this, 'hydrateProfileRow'], $stmt->fetchAll());
@@ -792,6 +809,7 @@ final class ImportProfileMatcher
             'id'                     => (int) $row['id'],
             'family_id'              => $row['family_id'] !== null ? (int) $row['family_id'] : null,
             'is_global'              => $row['family_id'] === null,
+            'has_global_match'       => (int) ($row['has_global_match'] ?? 0) === 1,
             'source_name'            => (string) $row['source_name'],
             'file_kind'              => (string) $row['file_kind'],
             'target_domain'          => (string) $row['target_domain'],

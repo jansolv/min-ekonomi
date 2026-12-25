@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.16)
+# Användarguide: Min Ekonomi (v1.17)
 
-> **Version:** v1.16 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.17 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -69,8 +69,9 @@
      - **Steg A — Format & förhandsvisning:** Kontrollera och justera *Källa/Institut*, *Måldomän* (`BANK_TRANSACTIONS`, `INVESTMENT_TRANSACTIONS`, `INVESTMENT_POSITIONS`, `ACCOUNT_BALANCES`), rubrikrad, decimaltecken, *Invertera belopp (+/−)* och kolumnmappning med live-förhandsvisning av 5 tolkade rader. Kryssa i **Spara som verifierad formatprofil** så känns formatet igen automatiskt framöver.
      - **Steg B — Konton & källa:** För varje nytt/okänt konto väljer du **Koppla till befintligt**, **Skapa nytt konto** (med kontoklass & institut) eller **Ignorera permanent** (t.ex. privat pension). Saknar filen kontokolumn väljer du målkonto och kan spara det som standardkonto för profilen.
      - **Behörighet:** `FAMILY_ADMIN` bekräftar nya formatprofiler och kontobeslut. Om en `FAMILY_MEMBER` laddar upp en fil som kräver ny profil eller nytt konto sparas den krypterad i vänteläge tills `FAMILY_ADMIN` godkänner den.
-- **Formatprofiler & Alias (`/import` → *Formatprofiler & Alias* — `FAMILY_ADMIN`):**
-  - Här ser du familjens sparade formatprofiler, globala systemmallar (Skandiabanken & Avanza), kopplade maskade kontoalias samt eventuella väntande importsessioner, och kan radera profiler eller alias som inte längre används.
+- **Formatprofiler & Alias (`/import` → *Formatprofiler & Alias* — `FAMILY_ADMIN`, snabbpublicering `SYSTEM_ADMIN`):**
+  - Här ser du familjens sparade formatprofiler, aktiva globala systemmallar (Skandiabanken & Avanza samt eventuella publicerade mallar), kopplade maskade kontoalias samt eventuella väntande importsessioner, och kan radera profiler eller alias som inte längre används.
+  - Profiler som matchar en aktiv global systemmall markeras med badgen **Global mall**. Om du är inloggad som `SYSTEM_ADMIN` visas även snabbknappen **Publicera globalt** på verifierade familjeprofiler, som öppnar en bekräftelsemodal för att befordra formatet (sanitiserat och utan konton/privata data) så att övriga familjer känner igen filtypen med 0 AI-tokens.
 - **Avancerad / klassisk bankimport (`Skandiabanken` & `Generisk bank-CSV`):**
   - Finns kvar under den ihopfällbara sektionen *Avancerad / klassisk bankimport* för direkt val av bankprofil och manuell kolumnmappning. Uppladdade källfiler raderas alltid omedelbart efter slutförd eller misslyckad import.
 - **Dubblettskydd (`Intra_Day_Sequence` + `Row_Hash`):**
@@ -141,6 +142,10 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 - **Bjuda in första Familjeadministratör (`FAMILY_ADMIN`):**
   - Klicka på **Bjud in admin** vid en aktiv familj (eller välj familj i formuläret *Bjud in första Familjeadministratör*), ange mottagarens e-postadress och klicka på **Skicka**.
   - En inbjudningslänk (giltig i 72 timmar) skickas via SMTP. Under **Aktiva & senaste inbjudningar** kan du följa status (*Väntar*, *Accepterad*, *Utgången*, *Återkallad*) och klicka på **Återkalla** för väntande inbjudningar.
+- **Globala importmallar (`/sysadmin` → *Globala importmallar* — endast `SYSTEM_ADMIN`):**
+  - **Aktiva & inaktiva globala mallar (`family_id IS NULL`):** Visa samtliga globala systemmallar (källa, filtyp, måldomän, status, aggregerat antal familjer med matchande mall och senast använd). Använd **Visa / Redigera** för att granska eller ändra `profile_json`, **Exportera** för att ladda ned mallen som JSON-fil, **Inaktivera / Aktivera** för att pausa eller aktivera automatisk matchning, samt **Radera** (historiska importbatcher bevaras säkert).
+  - **Befordra verifierad familjeprofil:** Längre ned visas anonymiserad teknisk strukturmetadata för verifierade familjeprofiler (aldrig familje-ID, kontonamn, kontonummer eller transaktionsdata). Klicka på **Befordra till global mall** för att justera globalt visningsnamn, granska sanitiserad `profile_json` och publicera mallen globalt (med skydd mot dubbletter på samma `format_fingerprint` och möjlighet att välja överskrivning).
+  - **Importera JSON-mall:** Klicka på **+ Importera global mall (JSON)** för att klistra in en exporterad mall-JSON (t.ex. vid flytt mellan miljöer). Samtliga publiceringar, uppdateringar och raderingar loggas i `audit_logs`.
 - **Schemalagda cron-jobb på Miss Hosting (cPanel Cron):**
   - Veckovis databasbackup (`.sql.gz`, 12 veckors gallring):
     `/usr/local/bin/php -q <appmapp>/cron/backup_db.php >> <appmapp>/storage/logs/cron_backup_db.log 2>&1`
@@ -172,3 +177,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.14 | 2026-12-15 | Uppdaterade Avsnitt 4 med permanent radering av oanvända kategorier/grupper, **Rulla tillbaka standardmall** samt bekräftelsedialog för **Ladda svensk standardmall** i `/admin`. |
 | v1.15 | 2026-12-25 | Uppdaterade Avsnitt 6 punkt 3 med ny gräns för AI-autogodkännande (`≥ 90 %`, `< 90 %` eller `always_review = 1` till **Att granska**), PII-tvätt inkl. personnummer samt laddningsläge och felåterkoppling på AI-knappen i `/transactions`. |
 | v1.16 | 2026-12-25 | Uppdaterade Avsnitt 5 med den enhetliga självlärande importmotorn (Fas 1.4.5): drag-and-drop utan bankflik, 2-stegs Universal Pre-Import Gate, RBAC för `FAMILY_ADMIN`/`FAMILY_MEMBER`, fliken **Formatprofiler & Alias** samt rollback för `ACCOUNT_BALANCES`. |
+| v1.17 | 2026-12-25 | Dokumenterade `SYSTEM_ADMIN`-flödet för globala importmallar i Avsnitt 9 (`/sysadmin` → *Globala importmallar*: befordran, redigering, aktivering/inaktivering, JSON-export/import och radering) samt snabbknappen **Publicera globalt** och badgen **Global mall** i Avsnitt 5. |

@@ -18,6 +18,8 @@ window.MinEkonomiImport = (() => {
     importAliases: [],
     pendingSessions: [],
     canManageProfiles: false,
+    isSystemAdmin: false,
+    promoteProfileModal: null, // { profile, sourceName, overwrite, conflictMsg, busy }
     batches: [],
     avanzaBatches: [],
     ignoredAccounts: [],
@@ -91,6 +93,7 @@ window.MinEkonomiImport = (() => {
       state.importAliases = profRes.data?.aliases || [];
       state.pendingSessions = profRes.data?.pending_sessions || [];
       state.canManageProfiles = Boolean(profRes.data?.can_manage);
+      state.isSystemAdmin = Boolean(profRes.data?.is_system_admin);
     } catch (err) {
       window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda importdata.', 'error');
     } finally {
@@ -154,6 +157,7 @@ window.MinEkonomiImport = (() => {
       ${renderRollbackModal()}
       ${renderAvanzaGateModal()}
       ${renderUniversalGateModal()}
+      ${renderPromoteProfileModal()}
     `;
 
     bindEvents();
@@ -383,7 +387,7 @@ window.MinEkonomiImport = (() => {
                 <tr class="hover:bg-slate-50/60">
                   <td class="px-4 py-2.5 font-semibold text-slate-900">
                     ${esc(p.source_name)}
-                    ${p.is_global ? '<span class="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">Systemmall</span>' : ''}
+                    ${p.is_global ? '<span class="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">Systemmall</span>' : (p.has_global_match ? '<span class="ml-1.5 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">Global mall</span>' : '')}
                   </td>
                   <td class="px-4 py-2.5 text-slate-600">${esc(p.file_kind)}</td>
                   <td class="px-4 py-2.5 text-slate-700">${esc(domains[p.target_domain] || p.target_domain)}</td>
@@ -394,7 +398,12 @@ window.MinEkonomiImport = (() => {
                   </td>
                   <td class="px-4 py-2.5 text-right tabular-nums text-slate-600">${p.alias_count || 0}</td>
                   <td class="px-4 py-2.5 tabular-nums text-slate-500">${esc(p.last_used_at || '—')}</td>
-                  <td class="px-4 py-2.5 text-right">
+                  <td class="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                    ${!p.is_global && p.is_verified && state.isSystemAdmin ? `
+                      <button type="button" data-promote-profile="${p.id}" class="rounded border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-100">
+                        Publicera globalt
+                      </button>
+                    ` : ''}
                     ${!p.is_global ? `
                       <button type="button" data-delete-profile="${p.id}" class="rounded border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100">
                         Radera
@@ -438,6 +447,39 @@ window.MinEkonomiImport = (() => {
               </tbody>
             </table>
           `}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPromoteProfileModal() {
+    const m = state.promoteProfileModal;
+    if (!m) return '';
+    return `
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+        <div class="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-2xl space-y-4">
+          <div class="flex items-start justify-between border-b border-slate-100 pb-3">
+            <div>
+              <h3 class="text-base font-semibold text-slate-900">Publicera som global importmall</h3>
+              <p class="text-xs text-slate-500">Endast sanitiserad formatstruktur sparas globalt (default_account_id och privata nycklar tas alltid bort).</p>
+            </div>
+            <button type="button" id="imp-promote-close" class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
+          </div>
+          ${m.conflictMsg ? `<div class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">${esc(m.conflictMsg)}</div>` : ''}
+          <div>
+            <label class="block text-xs font-medium text-slate-700">Globalt visningsnamn</label>
+            <input type="text" id="imp-promote-name" value="${esc(m.sourceName)}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
+          </div>
+          <label class="flex items-center gap-2 text-xs text-slate-700">
+            <input type="checkbox" id="imp-promote-overwrite" ${m.overwrite ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
+            Skriv över befintlig global mall om samma format_fingerprint redan finns
+          </label>
+          <div class="flex justify-end gap-2 border-t border-slate-100 pt-3">
+            <button type="button" id="imp-promote-cancel" class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
+            <button type="button" id="imp-promote-submit" ${m.busy ? 'disabled' : ''} class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+              ${m.busy ? 'Publicerar…' : 'Publicera globalt'}
+            </button>
+          </div>
         </div>
       </div>
     `;
@@ -1593,6 +1635,62 @@ window.MinEkonomiImport = (() => {
           window.MinEkonomiApp.toast(err.message || 'Kunde inte radera formatprofil.', 'error');
         }
       });
+    });
+    c.querySelectorAll('[data-promote-profile]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number(btn.getAttribute('data-promote-profile'));
+        const prof = state.profiles.find((x) => Number(x.id) === id);
+        if (!prof) return;
+        state.promoteProfileModal = {
+          profile: prof,
+          sourceName: prof.source_name || '',
+          overwrite: Boolean(prof.has_global_match),
+          conflictMsg: prof.has_global_match ? 'En global mall med samma formatfingeravtryck finns redan. Markera överskrivning för att uppdatera den.' : '',
+          busy: false,
+        };
+        render();
+      });
+    });
+    document.getElementById('imp-promote-close')?.addEventListener('click', () => {
+      state.promoteProfileModal = null;
+      render();
+    });
+    document.getElementById('imp-promote-cancel')?.addEventListener('click', () => {
+      state.promoteProfileModal = null;
+      render();
+    });
+    document.getElementById('imp-promote-submit')?.addEventListener('click', async () => {
+      const m = state.promoteProfileModal;
+      if (!m) return;
+      const sourceName = (document.getElementById('imp-promote-name')?.value || '').trim();
+      const overwrite = Boolean(document.getElementById('imp-promote-overwrite')?.checked);
+      m.sourceName = sourceName;
+      m.overwrite = overwrite;
+      m.busy = true;
+      render();
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/sysadmin/import-profiles.php', {
+          method: 'POST',
+          body: {
+            action: 'promote',
+            source_profile_id: m.profile.id,
+            source_name: sourceName,
+            overwrite,
+          },
+        });
+        state.promoteProfileModal = null;
+        window.MinEkonomiApp.toast(`"${sourceName}" publicerades som global importmall.`, 'success');
+        loadAll();
+      } catch (err) {
+        m.busy = false;
+        if (err.status === 409) {
+          m.conflictMsg = err.message;
+          m.overwrite = true;
+        } else {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte publicera globalt.', 'error');
+        }
+        render();
+      }
     });
     c.querySelectorAll('[data-delete-alias]').forEach((btn) => {
       btn.addEventListener('click', async () => {
