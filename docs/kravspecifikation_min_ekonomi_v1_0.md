@@ -1,6 +1,6 @@
-# Kravspecifikation: Min Ekonomi (v1.2)
+# Kravspecifikation: Min Ekonomi (v1.3)
 
-> **Version:** v1.2 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.3 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Projektöversikt & Mål
 * **Syfte:** En webbapplikation för att budgetera, följa upp kassaflöde, hantera skulder/fordringar samt spåra familjens sparande och investeringar.
@@ -71,10 +71,10 @@
     1. **Registrerat familjekonto (`accounts`):** Importeras normalt.
     2. **Permanent ignorerat konto (`ignored_external_accounts`, t.ex. privata pensionskonton):** Hoppas över helt — ingen transaktion, position eller `raw_row_json` sparas i databasen.
     3. **Okänt konto:** Importen pausar och låter `FAMILY_ADMIN` välja **[Lägg till som familjekonto]** eller **[Ignorera permanent]** (generaliseras till alla källor via **Universal Pre-Import Gate**, se `FR-4.8`).
-* **FR-4.4 (Skärmdumpar & ostrukturerade PDF:er via AI Vision/OCR):** Uppladdning av PNG/JPG/WebP eller skannad PDF skickas till ett multimodalt AI-flöde som extraherar transaktioner eller kontosaldon till en **Staging-granskningsvy** där användaren verifierar innan sparande. I Fas 1.5 ansluts denna extraktion direkt till samma **Universal Pre-Import Gate** och de 4 kanoniska måldomänerna (`FR-4.6` och `FR-4.8`).
+* **FR-4.4 (Spår 2 — PDF-dokument & skärmdumpar via AI-dokumentextraktion & `bcmath`-saldokontroll):** Uppladdning av `.pdf`, `.png`, `.jpg`, `.jpeg` och `.webp` (≤ 10 MB, validerad via `finfo` / magic-bytes) routas direkt till MindStudio-workflowet `extract_document_rows` som returnerar normaliserad JSON till en redigerbar **Universal Pre-Import Gate**-granskningsvy (utan kolumnmappning och utan att spara någon `import_profiles`-rad). För `BANK_TRANSACTIONS` verifieras rullande saldon deterministiskt i PHP med `bcmath` (*Zero AI Math*, nyast/äldst först); avvikelser flaggar exakta radnummer. Originalfilen raderas alltid omedelbart (`unlink()`), och AI-extraherade dokument kräver **alltid** mänsklig granskning och bekräftelse innan data skrivs via `CanonicalImportDispatcher` till någon av de 4 kanoniska måldomänerna (`FR-4.6` och `FR-4.8`).
 * **FR-4.5 (Idempotens, Karantän, Rollback & Omedelbar filradering):** `Intra_Day_Sequence` + SHA-256 `Row_Hash` förhindrar dubbletter; okända format hamnar i karantän; hela batcher (inklusive `ACCOUNT_BALANCES`-batcher) kan rullas tillbaka med ett klick. **Uppladdade källfiler raderas omedelbart (`unlink()`)** efter slutförd, avbruten eller i **Universal Pre-Import Gate** pausad import — pausad staging-data hålls krypterad per tenant i en kortlivad staging-session med automatisk städning efter 24 h (nattlig städ-cron fungerar som extra skyddsnät).
-* **FR-4.6 (Enhetlig, källoberoende import till 4 kanoniska måldomäner):**
-  * Användaren ska kunna ladda upp transaktions- eller saldofiler (`.csv`, `.xlsx`/`.xlsm`, text-`.pdf`, samt skärmdumpar/skannade PDF:er i Fas 1.5) från **valfri bank, kortutgivare, aktiemäklare, fondplattform eller långivare** via en gemensam uppladdningsyta (`/import`) utan att behöva välja bankflik i förväg.
+* **FR-4.6 (Enhetlig, källoberoende tvåspårsimport till 4 kanoniska måldomäner):**
+  * Användaren ska kunna ladda upp transaktions- eller saldofiler via en gemensam uppladdningsyta (`/import`) utan att behöva välja bankflik i förväg: **Spår 1** (`.csv`, `.xlsx`, `.xlsm`, `.txt`) via självlärande formatprofiler (`FR-4.7`) och **Spår 2** (`.pdf`, `.png`, `.jpg`, `.jpeg`, `.webp`) via AI-dokumentextraktion (`FR-4.4`).
   * Varje importerad fil mappas deterministiskt mot en av appens fyra existerande interna måldomäner:
     1. `BANK_TRANSACTIONS` → `bank_transactions` + `TransferMatcher` + `CategorizationPipeline` (lönekonto, sparkonto, kreditkort).
     2. `INVESTMENT_TRANSACTIONS` → `investment_transactions` + `CorporateActionEngine` (GAV, splits, utdelningar, mäklarspecifik mappning till `transaction_type_mappings`).
@@ -139,3 +139,4 @@
 | v1.0 | 2026-12-15 | Ursprunglig kravspecifikation för Min Ekonomi (Fas 1 & Fas 2, FR-1.1–FR-7.3, NFR-1–NFR-6). |
 | v1.1 | 2026-12-15 | Införde standardiserad dokumentversionshantering (metadata-rad och ändringshistorik). |
 | v1.2 | 2026-12-25 | Lade till krav för Generell & Självlärande Importmotor (Fas 1.4.5): `FR-4.6` (4 kanoniska måldomäner), `FR-4.7` (SHA-256-formatprofiler + MindStudio `analyze_import_format`) och `FR-4.8` (Universal Pre-Import Gate inkl. RBAC) samt uppdaterade Avsnitt 2, `FR-4.2`, `FR-4.3`, `FR-4.4` och `FR-4.5` (`ACCOUNT_BALANCES`-rollback och omedelbar filradering vid paus). |
+| v1.3 | 2026-12-25 | Uppdaterade `FR-4.4` och `FR-4.6` till levererad tvåspårsmodell: Spår 1 (`.csv`/`.xlsx`/`.xlsm` med formatprofiler) och Spår 2 (`.pdf`/`.png`/`.jpg`/`.jpeg`/`.webp` via MindStudio `extract_document_rows`, deterministisk `bcmath`-saldokontroll och obligatorisk mänsklig granskning). |

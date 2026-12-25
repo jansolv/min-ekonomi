@@ -25,8 +25,10 @@ $gate = new UniversalImportGate();
 try {
     if ($action === 'preview') {
         $adjustedProfile = is_array($body['profile'] ?? null) ? $body['profile'] : [];
-        if (isset($body['snapshot_date'])) {
-            $adjustedProfile['snapshot_date'] = $body['snapshot_date'];
+        foreach (['snapshot_date', 'rows', 'source_name', 'target_domain', 'invert_amount_sign'] as $passKey) {
+            if (array_key_exists($passKey, $body)) {
+                $adjustedProfile[$passKey] = $body[$passKey];
+            }
         }
         $res = $gate->previewStagingSession($ctx, $stagingToken, $adjustedProfile);
         Response::ok($res);

@@ -725,8 +725,8 @@ $pdfMockClient = new MindStudioClient($pdo, static function (string $path, array
 $pdfGate = new UniversalImportGate($pdo, $crypto, $pdfMockClient);
 
 try {
-    // --- Uppladdning 1 (nytt format) ---
-    $resPdf1 = $pdfGate->processUpload($adminCtx, $twoPagePdf1, 'Kontoutdrag_2sidor.pdf');
+    // --- Uppladdning 1 (nytt format, explicit Spår 1 PDF_TEXT-läge för regressionstest) ---
+    $resPdf1 = $pdfGate->processUpload($adminCtx, $twoPagePdf1, 'Kontoutdrag_2sidor.pdf', true);
     $sentVars = is_array($pdfAiCapturedPayload['variables'] ?? null) ? $pdfAiCapturedPayload['variables'] : [];
     $sentSample = (string) ($sentVars['sample_rows_json'] ?? '');
     $sentMeta = (string) ($sentVars['file_metadata_json'] ?? '');
@@ -791,7 +791,7 @@ try {
 
     // --- Uppladdning 2 (samma PDF-format men +1 extra adressrad "c/o Familjen Test" överst) ---
     $aiCallsBefore2 = $pdfAiCalls;
-    $resPdf2 = $pdfGate->processUpload($adminCtx, $twoPagePdf2, 'Kontoutdrag_2sidor_v2.pdf');
+    $resPdf2 = $pdfGate->processUpload($adminCtx, $twoPagePdf2, 'Kontoutdrag_2sidor_v2.pdf', true);
     $assert(
         $pdfAiCalls === $aiCallsBefore2
         && ($resPdf2['status'] ?? '') === 'COMMITTED'

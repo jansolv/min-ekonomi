@@ -26,14 +26,23 @@ if ($uploadErr !== UPLOAD_ERR_OK) {
 
 $originalName = (string) ($file['name'] ?? 'import.csv');
 $ext = strtolower(pathinfo($originalName, PATHINFO_EXTENSION));
-if (!in_array($ext, ['csv', 'xlsx', 'xlsm', 'pdf', 'txt'], true)) {
-    Response::error('Endast .csv, .xlsx, .xlsm, .txt eller text-.pdf stöds för enhetlig import.', 400, 'INVALID_FILE_TYPE');
+$allowedExt = ['csv', 'xlsx', 'xlsm', 'txt', 'pdf', 'png', 'jpg', 'jpeg', 'webp'];
+if (!in_array($ext, $allowedExt, true)) {
+    Response::error(
+        'Endast .csv, .xlsx, .xlsm, .txt (Spår 1) samt .pdf, .png, .jpg, .jpeg, .webp (Spår 2) stöds för enhetlig import.',
+        400,
+        'INVALID_FILE_TYPE'
+    );
 }
 
-$maxMb = max(1, (int) Config::get('storage.max_upload_mb', 15));
+$isAiDocument = in_array($ext, ['pdf', 'png', 'jpg', 'jpeg', 'webp'], true);
+$maxBytes = $isAiDocument
+    ? max(1024, (int) Config::get('mindstudio.extract_max_file_bytes', 10 * 1024 * 1024))
+    : (max(1, (int) Config::get('storage.max_upload_mb', 15)) * 1024 * 1024);
 $sizeBytes = (int) ($file['size'] ?? 0);
-if ($sizeBytes <= 0 || $sizeBytes > ($maxMb * 1024 * 1024)) {
-    Response::error(sprintf('Filstorleken måste vara mellan 1 byte och %d MB.', $maxMb), 400, 'FILE_TOO_LARGE');
+if ($sizeBytes <= 0 || $sizeBytes > $maxBytes) {
+    $maxMbLabel = (int) round($maxBytes / (1024 * 1024));
+    Response::error(sprintf('Filstorleken måste vara mellan 1 byte och %d MB.', $maxMbLabel), 400, 'FILE_TOO_LARGE');
 }
 
 $tmpDir = rtrim((string) Config::get('storage.tmp_uploads_path', MIN_EKONOMI_ROOT . '/storage/tmp_uploads'), '/\\');

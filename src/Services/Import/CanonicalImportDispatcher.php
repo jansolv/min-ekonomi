@@ -520,19 +520,21 @@ final class CanonicalImportDispatcher
             ? (int) $meta['account_id']
             : ($profile['default_account_id'] ?? null);
         $sourceName = (string) ($profile['source_name'] ?? 'Generisk bank');
+        $sourceType = self::resolveBatchSourceType($meta);
 
         $this->pdo->prepare(
             "INSERT INTO import_batches (
                 family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
                 status, uploaded_by_user_id
              ) VALUES (
-                :fid, :aid, :pid, 'UNIVERSAL_IMPORT', :fname, :hash,
+                :fid, :aid, :pid, :stype, :fname, :hash,
                 'STAGING', :uid
              )"
         )->execute([
             ':fid'   => $familyId,
             ':aid'   => $defaultAccountId !== null ? (int) $defaultAccountId : null,
             ':pid'   => $profileId,
+            ':stype' => $sourceType,
             ':fname' => $safeFilename,
             ':hash'  => $fileHash,
             ':uid'   => $ctx->userId,
@@ -697,7 +699,7 @@ final class CanonicalImportDispatcher
         return array_merge([
             'status'            => 'COMMITTED',
             'batch_id'          => (int) $batchId,
-            'source_type'       => 'UNIVERSAL_IMPORT',
+            'source_type'       => $sourceType,
             'filename'          => $safeFilename,
             'import_profile_id' => $profileId,
             'account_id'        => $batchAccountId,
@@ -720,19 +722,21 @@ final class CanonicalImportDispatcher
             ? (int) $meta['account_id']
             : ($profile['default_account_id'] ?? null);
         $sourceName = (string) ($profile['source_name'] ?? 'Investeringsimport');
+        $sourceType = self::resolveBatchSourceType($meta);
 
         $this->pdo->prepare(
             "INSERT INTO import_batches (
                 family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
                 status, uploaded_by_user_id
              ) VALUES (
-                :fid, :aid, :pid, 'UNIVERSAL_IMPORT', :fname, :hash,
+                :fid, :aid, :pid, :stype, :fname, :hash,
                 'STAGING', :uid
              )"
         )->execute([
             ':fid'   => $familyId,
             ':aid'   => $defaultAccountId !== null ? (int) $defaultAccountId : null,
             ':pid'   => $profileId,
+            ':stype' => $sourceType,
             ':fname' => $safeFilename,
             ':hash'  => $fileHash,
             ':uid'   => $ctx->userId,
@@ -814,7 +818,7 @@ final class CanonicalImportDispatcher
                 $txDate = (string) $row['transaction_date'];
                 $sDate = $row['settlement_date'] !== null ? (string) $row['settlement_date'] : null;
                 $bType = (string) $row['broker_type_raw'];
-                $code = (string) $row['canonical_behavior_code'];
+                $code = self::normalizeCanonicalBehaviorCode((string) ($row['canonical_behavior_code'] ?? 'OTHER_FEE_OR_ADJUSTMENT'));
                 $instName = (string) $row['instrument_name'];
                 $isin = $row['isin'] !== null ? (string) $row['isin'] : null;
                 $qty = DecimalMath::normalize((string) $row['quantity'], 6);
@@ -910,7 +914,7 @@ final class CanonicalImportDispatcher
         return array_merge([
             'status'            => 'COMMITTED',
             'batch_id'          => $batchId,
-            'source_type'       => 'UNIVERSAL_IMPORT',
+            'source_type'       => $sourceType,
             'filename'          => $safeFilename,
             'import_profile_id' => $profileId,
         ], $summary);
@@ -932,19 +936,21 @@ final class CanonicalImportDispatcher
             ? (int) $meta['account_id']
             : ($profile['default_account_id'] ?? null);
         $sourceName = (string) ($profile['source_name'] ?? 'Positionsimport');
+        $sourceType = self::resolveBatchSourceType($meta);
 
         $this->pdo->prepare(
             "INSERT INTO import_batches (
                 family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
                 status, uploaded_by_user_id
              ) VALUES (
-                :fid, :aid, :pid, 'UNIVERSAL_IMPORT', :fname, :hash,
+                :fid, :aid, :pid, :stype, :fname, :hash,
                 'STAGING', :uid
              )"
         )->execute([
             ':fid'   => $familyId,
             ':aid'   => $defaultAccountId !== null ? (int) $defaultAccountId : null,
             ':pid'   => $profileId,
+            ':stype' => $sourceType,
             ':fname' => $safeFilename,
             ':hash'  => $fileHash,
             ':uid'   => $ctx->userId,
@@ -1062,10 +1068,37 @@ final class CanonicalImportDispatcher
         return array_merge([
             'status'            => 'COMMITTED',
             'batch_id'          => $batchId,
-            'source_type'       => 'UNIVERSAL_IMPORT',
+            'source_type'       => $sourceType,
             'filename'          => $safeFilename,
             'import_profile_id' => $profileId,
         ], $summary);
+    }
+
+    /**
+     * @param array<string, mixed> $meta
+     */
+    private static function resolveBatchSourceType(array $meta): string
+    {
+        $allowed = ['UNIVERSAL_IMPORT', 'AI_DOCUMENT', 'VISION_OCR', 'PDF_TEXT'];
+        $candidate = strtoupper(trim((string) ($meta['source_type'] ?? 'UNIVERSAL_IMPORT')));
+        return in_array($candidate, $allowed, true) ? $candidate : 'UNIVERSAL_IMPORT';
+    }
+
+    /**
+     * Mappar kortformer från MindStudio `extract_document_rows` till databasens fullständiga kanoniska beteendekoder.
+     */
+    public static function normalizeCanonicalBehaviorCode(string $code): string
+    {
+        $upper = strtoupper(trim($code));
+        return match ($upper) {
+            'DEPOSIT'      => 'CASH_DEPOSIT',
+            'WITHDRAWAL'   => 'CASH_WITHDRAWAL',
+            'INTEREST'     => 'INTEREST_INCOME',
+            'FEE', 'OTHER' => 'OTHER_FEE_OR_ADJUSTMENT',
+            'TRANSFER_IN', 'TRANSFER_OUT' => 'INTERNAL_TRANSFER',
+            ''             => 'OTHER_FEE_OR_ADJUSTMENT',
+            default        => $upper,
+        };
     }
 
     /**

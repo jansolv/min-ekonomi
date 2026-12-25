@@ -29,8 +29,12 @@ final class UniversalImportGate
 {
     private const STAGING_TTL_HOURS = 24;
 
+    /** @var list<string> Filändelser som routas till Spår 2 (MindStudio extract_document_rows) */
+    public const AI_DOCUMENT_EXTENSIONS = ['pdf', 'png', 'jpg', 'jpeg', 'webp'];
+
     private PDO $pdo;
     private CryptoService $crypto;
+    private ?MindStudioClient $aiClient;
     private TabularFileExtractor $extractor;
     private ImportProfileMatcher $matcher;
     private ImportFormatAnalyzer $analyzer;
@@ -43,6 +47,7 @@ final class UniversalImportGate
     ) {
         $this->pdo = $pdo ?? Database::connection();
         $this->crypto = $crypto ?? new CryptoService();
+        $this->aiClient = $aiClient;
         $this->extractor = new TabularFileExtractor();
         $this->matcher = new ImportProfileMatcher($this->pdo);
         $this->analyzer = new ImportFormatAnalyzer($this->pdo, $aiClient);
@@ -51,15 +56,23 @@ final class UniversalImportGate
 
     /**
      * Tar emot en uppladdad temporär fil, raderar alltid originalfilen i try ... finally,
-     * och antingen auto-committar (alla gate-villkor gröna) eller skapar en krypterad staging-session.
+     * och routar enligt tvåspårsmodellen:
+     *   - Spår 1 (.csv, .xlsx, .xlsm, .txt): formatprofiler + auto-commit eller gate
+     *   - Spår 2 (.pdf, .png, .jpg, .jpeg, .webp): MindStudio `extract_document_rows` + bcmath-saldokontroll (alltid paus i gate)
      *
      * @return array<string, mixed>
      */
     public function processUpload(
         TenantContext $ctx,
         string $tmpFilePath,
-        string $originalFilename
+        string $originalFilename,
+        bool $forceTabular = false
     ): array {
+        $ext = strtolower(pathinfo($originalFilename, PATHINFO_EXTENSION));
+        if (!$forceTabular && in_array($ext, self::AI_DOCUMENT_EXTENSIONS, true)) {
+            return $this->processAiDocumentUpload($ctx, $tmpFilePath, $originalFilename);
+        }
+
         $familyId = $ctx->requireFamilyId();
 
         try {
@@ -345,8 +358,13 @@ final class UniversalImportGate
         $familyId = $ctx->requireFamilyId();
         $session = $this->loadActiveSession($familyId, $stagingToken);
         $payload = $this->crypto->decryptJsonPayload($familyId, (string) $session['payload_enc'], 'import_staging');
-        $extracted = $payload['extracted'];
         $proposedMeta = is_array($session['proposed_profile_json']) ? $session['proposed_profile_json'] : [];
+
+        if (($proposedMeta['extraction_mode'] ?? '') === 'AI_DOCUMENT') {
+            return $this->previewAiDocumentSession($familyId, $proposedMeta, $payload, $adjustedProfile);
+        }
+
+        $extracted = $payload['extracted'];
         $baseProfile = is_array($proposedMeta['profile'] ?? null) ? $proposedMeta['profile'] : [];
 
         $mergedProfile = $this->mergeAdjustedProfile($baseProfile, $adjustedProfile, $extracted);
@@ -399,8 +417,13 @@ final class UniversalImportGate
         $familyId = $ctx->requireFamilyId();
         $session = $this->loadActiveSession($familyId, $stagingToken);
         $payload = $this->crypto->decryptJsonPayload($familyId, (string) $session['payload_enc'], 'import_staging');
-        $extracted = $payload['extracted'];
         $proposedMeta = is_array($session['proposed_profile_json']) ? $session['proposed_profile_json'] : [];
+
+        if (($proposedMeta['extraction_mode'] ?? '') === 'AI_DOCUMENT') {
+            return $this->confirmAiDocumentSession($ctx, $session, $proposedMeta, $payload, $confirmPayload);
+        }
+
+        $extracted = $payload['extracted'];
         $baseProfile = is_array($proposedMeta['profile'] ?? null) ? $proposedMeta['profile'] : [];
 
         $adjustedProfile = is_array($confirmPayload['profile'] ?? null) ? $confirmPayload['profile'] : [];
@@ -645,14 +668,15 @@ final class UniversalImportGate
             $prop = is_string($r['proposed_profile_json']) ? json_decode($r['proposed_profile_json'], true) : null;
             $reasons = is_string($r['gate_reasons_json']) ? json_decode($r['gate_reasons_json'], true) : [];
             return [
-                'id'            => (int) $r['id'],
-                'filename'      => (string) $r['original_filename_clean'],
-                'file_kind'     => (string) $r['file_kind'],
-                'source_name'   => (string) ($prop['profile']['source_name'] ?? 'Okänd källa'),
-                'target_domain' => (string) ($prop['profile']['target_domain'] ?? ''),
-                'gate_reasons'  => is_array($reasons) ? $reasons : [],
-                'expires_at'    => (string) $r['expires_at'],
-                'created_at'    => (string) $r['created_at'],
+                'id'              => (int) $r['id'],
+                'filename'        => (string) $r['original_filename_clean'],
+                'file_kind'       => (string) $r['file_kind'],
+                'extraction_mode' => (string) ($prop['extraction_mode'] ?? 'TABULAR_PROFILE'),
+                'source_name'     => (string) ($prop['source_name'] ?? $prop['profile']['source_name'] ?? 'Okänd källa'),
+                'target_domain'   => (string) ($prop['target_domain'] ?? $prop['profile']['target_domain'] ?? ''),
+                'gate_reasons'    => is_array($reasons) ? $reasons : [],
+                'expires_at'      => (string) $r['expires_at'],
+                'created_at'      => (string) $r['created_at'],
             ];
         }, $stmt->fetchAll());
     }
@@ -999,5 +1023,848 @@ final class UniversalImportGate
             'display_name'          => (string) $r['display_name'],
             'account_number_masked' => $r['account_number_masked'] !== null ? (string) $r['account_number_masked'] : null,
         ], $stmt->fetchAll());
+    }
+
+    // =========================================================================
+    // SPÅR 2: AI-dokumentextraktion (PDF & skärmdumpar via extract_document_rows)
+    // =========================================================================
+
+    /**
+     * Bearbetar PDF-dokument eller skärmdump (PNG, JPG, WebP) via MindStudio `extract_document_rows`.
+     * Raderar originalfilen omedelbart, kör deterministisk bcmath-saldokontroll och pausar ALLTID
+     * i Universal Pre-Import Gate (FR-4.4) utan att spara någon formatprofil.
+     *
+     * @return array<string, mixed>
+     */
+    public function processAiDocumentUpload(
+        TenantContext $ctx,
+        string $tmpFilePath,
+        string $originalFilename
+    ): array {
+        $familyId = $ctx->requireFamilyId();
+        $client = $this->aiClient ?? new MindStudioClient($this->pdo);
+        $docExtractor = new AiDocumentExtractor($client);
+
+        $extracted = $docExtractor->extractFromFile($ctx, $tmpFilePath, $originalFilename);
+        $sourceName = (string) $extracted['source_name'];
+        $targetDomain = (string) $extracted['target_domain'];
+        $suggestedCategory = (string) $extracted['suggested_account_category'];
+        $docAcctId = $extracted['document_account_identifier'] !== null ? (string) $extracted['document_account_identifier'] : null;
+        $docAcctName = $extracted['document_account_name'] !== null ? (string) $extracted['document_account_name'] : null;
+        $rows = is_array($extracted['rows'] ?? null) ? $extracted['rows'] : [];
+        $balanceCheck = is_array($extracted['balance_check'] ?? null) ? $extracted['balance_check'] : AiDocumentExtractor::verifyRunningBalances($rows, $targetDomain);
+        $confidencePct = (int) ($extracted['confidence_pct'] ?? 0);
+        $uncertainties = is_array($extracted['uncertainties'] ?? null) ? $extracted['uncertainties'] : [];
+
+        $autoConfThreshold = Config::isLoaded()
+            ? max(50, min(100, (int) Config::get('mindstudio.import_auto_confidence', 90)))
+            : 90;
+
+        $gateReasons = [
+            'AI-extraherat dokument kräver alltid mänsklig granskning och bekräftelse innan import (FR-4.4).',
+        ];
+        if (($balanceCheck['status'] ?? '') === 'MISMATCH') {
+            $gateReasons[] = (string) ($balanceCheck['message'] ?? 'Saldoavvikelse upptäckt — kontrollera raderna.');
+        }
+        if ($confidencePct < $autoConfThreshold) {
+            $gateReasons[] = sprintf(
+                'AI-konfidens %d %% ligger under gränsen (%d %%) — granska samtliga rader noga.',
+                $confidencePct,
+                $autoConfThreshold
+            );
+        }
+        foreach ($uncertainties as $u) {
+            $gateReasons[] = 'AI-osäkerhet: ' . $u;
+        }
+
+        $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $rows, $docAcctId, $docAcctName, $suggestedCategory);
+        if ($acctEval['unknown_accounts'] !== []) {
+            $gateReasons[] = sprintf(
+                '%d nya eller okända konton hittades i dokumentet och kräver beslut.',
+                count($acctEval['unknown_accounts'])
+            );
+        }
+        if ($acctEval['needs_default_account']) {
+            $gateReasons[] = 'Dokumentet saknar kontonummer — välj vilket målkonto det tillhör.';
+        }
+
+        $parseStats = self::computeAiRowStats($rows);
+        if ($parseStats['invalid_count'] > 0) {
+            $gateReasons[] = sprintf('%d rad(er) saknar giltigt datum eller belopp — rätta eller ta bort dem.', $parseStats['invalid_count']);
+        }
+
+        $rawToken = bin2hex(random_bytes(32));
+        $tokenHash = hash('sha256', $rawToken);
+        $expiresAt = date('Y-m-d H:i:s', time() + (self::STAGING_TTL_HOURS * 3600));
+
+        $proposedMeta = [
+            'extraction_mode'            => 'AI_DOCUMENT',
+            'source_name'                => $sourceName,
+            'target_domain'              => $targetDomain,
+            'suggested_account_category' => $suggestedCategory,
+            'document_account_name'      => $docAcctName,
+            'snapshot_date'              => $extracted['snapshot_date'],
+            'invert_amount_sign'         => false,
+            'confidence_pct'             => $confidencePct,
+            'uncertainties'              => $uncertainties,
+            'summary'                    => (string) ($extracted['summary'] ?? ''),
+            'requires_format_step'       => true,
+            'requires_account_step'      => ($acctEval['unknown_accounts'] !== [] || $acctEval['needs_default_account']),
+            'ai_usage'                   => $extracted['usage'] ?? null,
+        ];
+
+        $encryptedPayload = $this->crypto->encryptJsonPayload($familyId, [
+            'extraction_mode'             => 'AI_DOCUMENT',
+            'file_kind'                   => (string) $extracted['file_kind'],
+            'mime_type'                   => (string) $extracted['mime_type'],
+            'file_hash_sha256'            => (string) $extracted['file_hash_sha256'],
+            'original_filename_clean'     => (string) $extracted['filename_clean'],
+            'document_account_identifier' => $docAcctId,
+            'document_account_name'       => $docAcctName,
+            'rows'                        => $rows,
+            'bidx_to_raw'                 => $acctEval['bidx_to_raw'],
+        ], 'import_staging');
+
+        $this->pdo->prepare(
+            "INSERT INTO import_staging_sessions (
+                token_hash, family_id, created_by_user_id, original_filename_clean,
+                file_kind, proposed_profile_json, payload_enc, gate_reasons_json,
+                status, expires_at
+             ) VALUES (
+                :th, :fid, :uid, :fname,
+                :fk, :pjson, :penc, :reasons,
+                'AWAITING_CONFIRMATION', :exp
+             )"
+        )->execute([
+            ':th'      => $tokenHash,
+            ':fid'     => $familyId,
+            ':uid'     => $ctx->userId,
+            ':fname'   => (string) $extracted['filename_clean'],
+            ':fk'      => (string) $extracted['file_kind'],
+            ':pjson'   => json_encode($proposedMeta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}',
+            ':penc'    => $encryptedPayload,
+            ':reasons' => json_encode(array_values(array_unique($gateReasons)), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]',
+            ':exp'     => $expiresAt,
+        ]);
+
+        $sessionId = (int) $this->pdo->lastInsertId();
+
+        return [
+            'status'                     => 'NEEDS_CONFIRMATION',
+            'extraction_mode'            => 'AI_DOCUMENT',
+            'staging_session_id'         => $sessionId,
+            'staging_token'              => $rawToken,
+            'can_confirm'                => $ctx->isFamilyAdmin(),
+            'rb_message'                 => $ctx->isFamilyAdmin()
+                ? null
+                : 'AI-extraherade dokument väntar på bekräftelse av Familjeadministratör innan de sparas.',
+            'filename'                   => (string) $extracted['filename_clean'],
+            'file_kind'                  => (string) $extracted['file_kind'],
+            'mime_type'                  => (string) $extracted['mime_type'],
+            'source_deleted'             => !is_file($tmpFilePath),
+            'ai_used'                    => true,
+            'billing_cost_usd'           => (string) ($extracted['billing_cost_usd'] ?? '0.000000'),
+            'source_name'                => $sourceName,
+            'target_domain'              => $targetDomain,
+            'suggested_account_category' => $suggestedCategory,
+            'document_account_name'      => $docAcctName,
+            'snapshot_date'              => $extracted['snapshot_date'],
+            'invert_amount_sign'         => false,
+            'confidence_pct'             => $confidencePct,
+            'uncertainties'              => $uncertainties,
+            'summary'                    => (string) ($extracted['summary'] ?? ''),
+            'gate_reasons'               => array_values(array_unique($gateReasons)),
+            'requires_format_step'       => true,
+            'requires_account_step'      => ($acctEval['unknown_accounts'] !== [] || $acctEval['needs_default_account']),
+            'needs_default_account'      => $acctEval['needs_default_account'],
+            'rows'                       => $this->maskAiRowsForClient($rows),
+            'balance_check'              => $balanceCheck,
+            'parse_stats'                => $parseStats,
+            'known_accounts'             => $acctEval['known_accounts'],
+            'known_accounts_count'       => count($acctEval['known_accounts']),
+            'unknown_accounts'           => $this->stripAiAccountRawIdentifiers($acctEval['unknown_accounts']),
+            'ignored_accounts'           => $acctEval['ignored_accounts'],
+            'family_accounts'            => $this->loadFamilyAccountsForUi($familyId),
+            'expires_at'                 => $expiresAt,
+        ];
+    }
+
+    /**
+     * Live-omräkning & bcmath-saldokontroll för redigerade rader i Spår 2 (ingen DB-skrivning).
+     *
+     * @param array<string, mixed> $proposedMeta
+     * @param array<string, mixed> $payload
+     * @param array<string, mixed> $input
+     * @return array<string, mixed>
+     */
+    private function previewAiDocumentSession(
+        int $familyId,
+        array $proposedMeta,
+        array $payload,
+        array $input
+    ): array {
+        $sourceName = isset($input['source_name']) && trim((string) $input['source_name']) !== ''
+            ? mb_substr(PiiScrubber::scrubString(trim((string) $input['source_name'])), 0, 80)
+            : (string) ($proposedMeta['source_name'] ?? 'Okänd källa');
+
+        $rawDomain = strtoupper(trim((string) ($input['target_domain'] ?? $proposedMeta['target_domain'] ?? 'BANK_TRANSACTIONS')));
+        $targetDomain = in_array($rawDomain, AiDocumentExtractor::ALLOWED_DOMAINS, true) ? $rawDomain : 'BANK_TRANSACTIONS';
+
+        $snapshotDateRaw = isset($input['snapshot_date']) && is_scalar($input['snapshot_date'])
+            ? trim((string) $input['snapshot_date'])
+            : (string) ($proposedMeta['snapshot_date'] ?? '');
+        $snapshotDate = $snapshotDateRaw !== '' ? BankRowNormalizer::normalizeDate($snapshotDateRaw) : null;
+
+        $invertSign = !empty($input['invert_amount_sign']);
+        $suggestedCategory = (string) ($proposedMeta['suggested_account_category'] ?? 'LIQUID_BANK');
+        $docAcctId = isset($payload['document_account_identifier']) && is_string($payload['document_account_identifier'])
+            ? $payload['document_account_identifier']
+            : null;
+        $docAcctName = isset($payload['document_account_name']) && is_string($payload['document_account_name'])
+            ? $payload['document_account_name']
+            : null;
+
+        $rawInputRows = isset($input['rows']) && is_array($input['rows'])
+            ? $input['rows']
+            : (is_array($payload['rows'] ?? null) ? $payload['rows'] : []);
+
+        $mergedInputRows = $this->restoreAiRowAccountIdentifiers($rawInputRows, is_array($payload['rows'] ?? null) ? $payload['rows'] : []);
+        $effectiveRows = AiDocumentExtractor::sanitizeRows($mergedInputRows, $targetDomain, $snapshotDate, $invertSign);
+        $balanceCheck = AiDocumentExtractor::verifyRunningBalances($effectiveRows, $targetDomain);
+        $parseStats = self::computeAiRowStats($effectiveRows);
+        $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $effectiveRows, $docAcctId, $docAcctName, $suggestedCategory);
+
+        $gateReasons = [
+            'AI-extraherat dokument kräver alltid mänsklig granskning och bekräftelse innan import (FR-4.4).',
+        ];
+        if (($balanceCheck['status'] ?? '') === 'MISMATCH') {
+            $gateReasons[] = (string) ($balanceCheck['message'] ?? 'Saldoavvikelse upptäckt — kontrollera raderna.');
+        }
+        if ($acctEval['unknown_accounts'] !== []) {
+            $gateReasons[] = sprintf('%d nya eller okända konton hittades i dokumentet och kräver beslut.', count($acctEval['unknown_accounts']));
+        }
+        if ($acctEval['needs_default_account']) {
+            $gateReasons[] = 'Dokumentet saknar kontonummer — välj vilket målkonto det tillhör.';
+        }
+        if ($parseStats['invalid_count'] > 0) {
+            $gateReasons[] = sprintf('%d rad(er) saknar giltigt datum eller belopp — rätta eller ta bort dem.', $parseStats['invalid_count']);
+        }
+
+        // Returnera radernas inmatade belopp oförändrade i `rows` (så upprepade preview-anrop aldrig dubbel-inverterar)
+        // och skicka med `effective_amount` om invert_amount_sign är aktivt.
+        $baseRowsForUi = $invertSign
+            ? AiDocumentExtractor::sanitizeRows($mergedInputRows, $targetDomain, $snapshotDate, false)
+            : $effectiveRows;
+        foreach ($baseRowsForUi as $i => &$rowUi) {
+            $rowUi['effective_amount'] = $effectiveRows[$i]['amount'] ?? $rowUi['amount'];
+        }
+        unset($rowUi);
+
+        return [
+            'extraction_mode'       => 'AI_DOCUMENT',
+            'source_name'           => $sourceName,
+            'target_domain'         => $targetDomain,
+            'snapshot_date'         => $snapshotDate,
+            'invert_amount_sign'    => $invertSign,
+            'rows'                  => $this->maskAiRowsForClient($baseRowsForUi),
+            'balance_check'         => $balanceCheck,
+            'parse_stats'           => $parseStats,
+            'gate_reasons'          => array_values(array_unique($gateReasons)),
+            'known_accounts'        => $acctEval['known_accounts'],
+            'known_accounts_count'  => count($acctEval['known_accounts']),
+            'unknown_accounts'      => $this->stripAiAccountRawIdentifiers($acctEval['unknown_accounts']),
+            'ignored_accounts'      => $acctEval['ignored_accounts'],
+            'needs_default_account' => $acctEval['needs_default_account'],
+        ];
+    }
+
+    /**
+     * Bekräftar en Spår 2 staging-session (kräver FAMILY_ADMIN):
+     *   - Sparar ALDRIG någon rad i `import_profiles`
+     *   - Verkställer kontobeslut (LINK_EXISTING / CREATE_NEW / IGNORE_PERMANENT)
+     *   - Skriver redigerade rader deterministiskt via CanonicalImportDispatcher
+     *
+     * @param array<string, mixed> $session
+     * @param array<string, mixed> $proposedMeta
+     * @param array<string, mixed> $payload
+     * @param array<string, mixed> $confirmPayload
+     * @return array<string, mixed>
+     */
+    private function confirmAiDocumentSession(
+        TenantContext $ctx,
+        array $session,
+        array $proposedMeta,
+        array $payload,
+        array $confirmPayload
+    ): array {
+        $familyId = $ctx->requireFamilyId();
+
+        $sourceName = isset($confirmPayload['source_name']) && trim((string) $confirmPayload['source_name']) !== ''
+            ? mb_substr(PiiScrubber::scrubString(trim((string) $confirmPayload['source_name'])), 0, 80)
+            : (string) ($proposedMeta['source_name'] ?? 'Okänd källa');
+
+        $rawDomain = strtoupper(trim((string) ($confirmPayload['target_domain'] ?? $proposedMeta['target_domain'] ?? 'BANK_TRANSACTIONS')));
+        $targetDomain = in_array($rawDomain, AiDocumentExtractor::ALLOWED_DOMAINS, true) ? $rawDomain : 'BANK_TRANSACTIONS';
+
+        $snapshotDateRaw = isset($confirmPayload['snapshot_date']) && is_scalar($confirmPayload['snapshot_date'])
+            ? trim((string) $confirmPayload['snapshot_date'])
+            : (string) ($proposedMeta['snapshot_date'] ?? '');
+        $snapshotDate = $snapshotDateRaw !== '' ? BankRowNormalizer::normalizeDate($snapshotDateRaw) : null;
+
+        $invertSign = !empty($confirmPayload['invert_amount_sign']);
+        $suggestedCategory = (string) ($proposedMeta['suggested_account_category'] ?? 'LIQUID_BANK');
+        $fileKind = (string) ($payload['file_kind'] ?? $session['file_kind'] ?? 'PDF_AI');
+        $docAcctId = isset($payload['document_account_identifier']) && is_string($payload['document_account_identifier'])
+            ? $payload['document_account_identifier']
+            : null;
+        $docAcctName = isset($payload['document_account_name']) && is_string($payload['document_account_name'])
+            ? $payload['document_account_name']
+            : null;
+
+        $rawInputRows = isset($confirmPayload['rows']) && is_array($confirmPayload['rows'])
+            ? $confirmPayload['rows']
+            : (is_array($payload['rows'] ?? null) ? $payload['rows'] : []);
+
+        $mergedInputRows = $this->restoreAiRowAccountIdentifiers($rawInputRows, is_array($payload['rows'] ?? null) ? $payload['rows'] : []);
+        $sanitizedRows = AiDocumentExtractor::sanitizeRows($mergedInputRows, $targetDomain, $snapshotDate, $invertSign);
+        $validRows = array_values(array_filter($sanitizedRows, static fn (array $r): bool => !empty($r['is_valid'])));
+
+        if ($validRows === []) {
+            throw new RuntimeException('Inga giltiga rader att importera. Kontrollera datum och belopp.');
+        }
+
+        $balanceCheck = AiDocumentExtractor::verifyRunningBalances($sanitizedRows, $targetDomain);
+
+        $fallbackAcctId = isset($confirmPayload['default_account_id']) && (int) $confirmPayload['default_account_id'] > 0
+            ? (int) $confirmPayload['default_account_id']
+            : null;
+        if ($fallbackAcctId !== null) {
+            $chk = $this->pdo->prepare('SELECT id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
+            $chk->execute([':aid' => $fallbackAcctId, ':fid' => $familyId]);
+            if ($chk->fetch() === false) {
+                throw new InvalidArgumentException('Valt målkonto tillhör inte din familj.');
+            }
+        }
+
+        $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $sanitizedRows, $docAcctId, $docAcctName, $suggestedCategory);
+        $rawAcctByBidx = $acctEval['detected_by_bidx'];
+        if (isset($payload['bidx_to_raw']) && is_array($payload['bidx_to_raw'])) {
+            foreach ($payload['bidx_to_raw'] as $bidx => $rawId) {
+                if (!isset($rawAcctByBidx[$bidx]) && is_string($rawId) && $rawId !== '') {
+                    $rawAcctByBidx[$bidx] = [
+                        'bidx'           => (string) $bidx,
+                        'raw_identifier' => $rawId,
+                        'label_masked'   => $this->crypto->formatAccountIdentifierLabel($rawId),
+                        'row_count'      => 0,
+                    ];
+                }
+            }
+        }
+
+        $accountDecisions = is_array($confirmPayload['account_decisions'] ?? null) ? $confirmPayload['account_decisions'] : [];
+        $explicitResolutionMap = $this->applyAccountDecisions($ctx, $familyId, $sourceName, $accountDecisions, $rawAcctByBidx);
+        $finalResMap = array_merge($acctEval['resolution_map'], $explicitResolutionMap);
+
+        $finalParse = $this->buildCanonicalParseFromAiRows(
+            $familyId,
+            $sourceName,
+            $targetDomain,
+            $sanitizedRows,
+            $docAcctId,
+            $finalResMap,
+            $fallbackAcctId
+        );
+
+        // Validera att åtminstone en icke-ignorerad rad har ett upplöst konto
+        $hasRoutedRow = false;
+        foreach ($finalParse['rows'] as $fr) {
+            if (empty($fr['ignored']) && !empty($fr['valid']) && !empty($fr['account_id']) && (int) $fr['account_id'] > 0) {
+                $hasRoutedRow = true;
+                break;
+            }
+        }
+        if (!$hasRoutedRow && $finalParse['ignored_count'] === 0) {
+            throw new RuntimeException('Kunde inte koppla raderna till något konto. Välj ett målkonto i Steg B.');
+        }
+
+        $effectiveProfile = [
+            'id'                 => null,
+            'source_name'        => $sourceName,
+            'target_domain'      => $targetDomain,
+            'default_account_id' => $fallbackAcctId,
+        ];
+
+        $batchSourceType = $targetDomain === 'ACCOUNT_BALANCES'
+            ? 'ACCOUNT_BALANCES'
+            : ($fileKind === 'OCR_VISION' ? 'VISION_OCR' : 'AI_DOCUMENT');
+
+        $receipt = $this->dispatcher->dispatch($ctx, $finalParse, $effectiveProfile, [
+            'filename'          => (string) $session['original_filename_clean'],
+            'file_hash_sha256'  => $payload['file_hash_sha256'] ?? null,
+            'account_id'        => $fallbackAcctId,
+            'import_profile_id' => null,
+            'source_type'       => $batchSourceType,
+        ]);
+
+        // Markera staging-session som COMMITTED och töm krypterad payload
+        try {
+            $this->pdo->prepare(
+                "UPDATE import_staging_sessions
+                 SET status = 'COMMITTED', payload_enc = ''
+                 WHERE id = :id AND family_id = :fid"
+            )->execute([':id' => (int) $session['id'], ':fid' => $familyId]);
+        } catch (\Throwable $e) {
+            Response::logError($e);
+        }
+
+        $receipt['status'] = (string) ($receipt['status'] ?? 'COMMITTED');
+        $receipt['extraction_mode'] = 'AI_DOCUMENT';
+        $receipt['source_name'] = $sourceName;
+        $receipt['profile_saved'] = false; // Spår 2 sparar ALDRIG formatprofiler
+        $receipt['import_profile_id'] = null;
+        $receipt['balance_check'] = $balanceCheck;
+
+        return $receipt;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $rows
+     * @return array{
+     *   resolution_map: array<string, int>,
+     *   known_accounts: list<array<string, mixed>>,
+     *   unknown_accounts: list<array<string, mixed>>,
+     *   ignored_accounts: list<array<string, mixed>>,
+     *   needs_default_account: bool,
+     *   detected_by_bidx: array<string, array<string, mixed>>,
+     *   bidx_to_raw: array<string, string>
+     * }
+     */
+    private function evaluateAiDocumentAccounts(
+        int $familyId,
+        string $sourceName,
+        array $rows,
+        ?string $docAcctId,
+        ?string $docAcctName,
+        string $suggestedCategory
+    ): array {
+        $detected = [];
+        $bidxToRaw = [];
+        foreach ($rows as $r) {
+            $rawId = isset($r['account_identifier']) && is_string($r['account_identifier']) && trim($r['account_identifier']) !== ''
+                ? trim($r['account_identifier'])
+                : ($docAcctId !== null && trim($docAcctId) !== '' ? trim($docAcctId) : '');
+            if ($rawId === '') {
+                continue;
+            }
+            $bidx = $this->crypto->buildSourceAccountBlindIndex($familyId, $sourceName, $rawId);
+            $bidxToRaw[$bidx] = $rawId;
+            if (!isset($detected[$bidx])) {
+                $detected[$bidx] = [
+                    'bidx'           => $bidx,
+                    'label_masked'   => $this->crypto->formatAccountIdentifierLabel($rawId),
+                    'raw_identifier' => $rawId,
+                    'row_count'      => 1,
+                ];
+            } else {
+                $detected[$bidx]['row_count']++;
+            }
+        }
+
+        // Om dokumentet saknar rader men har en dokumentnivå-kontoidentifierare
+        if ($detected === [] && $docAcctId !== null && trim($docAcctId) !== '') {
+            $rawId = trim($docAcctId);
+            $bidx = $this->crypto->buildSourceAccountBlindIndex($familyId, $sourceName, $rawId);
+            $bidxToRaw[$bidx] = $rawId;
+            $detected[$bidx] = [
+                'bidx'           => $bidx,
+                'label_masked'   => $this->crypto->formatAccountIdentifierLabel($rawId),
+                'raw_identifier' => $rawId,
+                'row_count'      => count($rows),
+            ];
+        }
+
+        $eval = $this->evaluateAccounts(
+            $familyId,
+            $sourceName,
+            array_values($detected),
+            ['profile_json' => ['account_source' => ['mode' => $detected === [] ? 'NONE' : 'COLUMN']]],
+            null
+        );
+
+        $ignoredList = [];
+        foreach ($eval['resolution_map'] as $bidx => $acctId) {
+            if ($acctId === 0 && isset($detected[$bidx])) {
+                $ignoredList[] = [
+                    'bidx'         => $bidx,
+                    'label_masked' => (string) $detected[$bidx]['label_masked'],
+                    'row_count'    => (int) $detected[$bidx]['row_count'],
+                ];
+            }
+        }
+
+        $enrichedUnknown = [];
+        foreach ($eval['unknown_accounts'] as $ua) {
+            $enrichedUnknown[] = array_merge($ua, [
+                'suggested_display_name'     => $docAcctName !== null && $docAcctName !== '' ? $docAcctName : ($sourceName . ' ' . $ua['label_masked']),
+                'suggested_institution'      => $sourceName,
+                'suggested_account_category' => $suggestedCategory,
+            ]);
+        }
+
+        return [
+            'resolution_map'        => $eval['resolution_map'],
+            'known_accounts'        => $eval['known_accounts'],
+            'unknown_accounts'      => $enrichedUnknown,
+            'ignored_accounts'      => $ignoredList,
+            'needs_default_account' => ($detected === []),
+            'detected_by_bidx'      => $detected,
+            'bidx_to_raw'           => $bidxToRaw,
+        ];
+    }
+
+    /**
+     * Verkställer kontobeslut (LINK_EXISTING / CREATE_NEW / IGNORE_PERMANENT) och returnerar explicit upplösningskarta.
+     *
+     * @param array<string, mixed> $accountDecisions
+     * @param array<string, array<string, mixed>> $rawAcctByBidx
+     * @return array<string, int>
+     */
+    private function applyAccountDecisions(
+        TenantContext $ctx,
+        int $familyId,
+        string $sourceName,
+        array $accountDecisions,
+        array $rawAcctByBidx
+    ): array {
+        $explicitResolutionMap = [];
+
+        foreach ($accountDecisions as $bidx => $decision) {
+            if (!is_array($decision) || !isset($rawAcctByBidx[$bidx])) {
+                continue;
+            }
+            $action = strtoupper(trim((string) ($decision['action'] ?? '')));
+            $rawId = (string) $rawAcctByBidx[$bidx]['raw_identifier'];
+            $maskedLabel = (string) $rawAcctByBidx[$bidx]['label_masked'];
+
+            if ($action === 'LINK_EXISTING' || $action === 'LINK_EXISTING_ACCOUNT') {
+                $targetId = (int) ($decision['target_account_id'] ?? 0);
+                $chk = $this->pdo->prepare('SELECT id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
+                $chk->execute([':aid' => $targetId, ':fid' => $familyId]);
+                if ($chk->fetch() === false) {
+                    throw new InvalidArgumentException('Målkontot för koppling tillhör inte din familj.');
+                }
+                $this->upsertAccountAlias($familyId, $targetId, $sourceName, (string) $bidx, $maskedLabel);
+                $explicitResolutionMap[(string) $bidx] = $targetId;
+            } elseif ($action === 'CREATE_NEW' || $action === 'ADD_FAMILY_ACCOUNT') {
+                $displayName = trim((string) ($decision['display_name'] ?? ''));
+                if ($displayName === '') {
+                    $displayName = $sourceName . ' ' . $maskedLabel;
+                }
+                $cat = strtoupper(trim((string) ($decision['account_category'] ?? 'LIQUID_BANK')));
+                if (!in_array($cat, ImportFormatAnalyzer::VALID_ACCOUNT_CATEGORIES, true)) {
+                    $cat = 'LIQUID_BANK';
+                }
+                $inst = trim((string) ($decision['institution'] ?? $sourceName));
+                if ($inst === '') {
+                    $inst = $sourceName;
+                }
+
+                $encNum = $this->crypto->isNumericAccountIdentifier($rawId)
+                    ? $this->crypto->encryptAccountNumber($familyId, $rawId)
+                    : null;
+                $this->pdo->prepare(
+                    'INSERT INTO accounts (
+                        family_id, account_category, institution, display_name,
+                        account_number_enc, account_number_bidx, account_number_masked,
+                        currency, opening_balance_sek, include_in_net_worth, is_active
+                     ) VALUES (
+                        :fid, :cat, :inst, :name,
+                        :enc, :bidx, :masked,
+                        \'SEK\', 0.00, 1, 1
+                     )'
+                )->execute([
+                    ':fid'    => $familyId,
+                    ':cat'    => $cat,
+                    ':inst'   => mb_substr($inst, 0, 80),
+                    ':name'   => mb_substr($displayName, 0, 120),
+                    ':enc'    => $encNum,
+                    ':bidx'   => (string) $bidx,
+                    ':masked' => $maskedLabel,
+                ]);
+                $newAcctId = (int) $this->pdo->lastInsertId();
+                $this->upsertAccountAlias($familyId, $newAcctId, $sourceName, (string) $bidx, $maskedLabel);
+                $explicitResolutionMap[(string) $bidx] = $newAcctId;
+            } elseif ($action === 'IGNORE_PERMANENT') {
+                $reason = mb_substr(trim((string) ($decision['reason'] ?? 'Ignorerat via importgate')), 0, 160);
+                $chkIgn = $this->pdo->prepare(
+                    'SELECT id FROM ignored_external_accounts WHERE family_id = :fid AND account_number_bidx = :bidx LIMIT 1'
+                );
+                $chkIgn->execute([':fid' => $familyId, ':bidx' => (string) $bidx]);
+                if ($chkIgn->fetchColumn() === false) {
+                    $this->pdo->prepare(
+                        'INSERT INTO ignored_external_accounts (
+                            family_id, institution, account_number_bidx, label_masked, reason, created_by_user_id
+                         ) VALUES (
+                            :fid, :inst, :bidx, :lbl, :reason, :uid
+                         )'
+                    )->execute([
+                        ':fid'    => $familyId,
+                        ':inst'   => mb_substr($sourceName, 0, 80),
+                        ':bidx'   => (string) $bidx,
+                        ':lbl'    => $maskedLabel,
+                        ':reason' => $reason !== '' ? $reason : null,
+                        ':uid'    => $ctx->userId,
+                    ]);
+                }
+                $explicitResolutionMap[(string) $bidx] = 0;
+            }
+        }
+
+        return $explicitResolutionMap;
+    }
+
+    /**
+     * Konverterar saniterade AI-dokumentrader till CanonicalImportDispatcher-struktur.
+     *
+     * @param list<array<string, mixed>> $sanitizedRows
+     * @param array<string, int> $resolutionMap
+     * @return array<string, mixed>
+     */
+    private function buildCanonicalParseFromAiRows(
+        int $familyId,
+        string $sourceName,
+        string $targetDomain,
+        array $sanitizedRows,
+        ?string $docAcctId,
+        array $resolutionMap,
+        ?int $fallbackAcctId
+    ): array {
+        $canonicalRows = [];
+        $validCount = 0;
+        $invalidCount = 0;
+        $ignoredCount = 0;
+
+        foreach ($sanitizedRows as $r) {
+            $rawId = isset($r['account_identifier']) && is_string($r['account_identifier']) && trim($r['account_identifier']) !== ''
+                ? trim($r['account_identifier'])
+                : ($docAcctId !== null && trim($docAcctId) !== '' ? trim($docAcctId) : '');
+
+            $acctBidx = null;
+            $resolvedAcctId = $fallbackAcctId;
+            $isIgnored = false;
+            if ($rawId !== '') {
+                $acctBidx = $this->crypto->buildSourceAccountBlindIndex($familyId, $sourceName, $rawId);
+                if (array_key_exists($acctBidx, $resolutionMap)) {
+                    $mapped = (int) $resolutionMap[$acctBidx];
+                    if ($mapped === 0) {
+                        $isIgnored = true;
+                    } elseif ($mapped > 0) {
+                        $resolvedAcctId = $mapped;
+                    }
+                }
+            }
+
+            if ($isIgnored) {
+                $ignoredCount++;
+                $canonicalRows[] = [
+                    'row_index' => (int) ($r['row_no'] ?? 0),
+                    'valid'     => false,
+                    'ignored'   => true,
+                    'raw_row'   => [],
+                ];
+                continue;
+            }
+
+            $isValid = !empty($r['is_valid']);
+            if ($isValid) {
+                $validCount++;
+            } else {
+                $invalidCount++;
+            }
+
+            $scrubbedRawRow = [
+                'row_no'      => (int) ($r['row_no'] ?? 0),
+                'date'        => $r['date'],
+                'description' => PiiScrubber::scrubString((string) ($r['description'] ?? '')),
+                'amount'      => $r['amount'],
+                'balance'     => $r['balance'],
+                'source'      => $sourceName,
+                'extraction'  => 'AI_DOCUMENT',
+            ];
+
+            if ($targetDomain === 'BANK_TRANSACTIONS') {
+                $canonicalRows[] = [
+                    'row_index'           => (int) ($r['row_no'] ?? 0),
+                    'valid'               => $isValid,
+                    'ignored'             => false,
+                    'account_id'          => $resolvedAcctId,
+                    'account_bidx'        => $acctBidx,
+                    'booking_date'        => $r['date'],
+                    'value_date'          => $r['value_date'],
+                    'description_clean'   => (string) ($r['description'] ?: 'Utan beskrivning'),
+                    'amount_sek'          => $r['amount'],
+                    'running_balance_sek' => $r['balance'],
+                    'error_message'       => $isValid ? null : implode(' ', $r['validation_errors'] ?? []),
+                    'raw_row'             => $scrubbedRawRow,
+                ];
+            } elseif ($targetDomain === 'ACCOUNT_BALANCES') {
+                $canonicalRows[] = [
+                    'row_index'     => (int) ($r['row_no'] ?? 0),
+                    'valid'         => $isValid,
+                    'ignored'       => false,
+                    'account_id'    => $resolvedAcctId,
+                    'account_bidx'  => $acctBidx,
+                    'snapshot_date' => $r['date'],
+                    'balance_sek'   => $r['balance'],
+                    'note'          => (string) ($r['description'] ?? ''),
+                    'error_message' => $isValid ? null : implode(' ', $r['validation_errors'] ?? []),
+                    'raw_row'       => $scrubbedRawRow,
+                ];
+            } elseif ($targetDomain === 'INVESTMENT_TRANSACTIONS') {
+                $bCode = CanonicalImportDispatcher::normalizeCanonicalBehaviorCode((string) ($r['canonical_behavior_code'] ?? 'OTHER'));
+                $canonicalRows[] = [
+                    'row_index'               => (int) ($r['row_no'] ?? 0),
+                    'valid'                   => $isValid,
+                    'ignored'                 => false,
+                    'account_id'              => $resolvedAcctId,
+                    'account_bidx'            => $acctBidx,
+                    'transaction_date'        => $r['date'],
+                    'settlement_date'         => $r['value_date'],
+                    'broker_type_raw'         => (string) ($r['broker_type_raw'] ?? $bCode),
+                    'canonical_behavior_code' => $bCode,
+                    'instrument_name'         => (string) ($r['instrument_name'] ?: ($r['description'] ?: $bCode)),
+                    'isin'                    => $r['isin'],
+                    'quantity'                => $r['quantity'] ?? '0.000000',
+                    'price_native'            => $r['price_native'],
+                    'amount_sek'              => $r['amount'] ?? '0.00',
+                    'fee_sek'                 => $r['fee_sek'] ?? '0.00',
+                    'currency'                => $r['currency'] ?? 'SEK',
+                    'fx_rate'                 => $r['fx_rate'] ?? '1.000000',
+                    'error_message'           => $isValid ? null : implode(' ', $r['validation_errors'] ?? []),
+                    'raw_row'                 => $scrubbedRawRow,
+                ];
+            } else {
+                $canonicalRows[] = [
+                    'row_index'           => (int) ($r['row_no'] ?? 0),
+                    'valid'               => $isValid,
+                    'ignored'             => false,
+                    'account_id'          => $resolvedAcctId,
+                    'account_bidx'        => $acctBidx,
+                    'snapshot_date'       => $r['date'] ?? date('Y-m-d'),
+                    'instrument_name'     => (string) ($r['instrument_name'] ?: ($r['description'] ?: 'Okänt innehav')),
+                    'isin'                => $r['isin'],
+                    'asset_type'          => (string) ($r['asset_type'] ?? 'OTHER'),
+                    'quantity'            => $r['quantity'] ?? '1.000000',
+                    'avg_cost_sek'        => $r['avg_cost_sek'] ?? '0.000000',
+                    'market_price_native' => $r['price_native'] ?? '0.000000',
+                    'market_value_sek'    => $r['amount'] ?? '0.00',
+                    'currency'            => $r['currency'] ?? 'SEK',
+                    'error_message'       => $isValid ? null : implode(' ', $r['validation_errors'] ?? []),
+                    'raw_row'             => $scrubbedRawRow,
+                ];
+            }
+        }
+
+        $nonIgn = $validCount + $invalidCount;
+        return [
+            'rows'                      => $canonicalRows,
+            'valid_count'               => $validCount,
+            'invalid_count'             => $invalidCount,
+            'ignored_count'             => $ignoredCount,
+            'total_data_rows'           => count($sanitizedRows),
+            'validity_pct'              => $nonIgn > 0 ? (int) round(($validCount / $nonIgn) * 100) : 0,
+            'unknown_transaction_types' => [],
+        ];
+    }
+
+    /**
+     * Återställer ursprungliga (krypterat lagrade) kontoidentifierare på redigerade rader via `row_no`
+     * så råa kontonummer aldrig behöver skickas tillbaka från klienten.
+     *
+     * @param array<mixed> $editedRows
+     * @param array<mixed> $originalRows
+     * @return array<mixed>
+     */
+    private function restoreAiRowAccountIdentifiers(array $editedRows, array $originalRows): array
+    {
+        $origByRowNo = [];
+        foreach ($originalRows as $or) {
+            if (is_array($or) && isset($or['row_no'])) {
+                $origByRowNo[(int) $or['row_no']] = $or['account_identifier'] ?? null;
+            }
+        }
+
+        $restored = [];
+        foreach ($editedRows as $er) {
+            if (!is_array($er)) {
+                continue;
+            }
+            $rowNo = isset($er['row_no']) ? (int) $er['row_no'] : 0;
+            $hasRaw = isset($er['account_identifier']) && is_string($er['account_identifier']) && trim($er['account_identifier']) !== '';
+            if (!$hasRaw && $rowNo > 0 && array_key_exists($rowNo, $origByRowNo)) {
+                $er['account_identifier'] = $origByRowNo[$rowNo];
+            }
+            $restored[] = $er;
+        }
+        return $restored;
+    }
+
+    /**
+     * Maskerar kontoidentifierare på samtliga AI-extraherade rader innan JSON skickas till klienten.
+     *
+     * @param list<array<string, mixed>> $rows
+     * @return list<array<string, mixed>>
+     */
+    private function maskAiRowsForClient(array $rows): array
+    {
+        $out = [];
+        foreach ($rows as $r) {
+            $rawId = isset($r['account_identifier']) && is_string($r['account_identifier']) ? $r['account_identifier'] : '';
+            $r['account_identifier_masked'] = $rawId !== '' ? $this->crypto->formatAccountIdentifierLabel($rawId) : null;
+            unset($r['account_identifier']);
+            $out[] = $r;
+        }
+        return $out;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $accounts
+     * @return list<array<string, mixed>>
+     */
+    private function stripAiAccountRawIdentifiers(array $accounts): array
+    {
+        return array_map(static fn (array $a): array => [
+            'bidx'                       => (string) $a['bidx'],
+            'label_masked'               => (string) $a['label_masked'],
+            'row_count'                  => (int) $a['row_count'],
+            'suggested_display_name'     => (string) ($a['suggested_display_name'] ?? ''),
+            'suggested_institution'      => (string) ($a['suggested_institution'] ?? ''),
+            'suggested_account_category' => (string) ($a['suggested_account_category'] ?? 'LIQUID_BANK'),
+        ], $accounts);
+    }
+
+    /**
+     * @param list<array<string, mixed>> $rows
+     * @return array{valid_count: int, invalid_count: int, ignored_count: int, total_data_rows: int, validity_pct: int}
+     */
+    private static function computeAiRowStats(array $rows): array
+    {
+        $total = count($rows);
+        $valid = 0;
+        $invalid = 0;
+        foreach ($rows as $r) {
+            if (!empty($r['is_valid'])) {
+                $valid++;
+            } else {
+                $invalid++;
+            }
+        }
+        return [
+            'valid_count'     => $valid,
+            'invalid_count'   => $invalid,
+            'ignored_count'   => 0,
+            'total_data_rows' => $total,
+            'validity_pct'    => $total > 0 ? (int) round(($valid / $total) * 100) : 0,
+        ];
     }
 }

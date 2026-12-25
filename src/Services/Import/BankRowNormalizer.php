@@ -102,19 +102,49 @@ final class BankRowNormalizer
         return ($best !== null && $scores[$best] > 0) ? $best : ';';
     }
 
+    /** Svenska månadsnamn och vanliga förkortningar för textdatum (t.ex. "23 dec 2026", "7 okt 2026") */
+    private const SWEDISH_MONTHS = [
+        'jan'       => 1,
+        'januari'   => 1,
+        'feb'       => 2,
+        'februari'  => 2,
+        'mar'       => 3,
+        'mars'      => 3,
+        'apr'       => 4,
+        'april'     => 4,
+        'maj'       => 5,
+        'jun'       => 6,
+        'juni'      => 6,
+        'jul'       => 7,
+        'juli'      => 7,
+        'aug'       => 8,
+        'augusti'   => 8,
+        'sep'       => 9,
+        'sept'      => 9,
+        'september' => 9,
+        'okt'       => 10,
+        'oktober'   => 10,
+        'nov'       => 11,
+        'november'  => 11,
+        'dec'       => 12,
+        'december'  => 12,
+    ];
+
     /**
-     * Normaliserar datum från ISO (2026-12-04), kompakt (20261204), svenskt (04-12-2026 / 04.12.2026 / 04/12/2026)
+     * Normaliserar datum från ISO (2026-12-04), kompakt (20261204), svenskt numeriskt
+     * (04-12-2026 / 04.12.2026 / 04/12/2026), svenskt textdatum (23 dec 2026 / 7 oktober 2026)
      * eller Excel-serienummer (t.ex. 46360) till YYYY-MM-DD.
      */
     public static function normalizeDate(string $raw): ?string
     {
-        $val = trim($raw);
+        $val = str_replace(["\u{00A0}", "\u{202F}"], ' ', trim($raw));
+        $val = preg_replace('/\s+/u', ' ', $val) ?? $val;
         if ($val === '') {
             return null;
         }
 
         // ISO: YYYY-MM-DD (ev. med tidstämpel efteråt)
-        if (preg_match('/^(\d{4})-(\d{1,2})-(\d{1,2})(?:\s.*)?$/', $val, $m) === 1) {
+        if (preg_match('/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/', $val, $m) === 1) {
             return self::validateDate((int) $m[1], (int) $m[2], (int) $m[3]);
         }
 
@@ -131,6 +161,14 @@ final class BankRowNormalizer
         // Svenskt/europeiskt DD-MM-YYYY, DD.MM.YYYY eller DD/MM/YYYY
         if (preg_match('/^(\d{1,2})[.\-\/](\d{1,2})[.\-\/](\d{4})$/', $val, $m) === 1) {
             return self::validateDate((int) $m[3], (int) $m[2], (int) $m[1]);
+        }
+
+        // Svenskt textdatum: t.ex. "23 dec 2026", "7 okt. 2026", "1 maj 2026", "27 oktober 2026"
+        if (preg_match('/^(\d{1,2})\.?\s+([a-zåäö]+)\.?,?\s+(\d{4})$/iu', $val, $m) === 1) {
+            $monthKey = mb_strtolower($m[2], 'UTF-8');
+            if (isset(self::SWEDISH_MONTHS[$monthKey])) {
+                return self::validateDate((int) $m[3], self::SWEDISH_MONTHS[$monthKey], (int) $m[1]);
+            }
         }
 
         // Excel-datumserienummer (ca 1990–2100)
@@ -151,14 +189,16 @@ final class BankRowNormalizer
      */
     public static function normalizeAmount(string $raw): ?string
     {
-        $val = trim($raw);
+        $val = str_replace(["\u{00A0}", "\u{202F}"], ' ', trim($raw));
         if ($val === '') {
             return null;
         }
 
-        // Normalisera tankstreck (en-dash) till ASCII-minustecken och ta bort valutasuffix
-        $val = str_replace("\u{2013}", '-', $val);
-        $val = preg_replace('/\s*(?:SEK|kr)\s*$/iu', '', $val) ?? $val;
+        // Normalisera typografiska minustecken (U+2212, en-dash U+2013, em-dash U+2014) till ASCII-minustecken
+        $val = str_replace(["\u{2212}", "\u{2013}", "\u{2014}"], '-', $val);
+        // Ta bort valutasuffix och prefix (kr, kr., :-, SEK, EUR, USD)
+        $val = preg_replace('/^(?:SEK|EUR|USD|kr\.?)\s+/iu', '', $val) ?? $val;
+        $val = preg_replace('/\s*(?:SEK|EUR|USD|kr\.?|:-)\s*$/iu', '', $val) ?? $val;
         $val = trim($val);
         if ($val === '') {
             return null;

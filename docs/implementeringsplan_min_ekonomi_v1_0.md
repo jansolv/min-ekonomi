@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.7)
+# Implementeringsplan: Min Ekonomi (v1.8)
 
-> **Version:** v1.7 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.8 | **Senast uppdaterad:** 2026-12-25
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation** och **Arkitekturspecifikation**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -16,7 +16,7 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | **FR-5.1 – FR-5.3** | 4-stegs hybrid kategorisering (regler + AI), granskningskö, extraordinära poster & splittar | **Fas 1.3** | 
 | **FR-4.3 & FR-6.1** | Avanza Pre-Import Account Gate (pensionsfilter), Avanza CSV, 20-beteendens GAV & kurssynk | **Fas 1.4** | 
 | **FR-4.6 – FR-4.8** | Generell självlärande importmotor (4 kanoniska måldomäner, `import_profiles`, MindStudio `analyze_import_format`, Universal Pre-Import Gate & `ACCOUNT_BALANCES`-rollback) | **Fas 1.4.5** | 
-| **FR-4.4** | AI Vision/OCR-staging för skärmdumpar & ostrukturerade PDF:er (ansluts till `UniversalImportGate` & `CanonicalImportDispatcher`) | **Fas 1.5** | 
+| **FR-4.4** | Tvåspårsimport Spår 2: MindStudio `extract_document_rows` för PDF & skärmdumpar med `bcmath`-saldokontroll och redigerbar Universal Pre-Import Gate | **Levererad (v0.8.0)** | 
 | **FR-6.2 & FR-7.1–7.2** | PC-dashboard (KPI:er, Budget vs. Utfall, Balans), 3-nivåers drill-down & AI-chatt | **Fas 1.5** | 
 | **FR-6.3** | Avancerad investerings-AI (6-sektions rapportanalys, PDF-export, nyhetssvep, veckobrev) | **Fas 2.1** | 
 | **FR-7.3** | Komprimerad mobilversion (4-fliks PWA-vy) | **Fas 2.2** | 
@@ -112,7 +112,7 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
   * **3-nivåers Drill-down:** Klick från huvudkategori → underkategorier → filtrerade transaktioner med direktredigering.
 
-  * **OCR/Vision-staging (`VisionOcrStagingAdapter.php`):** Uppladdning av skärmdumpar (PNG/JPG/WebP) och ostrukturerade PDF:er → MindStudio Vision → matar in samma kanoniska struktur direkt i `UniversalImportGate` och `CanonicalImportDispatcher` (så även skärmdumpar får kontomatchning, `ACCOUNT_BALANCES` och one-click rollback) → omedelbar filradering.
+  * [x] **OCR/Vision- & PDF AI-extraktion (Spår 2 — levererad i v0.8.0):** Uppladdning av PDF och skärmdumpar (PNG/JPG/WebP) routas direkt till `AiDocumentExtractor` (`MindStudioClient::extractDocumentRows()` → `extract_document_rows`), verifieras deterministiskt med `bcmath`-saldokontroll, raderar originalfilen omedelbart, granskas i redigerbar `UniversalImportGate`-modal (utan formatprofil) och skrivs via `CanonicalImportDispatcher` med full rollback (`tests/verify_ai_document_import.php`).
 
   * **AI-Chatt (`ChatContextBuilder.php`, `ChatService.php`):** Slide-over-drawer + `/chat` med familjens budget-, likviditets-, skuld- och portföljkontext, 3-läges modellväljare, 8-meddelandens fönster, upp till 4 inline ApexCharts per svar samt live AI-kostnadsvy i `/admin`.
 
@@ -140,3 +140,4 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | v1.5 | 2026-12-15 | Markerade samtliga leveranser i Fas 1.4 (AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, CorporateActionEngine, PriceSyncService, PortfolioOverviewService, `/investments`-vyer & `tests/verify_phase1_4.php`) som levererade. |
 | v1.6 | 2026-12-25 | Lade till ny delfas **Fas 1.4.5** (Generell & Självlärande Importmotor: `FR-4.6 – FR-4.8`, `import_profiles`, `account_import_aliases`, `import_staging_sessions`, MindStudio `analyze_import_format`, Universal Pre-Import Gate & `BalanceImportService`) i RTM och fasplan samt kopplade Fas 1.5 OCR/Vision-staging till samma gate och dispatcher. |
 | v1.7 | 2026-12-25 | Markerade samtliga leveranser i **Fas 1.4.5** (37-tabellers schema + migrationsfil, `TabularFileExtractor`, `ImportProfileMatcher`, `ImportFormatAnalyzer`, `UniversalImportGate`, `CanonicalImportDispatcher`, `BalanceImportService`, endpoints `/api/import/{universal,universal-confirm,profiles}.php`, `import.js` & `tests/verify_phase1_4_5.php`) som levererade. |
+| v1.8 | 2026-12-25 | Markerade `FR-4.4` (PDF- och skärmdumpsimport via MindStudio `extract_document_rows`, `bcmath`-saldokontroll och redigerbar staging i tvåspårsmodellen) som levererad i v0.8.0. |

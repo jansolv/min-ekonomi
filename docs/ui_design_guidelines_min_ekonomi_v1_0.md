@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.7)
+# UI Design Guidelines: Min Ekonomi (v1.8)
 
-> **Version:** v1.7 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.8 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -111,7 +111,7 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 * **Inställningar (`/admin`):** Flikindelad PC-vy för `FAMILY_ADMIN` (*Konton & Saldon*, *Kategorier*, *Kategoriseringsregler*, *Excel Seed-import*, *Familjemedlemmar*, *Session & Säkerhet*), där konton grupperas efter de 6 kontoklasserna med maskade suffix och grön/gul avstämningsindikator, och regler kan filtreras och konfigureras med beloppsintervall, konto, månadsmask och `always_review`.
 
 ### 5.5 Enhetlig Import, Universal Pre-Import Gate, Formatprofiler & OCR-Staging (`/import`)
-* **Enhetlig drag-and-drop-zon överst på `/import` *(Fas 1.4.5)*:** Accepterar CSV, `.xlsx`/`.xlsm`, PDF och (i Fas 1.5) PNG/JPG/WebP utan krav på manuell bankflik. När ett känt format känns igen direkt visas en diskret grön badge (t.ex. `Känd profil: Nordnet · Investeringstransaktioner · 0 AI-tokens`). Befintliga dedikerade flikar för *Avanza (Investeringar)* (med `transaktioner.csv`, `positioner.csv`, `FX = 1.0`-karantän och hantering av ignorerade pensionskonton) och *Bankimport* kvarstår tills den enhetliga ytan är utrullad.
+* **Enhetlig tvåspårs-drag-and-drop-zon överst på `/import` *(Fas 1.4.5 / v0.8.0)*:** Accepterar `.csv`, `.xlsx`, `.xlsm`, `.txt` (Spår 1: automatisk profil, 0 AI-tokens efter första gången) samt `.pdf`, `.png`, `.jpg`, `.jpeg`, `.webp` (Spår 2: AI-dokumentextraktion med `bcmath`-saldokontroll och obligatorisk granskning) utan krav på manuell bankflik. När ett känt tabellformat känns igen direkt visas en diskret grön badge (t.ex. `Känd profil: Nordnet · Investeringstransaktioner · 0 AI-tokens`).
 * **Universal Pre-Import Gate — 2-stegs modal/arbetsyta vid nytt eller tveksamt *(Fas 1.4.5)*:**
   * **Steg A — Format & Källa** *(visas vid nytt/ändrat/tveksamt format eller AI-konfidens `< 90 %`)*:
     * Tydlig amber varningslist med orsaker (t.ex. `"Nytt format upptäckt"`, `"AI-konfidens 82 % — kontrollera beloppstecken"`).
@@ -122,7 +122,7 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
     * Ett kort per upptäckt konto med maskad etikett (t.ex. `****8912`), radantal och 3 tydliga åtgärdsval: **[Koppla till befintligt konto]**, **[Skapa nytt konto]** (kräver visningsnamn + kontoklass/institut) och **[Ignorera permanent (t.ex. privat pension)]** (dämpad röd/grå ton med hjälptext om att inga rader lagras).
     * Saknar filen en kontokolumn visas istället en målkontoväljare + kryssruta *"Spara som standardkonto för denna formatprofil"*.
 * **Formatprofiler & Alias-vy *(Fas 1.4.5)*:** En överskådlig tabell där `FAMILY_ADMIN` ser sparade källprofiler (*Källa*, *Måldomän*, *Senast använd*, *Status: Verifierad*, *Antal kopplade kontoalias*) med åtgärder för att redigera, inaktivera eller radera. Verifierade familjeprofiler som redan matchar en aktiv global mall bär badgen **Global mall** (`emerald`), och användare med `SYSTEM_ADMIN`-roll får snabbknappen **Publicera globalt** (`amber`) för att befordra mallen direkt via bekräftelsemodal.
-* **OCR/Vision-staging *(Fas 1.5)*:** Delad vy (vänster: tillfällig förhandsvisning av skärmdumpen/PDF:en; höger: redigerbar tabell med extraherade rader och konfidensindikator) som ansluter till samma **Universal Pre-Import Gate**. En tydlig informationslist påminner om att källfilen raderas automatiskt så snart importen pausas, godkänns eller avbryts.
+* **Spår 2 — AI-dokumentgranskning (`extraction_mode === 'AI_DOCUMENT'`, v0.8.0):** Förenklat läge i samma Universal Pre-Import Gate-modal för PDF och skärmdumpar: döljer kolumnmappning, rubrikradsväljare och *"Spara som verifierad formatprofil"*. Visar **Källa / Institut**, **Måldomän**, AI-konfidensbadge och **Saldokontroll-badge** (grön `✓ Saldokontroll verifierad (bcmath)` eller amber `⚠ Saldoavvikelse på rad X`), toggle *Invertera belopp (+/−)*, knapp *Räkna om & kontrollera saldo*, samt en fullt inline-redigerbar tabell med samtliga extraherade rader (`tabular-nums`, fel-/avvikelsemarkering per rad, ta bort rad, `+ Lägg till rad`). Informationslist bekräftar att originalfilen redan raderats och att staging-sessionen lagras krypterat i max 24 h. Steg B visar gröna matchade kontokort (Blind Index) och oförändrade åtgärdskort för okända konton.
 * **Importkvitto & Rollback:** Efter import visas ett koncist kvitto (`Nya rader`, `Överhoppade dubbletter`, `Ignorerade konton`, `Karantän`) och i batchhistoriken finns en skyddad knapp **Rulla tillbaka batch** (med bekräftelsedialog; omfattar `BANK_TRANSACTIONS`, Avanza samt `ACCOUNT_BALANCES` i Fas 1.4.5).
 
 ### 5.6 Investeringsportfölj (`/investments` & `/investments/asset/{id}` via `investments.js`)
@@ -177,3 +177,4 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 | v1.5 | 2026-12-15 | Dokumenterade investeringsvyerna `/investments` & `/investments/asset/{id}` (`investments.js`, ApexCharts mot OMXSPI, `Parent_Asset_ID`-indikator, `EXITED`-växlare) samt fliken *Avanza (Investeringar)* i `/import`. |
 | v1.6 | 2026-12-25 | Uppdaterade avsnitt 5.5 för enhetlig drag-and-drop-import, 2-stegs **Universal Pre-Import Gate** (Steg A: Format & live-förhandsvisning av 5 rader, Steg B: Konton & källa med 3 åtgärdsval) samt tabellvy för **Formatprofiler & Alias** (Fas 1.4.5). |
 | v1.7 | 2026-12-25 | Dokumenterade badgen **Global mall** och snabbknappen **Publicera globalt** i avsnitt 5.5 (`/import`) samt lade till avsnitt 5.8 för fliken **Globala importmallar** i `/sysadmin` (`sysadmin.js`). |
+| v1.8 | 2026-12-25 | Uppdaterade avsnitt 5.5 med tvåspårs-drag-and-drop-zon, **Saldokontroll-badge** (`bcmath`), redigerbar radtabell och gröna matchade kontokort för Spår 2 (`AI_DOCUMENT` / PDF & skärmdumpar). |

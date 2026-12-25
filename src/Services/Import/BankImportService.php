@@ -250,7 +250,7 @@ final class BankImportService
              FROM import_batches b
              LEFT JOIN accounts a ON a.id = b.account_id AND a.family_id = b.family_id
              WHERE b.family_id = :fid
-               AND b.source_type IN ('SKANDIABANKEN_XLSX', 'SKANDIABANKEN_CSV', 'GENERIC_CSV', 'PDF_TEXT', 'ACCOUNT_BALANCES', 'UNIVERSAL_IMPORT')
+               AND b.source_type IN ('SKANDIABANKEN_XLSX', 'SKANDIABANKEN_CSV', 'GENERIC_CSV', 'PDF_TEXT', 'ACCOUNT_BALANCES', 'UNIVERSAL_IMPORT', 'AI_DOCUMENT', 'VISION_OCR')
              ORDER BY b.created_at DESC, b.id DESC
              LIMIT {$limit}"
         );
@@ -481,7 +481,7 @@ final class BankImportService
             $sourceType = strtoupper((string) $batch['source_type']);
             $isAvanzaBatch = in_array($sourceType, ['AVANZA_TRANSACTIONS', 'AVANZA_CSV', 'AVANZA_POSITIONS'], true);
             $isBalanceBatch = ($sourceType === 'ACCOUNT_BALANCES');
-            $isUniversalBatch = ($sourceType === 'UNIVERSAL_IMPORT');
+            $isUniversalBatch = in_array($sourceType, ['UNIVERSAL_IMPORT', 'AI_DOCUMENT', 'VISION_OCR'], true);
 
             if ($isBalanceBatch) {
                 $delBalSnap = $tx->prepare(
@@ -661,15 +661,23 @@ final class BankImportService
                  WHERE id = :bid AND family_id = :fid"
             )->execute([':bid' => $batchId, ':fid' => $familyId]);
 
+            $deletedTotal = $deletedTransactions
+                + ($deletedInvestmentTx ?? 0)
+                + ($deletedPositionSnaps ?? 0)
+                + ($deletedBalanceSnaps ?? 0);
+
             return [
-                'batch_id'               => $batchId,
-                'source_type'            => $sourceType,
-                'status'                 => 'ROLLED_BACK',
-                'deleted_transactions'   => $deletedTransactions + ($deletedInvestmentTx ?? 0) + ($deletedPositionSnaps ?? 0),
-                'deleted_splits'         => $deletedSplits,
-                'deleted_suggestions'    => $deletedSuggestions,
-                'deleted_transfer_links' => $deletedTransferLinks,
-                'deleted_staging_rows'   => $deletedStaging,
+                'batch_id'                        => $batchId,
+                'source_type'                     => $sourceType,
+                'status'                          => 'ROLLED_BACK',
+                'deleted_transactions'            => $deletedTotal,
+                'deleted_investment_transactions' => $deletedInvestmentTx ?? 0,
+                'deleted_position_snapshots'      => $deletedPositionSnaps ?? 0,
+                'deleted_balance_snapshots'       => $deletedBalanceSnaps ?? 0,
+                'deleted_splits'                  => $deletedSplits,
+                'deleted_suggestions'             => $deletedSuggestions,
+                'deleted_transfer_links'          => $deletedTransferLinks,
+                'deleted_staging_rows'            => $deletedStaging,
             ];
         });
 

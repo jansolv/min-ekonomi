@@ -338,6 +338,116 @@ final class MindStudioClient
     }
 
     /**
+     * Anropar MindStudio-flödet `extract_document_rows` (Spår 2) för att extrahera
+     * normaliserade rader ur PDF-dokument eller skärmdumpar (PNG, JPG, WebP).
+     *
+     * @param array<string, mixed> $schemaContext
+     * @return array{
+     *   extracted_document_result: array<string, mixed>,
+     *   model_name: string,
+     *   usage: array<string, mixed>
+     * }
+     */
+    public function extractDocumentRows(
+        TenantContext $ctx,
+        string $fileBase64,
+        string $mimeType,
+        string $filenameClean,
+        array $schemaContext
+    ): array {
+        $familyId = $ctx->requireFamilyId();
+
+        $schemaJson = json_encode($schemaContext, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($schemaJson === false) {
+            throw new RuntimeException('Kunde inte JSON-koda schemakontext till MindStudio extract_document_rows.');
+        }
+
+        $workflow = Config::isLoaded()
+            ? (string) Config::get(
+                'mindstudio.extract_document_workflow',
+                Config::get('mindstudio.workflows.extract_document_rows', 'extract_document_rows')
+            )
+            : 'extract_document_rows';
+        $appId = Config::isLoaded() ? (string) Config::get('mindstudio.app_id', '') : '';
+
+        $payload = [
+            'appId'              => $appId,
+            'workflow'           => $workflow,
+            'includeBillingCost' => true,
+            'variables'          => [
+                'file_base64'         => $fileBase64,
+                'file_url'            => '',
+                'mime_type'           => $mimeType,
+                'filename_clean'      => $filenameClean,
+                'schema_context_json' => $schemaJson,
+            ],
+        ];
+
+        $startedAt = microtime(true);
+        try {
+            $response = $this->postJson('/apps/run', $payload);
+            $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
+
+            if (($response['success'] ?? null) !== true) {
+                $errMsg = 'MindStudio returnerade success=false';
+                if (isset($response['error']['message']) && is_string($response['error']['message'])) {
+                    $errMsg = $response['error']['message'];
+                } elseif (isset($response['error']) && is_string($response['error']) && $response['error'] !== '') {
+                    $errMsg = $response['error'];
+                } elseif (isset($response['message']) && is_string($response['message']) && $response['message'] !== '') {
+                    $errMsg = $response['message'];
+                }
+                throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
+            }
+
+            $modelName = (string) ($response['model'] ?? $response['model_name'] ?? ('mindstudio:' . $workflow));
+            $tokensIn = (int) ($response['usage']['tokensIn'] ?? $response['usage']['tokens_in'] ?? 0);
+            $tokensOut = (int) ($response['usage']['tokensOut'] ?? $response['usage']['tokens_out'] ?? 0);
+            $rawCost = $response['billingCost']
+                ?? $response['usage']['costUsd']
+                ?? $response['usage']['cost_usd']
+                ?? '0.000000';
+            $costUsd = AiUsageLogger::parseBillingCostUsd($rawCost);
+
+            $docResult = $this->extractJsonObjectFromResult($response, 'extracted_document_result');
+
+            $logged = $this->usageLogger->log(
+                $familyId,
+                $ctx->userId,
+                'EXTRACT_DOCUMENT_ROWS',
+                $modelName,
+                $tokensIn,
+                $tokensOut,
+                $costUsd,
+                $latencyMs,
+                'SUCCESS',
+                null
+            );
+
+            return [
+                'extracted_document_result' => $docResult,
+                'model_name'                => $modelName,
+                'usage'                     => $logged,
+            ];
+        } catch (Throwable $e) {
+            $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
+            $this->usageLogger->log(
+                $familyId,
+                $ctx->userId,
+                'EXTRACT_DOCUMENT_ROWS',
+                null,
+                0,
+                0,
+                '0.000000',
+                $latencyMs,
+                'ERROR',
+                mb_substr($e->getMessage(), 0, 64)
+            );
+            throw $e;
+        }
+    }
+
+    /**
      * @param array<string, mixed> $response
      * @return array<string, mixed>
      */

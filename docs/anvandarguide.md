@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.17)
+# Användarguide: Min Ekonomi (v1.18)
 
-> **Version:** v1.17 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.18 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -62,13 +62,18 @@
   - Växla mellan **Aktuell budget** och **Jämför med ursprunglig (v1)** samt styr om extraordinära poster ska ingå i **Utfall YTD** och **Helårsprognos** (`Utfall YTD + återstående budget`). Längst ned visas summor för intäkter, utgifter, resultat, sparande och sparkvot (%).
 
 ## 5. Import av transaktioner, innehav & saldon (`/import` — `FAMILY_ADMIN`, `FAMILY_MEMBER`)
-- **Enhetlig självlärande import (`FAMILY_ADMIN`, `FAMILY_MEMBER`):**
-  1. Gå till **Import & Avstämning** (`/import`) och släpp valfri `.csv`, `.xlsx`, `.xlsm` eller text-`.pdf` från vilken bank, kortutgivare, mäklare eller långivare som helst i uppladdningszonen överst på sidan — du behöver inte välja bankflik i förväg.
-  2. **Kända format (0 AI-tokens):** Om filen matchar en sparad verifierad formatprofil (t.ex. Skandiabanken, Avanza eller en tidigare godkänd Nordnet-/Amex-/SBAB-profil) och alla konton känns igen importeras den direkt och en grön badge visas i kvittot (t.ex. *Känd profil: Nordnet · INVESTMENT_TRANSACTIONS · 0 AI-tokens*).
-  3. **Universal Pre-Import Gate (nytt eller ändrat format):** Vid nya/ändrade kolumner, osäker AI-analys (`< 90 %` eller osäkerhetsflaggor), okända konton eller saknat standardkonto pausas importen innan något skrivs till databasen (originalfilen raderas alltid omedelbart från disk och hålls krypterad i 24 timmar).
+- **Enhetlig tvåspårsimport (`FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  1. Gå till **Import & Avstämning** (`/import`) och släpp valfri fil i uppladdningszonen överst på sidan — du behöver inte välja bankflik i förväg. Importmotorn använder automatiskt rätt spår:
+     - **Spår 1 — Tabellfiler (`.csv`, `.xlsx`, `.xlsm`, `.txt`):** Använder självlärande formatprofiler (`import_profiles`). Kända format känns igen direkt via fingeravtryck och importeras med **0 AI-tokens**; nya eller ändrade format analyseras en gång och sparas efter bekräftelse.
+     - **Spår 2 — PDF-dokument & skärmdumpar (`.pdf`, `.png`, `.jpg`, `.jpeg`, `.webp`, max 10 MB):** Skickas krypterat till AI-dokumentextraktion (`extract_document_rows`), raderas omedelbart från servern och verifieras deterministiskt med **`bcmath`-saldokontroll**. AI-extraherade dokument pausar **alltid** för mänsklig granskning innan något sparas (inga formatprofiler skapas för PDF/skärmdumpar).
+  2. **Kända tabellformat (0 AI-tokens):** Om en CSV/Excel-fil matchar en sparad verifierad formatprofil (t.ex. Skandiabanken, Avanza eller en tidigare godkänd Nordnet-/Amex-/SBAB-profil) och alla konton känns igen importeras den direkt och en grön badge visas i kvittot (t.ex. *Känd profil: Nordnet · INVESTMENT_TRANSACTIONS · 0 AI-tokens*).
+  3. **Universal Pre-Import Gate — Spår 1 (nytt eller ändrat tabellformat):** Vid nya/ändrade kolumner, osäker AI-analys (`< 90 %` eller osäkerhetsflaggor), okända konton eller saknat standardkonto pausas importen innan något skrivs till databasen (originalfilen raderas alltid omedelbart från disk och hålls krypterad i 24 timmar).
      - **Steg A — Format & förhandsvisning:** Kontrollera och justera *Källa/Institut*, *Måldomän* (`BANK_TRANSACTIONS`, `INVESTMENT_TRANSACTIONS`, `INVESTMENT_POSITIONS`, `ACCOUNT_BALANCES`), rubrikrad, decimaltecken, *Invertera belopp (+/−)* och kolumnmappning med live-förhandsvisning av 5 tolkade rader. Kryssa i **Spara som verifierad formatprofil** så känns formatet igen automatiskt framöver.
      - **Steg B — Konton & källa:** För varje nytt/okänt konto väljer du **Koppla till befintligt**, **Skapa nytt konto** (med kontoklass & institut) eller **Ignorera permanent** (t.ex. privat pension). Saknar filen kontokolumn väljer du målkonto och kan spara det som standardkonto för profilen.
-     - **Behörighet:** `FAMILY_ADMIN` bekräftar nya formatprofiler och kontobeslut. Om en `FAMILY_MEMBER` laddar upp en fil som kräver ny profil eller nytt konto sparas den krypterad i vänteläge tills `FAMILY_ADMIN` godkänner den.
+  4. **Granska & redigera — Spår 2 (PDF & skärmdumpar):**
+     - **Steg A — Granska & redigera extraherade rader:** Kontrollera *Källa/Institut*, *Måldomän*, AI-konfidens och **Saldokontroll-badgen** (grön *✓ Saldokontroll verifierad (bcmath)* eller amber *⚠ Saldoavvikelse på rad X*). Du kan redigera datum, beskrivning, belopp och saldo direkt i tabellen, ta bort felaktiga rader, klicka **+ Lägg till rad**, slå på *Invertera belopp (+/−)* och klicka **Räkna om & kontrollera saldo** för live-verifiering.
+     - **Steg B — Konton & källa:** Konton som redan känns igen via Blind Index visas tydligt med grön markering; för nya eller saknade konton väljer du **Koppla till befintligt**, **Skapa nytt konto** (förifyllt med institut/kontonamn/kategori) eller **Ignorera permanent**.
+     - **Behörighet:** `FAMILY_ADMIN` bekräftar nya formatprofiler, AI-extraherade dokument och kontobeslut. Om en `FAMILY_MEMBER` laddar upp en fil som kräver bekräftelse sparas den krypterad i vänteläge (max 24 h) tills `FAMILY_ADMIN` godkänner den.
 - **Formatprofiler & Alias (`/import` → *Formatprofiler & Alias* — `FAMILY_ADMIN`, snabbpublicering `SYSTEM_ADMIN`):**
   - Här ser du familjens sparade formatprofiler, aktiva globala systemmallar (Skandiabanken & Avanza samt eventuella publicerade mallar), kopplade maskade kontoalias samt eventuella väntande importsessioner, och kan radera profiler eller alias som inte längre används.
   - Profiler som matchar en aktiv global systemmall markeras med badgen **Global mall**. Om du är inloggad som `SYSTEM_ADMIN` visas även snabbknappen **Publicera globalt** på verifierade familjeprofiler, som öppnar en bekräftelsemodal för att befordra formatet (sanitiserat och utan konton/privata data) så att övriga familjer känner igen filtypen med 0 AI-tokens.
@@ -79,9 +84,8 @@
 - **Karantän (`/import` → *Karantän* — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Rader med oläsbart datum, saknat belopp eller formatavvikelse hamnar i **Karantän** med tydligt felmeddelande. Du kan rätta datum, beskrivning och belopp direkt i listan och klicka på **Importera rad**, eller **Avfärda** raden.
 - **Batchhistorik & One-Click Rollback (`/import` → *Batchhistorik* — rollback endast `FAMILY_ADMIN`):**
-  - I fliken **Batchhistorik** visas alla importer (`BANK_TRANSACTIONS`, Avanza, `UNIVERSAL_IMPORT` och `ACCOUNT_BALANCES`) med antal nya rader, överhoppade dubbletter, karantänrader och status (`COMMITTED` / `ROLLED_BACK`).
+  - I fliken **Batchhistorik** visas alla importer (`BANK_TRANSACTIONS`, Avanza, `UNIVERSAL_IMPORT`, `AI_DOCUMENT`, `VISION_OCR` och `ACCOUNT_BALANCES`) med antal nya rader, överhoppade dubbletter, karantänrader och status (`COMMITTED` / `ROLLED_BACK`).
   - `FAMILY_ADMIN` kan klicka på **Rulla tillbaka batch** (med bekräftelsedialog) för att i en databastransaktion radera samtliga transaktioner, splittar, AI-förslag, transfer-länkar eller saldosnapshots som hör till den batchen.
-- *(Avanza-pensionsfilter & AI Vision/OCR för skärmdumpar tillkommer i Fas 1.4–1.5.)*
 
 ## 6. Transaktioner, Granskningskö, Splittar & Extraordinära poster (`/transactions` & `/admin`)
 - **Flikar & Filter (`/transactions` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
@@ -178,3 +182,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.15 | 2026-12-25 | Uppdaterade Avsnitt 6 punkt 3 med ny gräns för AI-autogodkännande (`≥ 90 %`, `< 90 %` eller `always_review = 1` till **Att granska**), PII-tvätt inkl. personnummer samt laddningsläge och felåterkoppling på AI-knappen i `/transactions`. |
 | v1.16 | 2026-12-25 | Uppdaterade Avsnitt 5 med den enhetliga självlärande importmotorn (Fas 1.4.5): drag-and-drop utan bankflik, 2-stegs Universal Pre-Import Gate, RBAC för `FAMILY_ADMIN`/`FAMILY_MEMBER`, fliken **Formatprofiler & Alias** samt rollback för `ACCOUNT_BALANCES`. |
 | v1.17 | 2026-12-25 | Dokumenterade `SYSTEM_ADMIN`-flödet för globala importmallar i Avsnitt 9 (`/sysadmin` → *Globala importmallar*: befordran, redigering, aktivering/inaktivering, JSON-export/import och radering) samt snabbknappen **Publicera globalt** och badgen **Global mall** i Avsnitt 5. |
+| v1.18 | 2026-12-25 | Uppdaterade Avsnitt 5 med tvåspårsimporten: skillnaden mellan Spår 1 (CSV/Excel med formatprofiler) och Spår 2 (PDF/skärmdumpar med AI-extraktion, `bcmath`-saldokontroll, inline-redigering och rollback). |

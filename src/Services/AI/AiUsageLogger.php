@@ -124,6 +124,7 @@ final class AiUsageLogger
         $allowedTypes = [
             'CATEGORIZE_BATCH',
             'ANALYZE_IMPORT_FORMAT',
+            'EXTRACT_DOCUMENT_ROWS',
             'VISION_OCR',
             'CHAT_SIMPLE',
             'CHAT_DEEP',
