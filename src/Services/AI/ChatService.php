@@ -169,7 +169,7 @@ final class ChatService
                  total_cost_usd = :tusd,
                  total_cost_sek = :tsek,
                  last_message_at = :lmsg,
-                 updated_at = :lmsg
+                 updated_at = :upd
              WHERE id = :sid AND family_id = :fid AND user_id = :uid'
         )->execute([
             ':title' => $newTitle,
@@ -177,6 +177,7 @@ final class ChatService
             ':tusd'  => $newTotalUsd,
             ':tsek'  => $newTotalSek,
             ':lmsg'  => $now,
+            ':upd'   => $now,
             ':sid'   => $sessionId,
             ':fid'   => $familyId,
             ':uid'   => $userId,
@@ -549,14 +550,16 @@ final class ChatService
             'INSERT INTO chat_sessions (
                 family_id, user_id, title, model_mode, total_cost_usd, total_cost_sek, last_message_at, created_at, updated_at
              ) VALUES (
-                :fid, :uid, :title, :mmode, 0.000000, 0.00, :now, :now, :now
+                :fid, :uid, :title, :mmode, 0.000000, 0.00, :lmsg, :cat, :uat
              )'
         )->execute([
             ':fid'   => $familyId,
             ':uid'   => $userId,
             ':title' => $title,
             ':mmode' => $modelMode,
-            ':now'   => $now,
+            ':lmsg'  => $now,
+            ':cat'   => $now,
+            ':uat'   => $now,
         ]);
 
         return [
