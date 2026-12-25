@@ -77,7 +77,7 @@ final class AccountService
             $sql .= ' AND a.is_active = 1';
         }
 
-        $sql .= " ORDER BY a.is_active DESC, FIELD(a.account_category, 'LIQUID_BANK', 'CREDIT_CARD', 'INVESTMENT', 'RECEIVABLE', 'LIABILITY', 'MANUAL_ASSET'), a.display_name ASC";
+        $sql .= " ORDER BY a.is_active DESC, CASE a.account_category WHEN 'LIQUID_BANK' THEN 1 WHEN 'CREDIT_CARD' THEN 2 WHEN 'INVESTMENT' THEN 3 WHEN 'RECEIVABLE' THEN 4 WHEN 'LIABILITY' THEN 5 WHEN 'MANUAL_ASSET' THEN 6 ELSE 9 END, a.display_name ASC";
 
         $stmt = $this->pdo->prepare($sql);
         $stmt->execute([':fid' => $familyId]);

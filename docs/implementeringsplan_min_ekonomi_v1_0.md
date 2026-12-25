@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.8)
+# Implementeringsplan: Min Ekonomi (v1.9)
 
-> **Version:** v1.8 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.9 | **Senast uppdaterad:** 2026-12-25
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation** och **Arkitekturspecifikation**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -17,7 +17,7 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | **FR-4.3 & FR-6.1** | Avanza Pre-Import Account Gate (pensionsfilter), Avanza CSV, 20-beteendens GAV & kurssynk | **Fas 1.4** | 
 | **FR-4.6 – FR-4.8** | Generell självlärande importmotor (4 kanoniska måldomäner, `import_profiles`, MindStudio `analyze_import_format`, Universal Pre-Import Gate & `ACCOUNT_BALANCES`-rollback) | **Fas 1.4.5** | 
 | **FR-4.4** | Tvåspårsimport Spår 2: MindStudio `extract_document_rows` för PDF & skärmdumpar med `bcmath`-saldokontroll och redigerbar Universal Pre-Import Gate | **Levererad (v0.8.0)** | 
-| **FR-6.2 & FR-7.1–7.2** | PC-dashboard (KPI:er, Budget vs. Utfall, Balans), 3-nivåers drill-down & AI-chatt | **Fas 1.5** | 
+| **FR-6.2 & FR-7.1–7.2** | PC-dashboard (KPI:er, Budget vs. Utfall, Balans), 3-nivåers drill-down & AI-chatt | **Levererad (Fas 1.5 / v1.0.0)** | 
 | **FR-6.3** | Avancerad investerings-AI (6-sektions rapportanalys, PDF-export, nyhetssvep, veckobrev) | **Fas 2.1** | 
 | **FR-7.3** | Komprimerad mobilversion (4-fliks PWA-vy) | **Fas 2.2** | 
 | **NFR-1 – NFR-6** | Kryptering, TenantGuard, Zero AI Math, 0 `vendor/`, kostnadslogg & ren PHP-backup | **Alla faser** | 
@@ -102,19 +102,23 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
   * [x] **CLI-verifiering (`tests/verify_phase1_4_5.php`):** Testat PII-platshållare (inkl. bevarat ISIN), Blind Index-bakåtkompatibilitet, mockade MindStudio-svar (Nordnet `INVESTMENT_TRANSACTIONS`, Amex `BANK_TRANSACTIONS` med teckenvändning och `mode: NONE`, SBAB `ACCOUNT_BALANCES` med defensiv sanitisering av `"balance_date": "Exportdatum:"`, hallucinerad placeholder & konfidensspärr vid `uncertainties`), schema-drift, återigenkänning med 0 AI-tokens, saldosnapshot-rollback, RBAC och omedelbar filradering.
 
-### Fas 1.5: PC-Dashboard, 3-nivåers Drill-down, OCR-staging & AI-Chatt
+### Fas 1.5: PC-Dashboard, 3-nivåers Drill-down, AI-Chatt & Live AI-kostnadsvy *(Levererad — Min Ekonomi v1.0.0 / Fas 1 komplett)*
 
-**Mål:** Knyta ihop hela familjeekonomin på en blixtsnabb PC-landningssida med full drill-down, bild-/PDF-import och AI-chatt.
+**Mål:** Knyta ihop hela familjeekonomin på en blixtsnabb PC-landningssida med full 3-nivåers drill-down, krypterad AI-chatt och live AI-kostnadsuppföljning (PDF-/skärmdumpsimporten från den ursprungliga planen levererades redan i v0.8.0 via tvåspårsmodellen).
 
 * **Leveranser:**
 
-  * **PC-Dashboard (`/`):** Global kontrollrad (period, *Exkl./Inkl. extraordinära*, *Inkl. fastigheter/bolån*), 5 KPI-kort, Budget vs. Utfall & Helårsprognos per huvudkategori, Balans- & Kontostatus med likviditets-/nettoförmögenhetskurva samt Åtgärdskort.
+  * [x] **PC-Dashboard (`/` via `DashboardAnalyticsService.php`, `/api/dashboard/overview.php`, `dashboard.js`, `charts.js`):** Global kontrollrad (år, period `YTD`/`MONTH`/`FULL_YEAR`, budgetversion `Aktuell`/`v1`, *Exkl./Inkl. extraordinära*, *Inkl. fastigheter & bolån*, snabbknapp *Fråga AI om denna vy*), 5 `bcmath`-beräknade KPI-kort (Inkomster, Utgifter, Helårsprognos resultat, Sparkvot %, Nettoförmögenhet & Likviditet med prioritetsregel mot dubbelräkning på `INVESTMENT`), Budget vs. Utfall & Helårsprognos per huvudkategori, månadsvis kassaflöde & ackumulerad prognos (ApexCharts), Balans- & Kontostatus i 6 kontoklasser med maskade suffix och avstämningsprickar, likviditets-/nettoförmögenhetskurva samt Åtgärdskort.
 
-  * **3-nivåers Drill-down:** Klick från huvudkategori → underkategorier → filtrerade transaktioner med direktredigering.
+  * [x] **3-nivåers Drill-down (`dashboard.js`, `transactions.js`, `TransactionService.php`, `/api/transactions/list.php`):** Inline-expandering från huvudkategori (Nivå 1) → underkategorier (Nivå 2) → filtrerad `/transactions`-vy (Nivå 3) med URL-parametrar (`year`, `month`, `category_group_id`, `category_id`, `include_extraordinary`, `needs_review`), brödsmula tillbaka (*Tillbaka till Ekonomiöversikt*) och direktredigering.
 
   * [x] **OCR/Vision- & PDF AI-extraktion (Spår 2 — levererad i v0.8.0):** Uppladdning av PDF och skärmdumpar (PNG/JPG/WebP) routas direkt till `AiDocumentExtractor` (`MindStudioClient::extractDocumentRows()` → `extract_document_rows`), verifieras deterministiskt med `bcmath`-saldokontroll, raderar originalfilen omedelbart, granskas i redigerbar `UniversalImportGate`-modal (utan formatprofil) och skrivs via `CanonicalImportDispatcher` med full rollback (`tests/verify_ai_document_import.php`).
 
-  * **AI-Chatt (`ChatContextBuilder.php`, `ChatService.php`):** Slide-over-drawer + `/chat` med familjens budget-, likviditets-, skuld- och portföljkontext, 3-läges modellväljare, 8-meddelandens fönster, upp till 4 inline ApexCharts per svar samt live AI-kostnadsvy i `/admin`.
+  * [x] **AI-Chatt (`ChatContextBuilder.php`, `ChatService.php`, `MindStudioClient::financeChat()`, `/api/chat/{send,history}.php`, `chat.js`):** Helvy `/chat` + global slide-over-drawer (`max-w-[520px]`), kompakt PII-tvättad familjekontext, 3-läges modellväljare (`Snabb`/`Standard`/`Djupanalys`), 8-meddelandens historikfönster, AES-256-GCM-krypterad lagring i `chat_messages`, XSS-säker Markdown-rendering, defensivt sanitiserade inline ApexCharts (max 4 per svar), klickbara uppföljningschips och diskret kostnadsbadge per svar.
+
+  * [x] **Live AI-kostnadsvy (`AiUsageService.php`, `/api/admin/ai-usage.php`, `admin.js`):** Flik *AI-användning & Kostnad* (`FAMILY_ADMIN`: familjens total, per månad/workflow/användare) och *Min AI-användning* (`FAMILY_MEMBER`: enbart egen förbrukning) samt aggregerad systemöversikt för `SYSTEM_ADMIN` (`scope=system`), KPI-kort och staplad ApexCharts-månadsgraf.
+
+  * [x] **Verifiering & v1.0.0-release (`tests/verify_phase1_5.php`, migrering `2026_12_25_phase1_5_dashboard_chat_usage.sql`):** 18/18 tester godkända för Dashboard (`bcmath`), `ChatContextBuilder` (0 PII-läckage), `ChatService` (kryptering, 8-meddelandens fönster, diagramsanitisering, `FINANCE_CHAT`-loggning, RBAC/tenant-isolering) och `AiUsageService`; samtliga regressionssviter gröna. **Fas 1 komplett (v1.0.0).**
 
 ### Fas 2.1: Avancerad Investerings-AI (v2.0 — Valbar utbyggnad från Okalen)
 
@@ -141,3 +145,4 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | v1.6 | 2026-12-25 | Lade till ny delfas **Fas 1.4.5** (Generell & Självlärande Importmotor: `FR-4.6 – FR-4.8`, `import_profiles`, `account_import_aliases`, `import_staging_sessions`, MindStudio `analyze_import_format`, Universal Pre-Import Gate & `BalanceImportService`) i RTM och fasplan samt kopplade Fas 1.5 OCR/Vision-staging till samma gate och dispatcher. |
 | v1.7 | 2026-12-25 | Markerade samtliga leveranser i **Fas 1.4.5** (37-tabellers schema + migrationsfil, `TabularFileExtractor`, `ImportProfileMatcher`, `ImportFormatAnalyzer`, `UniversalImportGate`, `CanonicalImportDispatcher`, `BalanceImportService`, endpoints `/api/import/{universal,universal-confirm,profiles}.php`, `import.js` & `tests/verify_phase1_4_5.php`) som levererade. |
 | v1.8 | 2026-12-25 | Markerade `FR-4.4` (PDF- och skärmdumpsimport via MindStudio `extract_document_rows`, `bcmath`-saldokontroll och redigerbar staging i tvåspårsmodellen) som levererad i v0.8.0. |
+| v1.9 | 2026-12-25 | Markerade samtliga leveranser i **Fas 1.5** (`PC-Dashboard`, `3-nivåers drill-down`, `AI-chatt` med `finance_chat`, `Live AI-kostnadsvy` & `tests/verify_phase1_5.php`) som levererade samt **Fas 1 (v1.0.0)** som komplett. |

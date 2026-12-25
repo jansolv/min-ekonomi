@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.8)
+# UI Design Guidelines: Min Ekonomi (v1.9)
 
-> **Version:** v1.8 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.9 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -77,21 +77,22 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 
 ## 5. Kärnkomponenter & Interaktionsmönster
 
-### 5.1 Landningssida — PC-Dashboard (`/`)
+### 5.1 Landningssida — PC-Dashboard (`/` via `dashboard.js` & `js/charts.js`)
+0. **Global kontrollrad:** Årsväljare, Period (`Hittills i år (YTD)` | `Vald månad` | `Helår`), Budgetversion (`Aktuell` | `Ursprunglig v1`), toggles för **Exkl./Inkl. extraordinära ⚡** och **Inkl. fastigheter & bolån**, samt snabbknapp **Fråga AI om denna vy** (öppnar AI-drawer med aktuella filter).
 1. **KPI-rad (5 lika breda kort i `grid-cols-5 gap-4`):**
-   * *Nettoförmögenhet*, *Disponibel likviditet*, *Periodens resultat vs. budget*, *Helårsprognos resultat* samt *Investeringar & Sparande*.
-   * Varje kort har: Etikett (överst), huvudvärde (`tabular-nums`), en sekundär jämförelserad (t.ex. `+12 340 kr mot budget` eller `+6,4 % i år`) och en subtil sparkline eller statusprick.
-2. **Huvudyta (2-kolumnslayout, 8/4-split på widescreen):**
-   * **Vänster (8 kolumner):** *Budget vs. Utfall & Helårsprognos per huvudkategori* (horisontellt eller grupperat stapeldiagram i ApexCharts + klickbar tabell direkt under).
-   * **Höger (4 kolumner):**
-     * **Åtgärdskort** (överst om åtgärder finns): direktknappar till *Granska X AI-förslag*, *X karantänrader* och *Senaste importdatum per konto*.
-     * **Balans- & Kontostatus:** Kompakt grupperad lista (*Bank & Kreditkort*, *Investeringar*, *Fordringar*, *Bolån & Skulder*) med maskade suffix och grön/gul avstämningsprick.
-3. **Bottenrad (full bredd):** Trendkurva (ApexCharts area/line) med flikar för *Likviditet över tid* och *Nettoförmögenhet över tid*.
+   * *Inkomster*, *Utgifter*, *Helårsprognos resultat*, *Sparkvot (%)* samt *Nettoförmögenhet & Likviditet*.
+   * Varje kort har: Etikett (överst), huvudvärde (`tabular-nums`), en sekundär jämförelserad med semantisk färgkodning (`emerald`/`rose`) och avvikelse i kr / %.
+2. **Huvudyta (2-kolumnslayout):**
+   * **Vänster (bredare):** *Budget vs. Utfall & Helårsprognos per huvudkategori* — tabell med horisontella förbrukningsstaplar och inline-expandering (Nivå 1 → Nivå 2).
+   * **Höger:**
+     * **Åtgärdskort:** antal okategoriserade, granskningsflaggade (`always_review`), karantänrader, väntande `import_staging_sessions` samt saknade avstämningar med direktlänkar.
+     * **Kassaflöde & Ackumulerad prognos** (ApexCharts via `js/charts.js`).
+3. **Bottenrad:** **Balans- & Kontostatus** grupperad i de 6 kontoklasserna med maskade suffix och grön/gul avstämningsprick samt **Likviditets- & Nettoförmögenhetskurva** (ApexCharts).
 
 ### 5.2 3-nivåers Drill-down
-* **Nivå 1 (Dashboard):** Klick på en huvudkategori (t.ex. *Hus kostnader*) öppnar/expanderar Nivå 2.
-* **Nivå 2 (Underkategorivy / Slide-over eller delvy):** Visar alla underkategorier (t.ex. *Hus - el*, *Hus - sopor*, *Lån - hus*) med månad-för-månad-staplar (Budget vs. Utfall) och helårsprognos.
-* **Nivå 3 (Filtrerad transaktionslista):** Klick på en underkategori (eller specifik månad) filtrerar direkt till berörda transaktioner med kvarvarande brödsmula längst upp och möjlighet att redigera direkt på raden utan sidomladdning.
+* **Nivå 1 (Dashboard):** Klick på en huvudkategori (t.ex. *Hus kostnader*) fäller ut Nivå 2 inline i samma tabell.
+* **Nivå 2 (Underkategorier inline):** Visar alla underkategorier (t.ex. *Hus - el*, *Hus - sopor*, *Lån - hus*) med budget, utfall, avvikelse och helårsprognos.
+* **Nivå 3 (Filtrerad transaktionslista i `/transactions`):** Klick på en underkategori navigerar till `/transactions` med URL-parametrar (`year`, `month`, `category_group_id`, `category_id`, `include_extraordinary`, `needs_review`), tydlig brödsmulebanner **← Tillbaka till Ekonomiöversikt** + rensningsknapp och möjlighet att redigera poster inline.
 
 ### 5.3 Transaktionstabell, Granskningskö & Inline-åtgärder (`/transactions`)
 * **Flikar överst:** `Alla transaktioner` | `Att granska (antal)` | `Extraordinära` | `Interna överföringar`.
@@ -108,7 +109,7 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 * **12-månaders matris:** Låst vänsterkolumn (`sticky left-0`) med *Huvudkategori / Underkategori*, 12 smala månadskolumner (`Jan`–`Dec`) samt låsta högerkolumner (`Helår`, `Snitt/mån`, `Prognos`).
 * **Tangentbordsnavigering:** Piltangenter och `Tab`/`Enter` för att redigera celler som i Excel, plus radmeny (`⋯`) med *Samma alla månader* och *Fördela kvartalsvis* samt summeringsrader längst ned (*Totala intäkter*, *Totala utgifter*, *Budgeterat resultat*, *Sparande*, *Sparkvot*).
 * **Visuell indikation av budgetrevidering:** Vid aktiv revidering (t.ex. `v2` från 1 juli) visas en tunn vertikal streckad linje (`border-l-2 border-dashed border-teal-500`) mellan `Jun` och `Jul` samt en diskret versionsbadge (`v2 fr.o.m. jul`). En toggle överst låter användaren växla mellan *Aktuell budget* och *Jämför med ursprunglig budget (v1)*.
-* **Inställningar (`/admin`):** Flikindelad PC-vy för `FAMILY_ADMIN` (*Konton & Saldon*, *Kategorier*, *Kategoriseringsregler*, *Excel Seed-import*, *Familjemedlemmar*, *Session & Säkerhet*), där konton grupperas efter de 6 kontoklasserna med maskade suffix och grön/gul avstämningsindikator, och regler kan filtreras och konfigureras med beloppsintervall, konto, månadsmask och `always_review`.
+* **Inställningar (`/admin`):** Flikindelad PC-vy för `FAMILY_ADMIN` (*Konton & Saldon*, *Kategorier*, *Kategoriseringsregler*, *Excel Seed-import*, *Familjemedlemmar*, *AI-användning & Kostnad*, *Session & Säkerhet*), där konton grupperas efter de 6 kontoklasserna med maskade suffix och grön/gul avstämningsindikator, och regler kan filtreras och konfigureras med beloppsintervall, konto, månadsmask och `always_review`. Fliken **AI-användning & Kostnad** (visas som **Min AI-användning** för `FAMILY_MEMBER`) innehåller KPI-kort (denna månad, YTD, antal anrop), staplad ApexCharts-månadsgraf per workflow samt detaljtabeller per workflow och användare (USD + estimerad SEK).
 
 ### 5.5 Enhetlig Import, Universal Pre-Import Gate, Formatprofiler & OCR-Staging (`/import`)
 * **Enhetlig tvåspårs-drag-and-drop-zon överst på `/import` *(Fas 1.4.5 / v0.8.0)*:** Accepterar `.csv`, `.xlsx`, `.xlsm`, `.txt` (Spår 1: automatisk profil, 0 AI-tokens efter första gången) samt `.pdf`, `.png`, `.jpg`, `.jpeg`, `.webp` (Spår 2: AI-dokumentextraktion med `bcmath`-saldokontroll och obligatorisk granskning) utan krav på manuell bankflik. När ett känt tabellformat känns igen direkt visas en diskret grön badge (t.ex. `Känd profil: Nordnet · Investeringstransaktioner · 0 AI-tokens`).
@@ -130,10 +131,10 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 * **Kontomatris & OMXSPI-graf:** Klickbara kontokort (filtrerar innehavstabell) bredvid en ApexCharts-linjegraf (*Familjens portfölj* vs. *OMXSPI*, Index = 100).
 * **Innehavstabell & Detaljvy:** Visar sammanslagna `Parent_Asset_ID`-poster (`+N historisk ISIN`), switch **Visa avslutade innehav (`EXITED`)**, `tabular-nums`, högerjusterade belopp samt radklick till `/investments/asset/{id}` med kurshistorik och komplett transaktions-/corporate action-tabell.
 
-### 5.7 AI-Chatt (Slide-Over Drawer & `/chat`)
-* **Slide-over (`440px` bred på PC):** Glider in från höger ovanpå valfri vy så användaren kan ställa frågor om siffrorna hen tittar på, med knapp för att expandera till helskärm `/chat`.
-* **Kontroller i chatt-huvudet:** 3-läges modellväljare (`Auto` | `Enkel` | `Djupanalys`), ny chatt-knapp och diskret kostnadsindikator för sessionen.
-* **Diagram & Siffror i svar:** Stöd för upp till 4 inline ApexCharts-diagram per svar med samma färgpalett och `tabular-nums`-formatering som övriga appen.
+### 5.7 AI-Chatt (Slide-Over Drawer & `/chat` via `chat.js`)
+* **Helvy (`/chat`):** Vänsterkolumn med konversationshistorik och knapp **Ny chatt**; huvudområde med XSS-säker Markdown-rendering (endast vitlistade HTML-element), upp till **4 inline ApexCharts-diagram per svar** (`bar`, `horizontal_bar`, `line`, `area`, `donut` via `js/charts.js`), klickbara `follow_up_suggestions`-chips samt diskret kostnadsbadge per svar.
+* **Slide-over-drawer (`max-w-[520px]` på PC):** Glider in från höger ovanpå valfri vy via topbaren eller Dashboard-knappen *Fråga AI om denna vy* och delar exakt samma `ChatService`/historik och `js/charts.js`-rendering, med knapp för att expandera till `/chat`.
+* **Kontroller i chatt-huvudet:** 3-läges modellväljare (`Snabb` | `Standard` | `Djupanalys`), ny chatt-knapp och kostnadsindikator.
 
 ### 5.8 Systemadministration & Globala importmallar (`/sysadmin` via `sysadmin.js`)
 * **Fliknavigering:** Under den mörka `slate-900`-bannern växlas mellan `Familjer & Inbjudningar` och `Globala importmallar` (med antal-badge och `amber`-indikator när nya befordringsbara familjeprofiler finns).
@@ -178,3 +179,4 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 | v1.6 | 2026-12-25 | Uppdaterade avsnitt 5.5 för enhetlig drag-and-drop-import, 2-stegs **Universal Pre-Import Gate** (Steg A: Format & live-förhandsvisning av 5 rader, Steg B: Konton & källa med 3 åtgärdsval) samt tabellvy för **Formatprofiler & Alias** (Fas 1.4.5). |
 | v1.7 | 2026-12-25 | Dokumenterade badgen **Global mall** och snabbknappen **Publicera globalt** i avsnitt 5.5 (`/import`) samt lade till avsnitt 5.8 för fliken **Globala importmallar** i `/sysadmin` (`sysadmin.js`). |
 | v1.8 | 2026-12-25 | Uppdaterade avsnitt 5.5 med tvåspårs-drag-and-drop-zon, **Saldokontroll-badge** (`bcmath`), redigerbar radtabell och gröna matchade kontokort för Spår 2 (`AI_DOCUMENT` / PDF & skärmdumpar). |
+| v1.9 | 2026-12-25 | Synkade designriktlinjerna för **Fas 1.5 (v1.0.0)**: PC-Dashboard med global kontrollrad och 5 KPI-kort (`dashboard.js`), inline 3-nivåers drill-down med brödsmulebanner i `/transactions`, AI-chatt (`/chat` + `max-w-[520px]` drawer, `Snabb`/`Standard`/`Djupanalys`, XSS-säker Markdown & upp till 4 inline ApexCharts via `js/charts.js`) samt fliken **AI-användning & Kostnad** / **Min AI-användning** i `/admin`. |

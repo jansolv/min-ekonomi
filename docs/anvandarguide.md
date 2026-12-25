@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.18)
+# Användarguide: Min Ekonomi (v1.19)
 
-> **Version:** v1.18 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.19 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -22,8 +22,15 @@
   - Sidomenyn till vänster (224 px) kan fällas ihop till kompakt ikonläge (64 px) med menyknappen högst upp till vänster.
   - Tangentbordet `Esc` stänger öppna menyer och sidopaneler.
 
-## 2. Ekonomiöversikt (Dashboard)
-- KPI-kort, globala filter (period, *Exkl./Inkl. extraordinära*, *Inkl. fastigheter/bolån*) och 3-nivåers drill-down. *(Fylls i vid Fas 1.5)*
+## 2. Ekonomiöversikt (Dashboard — `FAMILY_ADMIN`, `FAMILY_MEMBER`)
+- **Global kontrollrad:** Välj **År**, **Period** (*Hittills i år (YTD)*, *Vald månad* eller *Helår*) och **Budgetversion** (*Aktuell* eller *Ursprunglig v1*). Använd reglagen **Inkl. extraordinära ⚡** för att inkludera/exkludera engångsposter i budgetjämförelsen och **Inkl. fastigheter & bolån** för att styra balansräkningen i nettoförmögenheten.
+- **5 KPI-kort:** Ger direkt överblick över **Inkomster**, **Utgifter** (exkl. interna överföringar), **Helårsprognos resultat**, **Sparkvot (%)** samt **Nettoförmögenhet & Likviditet** (med automatisk prioritetsregel mot dubbelräkning på investeringskonton).
+- **3-nivåers Drill-down (*Budget vs. Utfall & Helårsprognos*):**
+  1. **Nivå 1 (Huvudkategorier):** Se budget, utfall, avvikelse och helårsprognos med horisontella förbrukningsstaplar.
+  2. **Nivå 2 (Underkategorier):** Klicka på en huvudkategori för att fälla ut samtliga underkategorier direkt i tabellen.
+  3. **Nivå 3 (Transaktioner):** Klicka på en underkategori för att hoppa direkt till `/transactions` förfiltrerat på rätt kategori och period, med en tydlig **← Tillbaka till Ekonomiöversikt**-banner överst.
+- **Åtgärdskort, Kassaflöde & Balansstatus:** Högerkolumnen listar väntande åtgärder (okategoriserade, granskningsflaggade, karantänrader, väntande staging-sessioner och saknade avstämningar) med direktlänkar, samt en ApexCharts-graf för månadsvis kassaflöde & ackumulerad prognos. Längst ned visas **Balans- & Kontostatus** för de 6 kontoklasserna med maskade kontosuffix och grön/gul avstämningsprick samt likviditets-/nettoförmögenhetskurvan.
+- **Snabbfråga till AI:** Klicka på **Fråga AI om denna vy** i kontrollraden för att öppna AI-chattens sidopanel med dina aktuella filter förvalda.
 
 ## 3. Konton, Skulder & Fordringar (`/admin` → *Konton & Saldon*)
 - **Läsa konton (`FAMILY_ADMIN`, `FAMILY_MEMBER`):**
@@ -130,8 +137,15 @@
   - Både aktier, fonder (`FUND`), ETF:er och certifikat stöds i `positioner.csv`; när en fil saknar egen `Kurs`-kolumn beräknas NAV-kursen automatiskt (`Marknadsvärde / Volym`) så att fonders marknadsvärde och senaste kurs visas direkt.
   - Klicka på **Synka kurser nu** (`FAMILY_ADMIN` / `SYSTEM_ADMIN`) för att manuellt hämta senaste kurser (inkl. Financial Times NAV för fonder) och valutakurser mot SEK; misslyckad extern hämtning skriver aldrig över värdet med `0 kr`. Daglig automatisk synk kan köras via `/cron/sync_prices.php`.
 
-## 8. AI-Chatt & Kostnadskontroll
-- Använda slide-over-chatten, välja modell-läge (*Auto / Enkel / Djupanalys*) och följa AI-kostnader. *(Fylls i vid Fas 1.5)*
+## 8. AI-Chatt & Live AI-kostnadsvy
+- **AI-Chatt (`/chat` & global slide-over-drawer — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - Öppna chatten som sidopanel från topbaren (eller via **Fråga AI om denna vy** på Översikt) för att ställa frågor ovanpå valfri sida, eller använd helvyn **AI-Chatt** (`/chat`) i sidomenyn för att bläddra i konversationshistorik och starta en **Ny chatt**.
+  - **3 modelllägen:** Välj mellan **Snabb** (korta frågor och lägst kostnad), **Standard** (balanserad vardagsanalys) och **Djupanalys** (djupare genomgång av trender och portfölj).
+  - **Interaktiva svar & integritet:** AI svarar utifrån en PII-tvättad sammanfattning (inga hela kontonummer, personnummer eller råa transaktionsrader lämnar servern), kan visa upp till **4 interaktiva grafer** direkt i svaret, ger klickbara följdfrågor och visar den faktiska AI-kostnaden per svar. Samtliga chattmeddelanden lagras krypterat med AES-256-GCM per familj.
+- **Live AI-kostnadsvy (`/admin`):**
+  - **`FAMILY_ADMIN` (*Inställningar → AI-användning & Kostnad*):** Ser familjens totala AI-kostnad (denna månad, hittills i år och antal anrop), månadsgraf per workflow (`CATEGORIZE_BATCH`, `ANALYZE_IMPORT_FORMAT`, `EXTRACT_DOCUMENT_ROWS`, `FINANCE_CHAT`) samt detaljtabeller per workflow och användare (i USD och estimerad SEK).
+  - **`FAMILY_MEMBER` (*Inställningar → Min AI-användning*):** Ser enbart sin egen AI-användning och kostnad (aldrig övriga medlemmars).
+  - **`SYSTEM_ADMIN`:** Ser endast aggregerad systemkostnad per familj — aldrig privata prompts eller transaktioner.
 
 ## 9. Systemadministration (Endast `SYSTEM_ADMIN`)
 Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sysadmin`) i vänstermenyn och markeras med en mörk toppbar (`slate-900` + gul `SYSTEM_ADMIN`-badge).
@@ -183,3 +197,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.16 | 2026-12-25 | Uppdaterade Avsnitt 5 med den enhetliga självlärande importmotorn (Fas 1.4.5): drag-and-drop utan bankflik, 2-stegs Universal Pre-Import Gate, RBAC för `FAMILY_ADMIN`/`FAMILY_MEMBER`, fliken **Formatprofiler & Alias** samt rollback för `ACCOUNT_BALANCES`. |
 | v1.17 | 2026-12-25 | Dokumenterade `SYSTEM_ADMIN`-flödet för globala importmallar i Avsnitt 9 (`/sysadmin` → *Globala importmallar*: befordran, redigering, aktivering/inaktivering, JSON-export/import och radering) samt snabbknappen **Publicera globalt** och badgen **Global mall** i Avsnitt 5. |
 | v1.18 | 2026-12-25 | Uppdaterade Avsnitt 5 med tvåspårsimporten: skillnaden mellan Spår 1 (CSV/Excel med formatprofiler) och Spår 2 (PDF/skärmdumpar med AI-extraktion, `bcmath`-saldokontroll, inline-redigering och rollback). |
+| v1.19 | 2026-12-25 | Fyllde i Avsnitt 2 (*Ekonomiöversikt & 3-nivåers drill-down*) och Avsnitt 8 (*AI-Chatt `/chat` + slide-over drawer med 3 modelllägen & Live AI-kostnadsvy i `/admin`*) för **Min Ekonomi v1.0.0 (Fas 1.5)**. |

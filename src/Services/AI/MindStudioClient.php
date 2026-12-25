@@ -448,6 +448,144 @@ final class MindStudioClient
     }
 
     /**
+     * Anropar MindStudio-flödet `finance_chat` (Fas 1.5) med deterministisk, PII-tvättad familjekontext
+     * och max 8 föregående meddelanden.
+     *
+     * @param array<string, mixed> $familyContext
+     * @param list<array{role: string, content: string}> $history
+     * @return array{
+     *   chat_result: array<string, mixed>,
+     *   model_name: string,
+     *   model_mode: string,
+     *   tokens_in: int,
+     *   tokens_out: int,
+     *   usage: array<string, mixed>
+     * }
+     */
+    public function financeChat(
+        TenantContext $ctx,
+        string $modelMode,
+        array $familyContext,
+        array $history,
+        string $userMessage
+    ): array {
+        $familyId = $ctx->requireFamilyId();
+
+        $allowedModes = ['fast', 'standard', 'deep'];
+        $safeMode = strtolower(trim($modelMode));
+        if (!in_array($safeMode, $allowedModes, true)) {
+            $safeMode = 'standard';
+        }
+
+        $scrubbedContext = PiiScrubber::scrubArray($familyContext);
+        $scrubbedHistory = [];
+        foreach (array_slice($history, -8) as $h) {
+            if (!is_array($h)) {
+                continue;
+            }
+            $scrubbedHistory[] = [
+                'role'    => strtoupper((string) ($h['role'] ?? 'USER')),
+                'content' => PiiScrubber::scrubString((string) ($h['content'] ?? '')),
+            ];
+        }
+        $scrubbedMessage = PiiScrubber::scrubString(trim($userMessage));
+
+        $contextJson = json_encode($scrubbedContext, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $historyJson = json_encode($scrubbedHistory, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($contextJson === false || $historyJson === false) {
+            throw new RuntimeException('Kunde inte JSON-koda chattkontext till MindStudio finance_chat.');
+        }
+
+        $workflow = Config::isLoaded()
+            ? (string) Config::get(
+                'mindstudio.chat_workflow',
+                Config::get('mindstudio.workflows.finance_chat', 'finance_chat')
+            )
+            : 'finance_chat';
+        $appId = Config::isLoaded() ? (string) Config::get('mindstudio.app_id', '') : '';
+
+        $payload = [
+            'appId'              => $appId,
+            'workflow'           => $workflow,
+            'includeBillingCost' => true,
+            'variables'          => [
+                'model_mode'          => $safeMode,
+                'family_context_json' => $contextJson,
+                'history_json'        => $historyJson,
+                'user_message'        => $scrubbedMessage,
+            ],
+        ];
+
+        $startedAt = microtime(true);
+        try {
+            $response = $this->postJson('/apps/run', $payload);
+            $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
+
+            if (($response['success'] ?? null) !== true) {
+                $errMsg = 'MindStudio returnerade success=false';
+                if (isset($response['error']['message']) && is_string($response['error']['message'])) {
+                    $errMsg = $response['error']['message'];
+                } elseif (isset($response['error']) && is_string($response['error']) && $response['error'] !== '') {
+                    $errMsg = $response['error'];
+                } elseif (isset($response['message']) && is_string($response['message']) && $response['message'] !== '') {
+                    $errMsg = $response['message'];
+                }
+                throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
+            }
+
+            $modelName = (string) ($response['model'] ?? $response['model_name'] ?? ('mindstudio:' . $workflow));
+            $tokensIn = (int) ($response['usage']['tokensIn'] ?? $response['usage']['tokens_in'] ?? 0);
+            $tokensOut = (int) ($response['usage']['tokensOut'] ?? $response['usage']['tokens_out'] ?? 0);
+            $rawCost = $response['billingCost']
+                ?? $response['usage']['costUsd']
+                ?? $response['usage']['cost_usd']
+                ?? '0.000000';
+            $costUsd = AiUsageLogger::parseBillingCostUsd($rawCost);
+
+            $chatResult = $this->extractJsonObjectFromResult($response, 'chat_result');
+
+            $logged = $this->usageLogger->log(
+                $familyId,
+                $ctx->userId,
+                'FINANCE_CHAT',
+                $modelName,
+                $tokensIn,
+                $tokensOut,
+                $costUsd,
+                $latencyMs,
+                'SUCCESS',
+                null,
+                $safeMode
+            );
+
+            return [
+                'chat_result' => $chatResult,
+                'model_name'  => $modelName,
+                'model_mode'  => $safeMode,
+                'tokens_in'   => $tokensIn,
+                'tokens_out'  => $tokensOut,
+                'usage'       => $logged,
+            ];
+        } catch (Throwable $e) {
+            $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
+            $this->usageLogger->log(
+                $familyId,
+                $ctx->userId,
+                'FINANCE_CHAT',
+                null,
+                0,
+                0,
+                '0.000000',
+                $latencyMs,
+                'ERROR',
+                mb_substr($e->getMessage(), 0, 64),
+                $safeMode
+            );
+            throw $e;
+        }
+    }
+
+    /**
      * @param array<string, mixed> $response
      * @return array<string, mixed>
      */

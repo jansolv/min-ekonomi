@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.22)
+# Arkitekturspecifikation: Min Ekonomi (v1.23)
 
-> **Version:** v1.22 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.23 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -8,7 +8,7 @@ Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för *
 * **Driftmiljö:** Miss Hosting cPanel (Apache/LiteSpeed, PHP 8.2+, MySQL 8.0 / MariaDB 10.6+, Cron, SMTP).
 * **Backend:** Ren **PHP 8.2+ med 0 `vendor/`-beroenden** (inbyggd `openssl`, `hash_hkdf`, `hash_hmac`, `bcmath`, `ZipArchive`, `SimpleXML`, `zlib`, `curl`, `PDO`).
 * **Frontend:** HTML5, **Tailwind CSS** (Nordisk Fintech-stil, `tabular-nums`, svensk tal-/datumformatering), Vanilla JS (SPA med rotrelativa sökvägar) och **ApexCharts.js**. Optimerad för PC (≥ 1280px) i Fas 1; separat mobilvy i Fas 2.
-* **AI-lager:** MindStudio API v2 (cURL) för fyra avgränsade uppgifter i Fas 1: (1) batchad transaktionskategorisering (`categorize_batch`), (2) självlärande importformatanalys vid nytt eller ändrat tabellformat (`analyze_import_format`, Spår 1), (3) AI-dokumentextraktion för PDF-dokument och skärmdumpar (`extract_document_rows`, Spår 2 med deterministisk `bcmath`-saldokontroll) samt (4) interaktiv ekonomi- och portföljchatt (Fas 1.5).
+* **AI-lager:** MindStudio API v2 (cURL) för fyra avgränsade uppgifter i Fas 1: (1) batchad transaktionskategorisering (`categorize_batch`), (2) självlärande importformatanalys vid nytt eller ändrat tabellformat (`analyze_import_format`, Spår 1), (3) AI-dokumentextraktion för PDF-dokument och skärmdumpar (`extract_document_rows`, Spår 2 med deterministisk `bcmath`-saldokontroll) samt (4) interaktiv ekonomi- och portföljchatt (`finance_chat`, Fas 1.5).
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
@@ -97,7 +97,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 | **4. Banktransaktioner & Regler** *(5)* | `bank_transactions`, `transaction_splits`, `categorization_rules`, `ai_categorization_suggestions`, `transfer_links` | `bank_transactions`: `account_id`, `import_batch_id`, `booking_date`, `description_clean`, `amount_sek`, `running_balance_sek`, `intra_day_seq`, `row_hash CHAR(64)`, `category_id`, `is_extraordinary`, `extraordinary_note`, `is_internal_transfer`, `review_status`, `raw_row_json` (PII-tvättad). `categorization_rules`: `priority`, `match_type`, `pattern`, `account_id`, `min_amount`, `max_amount`, `month_mask`, `target_category_id`, `always_review`. |
 | **5. Import & Staging** *(5)* | `import_batches`, `import_staging_rows`, `column_header_aliases`, `import_profiles` *(1.4.5)*, `import_staging_sessions` *(1.4.5)* | `import_batches` innehåller `import_profile_id` (`INT UNSIGNED NULL`, FK till `import_profiles.id`) samt stöd i `source_type` för `ACCOUNT_BALANCES`, `UNIVERSAL_IMPORT`, `AI_DOCUMENT` och `VISION_OCR` (samt rollback i `BankImportService::rollbackBatch()`). `import_profiles`: `id`, `family_id` (`NULL` = global systemmall), `source_name`, `file_kind` (`ENUM('CSV','XLSX','PDF_TEXT','OCR_VISION')`), `target_domain`, `format_fingerprint CHAR(64)`, `profile_json`, `default_account_id NULL`, `is_verified TINYINT(1)`. `import_staging_sessions`: `file_kind` (`ENUM('CSV','XLSX','PDF_TEXT','PDF_AI','OCR_VISION')`), `proposed_profile_json`, `payload_enc MEDIUMTEXT` (AES-256-GCM via `CryptoService`), `gate_reasons_json`, `status`, `expires_at` (24 h TTL). |
 | **6. Investeringar (Familj)** *(5)* | `family_assets`, `investment_transactions`, `position_snapshots`, `investment_performance_snapshots`, `transaction_type_mappings` | Okalens 20-beteendens modell (`parent_asset_id`, `canonical_behavior_code`, `row_hash`, `raw_row_json`) isolerad per `family_id` och kopplad till familjens inkluderade `accounts.id`. |
-| **7. Global Marknadsdata & AI** *(6)* | `global_assets`, `daily_prices`, `fx_rates`, `ai_usage_logs`, `chat_sessions`, `chat_messages` | `global_assets`, `daily_prices` och `fx_rates` delas mellan alla familjer (1 kurssynk per ISIN/ticker). `ai_usage_logs` spårar kostnad i USD & SEK per `family_id`, `user_id` och `workflow_type` (inkl. `ANALYZE_IMPORT_FORMAT` och `EXTRACT_DOCUMENT_ROWS`). |
+| **7. Global Marknadsdata & AI** *(6)* | `global_assets`, `daily_prices`, `fx_rates`, `ai_usage_logs`, `chat_sessions`, `chat_messages` | `global_assets`, `daily_prices` och `fx_rates` delas mellan alla familjer (1 kurssynk per ISIN/ticker). `ai_usage_logs` spårar kostnad i USD & SEK per `family_id`, `user_id`, `workflow_type` (`CATEGORIZE_BATCH`, `ANALYZE_IMPORT_FORMAT`, `EXTRACT_DOCUMENT_ROWS`, `FINANCE_CHAT`) och `model_mode VARCHAR(20) NULL`. `chat_sessions.model_mode` stöder `fast`/`standard`/`deep` (plus bakåtkompatibla `AUTO`/`SIMPLE`/`DEEP`). `chat_messages` lagrar AES-256-GCM-krypterat innehåll via `CryptoService::encryptString()`/`decryptString()`, `follow_up_json` och `model_mode`. |
 
 *(I Fas 2 tillkommer Okalens tabeller för djupanalys och nyheter: `reports`, `report_files`, `asset_news`, `asset_news_links`, `weekly_newsletters` — samtliga med `family_id`.)*
 
@@ -158,12 +158,21 @@ Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar sam
 * Extraordinära poster (`is_extraordinary = 1`) exkluderas i standardvyn för *Budget vs. Utfall* och *Helårsprognos*, men inkluderas alltid i faktiska kontosaldon och kassaflöde.
 * Alla summor, avvikelser, sparkvoter och prognoser beräknas med `bcmath` (0 AI-tokens).
 
+### 4.3.1 Dashboard, 3-nivåers Drill-down, AI-Chatt & Live AI-kostnadsvy *(Fas 1.5)*
+* **`DashboardAnalyticsService.php` (`GET /api/dashboard/overview.php`):** Deterministisk `bcmath`-aggregering för aktiv `family_id` utifrån `year`, `month`, `period_mode` (`YTD`/`MONTH`/`FULL_YEAR`), `include_extraordinary`, `include_real_estate` och `budget_version` (`current`/`initial`). Returnerar 5 KPI-kort, Budget vs. Utfall & Helårsprognos per `category_groups` inkl. inline `subcategories` (Nivå 1 → 2), `monthly_cashflow`, `net_worth_series` (med prioritetsregel mot dubbelräkning på `INVESTMENT`), 6 kontoklasser med maskade suffix och avstämningsstatus samt `action_items`. Nivå 3 kopplas till `/transactions` via `TransactionService` (`category_group_id`, `year`, `month`, `include_extraordinary`, `needs_review`) och aliaset `/api/transactions/list.php`.
+* **SQL-portabilitet:** Standard-SQL (`SUBSTR(bt.booking_date, 6, 2)` i `BudgetAndForecastEngine` och `CASE ... END` i `AccountService`) används istället för MySQL-specifika `MONTH()`/`FIELD()` så deterministiska beräkningar fungerar identiskt i MySQL 8 och SQLite CLI-tester.
+* **`ChatContextBuilder.php` & `ChatService.php` (`POST /api/chat/send.php`, `GET/POST/DELETE /api/chat/history.php`):**
+  * `ChatContextBuilder` bygger kompakt, deterministisk och PII-tvättad `family_context_json` (`as_of_date`, `period`, `kpis`, `budget_by_group`, `top_subcategories`, `monthly_cashflow`, `accounts_summary` med maskade suffix, `investments_summary` med topp-15 innehav) — **0** hela kontonummer, personnummer eller råa transaktionsrader.
+  * `ChatService` validerar `model_mode` (`fast`/`standard`/`deep`), hämtar de senaste 8 meddelandena (dekrypterade via `CryptoService::decryptString()` och PII-tvättade) och anropar `MindStudioClient::financeChat()` (`workflow: 'finance_chat'`, `includeBillingCost: true`).
+  * Defensiv sanitisering av `result.chat_result`: validerar `answer_markdown`, `follow_up_suggestions` (max 4 strängar) och `charts` (max 4 objekt, `type` ∈ `['bar','horizontal_bar','line','area','donut']`, `unit` ∈ `['SEK','%','antal']`, identiska serielängder och icke-negativa `donut`-värden). Meddelanden lagras krypterat med AES-256-GCM via `CryptoService::encryptString()`/`decryptString()` och kostnaden loggas i `ai_usage_logs` (`workflow_type = 'FINANCE_CHAT'`, `model_mode`).
+* **`AiUsageService.php` (`GET /api/admin/ai-usage.php`):** Live AI-kostnadsrapport per månad, workflow och användare (USD + estimerad SEK via växelkurs) med strikt RBAC: `FAMILY_ADMIN` ser hela familjens aggregerade förbrukning, `FAMILY_MEMBER` ser enbart sin egen och `SYSTEM_ADMIN` kan begära `scope=system` för systemaggregat utan privata prompts eller transaktioner.
+
 ### 4.4 Katalogstruktur på Miss Hosting
 ```text
 /VERSION                      # Applikationens SemVer-version (Single Source of Truth, följer med FTPS-deploy)
 /config/
   .env.php                    # DB, MindStudio, SMTP, APP_ENC_ACTIVE_KEY_ID, APP_ENC_KEYS, APP_BIDX_KEY (chmod 600)
-  .env.example.php            # Inkl. analyze_import_workflow, extract_document_workflow = 'extract_document_rows', extract_max_file_bytes (10 MB) & import_auto_confidence = 90
+  .env.example.php            # Inkl. analyze_import_workflow, extract_document_workflow, chat_workflow = 'finance_chat', extract_max_file_bytes (10 MB) & import_auto_confidence = 90
 /cron/
   .htaccess                   # Require all denied
   bootstrap_sysadmin.php      # Engångsskript (CLI/Cron) för att skapa första SYSTEM_ADMIN
@@ -175,6 +184,7 @@ Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar sam
   /migrations/
     2026_12_25_phase1_4_5_universal_import.sql   # Idempotent migrering 34 -> 37 tabeller (phpMyAdmin)
     2026_12_25_two_track_ai_document_import.sql  # Utökar ENUM för EXTRACT_DOCUMENT_ROWS, PDF_AI & AI_DOCUMENT
+    2026_12_25_phase1_5_dashboard_chat_usage.sql # Utökar ai_usage_logs (FINANCE_CHAT, model_mode), chat_sessions & chat_messages (follow_up_json, model_mode)
 /public/                      # Webbrot
   .htaccess                   # SPA-routing + riktig 404 för saknade /api/ och /assets/ + skydd av dolda filer
   index.html
@@ -186,11 +196,14 @@ Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar sam
     /categories/              # index (GET med användningsstatistik/can_delete, POST/PATCH, DELETE permanent radering av oanvända poster, action=rollback_standard_template & svensk standardmall 13/43)
     /family/                  # members (familjemedlemmar & inbjudningar)
     /import/                  # excel-seed, reset-seed, bank, avanza, avanza-gate, ignored-accounts, quarantine, rollback (bank + Avanza + ACCOUNT_BALANCES i 1.4.5); Fas 1.4.5: universal.php (enhetlig uppladdning/analys), universal-confirm.php (live-förhandsvisning/bekräfta/avbryt staging), profiles.php (CRUD import_profiles & account_import_aliases)
-    /transactions/            # index (lista/filter + skrivskyddat INVESTMENT-läge för Avanza-konton + manuell pipeline-omkörning), recategorize (regelomkörning + dry_run + valfri AI), review (VERIFIED/MANUAL + skapa regel), split (CRUD transaction_splits med bcmath-validering), update (is_extraordinary + note)
+    /transactions/            # index/list (lista/filter inkl. drill-down-parametrar + skrivskyddat INVESTMENT-läge + manuell pipeline-omkörning), recategorize, review, split, update
+    /dashboard/               # overview (5 KPI:er, Budget vs. Utfall inkl. Nivå 2, kassaflöde, 6 kontoklasser, nettoförmögenhet & åtgärdskort)
+    /chat/                    # send (finance_chat + krypterad historik + diagramsanitisering), history (sessioner, ny chatt, radera)
+    /admin/                   # ai-usage (live AI-kostnadsvy med RBAC för FAMILY_ADMIN, FAMILY_MEMBER & SYSTEM_ADMIN)
     /rules/                   # index (CRUD categorization_rules inkl. kontextuella villkor)
     /budget/                  # index (matris & helårsprognos), revisions (v2+ & kopiera föregående år)
     /investments/             # overview (kontomatris, innehav & OMXSPI-serie), asset (detaljvy + parent_asset_id-historik), sync-prices (POST ADMIN + CSRF)
-  /assets/                    # styles.css, app.js, sysadmin.js, budget.js, recategorize-modal.js, transactions.js, investments.js, import.js, admin.js
+  /assets/                    # styles.css, app.js, js/charts.js, dashboard.js, chat.js, sysadmin.js, budget.js, recategorize-modal.js, transactions.js, investments.js, import.js, admin.js
 /cron/                        # bootstrap_sysadmin.php, backup_db.php, cleanup_tmp_uploads.php, sync_prices.php
 /src/
   bootstrap.php
@@ -201,8 +214,8 @@ Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar sam
     /Transactions/            # CategorizationPipeline, TransferMatcher, SplitService, TransactionService, RuleService
     /Import/                  # XlsxReader, ExcelSeedImporter, BankRowNormalizer, PdfTextExtractor, SkandiabankenImporter, GenericBankCsvImporter, BankImportService, AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, AiDocumentExtractor, TabularFileExtractor, ImportProfileMatcher, ImportFormatAnalyzer, GlobalImportProfileService, UniversalImportGate, CanonicalImportDispatcher, BalanceImportService
     /Investments/             # CorporateActionEngine, PriceSyncService, PortfolioOverviewService
-    /Chat/                    # ChatContextBuilder, ChatService
-    /AI/                      # MindStudioClient, AiUsageLogger
+    /Dashboard/               # DashboardAnalyticsService
+    /AI/                      # MindStudioClient, AiUsageLogger, AiUsageService, ChatContextBuilder, ChatService
 /storage/                     # Samtliga undermappar skyddade med .htaccess Require all denied
   /backups/
   /logs/                      # Bl.a. app_errors.log (PII-tvättad fellogg med spårbart error_id ERR-<hex>, skrivs av Response::logError())
@@ -215,6 +228,8 @@ Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar sam
   verify_phase1_4.php         # CLI-verifiering av AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, CorporateActionEngine, PriceSyncService & PortfolioOverviewService
   verify_phase1_4_5.php       # CLI-verifiering av TabularFileExtractor, ImportProfileMatcher, ImportFormatAnalyzer (mock), UniversalImportGate, CanonicalImportDispatcher & BalanceImportService
   verify_global_profiles.php  # CLI-verifiering av GlobalImportProfileService (RBAC, PII-sanitisering, NULL-dubblettskydd, cross-tenant-matchning & audit_logs)
+  verify_ai_document_import.php # CLI-verifiering av tvåspårsimport Spår 2 (AiDocumentExtractor, bcmath-saldokontroll, BankRowNormalizer)
+  verify_phase1_5.php         # CLI-verifiering av DashboardAnalyticsService, ChatContextBuilder, ChatService, diagramsanitisering & AiUsageService
 ```
 
 ### 4.5 Cron-konvention på Miss Hosting (cPanel)
@@ -260,3 +275,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.20 | 2026-12-25 | Generell förbättring av flersidig bank-PDF-import utan förseedad `PDF_TEXT`-profil: `PdfTextExtractor::extractStructuredDocument()` (sammanfogning av radbrutna beskrivningar, filtrering av upprepade rubriker/sidnummer/sidfötter/lagtext samt `footer_lines`), `BankRowNormalizer::canonicalizeHeaderAlias()`, utökad adress-/namn-PII i `PiiScrubber::scrubForFormatAnalysis()` (`<HOLDER_NAME>`, `<ADDRESS>`, `<POSTAL_CITY>`), `footer_hint` + auto-justering av `header_row_index` (0..25) och rubrikfallback i `ImportFormatAnalyzer`, flerrads-fingeravtryck i `ImportProfileMatcher`, dynamisk `METADATA_CELL`-fallback och exkludering av icke-datarader från `validity_pct` i `CanonicalImportDispatcher` samt syntetiskt 2-sidigt PDF-test i `tests/verify_phase1_4_5.php`. |
 | v1.21 | 2026-12-25 | Lade till `SYSTEM_ADMIN`-funktion för globala importmallar (`GlobalImportProfileService.php`, `/public/api/sysadmin/import-profiles.php`, fliken *Globala importmallar* i `sysadmin.js` och snabbknapp *Publicera globalt* i `import.js`): befordran av verifierade familjeprofiler till `family_id IS NULL` med obligatorisk PII-sanitisering, transaktionellt `NULL`-dubblettskydd (`FOR UPDATE`), strikt matchningsprioritet i `ImportProfileMatcher` (`has_global_match`, exkludering av inaktiverade globala mallar), JSON-export/import, `audit_logs` samt `tests/verify_global_profiles.php`. |
 | v1.22 | 2026-12-25 | Uppgraderade importmotorn till tvåspårsmodell (v0.8.0): `AiDocumentExtractor.php`, `MindStudioClient::extractDocumentRows()` (`extract_document_rows`), deterministisk `bcmath`-saldokontroll (`verifyRunningBalances()`), `finfo` + magic-bytes MIME-kontroll, omedelbar `unlink()`, Spår 2-staging i `UniversalImportGate` (`extraction_mode = 'AI_DOCUMENT'`, sparar aldrig i `import_profiles`), `source_type`-stöd + `normalizeCanonicalBehaviorCode()` i `CanonicalImportDispatcher`, rollback-stöd för `AI_DOCUMENT`/`VISION_OCR` i `BankImportService`, härdad `BankRowNormalizer` (svenska textdatum & Unicode-minus), nya ENUM-värden (`EXTRACT_DOCUMENT_ROWS`, `PDF_AI`, `AI_DOCUMENT`), migreringen `2026_12_25_two_track_ai_document_import.sql`, `.env.example.php`-nycklar (`extract_document_workflow`, `extract_max_file_bytes`) samt `tests/verify_ai_document_import.php`. |
+| v1.23 | 2026-12-25 | Dokumenterade **Fas 1.5 (v1.0.0)**: `DashboardAnalyticsService`, `ChatContextBuilder`, `ChatService`, `AiUsageService`, `MindStudioClient::financeChat()`, `CryptoService::encryptString()/decryptString()`, `finance_chat`-kontraktet, `ai_usage_logs` (`FINANCE_CHAT`, `model_mode`), `chat_sessions`/`chat_messages` (`follow_up_json`, `model_mode`), endpoints `/api/dashboard/overview.php`, `/api/transactions/list.php`, `/api/chat/{send,history}.php` & `/api/admin/ai-usage.php`, frontend-modulerna `js/charts.js`, `dashboard.js` & `chat.js`, SQL-portabilitet (`SUBSTR`/`CASE`), migreringen `2026_12_25_phase1_5_dashboard_chat_usage.sql` samt `tests/verify_phase1_5.php`. |

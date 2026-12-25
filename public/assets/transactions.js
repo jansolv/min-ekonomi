@@ -12,10 +12,16 @@ window.MinEkonomiTransactions = (() => {
       q: '',
       account_id: '',
       category_id: '',
+      category_group_id: '',
       date_from: '',
       date_to: '',
+      year: '',
+      month: '',
+      include_extraordinary: '',
+      needs_review: '',
       source: '',
     },
+    drilldownContext: null, // { from: 'dashboard' }
     mode: 'BANK', // BANK | INVESTMENT
     selectedAccount: null,
     page: 1,
@@ -221,6 +227,18 @@ window.MinEkonomiTransactions = (() => {
 
     container.innerHTML = `
       <div class="space-y-4">
+        ${state.drilldownContext ? `
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-200 bg-teal-50/70 px-4 py-2 text-xs text-teal-900">
+            <div class="flex items-center gap-2">
+              <a href="/" data-spa-link class="font-semibold text-teal-800 hover:underline">← Tillbaka till Ekonomiöversikt</a>
+              <span class="text-teal-400">·</span>
+              <span>Filtrerade transaktioner från drill-down${state.filters.year ? ` (${esc(state.filters.year)}${state.filters.month ? '-' + String(state.filters.month).padStart(2, '0') : ''})` : ''}</span>
+            </div>
+            <button type="button" id="clear-drilldown-btn" class="rounded border border-teal-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-teal-800 hover:bg-teal-50">
+              Rensa filter
+            </button>
+          </div>
+        ` : ''}
         <!-- Flikar & Toppåtgärder -->
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
           <div class="flex flex-wrap items-center gap-1.5">
@@ -1136,6 +1154,27 @@ window.MinEkonomiTransactions = (() => {
         render();
       });
     });
+
+    document.getElementById('clear-drilldown-btn')?.addEventListener('click', () => {
+      state.drilldownContext = null;
+      state.tab = 'all';
+      state.filters = {
+        q: '',
+        account_id: '',
+        category_id: '',
+        category_group_id: '',
+        date_from: '',
+        date_to: '',
+        year: '',
+        month: '',
+        include_extraordinary: '',
+        needs_review: '',
+        source: '',
+      };
+      state.page = 1;
+      window.history.replaceState({}, '', '/transactions');
+      loadData(false);
+    });
   }
 
   function updateSplitRemainingDisplay() {
@@ -1162,6 +1201,33 @@ window.MinEkonomiTransactions = (() => {
 
   function mount(container) {
     state.container = container;
+    const qs = new URLSearchParams(window.location.search);
+    const hasDrill = qs.get('from') === 'dashboard';
+    state.drilldownContext = hasDrill ? { from: 'dashboard' } : null;
+
+    const tabParam = qs.get('tab');
+    if (tabParam && ['all', 'review', 'extraordinary', 'transfers'].includes(tabParam)) {
+      state.tab = tabParam;
+    } else if (qs.get('needs_review') === '1') {
+      state.tab = 'review';
+    } else {
+      state.tab = 'all';
+    }
+
+    state.filters = {
+      q: qs.get('q') || '',
+      account_id: qs.get('account_id') || '',
+      category_id: qs.get('category_id') || '',
+      category_group_id: qs.get('category_group_id') || qs.get('group_id') || '',
+      date_from: qs.get('date_from') || '',
+      date_to: qs.get('date_to') || '',
+      year: qs.get('year') || '',
+      month: qs.get('month') || '',
+      include_extraordinary: qs.get('include_extraordinary') ?? '',
+      needs_review: qs.get('needs_review') || '',
+      source: qs.get('source') || '',
+    };
+    state.page = 1;
     loadData(true);
   }
 

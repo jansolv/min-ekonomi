@@ -1,0 +1,417 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Verifieringstest för Fas 1.5 (Min Ekonomi v1.0.0):
+ *   1. DashboardAnalyticsService (bcmath KPI:er, extraordinary toggle, real_estate toggle,
+ *      budget_version current/initial, 3-nivåers drill-down & noll dubbelräkning på INVESTMENT)
+ *   2. ChatContextBuilder (kompletta nyckeltal, 0 läckta kontonummer/personnummer/råa transaktioner)
+ *   3. ChatService & MindStudioClient::financeChat (8-meddelandens historikfönster, AES-256-GCM
+ *      kryptering i chat_messages, sanitisering av ogiltiga diagram, FINANCE_CHAT kostnadslogg
+ *      & strikt tenant-isolering mellan familjer)
+ *   4. AiUsageService (RBAC: FAMILY_ADMIN ser familjens total, FAMILY_MEMBER ser enbart sin egen)
+ *
+ * Körs med: php -d extension=pdo_sqlite tests/verify_phase1_5.php
+ */
+
+require_once dirname(__DIR__) . '/src/bootstrap.php';
+
+use MinEkonomi\Core\Config;
+use MinEkonomi\Core\CryptoService;
+use MinEkonomi\Core\Database;
+use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\AI\AiUsageService;
+use MinEkonomi\Services\AI\ChatContextBuilder;
+use MinEkonomi\Services\AI\ChatService;
+use MinEkonomi\Services\AI\MindStudioClient;
+use MinEkonomi\Services\Dashboard\DashboardAnalyticsService;
+use MinEkonomi\Services\Transactions\TransactionService;
+
+$passed = 0;
+$failed = 0;
+
+$assert = static function (bool $cond, string $label) use (&$passed, &$failed): void {
+    if ($cond) {
+        $passed++;
+        echo "[OK]   {$label}\n";
+    } else {
+        $failed++;
+        echo "[FAIL] {$label}\n";
+    }
+};
+
+Config::loadArray([
+    'app'      => ['timezone' => 'Europe/Stockholm'],
+    'security' => [
+        'APP_ENC_ACTIVE_KEY_ID' => 'v1',
+        'APP_ENC_KEYS'          => ['v1' => 'base64:' . base64_encode(random_bytes(32))],
+        'APP_BIDX_KEY'          => 'base64:' . base64_encode(random_bytes(32)),
+    ],
+    'mindstudio' => [
+        'api_base_url'          => 'https://api.mindstudio.ai/developer/v2',
+        'api_key'               => 'test-key',
+        'app_id'                => 'test-app',
+        'chat_workflow'         => 'finance_chat',
+        'workflows'             => ['finance_chat' => 'finance_chat'],
+        'timeout_seconds'       => 30,
+        'fallback_usd_sek_rate' => 10.50,
+    ],
+]);
+
+$pdo = createPhase15TestDb();
+Database::setConnection($pdo);
+$crypto = new CryptoService();
+
+// Seeda 2 familjer och 3 användare
+$pdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'Familjen Alpha', 'alpha'), (2, 'Familjen Beta', 'beta')");
+$pdo->exec("INSERT INTO users (id, email, display_name) VALUES
+    (1, 'admin1@alpha.local', 'Alpha Admin'),
+    (2, 'member1@alpha.local', 'Alpha Medlem'),
+    (3, 'admin2@beta.local', 'Beta Admin')");
+$pdo->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate) VALUES ('USD', 'SEK', '2026-12-25', '10.500000')");
+
+$adminCtx = new TenantContext(1, 'admin1@alpha.local', 'Alpha Admin', false, 1, 'Familjen Alpha', 'FAMILY_ADMIN', 120, 'csrf-1');
+$memberCtx = new TenantContext(2, 'member1@alpha.local', 'Alpha Medlem', false, 1, 'Familjen Alpha', 'FAMILY_MEMBER', 120, 'csrf-2');
+$otherFamilyCtx = new TenantContext(3, 'admin2@beta.local', 'Beta Admin', false, 2, 'Familjen Beta', 'FAMILY_ADMIN', 120, 'csrf-3');
+
+// Kategorier & budgetversioner (v1 = initial, v2 = reviderad från juli)
+$pdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, color_hex, sort_order) VALUES
+    (1, 1, 'Inkomster', 'INCOME', '#059669', 1),
+    (2, 1, 'Boende', 'EXPENSE', '#0F766E', 2),
+    (3, 1, 'Sparande', 'SAVING', '#2563EB', 3)");
+$pdo->exec("INSERT INTO categories (id, family_id, category_group_id, name) VALUES
+    (1, 1, 1, 'Lön'),
+    (2, 1, 2, 'Mat'),
+    (3, 1, 3, 'Månadssparande')");
+$pdo->exec("INSERT INTO budget_versions (id, family_id, budget_year, version_no, effective_from_month, label) VALUES
+    (1, 1, 2026, 1, 1, 'Ursprungsbudget 2026'),
+    (2, 1, 2026, 2, 7, 'Reviderad jul 2026')");
+
+// Budget: Lön 50 000/mån, Mat 6 000/mån (v1) -> 7 000/mån (v2 från juli), Sparande 10 000/mån
+for ($m = 1; $m <= 12; $m++) {
+    $pdo->prepare("INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES (1, 1, 1, ?, '50000.00')")->execute([$m]);
+    $pdo->prepare("INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES (1, 1, 2, ?, '6000.00')")->execute([$m]);
+    $pdo->prepare("INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES (1, 1, 3, ?, '10000.00')")->execute([$m]);
+    if ($m >= 7) {
+        $pdo->prepare("INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES (1, 2, 2, ?, '7000.00')")->execute([$m]);
+    }
+}
+
+// Konton (inkl. krypterat kontonummer för PII-läckagetest & INVESTMENT-konto med både gammalt snapshot + importerad portfölj)
+$encAcct = $crypto->encryptAccountNumber(1, '9159-123.456-4');
+$pdo->prepare("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_enc, account_number_masked, opening_balance_sek, include_in_net_worth, is_active) VALUES
+    (1, 1, 'LIQUID_BANK', 'Skandiabanken', 'Allkonto', ?, '****-4', '0.00', 1, 1),
+    (2, 1, 'CREDIT_CARD', 'Skandiabanken', 'Kreditkort', NULL, '****9912', '0.00', 1, 1),
+    (3, 1, 'INVESTMENT', 'Avanza', 'Avanza ISK', NULL, '****8575', '0.00', 1, 1),
+    (4, 1, 'LIABILITY', 'SBAB', 'Bolån Villa', NULL, '****1001', '0.00', 1, 1),
+    (5, 1, 'MANUAL_ASSET', 'Privat', 'Villa Värde', NULL, NULL, '0.00', 1, 1)")->execute([$encAcct]);
+
+$pdo->exec("INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source) VALUES
+    (1, 1, '2026-12-20', '100000.00', 'MANUAL'),
+    (1, 2, '2026-12-20', '-15000.00', 'MANUAL'),
+    (1, 3, '2026-01-15', '999999.00', 'MANUAL'),
+    (1, 4, '2026-12-20', '-2000000.00', 'MANUAL'),
+    (1, 5, '2026-12-20', '3500000.00', 'MANUAL')");
+
+// Importerad Avanza-position + transaktion (ska överskugga manuellt snapshot 999 999 kr på konto 3!)
+$pdo->exec("INSERT INTO family_assets (id, family_id, isin, ticker, name, asset_type, currency, is_active) VALUES
+    (1, 1, 'SE0000108656', 'ERIC-B', 'Ericsson B', 'STOCK', 'SEK', 1)");
+$pdo->exec("INSERT INTO position_snapshots (family_id, account_id, family_asset_id, snapshot_date, quantity, avg_cost_sek, market_price_native, market_value_sek) VALUES
+    (1, 3, 1, '2026-12-20', '100.000000', '80.000000', '100.000000', '10000.00')");
+
+// Banktransaktioner i mars 2026 (inkl. en extraordinär och en med känsligt personnummer i texten)
+$pdo->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, category_id, is_extraordinary, is_internal_transfer, review_status, categorization_source, row_hash) VALUES
+    (1, 1, 1, '2026-03-25', 'Lön mars', '52000.00', 1, 0, 0, 'APPROVED', 'MANUAL', 'h1'),
+    (2, 1, 1, '2026-03-10', 'ICA Maxi 19850101-1234', '-5500.00', 2, 0, 0, 'APPROVED', 'AUTO_RULE', 'h2'),
+    (3, 1, 1, '2026-03-15', 'Extraordinär fest', '-4000.00', 2, 1, 0, 'APPROVED', 'MANUAL', 'h3'),
+    (4, 1, 1, '2026-03-26', 'Sparande Avanza', '-10000.00', 3, 0, 0, 'APPROVED', 'AUTO_RULE', 'h4')");
+
+// -----------------------------------------------------------------------------
+// 1. DashboardAnalyticsService (bcmath, toggles, drill-down, 0 dubbelräkning)
+// -----------------------------------------------------------------------------
+$dashSvc = new DashboardAnalyticsService($pdo);
+
+$ovExcl = $dashSvc->getOverview(1, [
+    'year'                  => 2026,
+    'period_mode'           => 'MONTH',
+    'month'                 => 3,
+    'as_of_month'           => 3,
+    'include_extraordinary' => 0,
+    'include_real_estate'   => 1,
+    'budget_version'        => 'current',
+]);
+
+$assert($ovExcl['kpis']['income']['actual_sek'] === '52000.00', 'Dashboard KPI Inkomster = 52 000,00 kr');
+$assert($ovExcl['kpis']['expenses']['actual_sek'] === '5500.00', 'Dashboard KPI Utgifter exkl. extraordinära = 5 500,00 kr');
+$assert($ovExcl['kpis']['net_worth']['available_liquidity_sek'] === '85000.00', 'Dashboard Disponibel likviditet = 100 000 - 15 000 = 85 000,00 kr');
+$assert(
+    $ovExcl['kpis']['net_worth']['investments_sek'] === '10000.00',
+    'Ingen dubbelräkning på INVESTMENT-konto: importerad portfölj (10 000 kr) överskuggar manuellt snapshot (999 999 kr)'
+);
+$assert(
+    $ovExcl['kpis']['net_worth']['net_worth_sek'] === '1595000.00',
+    'Dashboard Nettoförmögenhet inkl. fastigheter/bolån = 85k + 10k + 3 500k - 2 000k = 1 595 000 kr'
+);
+
+$ovIncl = $dashSvc->getOverview(1, [
+    'year'                  => 2026,
+    'period_mode'           => 'MONTH',
+    'month'                 => 3,
+    'as_of_month'           => 3,
+    'include_extraordinary' => 1,
+    'include_real_estate'   => 0,
+    'budget_version'        => 'initial',
+]);
+$assert($ovIncl['kpis']['expenses']['actual_sek'] === '9500.00', 'Dashboard KPI Utgifter inkl. extraordinära = 9 500,00 kr');
+$assert($ovIncl['kpis']['net_worth']['net_worth_sek'] === '95000.00', 'Dashboard Nettoförmögenhet exkl. fastigheter/bolån = 95 000,00 kr');
+
+// Kontrollera budget_version current vs initial (Mat juli-dec: v1=6000, v2=7000 -> diff 6000 kr)
+$matGroupCur = array_values(array_filter($ovExcl['budget_groups'], static fn (array $g): bool => $g['group_id'] === 2))[0];
+$matGroupIni = array_values(array_filter($ovIncl['budget_groups'], static fn (array $g): bool => $g['group_id'] === 2))[0];
+$assert(
+    $matGroupCur['budget_full_year'] === '78000.00' && $matGroupIni['budget_full_year'] === '72000.00',
+    'Dashboard skiljer korrekt mellan aktuell budget (v2: 78 000 kr) och ursprunglig (v1: 72 000 kr)'
+);
+
+// Nivå 3 Drill-down via TransactionService
+$txSvc = new TransactionService($pdo);
+$drillRes = $txSvc->listTransactions(1, [
+    'year'                  => '2026',
+    'month'                 => '3',
+    'category_id'           => '2',
+    'include_extraordinary' => '0',
+]);
+$assert(
+    count($drillRes['transactions']) === 1 && (int) $drillRes['transactions'][0]['id'] === 2,
+    'Nivå 3 Drill-down filtrerade exakt på year=2026, month=3, category_id=2, include_extraordinary=0'
+);
+
+// -----------------------------------------------------------------------------
+// 2. ChatContextBuilder (kompletta nyckeltal, 0 PII-läckage)
+// -----------------------------------------------------------------------------
+$ctxBuilder = new ChatContextBuilder($pdo);
+$builtCtx = $ctxBuilder->build(1, ['year' => 2026, 'as_of_month' => 3]);
+$builtJson = json_encode($builtCtx, JSON_UNESCAPED_UNICODE);
+
+$assert(
+    is_string($builtJson)
+    && !str_contains($builtJson, '9159-123.456-4')
+    && !str_contains($builtJson, '19850101-1234')
+    && !str_contains($builtJson, 'ICA Maxi')
+    && str_contains($builtJson, 'Ericsson B')
+    && str_contains($builtJson, '****-4'),
+    'ChatContextBuilder inkluderade aggregat + toppinnehav utan kontonummer, personnummer eller råa transaktionsrader'
+);
+
+// -----------------------------------------------------------------------------
+// 3. ChatService + MindStudioClient::financeChat (historikfönster, kryptering,
+//    diagramsanitisering, kostnadslogg & tenant-isolering)
+// -----------------------------------------------------------------------------
+$capturedHistoryLengths = [];
+$mockChatClient = new MindStudioClient($pdo, static function (string $path, array $payload) use (&$capturedHistoryLengths): array {
+    $hist = json_decode((string) ($payload['variables']['history_json'] ?? '[]'), true);
+    $capturedHistoryLengths[] = is_array($hist) ? count($hist) : -1;
+    return [
+        'success'     => true,
+        'model'       => 'claude-sonnet-4',
+        'billingCost' => '$0.003200',
+        'usage'       => ['tokensIn' => 950, 'tokensOut' => 260],
+        'result'      => [
+            'chat_result' => [
+                'answer_markdown'       => 'Här är en **analys** av din budget.',
+                'follow_up_suggestions' => ['Visa mer om Mat', 'Hur ser sparkvoten ut?'],
+                'charts'                => [
+                    [
+                        'type'       => 'bar',
+                        'title'      => 'Budget vs Utfall',
+                        'unit'       => 'SEK',
+                        'categories' => ['Lön', 'Mat'],
+                        'series'     => [['name' => 'Utfall', 'data' => [52000, 5500]]],
+                    ],
+                    [
+                        // Ogiltig: längd på data matchar ej categories
+                        'type'       => 'line',
+                        'title'      => 'Trasigt diagram',
+                        'unit'       => 'SEK',
+                        'categories' => ['Jan', 'Feb'],
+                        'series'     => [['name' => 'Fel', 'data' => [100]]],
+                    ],
+                    [
+                        // Ogiltig: donut med negativt värde
+                        'type'       => 'donut',
+                        'title'      => 'Negativ donut',
+                        'unit'       => 'SEK',
+                        'categories' => ['A', 'B'],
+                        'series'     => [['name' => 'Fel', 'data' => [100, -5]]],
+                    ],
+                ],
+            ],
+        ],
+    ];
+});
+
+$chatSvc = new ChatService($pdo, $crypto, $mockChatClient);
+
+// Skicka 5 turer (= 10 meddelanden) för att verifiera att historikfönstret kapsas till max 8 meddelanden
+$lastReply = null;
+$sessionId = null;
+for ($turn = 1; $turn <= 5; $turn++) {
+    $lastReply = $chatSvc->sendMessage($adminCtx, [
+        'session_id'   => $sessionId,
+        'model_mode'   => 'deep',
+        'user_message' => "Hemlig fråga nummer {$turn} om vår budget",
+    ]);
+    $sessionId = (int) $lastReply['session']['id'];
+}
+
+$assert(
+    $capturedHistoryLengths === [0, 2, 4, 6, 8],
+    'ChatService skickade exakt max 8 föregående meddelanden (fönster: 0, 2, 4, 6, 8)'
+);
+$assert(
+    count($lastReply['assistant_message']['charts'] ?? []) === 1
+    && ($lastReply['assistant_message']['charts'][0]['title'] ?? '') === 'Budget vs Utfall',
+    'ChatService behöll giltigt diagram och filtrerade bort 2 ogiltiga diagram (längdfel & negativ donut)'
+);
+
+// Kontrollera att lagrat innehåll i chat_messages är krypterat (inte klartext)
+$rawStored = $pdo->query("SELECT content FROM chat_messages WHERE role = 'USER' LIMIT 1")->fetchColumn();
+$assert(
+    is_string($rawStored)
+    && str_starts_with($rawStored, 'v1:')
+    && !str_contains($rawStored, 'Hemlig fråga'),
+    'chat_messages.content är AES-256-GCM-krypterad i vila (klartext förekommer inte)'
+);
+
+$histAdmin = $chatSvc->listHistory($adminCtx, $sessionId);
+$assert(
+    count($histAdmin['messages']) === 10
+    && str_contains($histAdmin['messages'][0]['content'], 'Hemlig fråga nummer 1'),
+    'listHistory() dekrypterade samtliga 10 meddelanden korrekt för ägaren'
+);
+
+// Tenant-isolering: Familj 2 ska nekas åtkomst till Familj 1:s session
+$blockedOtherTenant = false;
+try {
+    $chatSvc->listHistory($otherFamilyCtx, $sessionId);
+} catch (RuntimeException) {
+    $blockedOtherTenant = true;
+}
+$assert($blockedOtherTenant, 'Tenant-isolering blockerade Familj 2 från att läsa Familj 1:s chatt');
+
+// Skicka även ett anrop från FAMILY_MEMBER (användare 2) för RBAC-kostnadstest
+$chatSvc->sendMessage($memberCtx, [
+    'model_mode'   => 'fast',
+    'user_message' => 'Kort fråga från medlem',
+]);
+
+// Verifiera ai_usage_logs för FINANCE_CHAT
+$fcUsageCount = (int) $pdo->query("SELECT COUNT(*) FROM ai_usage_logs WHERE workflow_type = 'FINANCE_CHAT' AND family_id = 1")->fetchColumn();
+$assert($fcUsageCount === 6, 'ai_usage_logs registrerade samtliga 6 FINANCE_CHAT-anrop');
+
+// -----------------------------------------------------------------------------
+// 4. AiUsageService RBAC (FAMILY_ADMIN vs FAMILY_MEMBER)
+// -----------------------------------------------------------------------------
+$usageSvc = new AiUsageService($pdo);
+$adminReport = $usageSvc->getUsageReport($adminCtx, ['months' => 6]);
+$memberReport = $usageSvc->getUsageReport($memberCtx, ['months' => 6]);
+
+$assert(
+    $adminReport['scope'] === 'FAMILY'
+    && (int) $adminReport['kpis']['period_calls'] === 6
+    && count($adminReport['by_user']) === 2,
+    'AiUsageService: FAMILY_ADMIN ser familjens total (6 anrop, 2 användare)'
+);
+$assert(
+    $memberReport['scope'] === 'SELF'
+    && (int) $memberReport['kpis']['period_calls'] === 1
+    && count($memberReport['by_user']) === 1,
+    'AiUsageService: FAMILY_MEMBER ser enbart sin egen AI-användning (1 anrop)'
+);
+
+Database::setConnection(null);
+
+echo "\nResultat Fas 1.5 (v1.0.0): {$passed} godkända, {$failed} misslyckade.\n";
+exit($failed > 0 ? 1 : 0);
+
+// -----------------------------------------------------------------------------
+// In-memory SQLite-schema för Fas 1.5
+// -----------------------------------------------------------------------------
+function createPhase15TestDb(): PDO
+{
+    $pdo = new PDO('sqlite::memory:', null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $pdo->exec('PRAGMA foreign_keys = ON');
+
+    $pdo->exec("CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, slug TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, display_name TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE fx_rates (id INTEGER PRIMARY KEY AUTOINCREMENT, base_currency TEXT NOT NULL, quote_currency TEXT NOT NULL, rate_date TEXT NOT NULL, rate TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE category_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, name TEXT NOT NULL, flow_type TEXT NOT NULL, color_hex TEXT NOT NULL DEFAULT '#0F766E', sort_order INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)");
+    $pdo->exec("CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, category_group_id INTEGER NOT NULL, name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)");
+    $pdo->exec("CREATE TABLE categorization_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, pattern TEXT NOT NULL DEFAULT '', match_type TEXT NOT NULL DEFAULT 'CONTAINS', target_category_id INTEGER NOT NULL, always_review INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)");
+    $pdo->exec("CREATE TABLE budget_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_year INTEGER NOT NULL, version_no INTEGER NOT NULL, effective_from_month INTEGER NOT NULL, label TEXT NOT NULL, note TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+    $pdo->exec("CREATE TABLE budget_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_version_id INTEGER NOT NULL, category_id INTEGER NOT NULL, month_no INTEGER NOT NULL, amount_sek TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_category TEXT NOT NULL,
+        institution TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        account_number_enc TEXT NULL,
+        account_number_bidx TEXT NULL,
+        account_number_masked TEXT NULL,
+        currency TEXT NOT NULL DEFAULT 'SEK',
+        opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
+        opening_balance_date TEXT NULL,
+        credit_limit_sek TEXT NULL,
+        interest_rate_pct TEXT NULL,
+        include_in_net_worth INTEGER NOT NULL DEFAULT 1,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        archived_at TEXT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )");
+    $pdo->exec("CREATE TABLE account_balance_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, balance_sek TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'MANUAL', import_batch_id INTEGER NULL, note TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+    $pdo->exec("CREATE TABLE reconciliation_checkpoints (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, checkpoint_date TEXT NOT NULL, expected_balance_sek TEXT NOT NULL, actual_balance_sek TEXT NOT NULL, difference_sek TEXT NOT NULL DEFAULT '0.00', status TEXT NOT NULL DEFAULT 'MATCHED', note TEXT NULL)");
+    $pdo->exec("CREATE TABLE bank_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        import_batch_id INTEGER NULL,
+        booking_date TEXT NOT NULL,
+        value_date TEXT NULL,
+        description_clean TEXT NOT NULL,
+        amount_sek TEXT NOT NULL,
+        running_balance_sek TEXT NULL,
+        intra_day_seq INTEGER NOT NULL DEFAULT 1,
+        row_hash TEXT NOT NULL,
+        category_id INTEGER NULL,
+        categorization_source TEXT NOT NULL DEFAULT 'UNASSIGNED',
+        review_status TEXT NOT NULL DEFAULT 'NEEDS_REVIEW',
+        is_extraordinary INTEGER NOT NULL DEFAULT 0,
+        extraordinary_note TEXT NULL,
+        is_internal_transfer INTEGER NOT NULL DEFAULT 0,
+        is_split INTEGER NOT NULL DEFAULT 0,
+        raw_row_json TEXT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )");
+    $pdo->exec("CREATE TABLE transaction_splits (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, bank_transaction_id INTEGER NOT NULL, category_id INTEGER NOT NULL, amount_sek TEXT NOT NULL, is_extraordinary INTEGER NOT NULL DEFAULT 0, extraordinary_note TEXT NULL, note TEXT NULL)");
+    $pdo->exec("CREATE TABLE ai_categorization_suggestions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, bank_transaction_id INTEGER NOT NULL, suggested_category_id INTEGER NOT NULL, confidence_pct INTEGER NOT NULL, reason TEXT NULL, model_name TEXT NULL, status TEXT NOT NULL DEFAULT 'PENDING')");
+    $pdo->exec("CREATE TABLE import_staging_rows (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, import_batch_id INTEGER NOT NULL, status TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE import_staging_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, status TEXT NOT NULL, expires_at TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE family_assets (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, global_asset_id INTEGER NULL, parent_asset_id INTEGER NULL, isin TEXT NULL, ticker TEXT NULL, name TEXT NOT NULL, asset_type TEXT NOT NULL DEFAULT 'STOCK', currency TEXT NOT NULL DEFAULT 'SEK', is_active INTEGER NOT NULL DEFAULT 1)");
+    $pdo->exec("CREATE TABLE transaction_type_mappings (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, scope_key TEXT NOT NULL, institution TEXT NOT NULL DEFAULT 'AVANZA', broker_type_raw TEXT NOT NULL, canonical_behavior_code TEXT NOT NULL, affects_quantity INTEGER NOT NULL DEFAULT 0, affects_cost_basis INTEGER NOT NULL DEFAULT 0, affects_cash INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)");
+    $pdo->exec("CREATE TABLE investment_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, import_batch_id INTEGER NULL, family_asset_id INTEGER NULL, transaction_date TEXT NOT NULL, settlement_date TEXT NULL, broker_type_raw TEXT NOT NULL, canonical_behavior_code TEXT NOT NULL, quantity TEXT NOT NULL DEFAULT '0', price_native TEXT NULL, amount_native TEXT NULL, amount_sek TEXT NOT NULL DEFAULT '0', fee_sek TEXT NOT NULL DEFAULT '0', tax_sek TEXT NOT NULL DEFAULT '0', fx_rate TEXT NOT NULL DEFAULT '1', currency TEXT NOT NULL DEFAULT 'SEK', intra_day_seq INTEGER NOT NULL DEFAULT 1, is_quarantined INTEGER NOT NULL DEFAULT 0)");
+    $pdo->exec("CREATE TABLE position_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, family_asset_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, quantity TEXT NOT NULL, avg_cost_sek TEXT NOT NULL, market_price_native TEXT NOT NULL DEFAULT '0', fx_rate TEXT NOT NULL DEFAULT '1.000000', market_value_sek TEXT NOT NULL, unrealized_pnl_sek TEXT NOT NULL DEFAULT '0')");
+    $pdo->exec("CREATE TABLE investment_performance_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NULL, snapshot_date TEXT NOT NULL, total_value_sek TEXT NOT NULL, twr_index TEXT NOT NULL DEFAULT '100.0000')");
+    $pdo->exec("CREATE TABLE global_assets (id INTEGER PRIMARY KEY AUTOINCREMENT, isin TEXT NULL, ticker TEXT NULL, currency TEXT NOT NULL DEFAULT 'SEK')");
+    $pdo->exec("CREATE TABLE daily_prices (id INTEGER PRIMARY KEY AUTOINCREMENT, global_asset_id INTEGER NOT NULL, price_date TEXT NOT NULL, close_price TEXT NOT NULL, currency TEXT NOT NULL DEFAULT 'SEK', source TEXT NOT NULL)");
+    $pdo->exec("CREATE TABLE ai_usage_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NULL, workflow_type TEXT NOT NULL, model_name TEXT NULL, model_mode TEXT NULL, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, cost_usd TEXT NOT NULL, cost_sek TEXT NOT NULL, fx_usd_sek TEXT NOT NULL, latency_ms INTEGER NULL, status TEXT NOT NULL DEFAULT 'SUCCESS', error_code TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+    $pdo->exec("CREATE TABLE chat_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, title TEXT NOT NULL DEFAULT 'Ny chatt', model_mode TEXT NOT NULL DEFAULT 'standard', total_cost_usd TEXT NOT NULL DEFAULT '0.000000', total_cost_sek TEXT NOT NULL DEFAULT '0.00', last_message_at TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+    $pdo->exec("CREATE TABLE chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, chat_session_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, charts_json TEXT NULL, follow_up_json TEXT NULL, model_used TEXT NULL, model_mode TEXT NULL, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, cost_usd TEXT NOT NULL DEFAULT '0.000000', cost_sek TEXT NOT NULL DEFAULT '0.00', created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+
+    return $pdo;
+}

@@ -115,7 +115,8 @@ final class AiUsageLogger
         string|int|float $costUsd,
         ?int $latencyMs = null,
         string $status = 'SUCCESS',
-        ?string $errorCode = null
+        ?string $errorCode = null,
+        ?string $modelMode = null
     ): array {
         $fxRate = $this->resolveUsdToSekRate();
         $normUsd = self::parseBillingCostUsd($costUsd);
@@ -125,6 +126,7 @@ final class AiUsageLogger
             'CATEGORIZE_BATCH',
             'ANALYZE_IMPORT_FORMAT',
             'EXTRACT_DOCUMENT_ROWS',
+            'FINANCE_CHAT',
             'VISION_OCR',
             'CHAT_SIMPLE',
             'CHAT_DEEP',
@@ -136,35 +138,70 @@ final class AiUsageLogger
             $wf = 'CATEGORIZE_BATCH';
         }
 
-        $stmt = $this->pdo->prepare(
-            'INSERT INTO ai_usage_logs (
-                family_id, user_id, workflow_type, model_name,
-                tokens_in, tokens_out, cost_usd, cost_sek, fx_usd_sek,
-                latency_ms, status, error_code
-             ) VALUES (
-                :fid, :uid, :wf, :model,
-                :tin, :tout, :cusd, :csek, :fx,
-                :lat, :status, :err
-             )'
-        );
-        $stmt->execute([
-            ':fid'    => $familyId,
-            ':uid'    => $userId,
-            ':wf'     => $wf,
-            ':model'  => $modelName !== null ? mb_substr($modelName, 0, 80) : null,
-            ':tin'    => max(0, $tokensIn),
-            ':tout'   => max(0, $tokensOut),
-            ':cusd'   => $normUsd,
-            ':csek'   => $costSek,
-            ':fx'     => $fxRate,
-            ':lat'    => $latencyMs,
-            ':status' => strtoupper($status) === 'ERROR' ? 'ERROR' : 'SUCCESS',
-            ':err'    => $errorCode !== null ? mb_substr($errorCode, 0, 64) : null,
-        ]);
+        $safeMode = $modelMode !== null && trim($modelMode) !== ''
+            ? mb_substr(strtolower(trim($modelMode)), 0, 20)
+            : null;
+
+        try {
+            $stmt = $this->pdo->prepare(
+                'INSERT INTO ai_usage_logs (
+                    family_id, user_id, workflow_type, model_name, model_mode,
+                    tokens_in, tokens_out, cost_usd, cost_sek, fx_usd_sek,
+                    latency_ms, status, error_code
+                 ) VALUES (
+                    :fid, :uid, :wf, :model, :mmode,
+                    :tin, :tout, :cusd, :csek, :fx,
+                    :lat, :status, :err
+                 )'
+            );
+            $stmt->execute([
+                ':fid'    => $familyId,
+                ':uid'    => $userId,
+                ':wf'     => $wf,
+                ':model'  => $modelName !== null ? mb_substr($modelName, 0, 80) : null,
+                ':mmode'  => $safeMode,
+                ':tin'    => max(0, $tokensIn),
+                ':tout'   => max(0, $tokensOut),
+                ':cusd'   => $normUsd,
+                ':csek'   => $costSek,
+                ':fx'     => $fxRate,
+                ':lat'    => $latencyMs,
+                ':status' => strtoupper($status) === 'ERROR' ? 'ERROR' : 'SUCCESS',
+                ':err'    => $errorCode !== null ? mb_substr($errorCode, 0, 64) : null,
+            ]);
+        } catch (Throwable) {
+            // Fallback om kolumnen model_mode ännu inte migrerats i ett äldre schema
+            $stmt = $this->pdo->prepare(
+                'INSERT INTO ai_usage_logs (
+                    family_id, user_id, workflow_type, model_name,
+                    tokens_in, tokens_out, cost_usd, cost_sek, fx_usd_sek,
+                    latency_ms, status, error_code
+                 ) VALUES (
+                    :fid, :uid, :wf, :model,
+                    :tin, :tout, :cusd, :csek, :fx,
+                    :lat, :status, :err
+                 )'
+            );
+            $stmt->execute([
+                ':fid'    => $familyId,
+                ':uid'    => $userId,
+                ':wf'     => $wf,
+                ':model'  => $modelName !== null ? mb_substr($modelName, 0, 80) : null,
+                ':tin'    => max(0, $tokensIn),
+                ':tout'   => max(0, $tokensOut),
+                ':cusd'   => $normUsd,
+                ':csek'   => $costSek,
+                ':fx'     => $fxRate,
+                ':lat'    => $latencyMs,
+                ':status' => strtoupper($status) === 'ERROR' ? 'ERROR' : 'SUCCESS',
+                ':err'    => $errorCode !== null ? mb_substr($errorCode, 0, 64) : null,
+            ]);
+        }
 
         return [
             'id'            => (int) $this->pdo->lastInsertId(),
             'workflow_type' => $wf,
+            'model_mode'    => $safeMode,
             'cost_usd'      => $normUsd,
             'cost_sek'      => $costSek,
             'fx_usd_sek'    => $fxRate,

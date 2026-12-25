@@ -297,6 +297,86 @@ final class CryptoService
     }
 
     /**
+     * Krypterar en godtycklig textsträng (t.ex. chattmeddelanden) med AES-256-GCM + HKDF + AAD
+     * bunden till både family_id och syfte.
+     */
+    public function encryptString(int $familyId, string $plaintext, string $purpose = 'chat_message'): string
+    {
+        $this->assertValidFamilyId($familyId);
+
+        $masterKey = $this->encKeys[$this->activeKeyId];
+        $tenantKey = $this->deriveTenantKey($masterKey, $familyId);
+        $iv = random_bytes(self::IV_LENGTH);
+        $aad = sprintf('family:%d:%s', $familyId, $purpose);
+        $tag = '';
+
+        $ciphertext = openssl_encrypt(
+            $plaintext,
+            self::CIPHER,
+            $tenantKey,
+            OPENSSL_RAW_DATA,
+            $iv,
+            $tag,
+            $aad,
+            self::TAG_LENGTH
+        );
+
+        if ($ciphertext === false || strlen($tag) !== self::TAG_LENGTH) {
+            throw new RuntimeException('AES-256-GCM strängkryptering misslyckades.');
+        }
+
+        return $this->activeKeyId . ':' . base64_encode($iv . $tag . $ciphertext);
+    }
+
+    /**
+     * Dekrypterar en lagrad AES-256-GCM sträng bunden till family_id och syfte.
+     */
+    public function decryptString(int $familyId, string $storedCiphertext, string $purpose = 'chat_message'): string
+    {
+        $this->assertValidFamilyId($familyId);
+
+        $colonPos = strpos($storedCiphertext, ':');
+        if ($colonPos === false || $colonPos === 0) {
+            throw new RuntimeException('Ogiltigt chiffertextformat för krypterad sträng.');
+        }
+
+        $keyId = substr($storedCiphertext, 0, $colonPos);
+        $encodedPayload = substr($storedCiphertext, $colonPos + 1);
+
+        if (!isset($this->encKeys[$keyId])) {
+            throw new RuntimeException(sprintf('Okänt krypteringsnyckel-ID: %s.', $keyId));
+        }
+
+        $payload = base64_decode($encodedPayload, true);
+        if ($payload === false || strlen($payload) < self::IV_LENGTH + self::TAG_LENGTH) {
+            throw new RuntimeException('Ogiltig krypterad strängpayload.');
+        }
+
+        $iv = substr($payload, 0, self::IV_LENGTH);
+        $tag = substr($payload, self::IV_LENGTH, self::TAG_LENGTH);
+        $ciphertext = substr($payload, self::IV_LENGTH + self::TAG_LENGTH);
+
+        $tenantKey = $this->deriveTenantKey($this->encKeys[$keyId], $familyId);
+        $aad = sprintf('family:%d:%s', $familyId, $purpose);
+
+        $plaintext = openssl_decrypt(
+            $ciphertext,
+            self::CIPHER,
+            $tenantKey,
+            OPENSSL_RAW_DATA,
+            $iv,
+            $tag,
+            $aad
+        );
+
+        if ($plaintext === false) {
+            throw new RuntimeException('Kunde inte dekryptera sträng (fel tenant eller skadad data).');
+        }
+
+        return $plaintext;
+    }
+
+    /**
      * Krypterar en strukturerad JSON-payload (t.ex. pausad import-staging) med AES-256-GCM + HKDF + AAD
      * bunden till både family_id och syfte.
      *

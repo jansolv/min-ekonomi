@@ -41,11 +41,35 @@ final class TransactionService
         $categoryId = isset($filters['category_id']) && ctype_digit((string) $filters['category_id'])
             ? (int) $filters['category_id']
             : null;
-        $groupId = isset($filters['group_id']) && ctype_digit((string) $filters['group_id'])
-            ? (int) $filters['group_id']
-            : null;
+        $groupId = null;
+        if (isset($filters['category_group_id']) && ctype_digit((string) $filters['category_group_id'])) {
+            $groupId = (int) $filters['category_group_id'];
+        } elseif (isset($filters['group_id']) && ctype_digit((string) $filters['group_id'])) {
+            $groupId = (int) $filters['group_id'];
+        }
         $dateFrom = $this->parseOptionalDate($filters['date_from'] ?? null);
         $dateTo = $this->parseOptionalDate($filters['date_to'] ?? null);
+        if ($dateFrom === null && $dateTo === null && isset($filters['year']) && ctype_digit((string) $filters['year'])) {
+            $yr = (int) $filters['year'];
+            if ($yr >= 2000 && $yr <= 2100) {
+                if (isset($filters['month']) && ctype_digit((string) $filters['month'])) {
+                    $mo = (int) $filters['month'];
+                    if ($mo >= 1 && $mo <= 12) {
+                        $dateFrom = sprintf('%04d-%02d-01', $yr, $mo);
+                        $dateTo = sprintf('%04d-%02d-%02d', $yr, $mo, (int) date('t', mktime(0, 0, 0, $mo, 1, $yr)));
+                    }
+                } else {
+                    $dateFrom = sprintf('%04d-01-01', $yr);
+                    $dateTo = sprintf('%04d-12-31', $yr);
+                }
+            }
+        }
+        $needsReviewParam = isset($filters['needs_review']) && in_array(strtolower((string) $filters['needs_review']), ['1', 'true', 'yes'], true);
+        if ($needsReviewParam) {
+            $tab = 'review';
+        }
+        $excludeExtraordinary = array_key_exists('include_extraordinary', $filters)
+            && in_array(strtolower((string) $filters['include_extraordinary']), ['0', 'false', 'no'], true);
         $source = strtoupper(trim((string) ($filters['source'] ?? '')));
 
         $page = max(1, (int) ($filters['page'] ?? 1));
@@ -144,6 +168,10 @@ final class TransactionService
         if (in_array($source, ['UNASSIGNED', 'AUTO_RULE', 'AI_PENDING', 'AI_AUTO', 'MANUAL', 'TRANSFER'], true)) {
             $where[] = 'bt.categorization_source = :src';
             $params[':src'] = $source;
+        }
+
+        if ($excludeExtraordinary) {
+            $where[] = 'bt.is_extraordinary = 0';
         }
 
         $whereSql = implode(' AND ', $where);

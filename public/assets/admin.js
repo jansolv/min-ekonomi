@@ -46,6 +46,8 @@ window.MinEkonomiAdmin = (() => {
     ruleSearch: '',
     ruleModal: null, // null | { mode: 'create' | 'edit', rule: obj|null }
     lastRecategorizeResult: null,
+    aiUsageData: null,
+    aiUsageMonths: 6,
   };
 
   function esc(val) {
@@ -108,6 +110,9 @@ window.MinEkonomiAdmin = (() => {
       } else if (state.activeTab === 'members') {
         const res = await window.MinEkonomiApp.apiFetch('/api/family/members.php');
         state.membersData = res.data;
+      } else if (state.activeTab === 'ai-usage') {
+        const res = await window.MinEkonomiApp.apiFetch(`/api/admin/ai-usage.php?months=${encodeURIComponent(String(state.aiUsageMonths || 6))}`);
+        state.aiUsageData = res.data;
       }
     } catch (err) {
       window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda inställningsdata.', 'error');
@@ -128,6 +133,7 @@ window.MinEkonomiAdmin = (() => {
       { id: 'rules', label: 'Kategoriseringsregler', show: hasFam && admin },
       { id: 'excel-seed', label: 'Excel Seed-import', show: hasFam && admin },
       { id: 'members', label: 'Familjemedlemmar', show: hasFam },
+      { id: 'ai-usage', label: admin ? 'AI-användning & Kostnad' : 'Min AI-användning', show: hasFam },
       { id: 'session', label: 'Session & Säkerhet', show: true },
     ].filter((t) => t.show);
 
@@ -163,6 +169,8 @@ window.MinEkonomiAdmin = (() => {
       bodyHtml = renderExcelSeedTab();
     } else if (state.activeTab === 'members') {
       bodyHtml = renderMembersTab(admin);
+    } else if (state.activeTab === 'ai-usage') {
+      bodyHtml = renderAiUsageTab(admin);
     } else {
       bodyHtml = renderSessionTab(user);
     }
@@ -182,6 +190,121 @@ window.MinEkonomiAdmin = (() => {
     `;
 
     bindEvents(container);
+
+    if (state.activeTab === 'ai-usage' && state.aiUsageData?.monthly && window.MinEkonomiCharts) {
+      window.MinEkonomiCharts.renderAiUsageChart(
+        document.getElementById('admin-ai-usage-chart'),
+        state.aiUsageData.monthly
+      );
+    }
+    document.getElementById('admin-ai-months-select')?.addEventListener('change', (e) => {
+      state.aiUsageMonths = Number(e.target.value) || 6;
+      loadTabData(container);
+    });
+  }
+
+  function renderAiUsageTab(admin) {
+    const d = state.aiUsageData || {};
+    const k = d.kpis || {};
+    const fx = Number(d.fx_usd_sek_rate || 10.5).toFixed(2).replace('.', ',');
+    const byWf = d.by_workflow || [];
+    const byUser = d.by_user || [];
+    const fmtUsd = (v) => `$${Number(v || 0).toFixed(5)}`;
+
+    return `
+      <div class="space-y-5">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 class="text-base font-semibold text-slate-900">${admin ? 'Familjens AI-användning & kostnad' : 'Min AI-användning & kostnad'}</h2>
+            <p class="text-xs text-slate-500">
+              Uppmätt direkt från MindStudio <code>billingCost</code> (USD). Estimerat SEK-värde beräknat med växelkurs <strong>${fx} SEK/USD</strong>.
+            </p>
+          </div>
+          <select id="admin-ai-months-select" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-900">
+            <option value="3" ${state.aiUsageMonths === 3 ? 'selected' : ''}>Senaste 3 mån</option>
+            <option value="6" ${state.aiUsageMonths === 6 ? 'selected' : ''}>Senaste 6 mån</option>
+            <option value="12" ${state.aiUsageMonths === 12 ? 'selected' : ''}>Senaste 12 mån</option>
+          </select>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div class="rounded-xl border border-slate-200 bg-white p-4">
+            <div class="text-xs font-medium text-slate-500">Denna månad</div>
+            <div class="mt-1.5 text-2xl font-bold tabular-nums text-slate-900">${formatKr(k.this_month_sek || 0, 2)}</div>
+            <div class="mt-0.5 text-[11px] tabular-nums text-slate-500">${fmtUsd(k.this_month_usd)} · ${k.this_month_calls || 0} anrop</div>
+          </div>
+          <div class="rounded-xl border border-slate-200 bg-white p-4">
+            <div class="text-xs font-medium text-slate-500">Hittills i år (YTD)</div>
+            <div class="mt-1.5 text-2xl font-bold tabular-nums text-slate-900">${formatKr(k.ytd_sek || 0, 2)}</div>
+            <div class="mt-0.5 text-[11px] tabular-nums text-slate-500">${fmtUsd(k.ytd_usd)} · ${k.ytd_calls || 0} anrop</div>
+          </div>
+          <div class="rounded-xl border border-slate-200 bg-white p-4">
+            <div class="text-xs font-medium text-slate-500">Vald period (${state.aiUsageMonths} mån)</div>
+            <div class="mt-1.5 text-2xl font-bold tabular-nums text-teal-800">${formatKr(k.period_sek || 0, 2)}</div>
+            <div class="mt-0.5 text-[11px] tabular-nums text-slate-500">${fmtUsd(k.period_usd)} · ${k.period_calls || 0} anrop</div>
+          </div>
+        </div>
+
+        <div class="rounded-xl border border-slate-200 bg-white p-5">
+          <h3 class="text-sm font-semibold text-slate-900 mb-2">Månadskostnad per AI-workflow (USD)</h3>
+          <div id="admin-ai-usage-chart" class="min-h-[240px]"></div>
+        </div>
+
+        <div class="grid grid-cols-12 gap-5">
+          <div class="${admin ? 'col-span-12 xl:col-span-7' : 'col-span-12'} overflow-hidden rounded-xl border border-slate-200 bg-white">
+            <div class="border-b border-slate-200 px-5 py-3">
+              <h3 class="text-sm font-semibold text-slate-900">Fördelning per workflow</h3>
+            </div>
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+              <thead class="bg-slate-50 text-slate-500">
+                <tr>
+                  <th class="px-4 py-2 text-left">Workflow</th>
+                  <th class="px-3 py-2 text-right">Anrop</th>
+                  <th class="px-3 py-2 text-right">Kostnad (USD)</th>
+                  <th class="px-4 py-2 text-right">Est. SEK</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${byWf.length === 0 ? '<tr><td colspan="4" class="px-4 py-6 text-center text-slate-400">Ingen AI-användning i vald period.</td></tr>' : byWf.map((w) => `
+                  <tr>
+                    <td class="px-4 py-2 font-medium text-slate-800">${esc(w.label)}</td>
+                    <td class="px-3 py-2 text-right tabular-nums text-slate-600">${w.calls}</td>
+                    <td class="px-3 py-2 text-right tabular-nums text-slate-700">${fmtUsd(w.cost_usd)}</td>
+                    <td class="px-4 py-2 text-right font-semibold tabular-nums text-slate-900">${formatKr(w.cost_sek, 2)}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+
+          ${admin ? `
+            <div class="col-span-12 xl:col-span-5 overflow-hidden rounded-xl border border-slate-200 bg-white">
+              <div class="border-b border-slate-200 px-5 py-3">
+                <h3 class="text-sm font-semibold text-slate-900">Per användare</h3>
+              </div>
+              <table class="min-w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-slate-500">
+                  <tr>
+                    <th class="px-4 py-2 text-left">Användare</th>
+                    <th class="px-3 py-2 text-right">Anrop</th>
+                    <th class="px-4 py-2 text-right">Est. SEK</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${byUser.length === 0 ? '<tr><td colspan="3" class="px-4 py-6 text-center text-slate-400">Ingen data ännu.</td></tr>' : byUser.map((u) => `
+                    <tr>
+                      <td class="px-4 py-2 font-medium text-slate-800">${esc(u.display_name)}</td>
+                      <td class="px-3 py-2 text-right tabular-nums text-slate-600">${u.calls}</td>
+                      <td class="px-4 py-2 text-right font-semibold tabular-nums text-slate-900">${formatKr(u.cost_sek, 2)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          ` : ''}
+        </div>
+      </div>
+    `;
   }
 
   function renderAccountsTab(admin) {

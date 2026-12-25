@@ -736,7 +736,7 @@ final class BudgetAndForecastEngine
 
         $sql = "SELECT category_id, month_no, SUM(amount_sek) AS total_sek
                 FROM (
-                    SELECT bt.category_id, MONTH(bt.booking_date) AS month_no, bt.amount_sek
+                    SELECT bt.category_id, SUBSTR(bt.booking_date, 6, 2) AS month_no, bt.amount_sek
                     FROM bank_transactions bt
                     WHERE bt.family_id = :fid1
                       AND bt.booking_date BETWEEN :start1 AND :end1
@@ -746,7 +746,7 @@ final class BudgetAndForecastEngine
                       AND bt.category_id IS NOT NULL
                       {$btExtraClause}
                     UNION ALL
-                    SELECT ts.category_id, MONTH(bt.booking_date) AS month_no, ts.amount_sek
+                    SELECT ts.category_id, SUBSTR(bt.booking_date, 6, 2) AS month_no, ts.amount_sek
                     FROM transaction_splits ts
                     INNER JOIN bank_transactions bt
                       ON bt.id = ts.bank_transaction_id AND bt.family_id = ts.family_id

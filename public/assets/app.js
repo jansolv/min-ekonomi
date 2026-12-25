@@ -50,10 +50,18 @@ window.MinEkonomiApp = (() => {
     {
       path: '/import',
       label: 'Import & Avstämning',
-      phase: 'Fas 1.2 – 1.5',
+      phase: 'v1.0',
       title: 'Import & Avstämning',
-      desc: 'Här laddar du upp Excel-seed (budgetar & regler), Skandiabanken CSV/Excel, Avanza-filer (med Pre-Import Account Gate) samt skärmdumpar/PDF via AI Vision-staging. Källfiler raderas omedelbart efter import.',
+      desc: 'Enhetlig tvåspårsimport (CSV/Excel med formatprofiler + PDF/skärmdumpar med AI-extraktion och bcmath-saldokontroll), Avanza-pensionsfilter, karantän och rollback.',
       icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />',
+    },
+    {
+      path: '/chat',
+      label: 'AI-Chatt',
+      phase: 'v1.0',
+      title: 'AI-Chatt & Analys',
+      desc: 'Ställ frågor om familjens budget, kassaflöde, konton och investeringar baserat på deterministiskt beräknade nyckeltal.',
+      icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />',
     },
     {
       path: '/admin',
@@ -778,30 +786,20 @@ window.MinEkonomiApp = (() => {
         </div>
       </div>
 
-      <!-- AI-Chatt Slide-Over Platshållare (Fas 1.5) -->
+      <!-- AI-Chatt Slide-Over Drawer (Fas 1.5, v1.0.0) -->
       <div id="chat-drawer-overlay" class="hidden fixed inset-0 z-40 drawer-backdrop">
-        <div class="fixed inset-y-0 right-0 flex w-full max-w-[440px] flex-col border-l border-slate-200 bg-white shadow-xl">
-          <div class="flex h-14 items-center justify-between border-b border-slate-200 px-5">
+        <div class="fixed inset-y-0 right-0 flex w-full max-w-[520px] flex-col border-l border-slate-200 bg-white shadow-2xl">
+          <div class="flex h-14 items-center justify-between border-b border-slate-200 px-5 shrink-0">
             <div class="flex items-center gap-2">
               <span class="h-2 w-2 rounded-full bg-indigo-600"></span>
               <h2 class="text-sm font-semibold text-slate-900">AI-Chatt</h2>
-              <span class="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700">Fas 1.5</span>
+              <a href="/chat" data-spa-link class="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100">Helskärm →</a>
             </div>
             <button type="button" id="close-chat-drawer" class="rounded-md p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label="Stäng">
               ✕
             </button>
           </div>
-          <div class="flex flex-1 flex-col items-center justify-center p-8 text-center">
-            <div class="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 border border-indigo-100">
-              <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
-              </svg>
-            </div>
-            <h3 class="mt-4 text-sm font-semibold text-slate-900">Ekonomi- &amp; Portföljchatt</h3>
-            <p class="mt-2 text-xs leading-relaxed text-slate-600">
-              I Fas 1.5 aktiveras slide-over-chatten med 3-läges modellväljare (Auto / Enkel / Djupanalys), deterministisk familjekontext (Zero AI Math) och upp till 4 inline ApexCharts-diagram per svar.
-            </p>
-          </div>
+          <div id="chat-drawer-body" class="flex-1 min-h-0 flex flex-col"></div>
         </div>
       </div>
     `;
@@ -843,10 +841,23 @@ window.MinEkonomiApp = (() => {
       } else {
         window.MinEkonomiInvestments.mount(pageContent, assetDetailMatch ? Number(assetDetailMatch[1]) : null);
       }
+    } else if (activePath === '/chat') {
+      if (!user.active_family_id) {
+        renderPlaceholderView(pageContent, currentNav);
+      } else {
+        const dashFilters = window.MinEkonomiDashboard?.getFilters ? window.MinEkonomiDashboard.getFilters() : {};
+        window.MinEkonomiChat.mountFullPage(pageContent, dashFilters);
+      }
     } else if (activePath === '/admin') {
       window.MinEkonomiAdmin.mount(pageContent);
     } else {
-      renderPlaceholderView(pageContent, currentNav);
+      if (!user.active_family_id) {
+        renderPlaceholderView(pageContent, currentNav);
+      } else if (window.MinEkonomiDashboard) {
+        window.MinEkonomiDashboard.mount(pageContent);
+      } else {
+        renderPlaceholderView(pageContent, currentNav);
+      }
     }
   }
 
@@ -868,8 +879,8 @@ window.MinEkonomiApp = (() => {
 
     const chatOverlay = document.getElementById('chat-drawer-overlay');
     document.getElementById('ai-chat-btn')?.addEventListener('click', () => {
-      state.chatDrawerOpen = true;
-      chatOverlay?.classList.remove('hidden');
+      const dashFilters = window.MinEkonomiDashboard?.getFilters ? window.MinEkonomiDashboard.getFilters() : {};
+      openChatDrawer(dashFilters);
     });
     document.getElementById('close-chat-drawer')?.addEventListener('click', () => {
       state.chatDrawerOpen = false;
@@ -935,7 +946,7 @@ window.MinEkonomiApp = (() => {
       return;
     }
 
-    const allowedPaths = ['/', '/transactions', '/budget', '/investments', '/import', '/admin', '/sysadmin'];
+    const allowedPaths = ['/', '/transactions', '/budget', '/investments', '/import', '/chat', '/admin', '/sysadmin'];
     const isAssetDetail = /^\/investments\/asset\/\d+$/.test(path);
     const normalized = (allowedPaths.includes(path) || isAssetDetail) ? path : '/';
     renderShell(normalized);
@@ -988,6 +999,19 @@ window.MinEkonomiApp = (() => {
     renderRoute();
   }
 
+  function openChatDrawer(contextFilters = {}) {
+    if (!state.user?.active_family_id) {
+      toast('Välj en aktiv familj för att använda AI-chatten.', 'info');
+      return;
+    }
+    const overlay = document.getElementById('chat-drawer-overlay');
+    const body = document.getElementById('chat-drawer-body');
+    if (!overlay || !body || !window.MinEkonomiChat) return;
+    state.chatDrawerOpen = true;
+    overlay.classList.remove('hidden');
+    window.MinEkonomiChat.mountDrawer(body, contextFilters || {});
+  }
+
   document.addEventListener('DOMContentLoaded', init);
 
   return {
@@ -996,6 +1020,7 @@ window.MinEkonomiApp = (() => {
     toast,
     escapeHtml,
     navigate,
+    openChatDrawer,
     getAppVersion: () => state.appVersion,
     getUser: () => state.user,
   };
