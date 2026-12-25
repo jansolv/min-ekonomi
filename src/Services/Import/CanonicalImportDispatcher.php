@@ -9,6 +9,7 @@ use MinEkonomi\Core\CryptoService;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\PiiScrubber;
+use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\Investments\CorporateActionEngine;
 use MinEkonomi\Services\Transactions\CategorizationPipeline;
@@ -527,6 +528,7 @@ final class CanonicalImportDispatcher
         $skippedIgnored = (int) ($parsed['ignored_count'] ?? 0);
         $quarantinedRows = 0;
         $insertedIds = [];
+        $resolvedAccountIds = [];
         $intraDayCounters = [];
 
         $existsStmt = $this->pdo->prepare(
@@ -566,6 +568,7 @@ final class CanonicalImportDispatcher
             &$skippedDuplicates,
             &$quarantinedRows,
             &$insertedIds,
+            &$resolvedAccountIds,
             &$intraDayCounters
         ): void {
             foreach ($parsed['rows'] as $row) {
@@ -627,17 +630,35 @@ final class CanonicalImportDispatcher
                     ':raw'   => $scrubbedRaw,
                 ]);
                 $insertedIds[] = (int) $this->pdo->lastInsertId();
+                $resolvedAccountIds[$acctId] = $acctId;
                 $insertedNew++;
             }
         });
 
-        $pipelineStats = null;
+        $batchAccountId = $defaultAccountId !== null ? (int) $defaultAccountId : null;
+        if ($batchAccountId === null && count($resolvedAccountIds) === 1) {
+            $batchAccountId = (int) reset($resolvedAccountIds);
+        }
+
+        $pipelineStats = [
+            'transfers_linked' => 0,
+            'categorized'      => null,
+        ];
         if ($insertedIds !== []) {
             if (class_exists(TransferMatcher::class)) {
-                (new TransferMatcher($this->pdo))->matchForFamily($ctx, $insertedIds);
+                try {
+                    $matchRes = (new TransferMatcher($this->pdo))->matchForFamily($ctx, $insertedIds);
+                    $pipelineStats['transfers_linked'] = (int) ($matchRes['linked_pairs'] ?? 0);
+                } catch (\Throwable $e) {
+                    Response::logError($e);
+                }
             }
             if (class_exists(CategorizationPipeline::class)) {
-                $pipelineStats = (new CategorizationPipeline($this->pdo))->runForTransactions($ctx, $insertedIds, false);
+                try {
+                    $pipelineStats['categorized'] = (new CategorizationPipeline($this->pdo))->runForTransactions($ctx, $insertedIds, false);
+                } catch (\Throwable $e) {
+                    Response::logError($e);
+                }
             }
         }
 
@@ -652,16 +673,17 @@ final class CanonicalImportDispatcher
             'pipeline'                 => $pipelineStats,
         ];
 
-        $this->finalizeBatch($batchId, $familyId, $summary);
+        $this->finalizeBatch($batchId, $familyId, $summary, $batchAccountId);
 
         Auth::auditLog($familyId, $ctx->userId, $ctx->actorRole(), 'UNIVERSAL_BANK_IMPORT_COMMITTED', 'import_batch', (string) $batchId, $summary);
 
         return array_merge([
             'status'            => 'COMMITTED',
-            'batch_id'          => $batchId,
+            'batch_id'          => (int) $batchId,
             'source_type'       => 'UNIVERSAL_IMPORT',
             'filename'          => $safeFilename,
             'import_profile_id' => $profileId,
+            'account_id'        => $batchAccountId,
         ], $summary);
     }
 
@@ -851,7 +873,7 @@ final class CanonicalImportDispatcher
             try {
                 (new CorporateActionEngine($this->pdo))->recalculateForFamily($familyId, true);
             } catch (\Throwable $e) {
-                error_log('[MinEkonomi CanonicalImportDispatcher] GAV-omräkning: ' . $e->getMessage());
+                Response::logError($e);
             }
         }
 
@@ -1032,11 +1054,12 @@ final class CanonicalImportDispatcher
     /**
      * @param array<string, mixed> $summary
      */
-    private function finalizeBatch(int $batchId, int $familyId, array $summary): void
+    private function finalizeBatch(int $batchId, int $familyId, array $summary, ?int $resolvedAccountId = null): void
     {
         $this->pdo->prepare(
             "UPDATE import_batches
-             SET status = 'COMMITTED',
+             SET account_id = COALESCE(account_id, :resolved_aid),
+                 status = 'COMMITTED',
                  total_rows = :total,
                  inserted_new = :ins,
                  skipped_duplicates = :dup,
@@ -1046,14 +1069,15 @@ final class CanonicalImportDispatcher
                  committed_at = CURRENT_TIMESTAMP
              WHERE id = :bid AND family_id = :fid"
         )->execute([
-            ':total' => (int) ($summary['total_rows'] ?? 0),
-            ':ins'   => (int) ($summary['inserted_new'] ?? 0),
-            ':dup'   => (int) ($summary['skipped_duplicates'] ?? 0),
-            ':ign'   => (int) ($summary['skipped_ignored_accounts'] ?? 0),
-            ':quar'  => (int) ($summary['quarantined_rows'] ?? 0),
-            ':sum'   => PiiScrubber::scrubToJson($summary),
-            ':bid'   => $batchId,
-            ':fid'   => $familyId,
+            ':resolved_aid' => $resolvedAccountId,
+            ':total'        => (int) ($summary['total_rows'] ?? 0),
+            ':ins'          => (int) ($summary['inserted_new'] ?? 0),
+            ':dup'          => (int) ($summary['skipped_duplicates'] ?? 0),
+            ':ign'          => (int) ($summary['skipped_ignored_accounts'] ?? 0),
+            ':quar'         => (int) ($summary['quarantined_rows'] ?? 0),
+            ':sum'          => PiiScrubber::scrubToJson($summary),
+            ':bid'          => $batchId,
+            ':fid'          => $familyId,
         ]);
     }
 

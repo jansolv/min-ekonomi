@@ -105,7 +105,7 @@ final class PiiScrubber
     public static function scrubToJson(array $row): string
     {
         $scrubbed = self::scrubArray($row);
-        $json = json_encode($scrubbed, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $json = json_encode($scrubbed, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         return $json !== false ? $json : '{}';
     }
 

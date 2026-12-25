@@ -129,9 +129,11 @@ window.MinEkonomiApp = (() => {
         state.csrfToken = null;
         navigate('/login', true);
       }
-      const msg = payload?.error?.message || `Begäran misslyckades (HTTP ${res.status}).`;
+      const baseMsg = payload?.error?.message || `Begäran misslyckades (HTTP ${res.status}).`;
+      const msg = payload?.error?.error_id ? `${baseMsg} (Fel-ID: ${payload.error.error_id})` : baseMsg;
       const error = new Error(msg);
       error.code = payload?.error?.code || 'REQUEST_FAILED';
+      error.errorId = payload?.error?.error_id || null;
       error.status = res.status;
       throw error;
     }
@@ -160,9 +162,11 @@ window.MinEkonomiApp = (() => {
     }
 
     if (!res.ok || !payload || payload.ok === false) {
-      const msg = payload?.error?.message || `Filuppladdning misslyckades (HTTP ${res.status}).`;
+      const baseMsg = payload?.error?.message || `Filuppladdning misslyckades (HTTP ${res.status}).`;
+      const msg = payload?.error?.error_id ? `${baseMsg} (Fel-ID: ${payload.error.error_id})` : baseMsg;
       const error = new Error(msg);
       error.code = payload?.error?.code || 'UPLOAD_FAILED';
+      error.errorId = payload?.error?.error_id || null;
       error.status = res.status;
       throw error;
     }

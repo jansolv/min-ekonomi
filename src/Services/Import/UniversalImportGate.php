@@ -10,6 +10,7 @@ use MinEkonomi\Core\Config;
 use MinEkonomi\Core\CryptoService;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\PiiScrubber;
+use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\AI\MindStudioClient;
 use PDO;
@@ -227,13 +228,18 @@ final class UniversalImportGate
                 'account_id'       => $acctEval['default_account_id'],
             ]);
             if (!empty($profile['id'])) {
-                $this->matcher->touchLastUsed((int) $profile['id']);
+                try {
+                    $this->matcher->touchLastUsed((int) $profile['id']);
+                } catch (\Throwable $e) {
+                    Response::logError($e);
+                }
             }
             $receipt['auto_matched_profile'] = true;
-            $receipt['source_name'] = $sourceName;
+            $receipt['source_name'] = (string) $sourceName;
             $receipt['ai_used'] = false;
-            $receipt['source_deleted'] = !is_file($tmpFilePath);
-            $receipt['profile_label'] = sprintf('%s · %s · 0 AI-tokens', $sourceName, $profile['target_domain']);
+            $receipt['import_profile_id'] = !empty($profile['id']) ? (int) $profile['id'] : null;
+            $receipt['source_deleted'] = (bool) !is_file($tmpFilePath);
+            $receipt['profile_label'] = sprintf('%s · %s · 0 AI-tokens', (string) $sourceName, (string) ($profile['target_domain'] ?? 'BANK_TRANSACTIONS'));
             return $receipt;
         }
 
@@ -569,15 +575,29 @@ final class UniversalImportGate
             'account_id'       => $fallbackAcctId ?? $acctEval['default_account_id'],
         ]);
 
-        // Markera staging-session som COMMITTED och töm krypterad payload
-        $this->pdo->prepare(
-            "UPDATE import_staging_sessions
-             SET status = 'COMMITTED', payload_enc = ''
-             WHERE id = :id AND family_id = :fid"
-        )->execute([':id' => (int) $session['id'], ':fid' => $familyId]);
+        if (!empty($profile['id'])) {
+            try {
+                $this->matcher->touchLastUsed((int) $profile['id']);
+            } catch (\Throwable $e) {
+                Response::logError($e);
+            }
+        }
 
-        $receipt['profile_saved'] = $saveProfile;
-        $receipt['import_profile_id'] = $profile['id'] ?? null;
+        // Markera staging-session som COMMITTED och töm krypterad payload
+        try {
+            $this->pdo->prepare(
+                "UPDATE import_staging_sessions
+                 SET status = 'COMMITTED', payload_enc = ''
+                 WHERE id = :id AND family_id = :fid"
+            )->execute([':id' => (int) $session['id'], ':fid' => $familyId]);
+        } catch (\Throwable $e) {
+            Response::logError($e);
+        }
+
+        $receipt['status'] = (string) ($receipt['status'] ?? 'COMMITTED');
+        $receipt['source_name'] = (string) $sourceName;
+        $receipt['profile_saved'] = (bool) $saveProfile;
+        $receipt['import_profile_id'] = !empty($profile['id']) ? (int) $profile['id'] : null;
 
         return $receipt;
     }
@@ -691,6 +711,29 @@ final class UniversalImportGate
             if (!is_array($acctRow)) {
                 $acctByBidxStmt->execute([':fid' => $familyId, ':bidx' => $bidx]);
                 $acctRow = $acctByBidxStmt->fetch();
+            }
+
+            // Bakåtkompatibilitet för alternativa institutionsnamn (t.ex. Skandiabanken vs. Skandia)
+            if (!is_array($acctRow) && $this->crypto->isNumericAccountIdentifier($da['raw_identifier'])) {
+                $altSources = [];
+                if (stripos($sourceName, 'skandia') !== false) {
+                    $altSources = ['Skandiabanken', 'Skandia'];
+                }
+                foreach ($altSources as $altSource) {
+                    if (strcasecmp($altSource, $sourceName) === 0) {
+                        continue;
+                    }
+                    try {
+                        $altBidx = $this->crypto->computeBlindIndex($familyId, $altSource, $da['raw_identifier']);
+                        $acctByBidxStmt->execute([':fid' => $familyId, ':bidx' => $altBidx]);
+                        $acctRow = $acctByBidxStmt->fetch();
+                        if (is_array($acctRow)) {
+                            break;
+                        }
+                    } catch (\Throwable) {
+                        continue;
+                    }
+                }
             }
 
             // Bakåtkompatibilitet med befintliga Avanza textalias

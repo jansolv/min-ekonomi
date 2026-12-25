@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.18)
+# Arkitekturspecifikation: Min Ekonomi (v1.19)
 
-> **Version:** v1.18 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.19 | **Senast uppdaterad:** 2026-12-25
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -109,7 +109,7 @@ Databasen skiljer på **Globala delade tabeller** (marknadsdata, systemmallar) o
 
 #### 4.1.1 Enhetlig 4-stegs importpipeline *(Levererad i Fas 1.4.5)*
 Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar samtidigt som befintliga kärnmotorer och specialparsrar återanvänds fullt ut:
-1. **Steg 1 — Filavkodare (`TabularFileExtractor.php`):** Ren PHP-avkodning för CSV (auto-detektering av UTF-8 BOM, teckenkodning UTF-8/Windows-1252 och avgränsare `;`/`,`/`\t`), `.xlsx`/`.xlsm` (via `XlsxReader`) och text-`.pdf` (via `zlib`) till en enhetlig råtabell (`metadata_rows`, `rows`, `file_kind`, `sheet_names`). *(I Fas 1.5 matar `VisionOcrStagingAdapter` in samma kanoniska struktur för skärmdumpar och skannade PDF:er.)*
+1. **Steg 1 — Filavkodare (`TabularFileExtractor.php` + `PdfTextExtractor.php`):** Ren PHP-avkodning för CSV (auto-detektering av UTF-8 BOM, teckenkodning UTF-8/Windows-1252 och avgränsare `;`/`,`/`\t`), `.xlsx`/`.xlsm` (via `XlsxReader`) och digital text-`.pdf` (via delad `PdfTextExtractor` byggd enbart på `zlib` med stöd för `/Filter /FlateDecode`, array-filter `[/FlateDecode]`, `/ASCII85Decode` + `/FlateDecode`, `/ASCIIHexDecode`, PNG-/TIFF-prediktorer, PDF 1.5+ `/Type /ObjStm`-objektströmmar, `/ToUnicode` CMap `beginbfchar`/`beginbfrange` inkl. array-form till UTF-8, hex- och literal-strängar med WinAnsi/oktala escapes samt X/Y-koordinatrekonstruktion för tabellkolumner) till en enhetlig råtabell (`metadata_rows`, `rows`, `file_kind`, `sheet_names`). *(I Fas 1.5 matar `VisionOcrStagingAdapter` in samma kanoniska struktur för skärmdumpar och skannade PDF:er.)*
 2. **Steg 2 — Formatigenkänning (`ImportProfileMatcher.php` + `ImportFormatAnalyzer.php`):**
    * Beräknar deterministiskt `format_fingerprint = SHA-256(file_kind + '|' + normalized_headers + '|' + structure_marker)`.
    * Söker först familjens verifierade profiler (`import_profiles` där `family_id = :fid`), därefter globala systemmallar (`family_id IS NULL`, t.ex. Skandiabanken & Avanza). Vid exakt träff: **0 AI-tokens**.
@@ -188,13 +188,13 @@ Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar sam
     /Accounts/                # AccountService (6 kontoklasser, kryptering, snapshots & avstämning)
     /Budget/                  # BudgetAndForecastEngine, CategoryService
     /Transactions/            # CategorizationPipeline, TransferMatcher, SplitService, TransactionService, RuleService
-    /Import/                  # XlsxReader, ExcelSeedImporter, BankRowNormalizer, SkandiabankenImporter, GenericBankCsvImporter, BankImportService, AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, VisionOcrStagingAdapter; Fas 1.4.5: TabularFileExtractor, ImportProfileMatcher, ImportFormatAnalyzer, UniversalImportGate, CanonicalImportDispatcher, BalanceImportService
+    /Import/                  # XlsxReader, ExcelSeedImporter, BankRowNormalizer, PdfTextExtractor, SkandiabankenImporter, GenericBankCsvImporter, BankImportService, AvanzaAccountGate, AvanzaCsvImporter, AvanzaPositionsImporter, VisionOcrStagingAdapter; Fas 1.4.5: TabularFileExtractor, ImportProfileMatcher, ImportFormatAnalyzer, UniversalImportGate, CanonicalImportDispatcher, BalanceImportService
     /Investments/             # CorporateActionEngine, PriceSyncService, PortfolioOverviewService
     /Chat/                    # ChatContextBuilder, ChatService
     /AI/                      # MindStudioClient, AiUsageLogger
 /storage/                     # Samtliga undermappar skyddade med .htaccess Require all denied
   /backups/
-  /logs/
+  /logs/                      # Bl.a. app_errors.log (PII-tvättad fellogg med spårbart error_id ERR-<hex>, skrivs av Response::logError())
   /sessions/                  # chmod 700
   /tmp_uploads/               # Temporära uppladdningar (raderas omedelbart efter import)
 /tests/
@@ -244,3 +244,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.16 | 2026-12-25 | Kopplat `MindStudioClient`, `AiUsageLogger`, `CategorizationPipeline` och `config/.env.example.php` mot verifierat MindStudio API v2-flöde (`POST /apps/run`, `workflow = 'categorize_batch'`, `includeBillingCost = true`, JSON-kodade variabler inkl. `always_review_hint`, strikt HTTP 200/`success === true`, `result.categorization_result`-parsning med sträng-fallback, `billingCost`-parsning, strikt `tx_id`/`family_id`-validering, `auto_approve_confidence = 90` och icke-kraschande felhantering) samt utökat `PiiScrubber` med maskning av svenska personnummer. |
 | v1.17 | 2026-12-25 | Arkitekturtillägg för Generell & Självlärande Importmotor (Fas 1.4.5): 4-stegs enhetlig importpipeline (`TabularFileExtractor`, `ImportProfileMatcher`, `ImportFormatAnalyzer` via MindStudio `analyze_import_format`, `UniversalImportGate`, `CanonicalImportDispatcher`, `BalanceImportService`), utökning från 34 till 37 tabeller (`import_profiles`, `account_import_aliases`, `import_staging_sessions`), `CryptoService::buildSourceAccountBlindIndex()`, typade platshållare i `PiiScrubber`, nya API-endpoints (`/api/import/{universal,universal-confirm,profiles}.php`), utökad `ai_usage_logs.workflow_type` (`ANALYZE_IMPORT_FORMAT`) samt config-nycklar (`analyze_import_workflow`, `import_auto_confidence`). |
 | v1.18 | 2026-12-25 | Markerade Fas 1.4.5 som levererad i `schema.sql` (37 tabeller), `seed.sql` (5 globala verifierade `import_profiles` med exakta SHA-256-fingeravtryck), idempotent migrationsskript `database/migrations/2026_12_25_phase1_4_5_universal_import.sql`, tjänster under `src/Services/Import/`, endpoints under `public/api/import/` samt `tests/verify_phase1_4_5.php`. |
+| v1.19 | 2026-12-25 | Härdat post-commit-hantering i `CanonicalImportDispatcher`, `UniversalImportGate` och `BankImportService` (isolerade `try/catch` för eftersteg, `account_id`-sättning för `METADATA_CELL`-filer, alternativ Skandia-matchning och `JSON_INVALID_UTF8_SUBSTITUTE`). Infört PII-tvättad spårbar felloggning i `storage/logs/app_errors.log` med `error.error_id` (`ERR-<hex>`) i `Response.php`, `universal.php`, `universal-confirm.php` och `app.js`. Uppgraderat ren PHP-PDF-extraktor via ny delad `PdfTextExtractor.php` (`/Filter [/FlateDecode]`, `/ASCII85Decode`, PNG/TIFF-prediktor, `/ObjStm`, `/ToUnicode` CMap `bfchar`/`bfrange`, hex-/literal-strängar och X/Y-tabellrekonstruktion) samt utökat `tests/verify_phase1_4_5.php`. |

@@ -48,4 +48,6 @@ try {
     Response::error('Ogiltig åtgärd. Använd preview, commit eller cancel.', 400, 'INVALID_ACTION');
 } catch (RuntimeException|InvalidArgumentException $e) {
     Response::error($e->getMessage(), 422, 'UNIVERSAL_CONFIRM_ERROR');
+} catch (Throwable $e) {
+    Response::handleException($e);
 }

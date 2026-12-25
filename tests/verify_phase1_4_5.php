@@ -33,11 +33,13 @@ use MinEkonomi\Core\CryptoService;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\PiiScrubber;
+use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\AI\MindStudioClient;
 use MinEkonomi\Services\Import\BankImportService;
 use MinEkonomi\Services\Import\ImportFormatAnalyzer;
 use MinEkonomi\Services\Import\ImportProfileMatcher;
+use MinEkonomi\Services\Import\TabularFileExtractor;
 use MinEkonomi\Services\Import\UniversalImportGate;
 
 $passed = 0;
@@ -498,6 +500,171 @@ $assert(
     'BankImportService::rollbackBatch() rullade tillbaka SBAB ACCOUNT_BALANCES-batchen rent (0 kvar)'
 );
 
+// =============================================================================
+// 7. End-to-end Skandiabanken .xlsx (x:-namespace) + strikt error_handler + Response::logError()
+// =============================================================================
+foreach (ImportProfileMatcher::globalSystemProfileDefinitions() as $def) {
+    $pdo->prepare(
+        'INSERT INTO import_profiles (family_id, source_name, file_kind, target_domain, format_fingerprint, profile_json, is_verified)
+         VALUES (NULL, :src, :fk, :dom, :fp, :pjson, 1)'
+    )->execute([
+        ':src'   => $def['source_name'],
+        ':fk'    => $def['file_kind'],
+        ':dom'   => $def['target_domain'],
+        ':fp'    => $def['format_fingerprint'],
+        ':pjson' => json_encode($def['profile_json'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+    ]);
+}
+
+$skandiaAccNum = '9150-443.374-4';
+$skandiaBidx = $crypto->computeBlindIndex(1, 'Skandiabanken', $skandiaAccNum);
+$pdo->prepare(
+    "INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_enc, account_number_bidx, account_number_masked, is_active)
+     VALUES (90, 1, 'LIQUID_BANK', 'Skandiabanken', 'Skandia Allkonto', :enc, :bidx, '****-4', 1)"
+)->execute([
+    ':enc'  => $crypto->encryptAccountNumber(1, $skandiaAccNum),
+    ':bidx' => $skandiaBidx,
+]);
+
+$skandiaXlsxPath = $tmpDir . '/test_skandia_e2e.xlsx';
+createSkandiaRealFormatXlsxForTest($skandiaXlsxPath);
+
+$skandiaAiCalls = 0;
+$skandiaMockAi = new MindStudioClient($pdo, static function () use (&$skandiaAiCalls): array {
+    $skandiaAiCalls++;
+    return ['success' => false];
+});
+$skandiaGate = new UniversalImportGate($pdo, $crypto, $skandiaMockAi);
+
+$prevHandler = set_error_handler(static function (int $severity, string $message, string $file, int $line): bool {
+    if (!(error_reporting() & $severity)) {
+        return false;
+    }
+    throw new ErrorException($message, 0, $severity, $file, $line);
+});
+$skandiaRes = null;
+$skandiaErr = null;
+try {
+    $skandiaRes = $skandiaGate->processUpload($adminCtx, $skandiaXlsxPath, 'Skandiabanken_kontoutdrag.xlsx');
+} catch (Throwable $e) {
+    $skandiaErr = $e;
+} finally {
+    if ($prevHandler !== null) {
+        set_error_handler($prevHandler);
+    } else {
+        restore_error_handler();
+    }
+    if (is_file($skandiaXlsxPath)) {
+        @unlink($skandiaXlsxPath);
+    }
+}
+
+$skandiaJsonOk = is_array($skandiaRes) && json_encode($skandiaRes, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE) !== false;
+$skandiaProfileRow = $pdo->query("SELECT id, last_used_at FROM import_profiles WHERE family_id IS NULL AND file_kind = 'XLSX' AND source_name = 'Skandiabanken' LIMIT 1")->fetch();
+$skandiaBatchRow = is_array($skandiaRes) && !empty($skandiaRes['batch_id'])
+    ? $pdo->query('SELECT account_id, import_profile_id, inserted_new, status FROM import_batches WHERE id = ' . (int) $skandiaRes['batch_id'])->fetch()
+    : false;
+
+$assert(
+    $skandiaErr === null
+    && is_array($skandiaRes)
+    && ($skandiaRes['status'] ?? '') === 'COMMITTED'
+    && !empty($skandiaRes['auto_matched_profile'])
+    && ($skandiaRes['ai_used'] ?? true) === false
+    && $skandiaAiCalls === 0
+    && (int) ($skandiaRes['inserted_new'] ?? 0) === 2
+    && !empty($skandiaRes['source_deleted'])
+    && $skandiaJsonOk
+    && is_array($skandiaBatchRow)
+    && (int) $skandiaBatchRow['account_id'] === 90
+    && (int) $skandiaBatchRow['import_profile_id'] === (int) ($skandiaProfileRow['id'] ?? -1)
+    && is_array($skandiaProfileRow)
+    && $skandiaProfileRow['last_used_at'] !== null,
+    'End-to-end Skandiabanken .xlsx (x:-namespace) auto-matchade global profil med 0 AI-anrop, satte account_id/import_profile_id/last_used_at och returnerade giltig JSON utan ErrorException'
+);
+
+// Kontrollera Response::logError() mot temporär loggkatalog (ingen PII läcker, ERR-ID returneras)
+$tmpLogDir = sys_get_temp_dir() . '/minekonomi_log_test_' . bin2hex(random_bytes(4));
+@mkdir($tmpLogDir, 0750, true);
+$origLogsPath = (string) Config::get('storage.logs_path', '');
+Config::loadArray([
+    'app'        => ['timezone' => 'Europe/Stockholm'],
+    'storage'    => ['logs_path' => $tmpLogDir],
+    'security'   => [
+        'APP_ENC_ACTIVE_KEY_ID' => 'v1',
+        'APP_ENC_KEYS'          => ['v1' => 'base64:' . base64_encode(random_bytes(32))],
+        'APP_BIDX_KEY'          => 'base64:' . base64_encode(random_bytes(32)),
+    ],
+    'mindstudio' => [
+        'api_base_url'            => 'https://api.mindstudio.ai/developer/v2',
+        'api_key'                 => 'test-key',
+        'app_id'                  => 'test-app',
+        'analyze_import_workflow' => 'analyze_import_format',
+        'import_auto_confidence'  => 90,
+        'workflows'               => ['analyze_import_format' => 'analyze_import_format'],
+        'timeout_seconds'         => 10,
+        'fallback_usd_sek_rate'   => 10.50,
+    ],
+]);
+try {
+    $errId = Response::logError(new RuntimeException('Testfel för konto 9150-443.374-4'));
+    $logFile = $tmpLogDir . '/app_errors.log';
+    $logContent = is_file($logFile) ? (string) file_get_contents($logFile) : '';
+    $assert(
+        str_starts_with($errId, 'ERR-')
+        && is_file($tmpLogDir . '/.htaccess')
+        && str_contains($logContent, $errId)
+        && !str_contains($logContent, '9150-443.374-4')
+        && str_contains($logContent, '[KONTONR-MASKERAT]'),
+        'Response::logError() skrev ERR-ID och PII-tvättat meddelande till app_errors.log (skyddad med .htaccess)'
+    );
+} finally {
+    @unlink($tmpLogDir . '/app_errors.log');
+    @unlink($tmpLogDir . '/.htaccess');
+    @rmdir($tmpLogDir);
+    if ($origLogsPath !== '') {
+        Config::loadArray(['storage' => ['logs_path' => $origLogsPath]]);
+    }
+}
+
+// =============================================================================
+// 8. Syntetisk PDF med /Filter [/FlateDecode], /ToUnicode CMap & hex-kodade TJ-strängar
+// =============================================================================
+$pdfPath = $tmpDir . '/test_swedish_cmap.pdf';
+createSyntheticCmapPdf($pdfPath);
+try {
+    $pdfExtracted = (new TabularFileExtractor())->extract($pdfPath, 'Skandiabanken_utdrag.pdf');
+    $pdfRows = $pdfExtracted['rows'] ?? [];
+    $pdfJoined = json_encode($pdfRows, JSON_UNESCAPED_UNICODE);
+    $assert(
+        $pdfExtracted['file_kind'] === 'PDF_TEXT'
+        && count($pdfRows) >= 2
+        && is_string($pdfJoined)
+        && str_contains($pdfJoined, 'Bokf. datum')
+        && str_contains($pdfJoined, 'ICA Maxi Täby')
+        && str_contains($pdfJoined, '-18,92'),
+        'TabularFileExtractor + PdfTextExtractor avkodade /Filter [/FlateDecode], /ToUnicode CMap (bfchar+bfrange) och hex TJ med svenska tecken ("Bokf. datum", "ICA Maxi Täby", "-18,92")'
+    );
+} finally {
+    @unlink($pdfPath);
+}
+
+// Skannad bild-PDF utan textoperatorer ska fortfarande avvisas med tydligt fel
+$imgPdfPath = $tmpDir . '/test_scanned_only.pdf';
+file_put_contents(
+    $imgPdfPath,
+    "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >> endobj\n4 0 obj << /Type /XObject /Subtype /Image /Width 10 /Height 10 /Filter /DCTDecode /Length 4 >>\nstream\nabcd\nendstream\nendobj\n5 0 obj << /Length 12 >>\nstream\nq /Im1 Do Q\nendstream\nendobj\n%%EOF"
+);
+$imgPdfRejected = false;
+try {
+    (new TabularFileExtractor())->extract($imgPdfPath, 'skannad.pdf');
+} catch (RuntimeException $e) {
+    $imgPdfRejected = str_contains($e->getMessage(), 'skannad bild-PDF');
+} finally {
+    @unlink($imgPdfPath);
+}
+$assert($imgPdfRejected, 'Bild-PDF utan textoperatorer avvisas korrekt som skannad bild-PDF');
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.4.5: {$passed} godkända, {$failed} misslyckade.\n";
@@ -700,4 +867,91 @@ function createPhase145TestDb(): PDO
     $pdo->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate) VALUES ('USD', 'SEK', '2026-12-20', '10.800000')");
 
     return $pdo;
+}
+
+function createSkandiaRealFormatXlsxForTest(string $path): void
+{
+    $zip = new ZipArchive();
+    $zip->open($path, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+    $zip->addFromString('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>');
+    $zip->addFromString('_rels/.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>');
+    $zip->addFromString('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8"?><x:workbook xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheets><x:sheet name="Transaktioner" sheetId="1" r:id="rId1" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/></x:sheets></x:workbook>');
+    $zip->addFromString('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet1.xml"/></Relationships>');
+    $sheetXml = '<?xml version="1.0" encoding="UTF-8"?>'
+        . '<x:worksheet xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        . '<x:sheetData>'
+        . '<x:row r="1"><x:c r="A1" t="str"><x:v>Kontonummer</x:v></x:c><x:c r="B1" t="str"><x:v>9150-443.374-4</x:v></x:c></x:row>'
+        . '<x:row r="2"><x:c r="A2" t="str"><x:v>Period</x:v></x:c><x:c r="B2" t="str"><x:v>2026-12-01 - 2026-12-15</x:v></x:c></x:row>'
+        . '<x:row r="3"/>'
+        . '<x:row r="4"><x:c r="A4" t="str"><x:v>Bokf. datum</x:v></x:c><x:c r="B4" t="str"><x:v>Beskrivning</x:v></x:c><x:c r="C4" t="str"><x:v>Belopp</x:v></x:c><x:c r="D4" t="str"><x:v>Saldo</x:v></x:c></x:row>'
+        . '<x:row r="5"><x:c r="A5" t="str"><x:v>2026-12-12</x:v></x:c><x:c r="B5" t="str"><x:v>Pressbyrån Täby</x:v></x:c><x:c r="C5"><x:v>-18.92</x:v></x:c><x:c r="D5"><x:v>71479.63</x:v></x:c></x:row>'
+        . '<x:row r="6"><x:c r="A6" t="str"><x:v>2026-12-13</x:v></x:c><x:c r="B6" t="str"><x:v>ICA Kvantum</x:v></x:c><x:c r="C6" t="str"><x:v>-1 234,50</x:v></x:c><x:c r="D6"><x:v>70245.13</x:v></x:c></x:row>'
+        . '</x:sheetData>'
+        . '</x:worksheet>';
+    $zip->addFromString('xl/worksheets/sheet1.xml', $sheetXml);
+    $zip->close();
+}
+
+function createSyntheticCmapPdf(string $path): void
+{
+    // Enkel 2-byte Identity-H-mappning:
+    //   beginbfrange (sekventiell): 0001..005A -> U+0020..U+0079 (ASCII 0x20..0x79)
+    //   beginbfrange (array-form):  0080..0081 -> ['å', 'ä']
+    //   beginbfchar:                0082 -> 'ö'
+    $encodeHex = static function (string $utf8): string {
+        $hex = '';
+        $chars = preg_split('//u', $utf8, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        foreach ($chars as $ch) {
+            if ($ch === 'å') {
+                $hex .= '0080';
+            } elseif ($ch === 'ä') {
+                $hex .= '0081';
+            } elseif ($ch === 'ö') {
+                $hex .= '0082';
+            } else {
+                $ord = ord($ch);
+                $gid = $ord - 0x20 + 1;
+                $hex .= strtoupper(str_pad(dechex($gid), 4, '0', STR_PAD_LEFT));
+            }
+        }
+        return $hex;
+    };
+
+    $cmap = "/CIDInit /ProcSet findresource begin\n"
+        . "12 dict begin\n"
+        . "begincmap\n"
+        . "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+        . "2 beginbfrange\n"
+        . "<0001> <005A> <0020>\n"
+        . "<0080> <0081> [<00E5> <00E4>]\n"
+        . "endbfrange\n"
+        . "1 beginbfchar\n"
+        . "<0082> <00F6>\n"
+        . "endbfchar\n"
+        . "endcmap\n";
+    $cmapCompressed = gzcompress($cmap);
+
+    $content = "BT\n"
+        . "/F1 9 Tf\n"
+        . "1 0 0 1 40 750 Tm [<" . $encodeHex('Bokf. datum') . ">] TJ\n"
+        . "1 0 0 1 140 750 Tm [<" . $encodeHex('Beskrivning') . ">] TJ\n"
+        . "1 0 0 1 320 750 Tm [<" . $encodeHex('Belopp') . ">] TJ\n"
+        . "1 0 0 1 420 750 Tm [<" . $encodeHex('Saldo') . ">] TJ\n"
+        . "1 0 0 1 40 735 Tm [<" . $encodeHex('2026-12-12') . ">] TJ\n"
+        . "1 0 0 1 140 735 Tm [<" . $encodeHex('ICA Maxi') . "> -250 <" . $encodeHex('Täby') . ">] TJ\n"
+        . "1 0 0 1 320 735 Tm [<" . $encodeHex('-18,92') . ">] TJ\n"
+        . "1 0 0 1 420 735 Tm [<" . $encodeHex('71 479,63') . ">] TJ\n"
+        . "ET\n";
+    $contentCompressed = gzcompress($content);
+
+    $pdf = "%PDF-1.5\n"
+        . "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+        . "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+        . "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >> endobj\n"
+        . "4 0 obj << /Type /Font /Subtype /Type0 /BaseFont /TestFont /Encoding /Identity-H /ToUnicode 5 0 R >> endobj\n"
+        . "5 0 obj << /Filter [/FlateDecode] /Length " . strlen($cmapCompressed) . " >>\nstream\n" . $cmapCompressed . "\nendstream\nendobj\n"
+        . "6 0 obj << /Filter [/FlateDecode] /Length " . strlen($contentCompressed) . " >>\nstream\n" . $contentCompressed . "\nendstream\nendobj\n"
+        . "%%EOF\n";
+
+    file_put_contents($path, $pdf);
 }

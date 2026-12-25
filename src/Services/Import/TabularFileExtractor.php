@@ -177,66 +177,7 @@ final class TabularFileExtractor
      */
     private function extractTextPdf(string $filePath, string $safeFilename, ?string $fileHash): array
     {
-        if (!extension_loaded('zlib')) {
-            throw new RuntimeException('PHP-tillägget zlib krävs för att läsa text-PDF.');
-        }
-
-        $content = @file_get_contents($filePath);
-        if ($content === false || !str_starts_with($content, '%PDF')) {
-            throw new RuntimeException('Filen är inte en giltig PDF.');
-        }
-
-        $textChunks = [];
-        if (preg_match_all('/stream\r?\n(.*?)\r?\nendstream/s', $content, $matches)) {
-            foreach ($matches[1] as $streamData) {
-                $decoded = @gzuncompress($streamData);
-                if ($decoded === false) {
-                    $decoded = @gzinflate($streamData);
-                }
-                $candidate = is_string($decoded) ? $decoded : $streamData;
-                if (str_contains($candidate, 'Tj') || str_contains($candidate, 'TJ')) {
-                    $textChunks[] = $this->extractPdfTextOperators($candidate);
-                }
-            }
-        }
-
-        $fullText = trim(implode("\n", array_filter($textChunks)));
-        if ($fullText === '') {
-            throw new RuntimeException(
-                'PDF-filen saknar maskinläsbar text (troligen en skannad bild-PDF). Använd CSV/XLSX eller AI Vision/OCR (Fas 1.5).'
-            );
-        }
-
-        $lines = preg_split('/\r?\n/', $fullText) ?: [];
-        $rows = [];
-        $idx = 0;
-
-        foreach ($lines as $line) {
-            $trimmed = trim($line);
-            if ($trimmed === '') {
-                continue;
-            }
-
-            // Dela typiska kontoutdragsrader i kolumner om 2+ mellanslag eller tabb separerar fälten
-            if (preg_match('/^(\d{4}-\d{2}-\d{2})\s+(.+?)\s+([−\-+]?\d[\d\s\x{00A0}]*[,.]\d{2})(?:\s+([−\-+]?\d[\d\s\x{00A0}]*[,.]\d{2}))?$/u', $trimmed, $m) === 1) {
-                $cells = [$m[1], trim($m[2]), trim($m[3])];
-                if (isset($m[4]) && trim($m[4]) !== '') {
-                    $cells[] = trim($m[4]);
-                }
-            } else {
-                $split = preg_split('/\t+|\s{2,}/u', $trimmed);
-                $cells = is_array($split) ? array_values(array_map('trim', $split)) : [$trimmed];
-            }
-
-            $rows[] = [
-                'row_index' => $idx++,
-                'cells'     => $cells,
-            ];
-        }
-
-        if ($rows === []) {
-            throw new RuntimeException('Kunde inte extrahera några textrader ur PDF-filen.');
-        }
+        $rows = (new PdfTextExtractor())->extractTableRows($filePath);
 
         return [
             'file_kind'          => 'PDF_TEXT',
@@ -248,31 +189,5 @@ final class TabularFileExtractor
             'total_rows_in_file' => count($rows),
             'file_hash_sha256'   => $fileHash,
         ];
-    }
-
-    private function extractPdfTextOperators(string $stream): string
-    {
-        $lines = [];
-        if (preg_match_all('/\(([^()]*)\)\s*Tj|\[(.*?)\]\s*TJ/s', $stream, $matches, PREG_SET_ORDER)) {
-            $current = [];
-            foreach ($matches as $m) {
-                if ($m[1] !== '') {
-                    $current[] = $this->unescapePdfString($m[1]);
-                } elseif (!empty($m[2])) {
-                    if (preg_match_all('/\(([^()]*)\)/', $m[2], $inner)) {
-                        $current[] = implode('', array_map([$this, 'unescapePdfString'], $inner[1]));
-                    }
-                }
-            }
-            if ($current !== []) {
-                $lines[] = implode(' ', $current);
-            }
-        }
-        return implode("\n", $lines);
-    }
-
-    private function unescapePdfString(string $str): string
-    {
-        return str_replace(['\\(', '\\)', '\\\\', '\\n', '\\r', '\\t'], ['(', ')', '\\', "\n", "\r", "\t"], $str);
     }
 }

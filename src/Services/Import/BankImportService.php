@@ -10,6 +10,7 @@ use MinEkonomi\Core\CryptoService;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\PiiScrubber;
+use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\Investments\CorporateActionEngine;
 use MinEkonomi\Services\Transactions\CategorizationPipeline;
@@ -839,14 +840,22 @@ final class BankImportService
         ];
 
         if (class_exists(TransferMatcher::class)) {
-            $matcher = new TransferMatcher($this->pdo);
-            $matchRes = $matcher->matchForFamily($ctx, $insertedIds);
-            $summary['transfers_linked'] = $matchRes['linked_pairs'] ?? 0;
+            try {
+                $matcher = new TransferMatcher($this->pdo);
+                $matchRes = $matcher->matchForFamily($ctx, $insertedIds);
+                $summary['transfers_linked'] = (int) ($matchRes['linked_pairs'] ?? 0);
+            } catch (Throwable $e) {
+                Response::logError($e);
+            }
         }
 
         if (class_exists(CategorizationPipeline::class)) {
-            $pipeline = new CategorizationPipeline($this->pdo);
-            $summary['categorized'] = $pipeline->runForTransactions($ctx, $insertedIds, false);
+            try {
+                $pipeline = new CategorizationPipeline($this->pdo);
+                $summary['categorized'] = $pipeline->runForTransactions($ctx, $insertedIds, false);
+            } catch (Throwable $e) {
+                Response::logError($e);
+            }
         }
 
         return $summary;

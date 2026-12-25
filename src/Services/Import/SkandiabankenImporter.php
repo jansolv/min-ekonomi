@@ -283,63 +283,57 @@ final class SkandiabankenImporter
     }
 
     /**
-     * Förberedd text-PDF-parser byggd på inbyggd zlib (gzuncompress på FlateDecode-strömmar).
+     * Text-PDF-parser byggd på delad ren PHP-extraktor (PdfTextExtractor: FlateDecode,
+     * ObjStm, /ToUnicode CMap, WinAnsi & X/Y-tabellrekonstruktion).
      *
      * @return array<string, mixed>
      */
     private function parseTextPdf(string $filePath): array
     {
-        if (!extension_loaded('zlib')) {
-            throw new RuntimeException('PHP-tillägget zlib krävs för att läsa text-PDF.');
-        }
-
-        $content = @file_get_contents($filePath);
-        if ($content === false || !str_starts_with($content, '%PDF')) {
-            throw new RuntimeException('Filen är inte en giltig PDF.');
-        }
-
-        $textChunks = [];
-
-        // Extrahera stream ... endstream block (både komprimerade med FlateDecode och okomprimerade)
-        if (preg_match_all('/stream\r?\n(.*?)\r?\nendstream/s', $content, $matches)) {
-            foreach ($matches[1] as $streamData) {
-                $decoded = @gzuncompress($streamData);
-                if ($decoded === false) {
-                    // Vissa PDF:er har extra zlib-header eller saknar FlateDecode
-                    $decoded = @gzinflate($streamData);
-                }
-                $candidate = is_string($decoded) ? $decoded : $streamData;
-                if (str_contains($candidate, 'Tj') || str_contains($candidate, 'TJ')) {
-                    $textChunks[] = $this->extractPdfTextOperators($candidate);
-                }
-            }
-        }
-
-        $fullText = trim(implode("\n", array_filter($textChunks)));
-        if ($fullText === '') {
-            throw new RuntimeException(
-                'PDF-filen saknar maskinläsbar text (troligen en skannad bild-PDF). Använd CSV/XLSX eller AI Vision/OCR (Fas 1.5).'
-            );
-        }
+        $tableRows = (new PdfTextExtractor())->extractTableRows($filePath);
 
         $detectedAccount = null;
         $parsedRows = [];
-        $lines = preg_split('/\r?\n/', $fullText) ?: [];
         $lineIdx = 0;
 
-        foreach ($lines as $line) {
+        foreach ($tableRows as $row) {
             $lineIdx++;
-            $trimmed = trim($line);
-            if ($trimmed === '') {
+            $cells = $row['cells'];
+            if ($cells === []) {
                 continue;
             }
 
             if ($detectedAccount === null) {
-                $detectedAccount = $this->detectAccountNumberInRow([$trimmed]);
+                $detectedAccount = $this->detectAccountNumberInRow($cells);
             }
 
-            // Matcha typisk transaktionsrad i kontoutdrag: YYYY-MM-DD  Beskrivning  -1 234,56  [12 345,67]
-            if (preg_match('/^(\d{4}-\d{2}-\d{2})\s+(.+?)\s+([−\-+]?\d[\d\s\x{00A0}]*[,.]\d{2})(?:\s+([−\-+]?\d[\d\s\x{00A0}]*[,.]\d{2}))?$/u', $trimmed, $m) === 1) {
+            $joined = trim(implode(' ', $cells));
+
+            // 1. Direkt cellbaserad rad: [Datum, Beskrivning, Belopp, (Saldo)]
+            $matchedRow = false;
+            if (count($cells) >= 3) {
+                $cDate = BankRowNormalizer::normalizeDate($cells[0]);
+                $cDesc = BankRowNormalizer::cleanDescription($cells[1]);
+                $cAmt = BankRowNormalizer::normalizeAmount($cells[2]);
+                $cBal = isset($cells[3]) && $cells[3] !== '' ? BankRowNormalizer::normalizeAmount($cells[3]) : null;
+                if ($cDate !== null && $cDesc !== '' && $cAmt !== null) {
+                    $parsedRows[] = [
+                        'row_index'           => $lineIdx,
+                        'valid'               => true,
+                        'booking_date'        => $cDate,
+                        'value_date'          => null,
+                        'description_clean'   => $cDesc,
+                        'amount_sek'          => $cAmt,
+                        'running_balance_sek' => $cBal,
+                        'error_message'       => null,
+                        'raw_row'             => ['pdf_line' => $joined],
+                    ];
+                    $matchedRow = true;
+                }
+            }
+
+            // 2. Fallback: klassisk transaktionsrad i sammansatt text
+            if (!$matchedRow && preg_match('/^(\d{4}-\d{2}-\d{2})\s+(.+?)\s+([−\-+]?\d[\d\s\x{00A0}]*[,.]\d{2})(?:\s+([−\-+]?\d[\d\s\x{00A0}]*[,.]\d{2}))?$/u', $joined, $m) === 1) {
                 $bookingDate = BankRowNormalizer::normalizeDate($m[1]);
                 $descClean = BankRowNormalizer::cleanDescription($m[2]);
                 $amountSek = BankRowNormalizer::normalizeAmount($m[3]);
@@ -354,7 +348,7 @@ final class SkandiabankenImporter
                     'amount_sek'          => $amountSek,
                     'running_balance_sek' => $balanceSek,
                     'error_message'       => ($bookingDate !== null && $amountSek !== null) ? null : 'Kunde inte tolka PDF-rad',
-                    'raw_row'             => ['pdf_line' => $trimmed],
+                    'raw_row'             => ['pdf_line' => $joined],
                 ];
             }
         }
@@ -370,33 +364,6 @@ final class SkandiabankenImporter
             'detected_account_number' => $detectedAccount,
             'rows'                    => $parsedRows,
         ];
-    }
-
-    private function extractPdfTextOperators(string $stream): string
-    {
-        $lines = [];
-        // Samla text inom parenteser följt av Tj eller i array [...] TJ
-        if (preg_match_all('/\(([^()]*)\)\s*Tj|\[(.*?)\]\s*TJ/s', $stream, $matches, PREG_SET_ORDER)) {
-            $current = [];
-            foreach ($matches as $m) {
-                if ($m[1] !== '') {
-                    $current[] = $this->unescapePdfString($m[1]);
-                } elseif (!empty($m[2])) {
-                    if (preg_match_all('/\(([^()]*)\)/', $m[2], $inner)) {
-                        $current[] = implode('', array_map([$this, 'unescapePdfString'], $inner[1]));
-                    }
-                }
-            }
-            if ($current !== []) {
-                $lines[] = implode(' ', $current);
-            }
-        }
-        return implode("\n", $lines);
-    }
-
-    private function unescapePdfString(string $str): string
-    {
-        return str_replace(['\\(', '\\)', '\\\\', '\\n', '\\r', '\\t'], ['(', ')', '\\', "\n", "\r", "\t"], $str);
     }
 
     /**

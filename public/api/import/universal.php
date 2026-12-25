@@ -62,4 +62,9 @@ try {
         @unlink($tmpPath);
     }
     Response::error($e->getMessage(), 422, 'UNIVERSAL_IMPORT_ERROR');
+} catch (Throwable $e) {
+    if (is_file($tmpPath)) {
+        @unlink($tmpPath);
+    }
+    Response::handleException($e);
 }

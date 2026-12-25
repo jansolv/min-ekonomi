@@ -33,7 +33,7 @@ final class Response
         self::sendSecurityHeaders();
         http_response_code($status);
 
-        $encoded = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $encoded = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         echo $encoded !== false ? $encoded : '{"ok":false,"error":{"code":"JSON_ENCODE_ERROR","message":"Kunde inte serialisera svar."}}';
         exit;
     }
@@ -62,12 +62,17 @@ final class Response
         string $message,
         int $status = 400,
         string $code = 'BAD_REQUEST',
-        array $details = []
+        array $details = [],
+        ?string $errorId = null
     ): never {
         $error = [
             'code'    => $code,
             'message' => $message,
         ];
+
+        if ($errorId !== null && $errorId !== '') {
+            $error['error_id'] = $errorId;
+        }
 
         if ($details !== []) {
             $error['details'] = $details;
@@ -125,7 +130,7 @@ final class Response
      */
     public static function handleException(Throwable $e): never
     {
-        self::logError($e);
+        $errorId = self::logError($e);
 
         $details = [];
         if (Config::isLoaded() && Config::isDebug()) {
@@ -141,34 +146,51 @@ final class Response
             'Ett internt serverfel uppstod. Försök igen eller kontakta administratören.',
             500,
             'INTERNAL_SERVER_ERROR',
-            $details
+            $details,
+            $errorId
         );
     }
 
-    public static function logError(Throwable $e): void
+    public static function logError(Throwable $e, ?string $errorId = null): string
     {
         try {
+            $id = ($errorId !== null && $errorId !== '')
+                ? $errorId
+                : ('ERR-' . bin2hex(random_bytes(4)));
+        } catch (Throwable) {
+            $id = 'ERR-' . substr(md5(uniqid('', true)), 0, 8);
+        }
+
+        try {
             $logsPath = Config::isLoaded()
-                ? (string) Config::get('storage.logs_path', dirname(__DIR__, 2) . '/storage/logs')
+                ? rtrim((string) Config::get('storage.logs_path', dirname(__DIR__, 2) . '/storage/logs'), '/\\')
                 : dirname(__DIR__, 2) . '/storage/logs';
 
             if (!is_dir($logsPath)) {
                 @mkdir($logsPath, 0750, true);
             }
 
+            $htaccessPath = $logsPath . '/.htaccess';
+            if (!is_file($htaccessPath)) {
+                @file_put_contents($htaccessPath, "Require all denied\n", LOCK_EX);
+            }
+
             $scrubbedMsg = PiiScrubber::scrubString($e->getMessage());
             $line = sprintf(
-                "[%s] %s: %s in %s:%d\n",
+                "[%s] [%s] %s: %s in %s:%d\n",
                 date('Y-m-d H:i:s'),
+                $id,
                 $e::class,
                 $scrubbedMsg,
                 basename($e->getFile()),
                 $e->getLine()
             );
 
-            @file_put_contents($logsPath . '/app.log', $line, FILE_APPEND | LOCK_EX);
+            @file_put_contents($logsPath . '/app_errors.log', $line, FILE_APPEND | LOCK_EX);
         } catch (Throwable) {
             // Svälj loggningsfel för att inte maskera ursprungsfelet
         }
+
+        return $id;
     }
 }
