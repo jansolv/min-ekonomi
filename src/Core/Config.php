@@ -93,4 +93,14 @@ final class Config
     {
         return (string) self::get('app.env', 'production');
     }
+
+    /**
+     * Returnerar absolut sökväg under applikationens /storage-katalog (utan trailing slash om tom subPath).
+     */
+    public static function storagePath(string $subPath = ''): string
+    {
+        $base = rtrim((string) self::get('storage.base_path', dirname(__DIR__, 2) . '/storage'), '/\\');
+        $clean = ltrim(str_replace(['\\', '/'], DIRECTORY_SEPARATOR, trim($subPath)), DIRECTORY_SEPARATOR);
+        return $clean === '' ? $base : $base . DIRECTORY_SEPARATOR . $clean;
+    }
 }

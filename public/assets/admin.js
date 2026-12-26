@@ -48,12 +48,18 @@ window.MinEkonomiAdmin = (() => {
     lastRecategorizeResult: null,
     aiUsageData: null,
     aiUsageMonths: 6,
-    invSubTab: 'assets', // assets | hierarchy | sectors | market
+    invSubTab: 'assets', // assets | hierarchy | sectors | market | reports
     invAssets: [],
     invHierarchy: { unlinked_candidates: [], linked_children: [], parent_options: [] },
     invSectorsData: { sectors: [], universal_kpis: [] },
     invMarketStatus: null,
-    invErrors: { assets: null, hierarchy: null, sectors: null, market: null },
+    invReportsData: { available_years: [], reports: [], count: 0 },
+    invEasyReadFilter: { year: '', quarter: 'ALL' },
+    invPdfBatchResult: null,
+    invEasyReadRunning: false,
+    invEasyReadCancelRequested: false,
+    invEasyReadProgress: { current: 0, total: 0, logs: [] },
+    invErrors: { assets: null, hierarchy: null, sectors: null, market: null, reports: null },
     invAssetModal: null,
     invSectorModal: null,
     invKpiModal: null,
@@ -124,11 +130,15 @@ window.MinEkonomiAdmin = (() => {
         const res = await window.MinEkonomiApp.apiFetch(`/api/admin/ai-usage.php?months=${encodeURIComponent(String(state.aiUsageMonths || 6))}`);
         state.aiUsageData = res.data;
       } else if (state.activeTab === 'investments-registry') {
-        const [astRes, hieRes, secRes, mktRes] = await Promise.allSettled([
+        const erParams = new URLSearchParams();
+        if (state.invEasyReadFilter?.year) erParams.set('year', String(state.invEasyReadFilter.year));
+        if (state.invEasyReadFilter?.quarter) erParams.set('quarter', String(state.invEasyReadFilter.quarter));
+        const [astRes, hieRes, secRes, mktRes, repRes] = await Promise.allSettled([
           window.MinEkonomiApp.apiFetch('/api/investments/assets.php?status=ALL'),
           window.MinEkonomiApp.apiFetch('/api/investments/hierarchy.php'),
           window.MinEkonomiApp.apiFetch('/api/admin/sectors.php'),
           window.MinEkonomiApp.apiFetch('/api/investments/market-status.php'),
+          window.MinEkonomiApp.apiFetch(`/api/reports/rewrite-easyread.php?${erParams.toString()}`),
         ]);
         const extractErr = (reason, fallback) => ({
           message: reason?.message || fallback,
@@ -157,6 +167,12 @@ window.MinEkonomiAdmin = (() => {
           state.invErrors.market = null;
         } else {
           state.invErrors.market = extractErr(mktRes.reason, 'Kunde inte ladda marknadsdatastatus.');
+        }
+        if (repRes.status === 'fulfilled') {
+          state.invReportsData = repRes.value?.data || { available_years: [], reports: [], count: 0 };
+          state.invErrors.reports = null;
+        } else {
+          state.invErrors.reports = extractErr(repRes.reason, 'Kunde inte ladda rapportverktygen.');
         }
       }
     } catch (err) {
@@ -1904,6 +1920,7 @@ window.MinEkonomiAdmin = (() => {
       { id: 'hierarchy', label: errs.hierarchy ? 'Parent_Asset_ID-länkare ⚠' : `Parent_Asset_ID-länkare (${(state.invHierarchy.unlinked_candidates || []).length})` },
       { id: 'sectors', label: errs.sectors ? 'Sektorer & KPI-definitioner ⚠' : `Sektorer & KPI-definitioner (${(state.invSectorsData.sectors || []).length})` },
       { id: 'market', label: errs.market ? 'Marknadsdatastatus ⚠' : 'Marknadsdatastatus' },
+      { id: 'reports', label: errs.reports ? 'Rapportverktyg & PDF ⚠' : `Rapportverktyg & PDF (${(state.invReportsData.reports || []).length})` },
     ];
 
     let panel = '';
@@ -1913,6 +1930,8 @@ window.MinEkonomiAdmin = (() => {
       panel = renderInvHierarchyPanel();
     } else if (state.invSubTab === 'sectors') {
       panel = renderInvSectorsPanel();
+    } else if (state.invSubTab === 'reports') {
+      panel = renderInvReportsPanel();
     } else {
       panel = renderInvMarketPanel();
     }
@@ -2215,6 +2234,113 @@ window.MinEkonomiAdmin = (() => {
                     <td class="px-4 py-2 font-semibold text-slate-800">${esc(f.currency)}</td>
                     <td class="px-3 py-2 text-right tabular-nums">${f.rate_to_sek ? esc(String(f.rate_to_sek).replace('.', ',')) : '<span class="text-rose-600">Saknas</span>'}</td>
                     <td class="px-3 py-2 text-right tabular-nums text-slate-500">${esc(f.rate_date || '—')}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderInvReportsPanel() {
+    const errBanner = renderInvPanelError('reports');
+    const data = state.invReportsData || { available_years: [], reports: [], count: 0 };
+    const reports = Array.isArray(data.reports) ? data.reports : [];
+    const years = Array.isArray(data.available_years) ? data.available_years : [];
+    const pdfRes = state.invPdfBatchResult;
+    const prog = state.invEasyReadProgress || { current: 0, total: 0, logs: [] };
+    const pct = prog.total > 0 ? Math.min(100, Math.round((prog.current / prog.total) * 100)) : 0;
+
+    return `
+      <div class="space-y-4">
+        ${errBanner}
+
+        <!-- Kort 1: Regenerera alla analys-PDF:er -->
+        <div class="rounded-xl border border-slate-200 bg-white p-5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 class="text-sm font-semibold text-slate-900">Regenerera alla analys-PDF:er (0 AI-tokens)</h3>
+              <p class="mt-0.5 text-xs text-slate-500">Bygger om samtliga svenska PDF-analyser i familjens lagring med aktuell mall, ordlista och familjenamn.</p>
+            </div>
+            <button type="button" id="inv-regen-all-pdfs-btn" ${state.invBusy ? 'disabled' : ''} class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60">
+              ${state.invBusy ? 'Arbetar…' : 'Regenerera alla analys-PDF:er'}
+            </button>
+          </div>
+          ${pdfRes ? `
+            <div class="mt-3 rounded-lg border ${pdfRes.failed_count > 0 ? 'border-amber-200 bg-amber-50 text-amber-900' : 'border-emerald-200 bg-emerald-50 text-emerald-900'} px-3.5 py-2.5 text-xs">
+              <strong>Resultat:</strong> ${esc(pdfRes.message || '')}
+              ${Array.isArray(pdfRes.errors) && pdfRes.errors.length > 0 ? `<div class="mt-1 text-[11px]">${pdfRes.errors.map((e) => `#${e.report_id}: ${esc(e.message)}`).join(' · ')}</div>` : ''}
+            </div>
+          ` : ''}
+        </div>
+
+        <!-- Kort 2: Skriv om rapporter till lättläst svenska -->
+        <div class="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 class="text-sm font-semibold text-slate-900">Skriv om rapporter till lättläst svenska (MindStudio batch)</h3>
+              <p class="mt-0.5 text-xs text-slate-500">Skapar automatiskt en JSON-backup före varje rapport och avvisar automatiskt svaret om något värderingsband (<code>neg_min..pos_max</code>) skulle ändras.</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <select id="inv-er-year" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                <option value="">Alla år</option>
+                ${years.map((y) => `<option value="${y}" ${String(state.invEasyReadFilter.year) === String(y) ? 'selected' : ''}>${y}</option>`).join('')}
+              </select>
+              <select id="inv-er-quarter" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                ${['ALL', 'Q1', 'Q2', 'Q3', 'Q4'].map((q) => `<option value="${q}" ${state.invEasyReadFilter.quarter === q ? 'selected' : ''}>${q === 'ALL' ? 'Alla kvartal' : q}</option>`).join('')}
+              </select>
+              ${state.invEasyReadRunning ? `
+                <button type="button" id="inv-er-cancel-btn" class="rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100">
+                  Avbryt
+                </button>
+              ` : `
+                <button type="button" id="inv-er-start-btn" ${reports.length === 0 ? 'disabled' : ''} class="rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50">
+                  Starta batch-omskrivning (${reports.length} st)
+                </button>
+              `}
+            </div>
+          </div>
+
+          ${prog.total > 0 ? `
+            <div class="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <div class="flex items-center justify-between text-xs font-medium text-slate-700 tabular-nums">
+                <span>Förlopp: ${prog.current} av ${prog.total} rapporter</span>
+                <span>${pct} %</span>
+              </div>
+              <div class="h-2 w-full overflow-hidden rounded-full bg-slate-200">
+                <div class="h-full bg-teal-700 transition-all" style="width: ${pct}%"></div>
+              </div>
+              ${prog.logs.length > 0 ? `
+                <div class="max-h-40 overflow-y-auto rounded border border-slate-200 bg-white p-2 font-mono text-[11px] space-y-1">
+                  ${prog.logs.map((l) => `<div class="${l.ok ? 'text-emerald-700' : 'text-rose-700'}">${esc(l.text)}</div>`).join('')}
+                </div>
+              ` : ''}
+            </div>
+          ` : ''}
+
+          <div class="overflow-x-auto rounded-lg border border-slate-200">
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+              <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th class="px-4 py-2 text-left">Bolag</th>
+                  <th class="px-3 py-2 text-left">Period</th>
+                  <th class="px-3 py-2 text-left">Status</th>
+                  <th class="px-4 py-2 text-right">Uppdaterad</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100 bg-white">
+                ${reports.length === 0 ? '<tr><td colspan="4" class="px-4 py-6 text-center text-slate-400">Inga analyserade kvartalsrapporter matchar filtret.</td></tr>' : reports.map((r) => `
+                  <tr>
+                    <td class="px-4 py-2 font-medium text-slate-900">${esc(r.asset_name)} <span class="text-slate-400">${esc(r.asset_ticker || '')}</span></td>
+                    <td class="px-3 py-2 tabular-nums text-slate-700">${esc(r.quarter)} ${r.year}</td>
+                    <td class="px-3 py-2">
+                      ${r.already_easyread
+                        ? `<span class="rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-700">Redan lättläst</span>`
+                        : `<span class="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">Standardtext</span>`}
+                    </td>
+                    <td class="px-4 py-2 text-right tabular-nums text-slate-500">${esc(String(r.updated_at || '').slice(0, 16))}</td>
                   </tr>
                 `).join('')}
               </tbody>
@@ -2618,6 +2744,70 @@ window.MinEkonomiAdmin = (() => {
         state.invBusy = false;
         render(container);
       }
+    });
+
+    // Rapportverktyg & PDF (Fas 2.1b)
+    container.querySelector('#inv-regen-all-pdfs-btn')?.addEventListener('click', async () => {
+      state.invBusy = true;
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/reports/regenerate-all-pdfs.php', { method: 'POST', body: {} });
+        state.invPdfBatchResult = res.data || null;
+        window.MinEkonomiApp.toast(state.invPdfBatchResult?.message || 'PDF-regenerering klar.', 'success');
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte regenerera PDF:er.', 'error');
+      } finally {
+        state.invBusy = false;
+        render(container);
+      }
+    });
+
+    container.querySelector('#inv-er-year')?.addEventListener('change', (e) => {
+      state.invEasyReadFilter.year = e.target.value || '';
+      loadTabData(container);
+    });
+    container.querySelector('#inv-er-quarter')?.addEventListener('change', (e) => {
+      state.invEasyReadFilter.quarter = e.target.value || 'ALL';
+      loadTabData(container);
+    });
+    container.querySelector('#inv-er-cancel-btn')?.addEventListener('click', () => {
+      state.invEasyReadCancelRequested = true;
+      window.MinEkonomiApp.toast('Avbryter efter pågående rapport…', 'info');
+    });
+    container.querySelector('#inv-er-start-btn')?.addEventListener('click', async () => {
+      const queue = [...(state.invReportsData?.reports || [])];
+      if (queue.length === 0) return;
+      if (!window.confirm(`Skriva om ${queue.length} rapport(er) till lättläst svenska via MindStudio? Backup skapas före varje anrop.`)) return;
+      state.invEasyReadRunning = true;
+      state.invEasyReadCancelRequested = false;
+      state.invEasyReadProgress = { current: 0, total: queue.length, logs: [] };
+      render(container);
+
+      for (const item of queue) {
+        if (state.invEasyReadCancelRequested) {
+          state.invEasyReadProgress.logs.unshift({ ok: false, text: 'Avbrutet av administratör.' });
+          break;
+        }
+        try {
+          const res = await window.MinEkonomiApp.apiFetch('/api/reports/rewrite-easyread.php', {
+            method: 'POST',
+            body: { report_id: Number(item.report_id || item.id) },
+          });
+          const msg = res?.data?.message || `${item.asset_name} (${item.quarter} ${item.year}): OK`;
+          state.invEasyReadProgress.logs.unshift({ ok: true, text: `✓ ${msg}` });
+        } catch (err) {
+          state.invEasyReadProgress.logs.unshift({
+            ok: false,
+            text: `✕ ${item.asset_name} (${item.quarter} ${item.year}): ${err.message || 'Fel'}`,
+          });
+        }
+        state.invEasyReadProgress.current += 1;
+        render(container);
+      }
+
+      state.invEasyReadRunning = false;
+      state.invEasyReadCancelRequested = false;
+      await loadTabData(container);
     });
   }
 

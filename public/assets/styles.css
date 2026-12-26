@@ -38,3 +38,94 @@
   background-color: rgba(15, 23, 42, 0.25);
   backdrop-filter: blur(1px);
 }
+
+/* Taxonomibadges & Värderingsmätare (Fas 2.1b — Okalen-paritet) */
+.badge-positive {
+  color: #047857;
+  background-color: #ECFDF5;
+  border: 1px solid #A7F3D0;
+}
+
+.badge-neutral {
+  color: #1D4ED8;
+  background-color: #EFF6FF;
+  border: 1px solid #BFDBFE;
+}
+
+.badge-negative {
+  color: #BE123C;
+  background-color: #FFF1F2;
+  border: 1px solid #FECDD3;
+}
+
+.val-gauge-wrap {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  overflow: visible;
+}
+
+.val-gauge-track {
+  display: flex;
+  width: 100%;
+  border-radius: 9999px;
+  overflow: hidden;
+  background-color: #F1F5F9;
+}
+
+.val-thermo-seg-neg {
+  background-color: #FDA4AF;
+}
+
+.val-thermo-seg-neu {
+  background-color: #93C5FD;
+}
+
+.val-thermo-seg-pos {
+  background-color: #6EE7B7;
+}
+
+.val-gauge-dot {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background-color: #0F172A;
+  box-shadow: 0 0 0 2px #FFFFFF, 0 1px 3px rgba(15, 23, 42, 0.35);
+  z-index: 5;
+  pointer-events: none;
+}
+
+.val-gauge-dot-lg {
+  width: 14px;
+  height: 14px;
+}
+
+.val-gauge-triangle {
+  position: absolute;
+  bottom: 0;
+  transform: translateX(-50%);
+  font-size: 13px;
+  line-height: 12px;
+  color: #0F172A;
+  font-weight: 700;
+  pointer-events: none;
+  user-select: none;
+}
+
+/* Finansiell ordlista-tooltip */
+.glossary-term {
+  border-bottom: 1px dashed #0F766E;
+  cursor: help;
+  color: #0F766E;
+  font-weight: 500;
+}
+
+.glossary-term:hover,
+.glossary-term:focus {
+  background-color: #F0FDFA;
+  outline: none;
+}

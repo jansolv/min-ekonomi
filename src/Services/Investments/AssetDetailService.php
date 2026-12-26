@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace MinEkonomi\Services\Investments;
 
 use DateTimeImmutable;
+use MinEkonomi\Core\Config;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
+use MinEkonomi\Services\Reports\FinancialGlossaryLoader;
+use MinEkonomi\Services\Reports\ReportIngestionService;
 use PDO;
 use RuntimeException;
 
@@ -356,6 +359,15 @@ final class AssetDetailService
             $effectiveStatus = $hasPos ? 'ACTIVE' : 'EXITED';
         }
 
+        // Kvartalsrapporter, värderingsband & finansiell ordlista (Fas 2.1b)
+        $currentPriceNative = $latestValuation['price_native'];
+        $reportBundle = $this->loadReportsAndValuationBands(
+            $familyId,
+            $rootId,
+            $currentPriceNative !== null ? (string) $currentPriceNative : null,
+            (string) $rootAsset['currency']
+        );
+
         return [
             'asset' => [
                 'id'                        => $rootId,
@@ -403,8 +415,210 @@ final class AssetDetailService
             'ma50_series'     => $priceSeriesData['ma50_series'],
             'ma200_series'    => $priceSeriesData['ma200_series'],
             'trade_markers'   => $tradeMarkers,
-            'switcher_assets' => $switcherAssets,
-            'transactions'    => $transactions,
+            'switcher_assets'    => $switcherAssets,
+            'transactions'       => $transactions,
+            'reports'            => $reportBundle['reports'],
+            'latest_valuation'   => $reportBundle['latest_valuation'],
+            'valuation_bands'    => $reportBundle['valuation_bands'],
+            'financial_glossary' => FinancialGlossaryLoader::load(),
+        ];
+    }
+
+    /**
+     * Hämtar samtliga kvartalsrapporter, bifogade filer och stegvisa värderingsband
+     * för en tillgång (strikt avgränsat till sessionens family_id).
+     *
+     * @return array{
+     *   reports: list<array<string, mixed>>,
+     *   latest_valuation: ?array<string, mixed>,
+     *   valuation_bands: list<array<string, mixed>>
+     * }
+     */
+    private function loadReportsAndValuationBands(
+        int $familyId,
+        int $rootAssetId,
+        ?string $currentPriceNative,
+        string $defaultCurrency
+    ): array {
+        if (!CorporateActionEngine::hasTable($this->pdo, 'reports')) {
+            return [
+                'reports'          => [],
+                'latest_valuation' => null,
+                'valuation_bands'  => [],
+            ];
+        }
+
+        $stmt = $this->pdo->prepare(
+            'SELECT id, family_asset_id, report_year, report_quarter, ai_analysis_json,
+                    valuation_currency, neg_min, neg_max, neutral_min, neutral_max,
+                    pos_min, pos_max, generated_analysis_pdf_path, created_at, updated_at
+             FROM reports
+             WHERE family_id = :fid AND family_asset_id = :aid
+             ORDER BY report_year DESC, report_quarter DESC, id DESC'
+        );
+        $stmt->execute([':fid' => $familyId, ':aid' => $rootAssetId]);
+        $reportRows = $stmt->fetchAll();
+
+        if ($reportRows === []) {
+            return [
+                'reports'          => [],
+                'latest_valuation' => null,
+                'valuation_bands'  => [],
+            ];
+        }
+
+        $filesByReport = [];
+        if (CorporateActionEngine::hasTable($this->pdo, 'report_files')) {
+            $rIds = array_map(static fn (array $r): int => (int) $r['id'], $reportRows);
+            $ph = implode(',', array_fill(0, count($rIds), '?'));
+            $fStmt = $this->pdo->prepare(
+                "SELECT id, report_id, original_file_name, mime_type, file_sha256,
+                        LENGTH(COALESCE(extracted_markdown_text, '')) AS extracted_chars, created_at
+                 FROM report_files
+                 WHERE family_id = ? AND report_id IN ({$ph})
+                 ORDER BY id ASC"
+            );
+            $fStmt->execute(array_merge([$familyId], $rIds));
+            foreach ($fStmt->fetchAll() as $fr) {
+                $rid = (int) $fr['report_id'];
+                $fid = (int) $fr['id'];
+                $filesByReport[$rid][] = [
+                    'id'                 => $fid,
+                    'original_file_name' => (string) $fr['original_file_name'],
+                    'mime_type'          => (string) ($fr['mime_type'] ?? 'application/octet-stream'),
+                    'file_sha256'        => (string) ($fr['file_sha256'] ?? ''),
+                    'extracted_chars'    => (int) ($fr['extracted_chars'] ?? 0),
+                    'created_at'         => (string) ($fr['created_at'] ?? ''),
+                    'download_url'       => '/api/reports/download.php?report_file_id=' . $fid,
+                ];
+            }
+        }
+
+        $reports = [];
+        $latestVal = null;
+        $valuationBands = [];
+
+        foreach ($reportRows as $row) {
+            $rid = (int) $row['id'];
+            $year = (int) $row['report_year'];
+            $quarter = strtoupper(trim((string) $row['report_quarter']));
+            $rawJson = is_string($row['ai_analysis_json']) ? trim($row['ai_analysis_json']) : '';
+            $isAnalyzed = ReportIngestionService::isReportRowAnalyzed(['ai_analysis_json' => $rawJson]);
+
+            $decoded = null;
+            $isEasyRead = false;
+            $easyReadAt = null;
+            if ($rawJson !== '') {
+                $tmp = json_decode($rawJson, true);
+                if (!is_array($tmp)) {
+                    $tmp = json_decode(ReportIngestionService::sanitizeRawJsonString($rawJson), true);
+                }
+                if (is_array($tmp)) {
+                    $decoded = $tmp;
+                    $erVal = $tmp['_meta']['easyread_rewritten_at'] ?? null;
+                    if (is_string($erVal) && trim($erVal) !== '') {
+                        $isEasyRead = true;
+                        $easyReadAt = trim($erVal);
+                    }
+                }
+            }
+
+            $valCcy = strtoupper(trim((string) ($row['valuation_currency'] ?: $defaultCurrency ?: 'SEK')));
+            $negMin = $row['neg_min'] !== null ? DecimalMath::normalize((string) $row['neg_min'], 4) : null;
+            $negMax = $row['neg_max'] !== null ? DecimalMath::normalize((string) $row['neg_max'], 4) : null;
+            $neuMin = $row['neutral_min'] !== null ? DecimalMath::normalize((string) $row['neutral_min'], 4) : null;
+            $neuMax = $row['neutral_max'] !== null ? DecimalMath::normalize((string) $row['neutral_max'], 4) : null;
+            $posMin = $row['pos_min'] !== null ? DecimalMath::normalize((string) $row['pos_min'], 4) : null;
+            $posMax = $row['pos_max'] !== null ? DecimalMath::normalize((string) $row['pos_max'], 4) : null;
+
+            $hasBands = $isAnalyzed && $negMin !== null && $negMax !== null && $neuMin !== null && $neuMax !== null && $posMin !== null && $posMax !== null
+                && DecimalMath::compare($posMax, '0', 4) > 0;
+
+            $overallSignal = null;
+            if ($hasBands && $currentPriceNative !== null && DecimalMath::compare($currentPriceNative, '0', 4) > 0) {
+                $overallSignal = ReportIngestionService::deriveOverallSignal($currentPriceNative, $negMax, $neuMax);
+            }
+
+            $pdfRel = trim((string) ($row['generated_analysis_pdf_path'] ?? ''));
+            $hasPdf = false;
+            if ($pdfRel !== '' && !str_contains($pdfRel, '..')) {
+                $absPdf = Config::storagePath(ltrim(str_replace(['\\', '/'], DIRECTORY_SEPARATOR, $pdfRel), DIRECTORY_SEPARATOR));
+                $hasPdf = is_file($absPdf) && (int) @filesize($absPdf) > 200;
+            }
+
+            $entry = [
+                'id'                    => $rid,
+                'family_asset_id'       => $rootAssetId,
+                'year'                  => $year,
+                'quarter'               => $quarter,
+                'period_label'          => "{$quarter} {$year}",
+                'is_analyzed'           => $isAnalyzed,
+                'is_easyread'           => $isEasyRead,
+                'easyread_rewritten_at' => $easyReadAt,
+                'valuation_currency'    => $valCcy,
+                'neg_min'               => $negMin,
+                'neg_max'               => $negMax,
+                'neutral_min'           => $neuMin,
+                'neutral_max'           => $neuMax,
+                'pos_min'               => $posMin,
+                'pos_max'               => $posMax,
+                'overall_signal'        => $overallSignal,
+                'has_pdf'               => $hasPdf,
+                'pdf_url'               => $isAnalyzed ? ('/api/reports/download-pdf.php?report_id=' . $rid) : null,
+                'ai_analysis_json'      => $isAnalyzed ? $decoded : null,
+                'files'                 => $filesByReport[$rid] ?? [],
+                'created_at'            => (string) ($row['created_at'] ?? ''),
+                'updated_at'            => (string) ($row['updated_at'] ?? ''),
+            ];
+            $reports[] = $entry;
+
+            if ($hasBands) {
+                $qEndMonth = match ($quarter) {
+                    'Q1' => '03-31',
+                    'Q2' => '06-30',
+                    'Q3' => '09-30',
+                    default => '12-31',
+                };
+                $effectiveDate = substr((string) ($row['updated_at'] ?? $row['created_at'] ?? ''), 0, 10);
+                if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $effectiveDate)) {
+                    $effectiveDate = "{$year}-{$qEndMonth}";
+                }
+
+                $bandObj = [
+                    'report_id'          => $rid,
+                    'year'               => $year,
+                    'quarter'            => $quarter,
+                    'period_label'       => "{$quarter} {$year}",
+                    'effective_date'     => $effectiveDate,
+                    'quarter_end_date'   => "{$year}-{$qEndMonth}",
+                    'valuation_currency' => $valCcy,
+                    'neg_min'            => $negMin,
+                    'neg_max'            => $negMax,
+                    'neutral_min'        => $neuMin,
+                    'neutral_max'        => $neuMax,
+                    'pos_min'            => $posMin,
+                    'pos_max'            => $posMax,
+                    'overall_signal'     => $overallSignal,
+                ];
+                $valuationBands[] = $bandObj;
+                if ($latestVal === null) {
+                    $latestVal = $bandObj;
+                }
+            }
+        }
+
+        // Sortera värderingsband kronologiskt för kursgrafen (äldst -> nyast)
+        usort($valuationBands, static function (array $a, array $b): int {
+            if ($a['year'] !== $b['year']) {
+                return $a['year'] <=> $b['year'];
+            }
+            return strcmp((string) $a['quarter'], (string) $b['quarter']);
+        });
+
+        return [
+            'reports'          => $reports,
+            'latest_valuation' => $latestVal,
+            'valuation_bands'  => $valuationBands,
         ];
     }
 

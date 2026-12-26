@@ -35,6 +35,7 @@ window.MinEkonomiInvestments = (() => {
       ma200: false,
       trades: true,
     },
+    valuationBandMode: 'off', // 'off' | 'latest' | 'step'
     assetModal: null, // null | { mode: 'create' | 'edit', asset: obj | null }
   };
 
@@ -594,6 +595,33 @@ window.MinEkonomiInvestments = (() => {
           ` : ''}
         </div>
 
+        <!-- Värderingsmätare (3-zons Negativ/Neutral/Positiv eller 52V-spann) -->
+        ${(() => {
+          if (!window.MinEkonomiValuationGauge?.renderValuationGauge) return '';
+          const lv = d.latest_valuation || null;
+          const valObj = lv ? {
+            negMin: Number(lv.neg_min),
+            negMax: Number(lv.neg_max),
+            neuMax: Number(lv.neutral_max),
+            posMax: Number(lv.pos_max),
+            currency: lv.valuation_currency || a.currency || 'SEK',
+            basis: lv.period_label || 'Senaste rapport',
+          } : null;
+          const r52 = range52w ? { low: Number(range52w.low), high: Number(range52w.high) } : null;
+          if (!valObj && !r52) return '';
+          return window.MinEkonomiValuationGauge.renderValuationGauge(
+            {
+              assetType: a.asset_type,
+              currentPrice: s.current_price_native,
+              currency: a.currency || 'SEK',
+              valuation: valObj,
+              range52W: r52,
+              valuationBasis: lv?.period_label || '',
+            },
+            { compact: false }
+          );
+        })()}
+
         <!-- Nyckeltal -->
         <div class="grid grid-cols-5 gap-3.5">
           <div class="rounded-xl border border-slate-200 bg-white p-4">
@@ -641,6 +669,17 @@ window.MinEkonomiInvestments = (() => {
                 <label class="inline-flex items-center gap-1.5 cursor-pointer text-emerald-700">
                   <input type="checkbox" data-chart-toggle="trades" ${state.chartToggles.trades ? 'checked' : ''} class="rounded border-slate-300 text-emerald-600"> Köp/Sälj
                 </label>
+                ${(d.valuation_bands || []).length > 0 ? `
+                  <span class="text-slate-200">|</span>
+                  <label class="inline-flex items-center gap-1.5 text-slate-600">
+                    <span>Band:</span>
+                    <select id="asset-val-band-mode" class="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                      <option value="off" ${state.valuationBandMode === 'off' ? 'selected' : ''}>Av</option>
+                      <option value="latest" ${state.valuationBandMode === 'latest' ? 'selected' : ''}>Senaste</option>
+                      <option value="step" ${state.valuationBandMode === 'step' ? 'selected' : ''}>Stegvis</option>
+                    </select>
+                  </label>
+                ` : ''}
               </div>
             </div>
             <div id="asset-price-chart" class="h-72"></div>
@@ -697,6 +736,9 @@ window.MinEkonomiInvestments = (() => {
             </div>
           </div>
         </div>
+
+        <!-- Kvartalsrapporter & 6-sektions analys (Fas 2.1b) -->
+        <div id="asset-report-viewer-mount"></div>
 
         <!-- Transaktions- & Corporate Action-historik -->
         <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
@@ -898,6 +940,8 @@ window.MinEkonomiInvestments = (() => {
         showMa200: state.chartToggles.ma200,
         showTrades: state.chartToggles.trades,
         tradeMarkers: detail.trade_markers || [],
+        valuationBandMode: state.valuationBandMode,
+        valuationBands: detail.valuation_bands || [],
       });
     }
   }
@@ -999,6 +1043,17 @@ window.MinEkonomiInvestments = (() => {
         }
       });
     });
+
+    document.getElementById('asset-val-band-mode')?.addEventListener('change', (e) => {
+      state.valuationBandMode = e.target.value || 'off';
+      renderDetailChart(state.detail);
+    });
+
+    // Montera 6-sektions kvartalsrapportläsare (Fas 2.1b)
+    const rvMount = document.getElementById('asset-report-viewer-mount');
+    if (rvMount && window.MinEkonomiReportViewer?.mount) {
+      window.MinEkonomiReportViewer.mount(rvMount, state.detail, () => loadView());
+    }
 
     c.querySelectorAll('[data-jump-asset]').forEach((btn) => {
       btn.addEventListener('click', () => {

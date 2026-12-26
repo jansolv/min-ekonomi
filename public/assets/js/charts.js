@@ -303,6 +303,8 @@ window.MinEkonomiCharts = (() => {
     const showMa200 = Boolean(opts.showMa200);
     const showTrades = Boolean(opts.showTrades);
     const tradeMarkers = Array.isArray(opts.tradeMarkers) ? opts.tradeMarkers : [];
+    const valuationBandMode = ['off', 'latest', 'step'].includes(opts.valuationBandMode) ? opts.valuationBandMode : 'off';
+    const valuationBands = Array.isArray(opts.valuationBands) ? opts.valuationBands : [];
 
     const labels = points.map((p) => String(p.date || ''));
     const closeData = points.map((p) => {
@@ -339,6 +341,63 @@ window.MinEkonomiCharts = (() => {
     }
 
     const yaxisAnnotations = [];
+    if (valuationBandMode === 'latest' && valuationBands.length > 0) {
+      const latestBand = valuationBands[valuationBands.length - 1];
+      const nMin = Number(latestBand.neg_min);
+      const nMax = Number(latestBand.neg_max);
+      const neuMax = Number(latestBand.neutral_max);
+      const pMax = Number(latestBand.pos_max);
+      if (Number.isFinite(nMin) && Number.isFinite(nMax) && nMax > nMin) {
+        yaxisAnnotations.push({ y: nMin, y2: nMax, fillColor: '#FDA4AF', opacity: 0.14, borderColor: '#FDA4AF' });
+      }
+      if (Number.isFinite(nMax) && Number.isFinite(neuMax) && neuMax > nMax) {
+        yaxisAnnotations.push({ y: nMax, y2: neuMax, fillColor: '#93C5FD', opacity: 0.14, borderColor: '#93C5FD' });
+      }
+      if (Number.isFinite(neuMax) && Number.isFinite(pMax) && pMax > neuMax) {
+        yaxisAnnotations.push({ y: neuMax, y2: pMax, fillColor: '#6EE7B7', opacity: 0.14, borderColor: '#6EE7B7' });
+      }
+    } else if (valuationBandMode === 'step' && valuationBands.length > 0) {
+      const resolveBandAt = (dt) => {
+        let active = valuationBands[0];
+        for (const b of valuationBands) {
+          const eff = String(b.effective_date || b.quarter_end_date || '');
+          if (eff && eff <= dt) {
+            active = b;
+          }
+        }
+        return active;
+      };
+      const negCapData = labels.map((dt) => {
+        const b = resolveBandAt(dt);
+        const v = Number(b?.neg_max);
+        return Number.isFinite(v) && v > 0 ? v : null;
+      });
+      const neuCapData = labels.map((dt) => {
+        const b = resolveBandAt(dt);
+        const v = Number(b?.neutral_max);
+        return Number.isFinite(v) && v > 0 ? v : null;
+      });
+      const posCapData = labels.map((dt) => {
+        const b = resolveBandAt(dt);
+        const v = Number(b?.pos_max);
+        return Number.isFinite(v) && v > 0 ? v : null;
+      });
+      series.push({ name: 'Negativ gräns', data: negCapData });
+      colors.push('#BE123C');
+      strokeWidths.push(1.25);
+      dashArrays.push(3);
+
+      series.push({ name: 'Neutral gräns', data: neuCapData });
+      colors.push('#1D4ED8');
+      strokeWidths.push(1.25);
+      dashArrays.push(3);
+
+      series.push({ name: 'Positiv övre', data: posCapData });
+      colors.push('#047857');
+      strokeWidths.push(1.25);
+      dashArrays.push(3);
+    }
+
     if (showGav && Number.isFinite(gavValue) && gavValue > 0) {
       yaxisAnnotations.push({
         y: gavValue,

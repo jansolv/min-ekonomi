@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.20)
+# Användarguide: Min Ekonomi (v1.21)
 
-> **Version:** v1.20 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.21 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -143,6 +143,13 @@
   - **`Parent_Asset_ID`-länkare:** Koppla okopplade dotterinstrument (UR/TR/BTU/BTA/TO) eller gamla split-ISIN till rätt modertillgång med automatiskt förslag och cykelskydd; portföljen räknas om direkt.
   - **Sektorer & KPI-definitioner:** Överblick över systemets globala sektorer/KPI-mallar (skrivskyddade för familjer, underhålls av `SYSTEM_ADMIN`) samt CRUD för familjens egna sektorer och KPI:er.
   - **Marknadsdatastatus:** Visar saknade eller gamla kurser, antal historikdagar, RSI-status, OMXSPI samt dynamiska FX-kurser — med knappar för **Synka kurser nu** och **Kör 90d historikbackfill**.
+  - **Rapportverktyg & PDF (`FAMILY_ADMIN`):**
+    - **Regenerera alla analys-PDF:er (0 AI-tokens):** Bygger om familjens samtliga svenska PDF-analyser med aktuell mall, ordlista och familjenamn.
+    - **Skriv om rapporter till lättläst svenska:** Filtrera på år/kvartal och kör en batch-omskrivning rapport för rapport med live-progress, logg och *Avbryt*-knapp. En atomär JSON-backup sparas automatiskt före varje AI-anrop och svaret avvisas om något värderingsband skulle ändras.
+- **Kvartalsrapporter, 6-sektions analys & värderingsmätare (`/investments/asset/{id}` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - **3-zons värderingsmätare & värderingsband:** När en aktie har minst en analyserad kvartalsrapport visas en tydlig Negativ/Neutral/Positiv-mätare (eller 52V-spann för ETF/fond/certifikat) överst på detaljsidan. I kursgrafen kan du växla **Band** mellan *Av*, *Senaste* och *Stegvis*.
+  - **Ladda upp & analysera (`FAMILY_ADMIN`, `FAMILY_MEMBER`):** Klicka på **+ Ladda upp kvartalsrapport** (stöder flerfils-PDF, DOCX, XLSX, PPTX, HTML, MD och TXT; publika bolagsrapporter sparas tenant-isolerat för familjen). Klicka på **Kör AI-analys** (kan ta upp till 180 s) eller använd **Importera analys-JSON (0 tokens)** för att läsa in en färdig 6-sektions analys utan MindStudio-anrop. Endast `FAMILY_ADMIN` får skriva över eller köra om en redan analyserad rapport.
+  - **6-sektions rapportläsare, ordlista & PDF-export:** Välj period i kvartalsväljaren för att läsa samtliga 6 sektioner inkl. nyckeltalstabell (`t`, `t−1`, `YoY`), för muspekaren över markerade begrepp (21 termer i **Finansiell ordlista**), ladda ned bifogade originalfiler eller klicka på **↓ Ladda ned analys-PDF** för en svensk PDF-rapport.
 
 ## 8. AI-Chatt & Live AI-kostnadsvy
 - **AI-Chatt (`/chat` & global slide-over-drawer — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
@@ -206,3 +213,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.18 | 2026-12-25 | Uppdaterade Avsnitt 5 med tvåspårsimporten: skillnaden mellan Spår 1 (CSV/Excel med formatprofiler) och Spår 2 (PDF/skärmdumpar med AI-extraktion, `bcmath`-saldokontroll, inline-redigering och rollback). |
 | v1.19 | 2026-12-25 | Fyllde i Avsnitt 2 (*Ekonomiöversikt & 3-nivåers drill-down*) och Avsnitt 8 (*AI-Chatt `/chat` + slide-over drawer med 3 modelllägen & Live AI-kostnadsvy i `/admin`*) för **Min Ekonomi v1.0.0 (Fas 1.5)**. |
 | v1.20 | 2026-12-26 | Uppdaterade Avsnitt 7 för **Fas 2.1a (v1.1.0)**: 5-stegs statusfilter, kolumnsortering, `1V`/`1M`/`RSI(14)`, `+ Ny köpkandidat` (`WATCHLIST`), certifikatlänkar (`LONG`/`INVERSE`), asset-switcher, `52V`-spann, kursgraf med GAV/MA50/MA200/Köp&Sälj-markörer samt nya fliken `/admin` → *Investeringsregister & Sektorer*. |
+| v1.21 | 2026-12-26 | Utökade Avsnitt 7 för **Fas 2.1b (v1.2.0)**: kvartalsrapportuppladdning (flerfil + 0-token JSON-import), 6-sektions rapportläsare, 21-begrepps ordlista med tooltips, 3-zons värderingsmätare & värderingsband i kursgrafen, svensk PDF-export samt underfliken *Rapportverktyg & PDF* (`FAMILY_ADMIN`) i `/admin`. |

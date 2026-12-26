@@ -1,0 +1,107 @@
+[
+  {
+    "term": "Avyttring & Dekonsolidering",
+    "keywords": ["avyttring", "dekonsolidering", "avyttrad", "frånkoppling", "discontinued"],
+    "explanation": "När ett bolag säljer av ett dotterbolag eller en verksamhetsgren (avyttring) och slutar räkna in dess intäkter, kostnader och skulder i sina egna räkenskaper (dekonsolidering)."
+  },
+  {
+    "term": "Capex (Investeringar)",
+    "keywords": ["capex", "investeringar i anläggningstillgångar", "capital expenditure", "underhållsinvestering", "tillväxtinvestering"],
+    "explanation": "Pengar som bolaget lägger på långsiktiga tillgångar som fabriker, maskiner, IT-system eller gruvor. Dras bort från det operativa kassaflödet när man beräknar fritt kassaflöde."
+  },
+  {
+    "term": "Cyklisk verksamhet",
+    "keywords": ["cyklisk", "konjunkturkänslig", "cykel", "råvarupris"],
+    "explanation": "Ett bolag vars försäljning och vinst svänger tydligt med det allmänna konjunkturläget eller råvarupriser – starkt i högkonjunktur och svagare när efterfrågan svalnar."
+  },
+  {
+    "term": "EBIT (Rörelseresultat)",
+    "keywords": ["ebit", "rörelseresultat", "operating profit", "rörelsemarginal"],
+    "explanation": "Vinsten från själva kärnverksamheten innan räntor på lån och skatt har dragits av. Visar hur lönsam den löpande driften är."
+  },
+  {
+    "term": "EBITDA & Justerad EBITDA",
+    "keywords": ["ebitda", "justerad ebitda", "adjusted ebitda", "avskrivningar"],
+    "explanation": "Rörelseresultatet före av- och nedskrivningar på tillgångar. \"Justerad EBITDA\" exkluderar engångsposter som omstruktureringar eller förvärvskostnader för att visa den underliggande intjäningsförmågan."
+  },
+  {
+    "term": "EBITDA-marginal",
+    "keywords": ["ebitda-marginal", "ebitda marginal", "marginal"],
+    "explanation": "EBITDA delat med omsättningen, uttryckt i procent. Visar hur många ören av varje försäljningskrona som blir kvar i rörelsevinst före avskrivningar."
+  },
+  {
+    "term": "EPS (Vinst per aktie)",
+    "keywords": ["eps", "vinst per aktie", "earnings per share", "utspädning"],
+    "explanation": "Bolagets nettovinst efter skatt delat med antalet utestående aktier. Ett nyckeltal för att se hur mycket vinst som hör till varje enskild aktie."
+  },
+  {
+    "term": "EV & EV/EBITDA",
+    "keywords": ["ev/ebitda", "enterprise value", "ev ", "bolagsvärde", "multipel"],
+    "explanation": "EV (Enterprise Value) är bolagets totala pris vid ett uppköp: börsvärde plus nettoskuld. EV/EBITDA visar hur många års rörelsevinst (före avskrivningar) hela bolaget värderas till – lägre siffra innebär lägre prislapp i förhållande till vinsten."
+  },
+  {
+    "term": "Fritt kassaflöde",
+    "keywords": ["fritt kassaflöde", "fcf", "free cash flow", "kassaflöde"],
+    "explanation": "De pengar som faktiskt blir kvar i kassan efter att bolaget betalat både den löpande driften och nödvändiga investeringar (Capex). Detta överskott kan användas till utdelning, återköp av aktier eller att betala av skulder."
+  },
+  {
+    "term": "Guidning",
+    "keywords": ["guidning", "prognos", "outlook", "framtidsutsikter", "mål"],
+    "explanation": "Ledningens egen bedömning eller prognos för hur försäljning, marginaler eller vinst förväntas utvecklas under kommande kvartal eller helår."
+  },
+  {
+    "term": "Hävstång",
+    "keywords": ["hävstång", "skuldsättningsgrad", "operationell hävstång", "leverage", "nettoskuld/ebitda"],
+    "explanation": "Effekten av fasta kostnader eller lån. Hög operationell hävstång gör att vinsten växer snabbt när försäljningen ökar (och faller snabbare vid nedgång). Finansiell hävstång mäter hur mycket lån bolaget har i relation till sin vinst (ofta Nettoskuld/EBITDA)."
+  },
+  {
+    "term": "Investment grade",
+    "keywords": ["investment grade", "kreditbetyg", "rating", "kreditvärdighet"],
+    "explanation": "Ett högt kreditbetyg från kreditvärderingsinstitut (t.ex. BBB- eller högre), vilket visar att bolaget har låg risk att ställa in betalningar och kan låna pengar till lägre ränta."
+  },
+  {
+    "term": "Nettoskuld",
+    "keywords": ["nettoskuld", "net debt", "skuldsättning", "nettokassa"],
+    "explanation": "Bolagets räntebärande lån och leasingskulder minus kontanter i kassan. En negativ nettoskuld betyder att bolaget har mer kontanter än skulder (nettokassa)."
+  },
+  {
+    "term": "Omsättning",
+    "keywords": ["omsättning", "nettoomsättning", "intäkter", "försäljning", "revenue"],
+    "explanation": "Bolagets sammanlagda försäljning av varor och tjänster under perioden, innan några kostnader har dragits av."
+  },
+  {
+    "term": "Operativt kassaflöde",
+    "keywords": ["operativt kassaflöde", "kassaflöde från den löpande verksamheten", "operating cash flow"],
+    "explanation": "Hur mycket riktiga pengar som strömmar in (eller ut) från den dagliga affärsverksamheten efter betalda löner, skatt och förändringar i rörelsekapital, men före större nyinvesteringar."
+  },
+  {
+    "term": "Organisk tillväxt (Volym vs. Pris/mix)",
+    "keywords": ["organisk tillväxt", "organisk", "volym", "pris/mix", "pris och mix"],
+    "explanation": "Försäljningstillväxt från den befintliga verksamheten, rensad för valutaförändringar samt köpta eller sålda bolag. Delas ofta upp i volym (fler sålda enheter) och pris/mix (högre priser eller fler dyrare produkter)."
+  },
+  {
+    "term": "ROIC",
+    "keywords": ["roic", "avkastning på sysselsatt kapital", "return on invested capital", "kapitalavkastning"],
+    "explanation": "Return on Invested Capital – visar hur mycket vinst bolaget skapar på varje krona som investerats i verksamheten (eget kapital plus lån). Hög ROIC över tid tyder på en stark affärsmodell."
+  },
+  {
+    "term": "Rörelsekapital",
+    "keywords": ["rörelsekapital", "nwc", "working capital", "varulager", "kundfordringar"],
+    "explanation": "Pengar som är bundna i den dagliga driften, främst i varulager och obetalda kundfakturor minus obetalda leverantörsskulder. När rörelsekapitalet minskar frigörs kontanter till kassan."
+  },
+  {
+    "term": "Scope-effekt",
+    "keywords": ["scope-effekt", "scope", "förvärvseffekt", "strukturförändring"],
+    "explanation": "Förändring i försäljning eller vinst som beror på att bolaget köpt eller sålt verksamheter jämfört med samma period året innan – alltså inte förändring i den befintliga affären."
+  },
+  {
+    "term": "Synergier",
+    "keywords": ["synergier", "kostnadssynergier", "synergi", "effektivisering"],
+    "explanation": "Kostnadsbesparingar eller ökade intäkter som uppstår när två bolag eller enheter slås ihop och exempelvis kan dela inköp, kontor eller datasystem."
+  },
+  {
+    "term": "YoY & Sekventiellt",
+    "keywords": ["yoy", "sekventiellt", "qoq", "år över år", "kvartal mot kvartal"],
+    "explanation": "YoY (Year-over-Year) jämför resultatet med samma kvartal året innan för att ta bort säsongsvariationer. Sekventiellt (QoQ) jämför i stället med det närmast föregående kvartalet."
+  }
+]

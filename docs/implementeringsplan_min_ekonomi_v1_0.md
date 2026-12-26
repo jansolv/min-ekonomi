@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.11)
+# Implementeringsplan: Min Ekonomi (v1.12)
 
-> **Version:** v1.11 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.12 | **Senast uppdaterad:** 2026-12-26
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation** och **Arkitekturspecifikation**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -128,7 +128,7 @@ Detaljerad specifikation, gap-analys, databasmigrering (37 → 47 tabeller), Min
 
 * [x] **Fas 2.1a — Databasgrund, Investeringskärna, Kurssynk-indikatorer & Tillgångsregister (`v1.1.0`, `tests/verify_phase2_1a.php` 37/37 OK):** 5-stegs status (`ACTIVE`/`INDIRECT_HOLDING`/`WATCHLIST`/`EXITED`/`DELISTED_FROZEN`), `underlying_asset_id` (`LONG`/`INVERSE`), `CORPORATE_ACTION_SUB`-härdning, `Parent_Asset_ID`-länkare, `sectors`/`kpi_definitions` (10 globala sektorer, 30 KPI:er), Wilder's `RSI_14` + `1V`/`1M` + `AVANZA:<orderbookId>` + dynamiska FX-valutor, `Database::reset()/reconnect()`, MindStudio App-ID-fallback & multi-step `_debugInfo`, CSRF auto-heal, ny flik *Investeringsregister & Sektorer* i `/admin` samt uppgraderad `/investments`- och detaljvy.
 
-* **Fas 2.1b — Kvartalsrapportanalys (6 sektioner), Lättläst omskrivning & Pure-PHP PDF-export:** `ReportTextExtractor`, `ReportIngestionService`, `ReportAnalysisService`, `SimpleSwedishPdfWriter` (PDF 1.4 med ÅÄÖ), `FinancialGlossaryLoader`, `valuation-gauge.js` samt batch-omskrivning med backup och låsta värderingsband.
+* [x] **Fas 2.1b — Kvartalsrapportanalys (6 sektioner), Lättläst omskrivning & Pure-PHP PDF-export (`v1.2.0`, `tests/verify_phase2_1b.php` 31/31 OK):** `ReportTextExtractor`, `ReportIngestionService`, `ReportAnalysisService`, `SimpleSwedishPdfWriter` (PDF 1.4 med WinAnsi ÅÄÖ), `ReportPdfGenerator`, `FinancialGlossaryLoader` (21 begrepp), 8 API-endpoints under `/api/reports/*`, `valuation-gauge.js`, `report-viewer.js`, värderingsband i kursgrafen samt panelen *Rapportverktyg & PDF* i `/admin` (batch-PDF + lättläst omskrivning med backup och låsta värderingsband).
 
 * **Fas 2.1c — Entitetsupptäckt, Dagligt nyhetssvep, Fredags-veckobrev & On-demand bolagsanalys:** `EntityDiscoveryService`, `DailyNewsSweepService`, `WeeklyNewsletterService` (Outlook-säker HTML), `/api/investments/refresh-analysis.php`, `cgi-fcgi`-säkra `cron/daily_news.php` & `cron/weekly_newsletter.php` med opt-in familjeloop samt ny SPA-vy `/news`.
 
@@ -156,3 +156,4 @@ Detaljerad specifikation, gap-analys, databasmigrering (37 → 47 tabeller), Min
 | v1.9 | 2026-12-25 | Markerade samtliga leveranser i **Fas 1.5** (`PC-Dashboard`, `3-nivåers drill-down`, `AI-chatt` med `finance_chat`, `Live AI-kostnadsvy` & `tests/verify_phase1_5.php`) som levererade samt **Fas 1 (v1.0.0)** som komplett. |
 | v1.10 | 2026-12-26 | Kompletterade Fas 2.1 med etappindelning (2.1a–2.1d) och länk till detaljerad implementeringsplan [implementeringsplan_fas2_1_okalen_paritet.md](implementeringsplan_fas2_1_okalen_paritet.md). |
 | v1.11 | 2026-12-26 | Markerade **Fas 2.1a** som levererad (`v1.1.0`, migrering `2026_12_26_phase2_1a_investment_core.sql`, `tests/verify_phase2_1a.php` 37/37 OK). |
+| v1.12 | 2026-12-26 | Markerade **Fas 2.1b** som levererad (`v1.2.0`, migrering `2026_12_26_phase2_1b_reports.sql`, `tests/verify_phase2_1b.php` 31/31 OK). |

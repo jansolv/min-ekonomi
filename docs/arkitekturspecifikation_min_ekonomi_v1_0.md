@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.26)
+# Arkitekturspecifikation: Min Ekonomi (v1.27)
 
-> **Version:** v1.26 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.27 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -242,6 +242,8 @@ Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar sam
   verify_global_profiles.php  # CLI-verifiering av GlobalImportProfileService (RBAC, PII-sanitisering, NULL-dubblettskydd, cross-tenant-matchning & audit_logs)
   verify_ai_document_import.php # CLI-verifiering av tvåspårsimport Spår 2 (AiDocumentExtractor, bcmath-saldokontroll, BankRowNormalizer)
   verify_phase1_5.php         # CLI-verifiering av DashboardAnalyticsService, ChatContextBuilder, ChatService, diagramsanitisering & AiUsageService
+  verify_phase2_1a.php        # CLI-verifiering av investeringskärna, 5-stegs status, certifikatlänkar, RSI/1V/1M & sektorregister
+  verify_phase2_1b.php        # CLI-verifiering av kvartalsrapporter, 6-sektionsanalys, lättläst omskrivning, PDF 1.4 & RBAC
 ```
 
 ### 4.5 Cron-konvention på Miss Hosting (cPanel)
@@ -291,3 +293,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.24 | 2026-12-25 | Åtgärdade MySQL-fel `#1291` genom att ta bort skiftlägesdubbletten `'DEEP'` ur `chat_sessions.model_mode` (`ENUM('fast','standard','deep','AUTO','SIMPLE')`) i `database/schema.sql` och `database/migrations/2026_12_25_phase1_5_dashboard_chat_usage.sql`. |
 | v1.25 | 2026-12-26 | Dokumenterade **Fas 2.1a (v1.1.0)**: 39-tabellers schema (`sectors`, `kpi_definitions`), nya kolumner på `family_assets`/`daily_prices`/`ai_usage_logs`, `Database::reset()/reconnect()`, MindStudio App-ID-fallback & multi-step `_debugInfo`, `AssetDetailService`, `AssetRegistryService`, `PriceSyncService`-indikatorer (`RSI_14`, `1V`/`1M`, `AVANZA:<id>`, 90d backfill, dynamisk FX), nya API-endpoints (`/api/investments/{assets,hierarchy,market-status}.php`, `/api/admin/sectors.php`), migrering `2026_12_26_phase2_1a_investment_core.sql` samt `tests/verify_phase2_1a.php`. |
 | v1.26 | 2026-12-26 | Konsoliderade samtliga MindStudio-workflows under `mindstudio.workflows` (Single Source of Truth) i `config/.env.example.php`, tog bort oanvända platshållare (`vision_ocr`, `chat_simple`, `chat_deep`) samt lade till bakåtkompatibel legacy-alias-fallback i `MindStudioClient::resolveWorkflowName()`. |
+| v1.27 | 2026-12-26 | Dokumenterade **Fas 2.1b (v1.2.0)**: 41-tabellers schema (nya `reports` och `report_files` med `INT UNSIGNED` FK:s & per-familj `UNIQUE`), `Config::storagePath()`, skyddad lagring under `storage/reports/{raw,pdf_analyses,backups}/<family_id>/` (`.htaccess Require all denied`), `config/financial_glossary.json` (21 begrepp), 7 tjänster under `src/Services/Reports/` (`ReportIngestionException`, `FinancialGlossaryLoader`, `ReportTextExtractor`, `SimpleSwedishPdfWriter`, `ReportPdfGenerator`, `ReportIngestionService`, `ReportAnalysisService`), 8 endpoints under `/api/reports/{upload,analyze,import-json,download,download-pdf,regenerate-all-pdfs,rewrite-easyread,debug-payload}.php`, utökad `AssetDetailService` (`reports`, `latest_valuation`, `valuation_bands`, `financial_glossary`), frontend (`valuation-gauge.js`, `report-viewer.js`, `charts.js`-värderingsband, *Rapportverktyg & PDF* i `admin.js`), migrering `2026_12_26_phase2_1b_reports.sql` samt `tests/verify_phase2_1b.php`. |
