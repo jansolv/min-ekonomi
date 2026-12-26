@@ -80,11 +80,16 @@ $pdo->exec('
         user_id INTEGER NOT NULL,
         email TEXT NOT NULL,
         token_hash TEXT NOT NULL UNIQUE,
+        poll_token_hash TEXT NULL UNIQUE,
+        browser_cookie_hash TEXT NULL,
         control_code TEXT NOT NULL,
         challenge_id TEXT NOT NULL,
+        device_name TEXT NOT NULL DEFAULT "",
+        status TEXT NOT NULL DEFAULT "pending",
         request_ip TEXT NULL,
         user_agent TEXT NULL,
         expires_at TEXT NOT NULL,
+        approved_at TEXT NULL,
         consumed_at TEXT NULL,
         created_at TEXT NOT NULL
     );
@@ -140,12 +145,18 @@ $_COOKIE = [];
 // 1a. Request magic link (captured via closure, no SMTP)
 $capturedUrl = '';
 $capturedTtl = 0;
-$reqRes = Auth::requestMagicLink('anna@example.se', static function (string $to, string $url, int $ttl) use (&$capturedUrl, &$capturedTtl): void {
+$capturedCode = '';
+$capturedDevice = '';
+$reqRes = Auth::requestMagicLink('anna@example.se', static function (string $to, string $name, string $url, string $code, string $device, int $ttl) use (&$capturedUrl, &$capturedTtl, &$capturedCode, &$capturedDevice): void {
     $capturedUrl = $url;
     $capturedTtl = $ttl;
+    $capturedCode = $code;
+    $capturedDevice = $device;
 });
 $assert($reqRes['sent'] === true && $reqRes['ttl_minutes'] === 15, 'requestMagicLink returnerar sent=true och ttl=15');
-$assert(str_starts_with($capturedUrl, 'https://minekonomi.test/login?token='), 'Magic Link URL har korrekt format');
+$assert(preg_match('/^\d{2}$/', $reqRes['verification_code']) === 1 && $capturedCode === $reqRes['verification_code'], 'requestMagicLink ger 2-siffrig visuell kontrollkod till både UI och mejl');
+$assert(preg_match('/^[a-f0-9]{64}$/', $reqRes['poll_token']) === 1, 'requestMagicLink returnerar 64-hex poll_token');
+$assert(str_starts_with($capturedUrl, 'https://minekonomi.test/login/verify?token='), 'Magic Link URL har korrekt format (/login/verify)');
 
 parse_str((string) parse_url($capturedUrl, PHP_URL_QUERY), $queryParts);
 $rawToken = (string) ($queryParts['token'] ?? '');
@@ -206,11 +217,12 @@ $assertThrows(
     'Rate-limit stoppar mer än 5 Magic Link-utskick per e-post inom 15 min'
 );
 
-// 1h. Mailer::sendMagicLink signatur (3 argument, ingen kontrollkod)
+// 1h. Mailer::sendMagicLink signatur (6 argument: visuell kod & enhetsinfo, ingen kodinmatningsinstruktion)
 $mailerMethod = new ReflectionMethod(Mailer::class, 'sendMagicLink');
-$assert($mailerMethod->getNumberOfParameters() === 3, 'Mailer::sendMagicLink tar exakt 3 parametrar (ingen controlCode)');
+$assert($mailerMethod->getNumberOfParameters() === 6, 'Mailer::sendMagicLink tar 6 parametrar (to, displayName, url, code, device, ttl)');
 $mailerSource = (string) file_get_contents($root . '/src/Core/Mailer.php');
-$assert(!str_contains($mailerSource, 'Kontrollkod'), 'Mailer.php saknar kontrollkodstext i mejlmallen');
+$assert(str_contains($mailerSource, 'Kontrollkod') && str_contains($mailerSource, 'Jämför koden med den som visas på din andra enhet'), 'Mailer.php har visuell kontrollkod utan kodinmatning');
+$assert(is_file($root . '/public/api/auth/verify-link.php') && is_file($root . '/public/api/auth/poll-login.php'), 'verify-link.php och poll-login.php existerar');
 
 // -----------------------------------------------------------------------------
 // 2. PWA Manifest & Ikoner
@@ -252,8 +264,8 @@ $assert(str_contains($indexHtml, 'viewport-fit=cover'), 'index.html innehåller 
 $assert(str_contains($indexHtml, 'rel="manifest" href="/manifest.webmanifest"'), 'index.html länkar manifest.webmanifest');
 $assert(str_contains($indexHtml, 'apple-touch-icon.png'), 'index.html länkar apple-touch-icon.png');
 $assert(str_contains($indexHtml, 'favicon.ico') && str_contains($indexHtml, 'favicon-32x32.png') && str_contains($indexHtml, 'favicon-16x16.png'), 'index.html länkar alla favikoner');
-$assert(str_contains($indexHtml, '/assets/mobile.js?v=2.3.0'), 'index.html laddar mobile.js?v=2.3.0');
-$assert(str_contains($indexHtml, '/assets/app.js?v=2.3.0'), 'index.html laddar app.js?v=2.3.0');
+$assert(str_contains($indexHtml, '/assets/mobile.js?v=2.3.1'), 'index.html laddar mobile.js?v=2.3.1');
+$assert(str_contains($indexHtml, '/assets/app.js?v=2.3.1'), 'index.html laddar app.js?v=2.3.1');
 
 // -----------------------------------------------------------------------------
 // 3. Service Worker & Säkerhetsskydd
@@ -261,7 +273,7 @@ $assert(str_contains($indexHtml, '/assets/app.js?v=2.3.0'), 'index.html laddar a
 $swPath = $root . '/public/sw.js';
 $assert(is_file($swPath), 'public/sw.js existerar');
 $swSrc = (string) file_get_contents($swPath);
-$assert(str_contains($swSrc, "min-ekonomi-static-v2.3.0"), 'sw.js cache-namn är kopplat till v2.3.0');
+$assert(str_contains($swSrc, "min-ekonomi-static-v2.3.1"), 'sw.js cache-namn är kopplat till v2.3.1');
 $assert(str_contains($swSrc, "'/api/'"), 'sw.js blockerar /api/*');
 $assert(str_contains($swSrc, 'login|invite|auth'), 'sw.js blockerar /login, /invite och /auth');
 $assert(str_contains($swSrc, "req.method !== 'GET'"), 'sw.js släpper förbi icke-GET-anrop');
@@ -284,7 +296,7 @@ foreach (['Översikt', 'Granska', 'Ladda upp', 'Chatt', 'include_pension', 'clea
 $appSrc = (string) file_get_contents($root . '/public/assets/app.js');
 $assert(str_contains($appSrc, 'logo-mark.png'), 'app.js använder logo-mark.png');
 $assert(str_contains($appSrc, 'CLEAR_CACHES'), 'app.js skickar CLEAR_CACHES vid utloggning');
-$assert(!str_contains($appSrc, 'control_code'), 'app.js har tagit bort kontrollkodsteget ur /login');
+$assert(!str_contains($appSrc, 'control_code') && str_contains($appSrc, 'poll-login.php') && str_contains($appSrc, 'verify-link.php'), 'app.js använder Min Listas 3-stegs polling utan manuell kodinmatning');
 $assert(str_contains($appSrc, 'view=mobile'), 'app.js stöder ?view=mobile för mobiltest');
 
 $chatSrc = (string) file_get_contents($root . '/public/assets/chat.js');

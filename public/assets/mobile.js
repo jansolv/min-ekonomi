@@ -291,7 +291,7 @@ window.MinEkonomiMobile = (function () {
       + '<header class="mobile-topbar sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur">'
       + '<div class="flex h-14 items-center justify-between px-3.5">'
       + '<a href="/" data-spa-link class="flex items-center gap-2.5 min-w-0">'
-      + '<img src="/assets/icons/logo-mark.png?v=2.3.0" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">'
+      + '<img src="/assets/icons/logo-mark.png?v=2.3.1" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">'
       + '<span class="truncate text-base font-semibold tracking-tight text-slate-900">' + esc(title) + '</span>'
       + '</a>'
       + '<button type="button" id="mobile-menu-btn" aria-label="Meny" class="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700">'

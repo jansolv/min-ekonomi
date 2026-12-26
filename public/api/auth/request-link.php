@@ -24,6 +24,10 @@ try {
 }
 
 Response::ok([
-    'message'     => 'Om din e-postadress är registrerad har vi skickat en inloggningslänk. Kolla din inkorg och klicka på länken för att logga in.',
-    'ttl_minutes' => $result['ttl_minutes'],
+    'message'           => 'Om e-postadressen är registrerad har vi skickat en inloggningslänk. Kontrollera din inkorg.',
+    'poll_token'        => $result['poll_token'],
+    'verification_code' => $result['verification_code'],
+    'device_name'       => $result['device_name'],
+    'expires_in'        => $result['expires_in'],
+    'ttl_minutes'       => $result['ttl_minutes'],
 ]);

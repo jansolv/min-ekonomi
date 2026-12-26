@@ -125,21 +125,74 @@ final class Auth
     }
 
     /**
-     * Skapar en engångslänk (SHA-256-hashad i DB) för direktinloggning via Magic Link.
-     * Sätter kortlivad HttpOnly-cookie för same-browser-detektion och tillämpar rate-limiting.
+     * Extraherar ett läsbart enhetsnamn från User-Agent (exakt Min Lista-format).
+     */
+    public static function parseDeviceName(?string $userAgent): string
+    {
+        $ua = trim((string) $userAgent);
+        if ($ua === '') {
+            return 'Okänd enhet';
+        }
+
+        $browser = 'Webbläsare';
+        if (str_contains($ua, 'Edg/') || str_contains($ua, 'EdgA/') || str_contains($ua, 'EdgiOS/')) {
+            $browser = 'Edge';
+        } elseif (str_contains($ua, 'OPR/') || str_contains($ua, 'Opera')) {
+            $browser = 'Opera';
+        } elseif (str_contains($ua, 'Firefox/') || str_contains($ua, 'FxiOS/')) {
+            $browser = 'Firefox';
+        } elseif (str_contains($ua, 'Chrome/') || str_contains($ua, 'CriOS/')) {
+            $browser = 'Chrome';
+        } elseif (str_contains($ua, 'Safari/')) {
+            $browser = 'Safari';
+        }
+
+        $os = 'okänd enhet';
+        if (str_contains($ua, 'iPhone')) {
+            $os = 'iPhone';
+        } elseif (str_contains($ua, 'iPad')) {
+            $os = 'iPad';
+        } elseif (str_contains($ua, 'Android')) {
+            $os = 'Android';
+        } elseif (str_contains($ua, 'Windows')) {
+            $os = 'Windows';
+        } elseif (str_contains($ua, 'Macintosh') || str_contains($ua, 'Mac OS X')) {
+            $os = 'macOS';
+        } elseif (str_contains($ua, 'CrOS')) {
+            $os = 'Chromebook';
+        } elseif (str_contains($ua, 'Linux')) {
+            $os = 'Linux';
+        }
+
+        return mb_substr(sprintf('%s på %s', $browser, $os), 0, 120, 'UTF-8');
+    }
+
+    /**
+     * Skapar en engångslänk (SHA-256-hashad i DB) enligt Min Listas 3-stegsflöde:
+     * visuell 2-siffrig kontrollkod, polling-token, enhetsnamn och same-browser HttpOnly-cookie.
      * Returnerar alltid neutral metadata för att förhindra e-postenumerering.
      *
-     * @param (callable(string, string, int): void)|null $mailSender Valfri e-postavsändare (t.ex. i CLI-tester)
-     * @return array{sent: bool, ttl_minutes: int}
+     * @param (callable(string, string, string, string, string, int): void)|null $mailSender Valfri e-postavsändare (t.ex. i CLI-tester)
+     * @return array{sent: bool, ttl_minutes: int, expires_in: int, poll_token: string, verification_code: string, device_name: string}
      */
     public static function requestMagicLink(string $email, ?callable $mailSender = null): array
     {
         $normalizedEmail = mb_strtolower(trim($email));
         $ttlMinutes = max(5, min(60, (int) Config::get('security.magic_link_ttl_minutes', 15)));
         $ttlSeconds = $ttlMinutes * 60;
+        $pollToken = bin2hex(random_bytes(32));
+        $verificationCode = (string) random_int(10, 99);
+        $deviceName = self::parseDeviceName($_SERVER['HTTP_USER_AGENT'] ?? null);
 
         if (!filter_var($normalizedEmail, FILTER_VALIDATE_EMAIL)) {
-            return ['sent' => false, 'ttl_minutes' => $ttlMinutes];
+            return [
+                'sent'              => false,
+                'ttl_minutes'       => $ttlMinutes,
+                'expires_in'        => $ttlSeconds,
+                'poll_token'        => $pollToken,
+                'verification_code' => $verificationCode,
+                'device_name'       => $deviceName,
+            ];
         }
 
         $pdo = Database::connection();
@@ -179,22 +232,39 @@ final class Auth
         }
 
         // Sätt alltid kortlivad kontext-cookie även för okända adresser (anti-enumerering)
-        $rawCtx = bin2hex(random_bytes(32));
-        $challengeId = substr(hash('sha256', $rawCtx), 0, 32);
-        self::setLoginContextCookie($rawCtx, $ttlSeconds);
+        $rawBrowserCookie = bin2hex(random_bytes(32));
+        $browserCookieHash = hash('sha256', $rawBrowserCookie);
+        self::setLoginContextCookie($rawBrowserCookie, $ttlSeconds);
 
-        $stmt = $pdo->prepare('SELECT id, email, is_active FROM users WHERE email = :email LIMIT 1');
+        // Markera gamla utgångna pending-tokens som expired
+        try {
+            $pdo->prepare("UPDATE login_tokens SET status = 'expired' WHERE status = 'pending' AND expires_at <= :now")
+                ->execute([':now' => $nowStr]);
+        } catch (\Throwable) {
+            // Ej kritiskt för inloggningsflödet
+        }
+
+        $stmt = $pdo->prepare('SELECT id, email, display_name, is_active FROM users WHERE email = :email LIMIT 1');
         $stmt->execute([':email' => $normalizedEmail]);
         $user = $stmt->fetch();
 
         if (!is_array($user) || (int) $user['is_active'] !== 1) {
-            // Returnera utan att avslöja om kontot existerar
-            return ['sent' => true, 'ttl_minutes' => $ttlMinutes];
+            return [
+                'sent'              => true,
+                'ttl_minutes'       => $ttlMinutes,
+                'expires_in'        => $ttlSeconds,
+                'poll_token'        => $pollToken,
+                'verification_code' => $verificationCode,
+                'device_name'       => $deviceName,
+            ];
         }
 
         $userId = (int) $user['id'];
+        $displayName = trim((string) ($user['display_name'] ?? ''));
         $rawToken = bin2hex(random_bytes(32));
         $tokenHash = hash('sha256', $rawToken);
+        $pollTokenHash = hash('sha256', $pollToken);
+        $challengeId = substr($pollTokenHash, 0, 32);
         $expiresAt = date('Y-m-d H:i:s', time() + $ttlSeconds);
 
         // Städa utgångna tokens äldre än rate-limit-fönstret (bevarar rate-limit-historik)
@@ -202,43 +272,59 @@ final class Auth
             ->execute([':cutoff' => $sinceStr]);
 
         $insert = $pdo->prepare(
-            'INSERT INTO login_tokens (user_id, email, token_hash, control_code, challenge_id, request_ip, user_agent, expires_at, created_at)
-             VALUES (:user_id, :email, :token_hash, :control_code, :challenge_id, :ip, :ua, :expires_at, :created_at)'
+            "INSERT INTO login_tokens (
+                user_id, email, token_hash, poll_token_hash, browser_cookie_hash,
+                control_code, challenge_id, device_name, status, request_ip, user_agent, expires_at, created_at
+             ) VALUES (
+                :user_id, :email, :token_hash, :poll_token_hash, :browser_cookie_hash,
+                :control_code, :challenge_id, :device_name, 'pending', :ip, :ua, :expires_at, :created_at
+             )"
         );
         $insert->execute([
-            ':user_id'      => $userId,
-            ':email'        => $normalizedEmail,
-            ':token_hash'   => $tokenHash,
-            ':control_code' => '00',
-            ':challenge_id' => $challengeId,
-            ':ip'           => $clientIp,
-            ':ua'           => self::clientUserAgent(),
-            ':expires_at'   => $expiresAt,
-            ':created_at'   => $nowStr,
+            ':user_id'             => $userId,
+            ':email'               => $normalizedEmail,
+            ':token_hash'          => $tokenHash,
+            ':poll_token_hash'     => $pollTokenHash,
+            ':browser_cookie_hash' => $browserCookieHash,
+            ':control_code'        => $verificationCode,
+            ':challenge_id'        => $challengeId,
+            ':device_name'         => $deviceName,
+            ':ip'                  => $clientIp,
+            ':ua'                  => self::clientUserAgent(),
+            ':expires_at'          => $expiresAt,
+            ':created_at'          => $nowStr,
         ]);
 
         $baseUrl = rtrim((string) Config::require('app.url'), '/');
-        $loginUrl = $baseUrl . '/login?token=' . urlencode($rawToken);
+        $loginUrl = $baseUrl . '/login/verify?token=' . urlencode($rawToken);
 
         if ($mailSender !== null) {
-            $mailSender($normalizedEmail, $loginUrl, $ttlMinutes);
+            $mailSender($normalizedEmail, $displayName, $loginUrl, $verificationCode, $deviceName, $ttlMinutes);
         } else {
             $mailer = new Mailer();
-            $mailer->sendMagicLink($normalizedEmail, $loginUrl, $ttlMinutes);
+            $mailer->sendMagicLink($normalizedEmail, $displayName, $loginUrl, $verificationCode, $deviceName, $ttlMinutes);
         }
 
         self::auditLog(null, $userId, 'USER', 'AUTH_MAGIC_LINK_REQUESTED', 'user', (string) $userId, [
             'challenge_id' => $challengeId,
+            'device_name'  => $deviceName,
         ]);
 
-        return ['sent' => true, 'ttl_minutes' => $ttlMinutes];
+        return [
+            'sent'              => true,
+            'ttl_minutes'       => $ttlMinutes,
+            'expires_in'        => $ttlSeconds,
+            'poll_token'        => $pollToken,
+            'verification_code' => $verificationCode,
+            'device_name'       => $deviceName,
+        ];
     }
 
     /**
      * Skanningsskyddad read-only-kontroll av Magic Link (förbrukar ALDRIG token).
      * Skyddar mot e-postklienters förhandsladdning / länkskannrar.
      *
-     * @return array{valid: bool, status: string, message: string, same_browser: bool}
+     * @return array{valid: bool, status: string, message: string, device_name?: string, verification_code?: string, same_browser: bool, expires_at?: string}
      */
     public static function inspectMagicLink(string $rawToken): array
     {
@@ -256,7 +342,8 @@ final class Auth
         $pdo = Database::connection();
 
         $stmt = $pdo->prepare(
-            'SELECT lt.challenge_id, lt.expires_at, lt.consumed_at, u.is_active
+            'SELECT lt.browser_cookie_hash, lt.control_code, lt.device_name,
+                    lt.status, lt.expires_at, lt.consumed_at, u.is_active
              FROM login_tokens lt
              INNER JOIN users u ON u.id = lt.user_id
              WHERE lt.token_hash = :hash
@@ -274,7 +361,8 @@ final class Auth
             ];
         }
 
-        if ($row['consumed_at'] !== null) {
+        $status = (string) ($row['status'] ?? 'pending');
+        if ($status === 'consumed' || $row['consumed_at'] !== null) {
             return [
                 'valid'        => false,
                 'status'       => 'consumed',
@@ -283,7 +371,16 @@ final class Auth
             ];
         }
 
-        if (strtotime((string) $row['expires_at']) < time()) {
+        if ($status === 'approved') {
+            return [
+                'valid'        => false,
+                'status'       => 'approved',
+                'message'      => 'Inloggningen har redan godkänts på den andra enheten.',
+                'same_browser' => false,
+            ];
+        }
+
+        if ($status !== 'pending' || strtotime((string) $row['expires_at']) < time()) {
             return [
                 'valid'        => false,
                 'status'       => 'expired',
@@ -293,21 +390,84 @@ final class Auth
         }
 
         $cookieVal = self::getLoginContextCookie();
+        $storedCookieHash = (string) ($row['browser_cookie_hash'] ?? '');
         $sameBrowser = false;
-        if ($cookieVal !== null && is_string($row['challenge_id']) && strlen($row['challenge_id']) === 32) {
-            $sameBrowser = hash_equals($row['challenge_id'], substr(hash('sha256', $cookieVal), 0, 32));
+        if ($cookieVal !== null && strlen($storedCookieHash) === 64) {
+            $sameBrowser = hash_equals($storedCookieHash, hash('sha256', $cookieVal));
         }
 
         return [
-            'valid'        => true,
-            'status'       => 'pending',
-            'message'      => 'Länken är giltig.',
-            'same_browser' => $sameBrowser,
+            'valid'             => true,
+            'status'            => 'pending',
+            'message'           => 'Länken är giltig.',
+            'device_name'       => (string) ($row['device_name'] ?? ''),
+            'verification_code' => (string) ($row['control_code'] ?? ''),
+            'same_browser'      => $sameBrowser,
+            'expires_at'        => (string) $row['expires_at'],
         ];
     }
 
     /**
-     * Verifierar engångs Magic Link-token direkt utan kontrollkod och etablerar serververifierad session.
+     * Cross-Device-godkännande: markerar token som 'approved' så pollande originalenhet/PWA
+     * automatiskt loggas in (utan manuell inmatning av kontrollkod).
+     *
+     * @return array{action: string, status: string, message: string}
+     */
+    public static function approveMagicLink(string $rawToken): array
+    {
+        $token = trim($rawToken);
+        if (!preg_match('/^[a-f0-9]{64}$/i', $token)) {
+            throw new RuntimeException('Ogiltig inloggningslänk.');
+        }
+
+        $tokenHash = hash('sha256', strtolower($token));
+        $nowStr = date('Y-m-d H:i:s');
+
+        $approvedUser = Database::transaction(static function (PDO $tx) use ($tokenHash, $nowStr): array {
+            $isSqlite = $tx->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
+            $lockClause = $isSqlite ? '' : ' FOR UPDATE';
+
+            $stmt = $tx->prepare(
+                'SELECT lt.id AS token_id, lt.user_id, lt.status, lt.expires_at, lt.consumed_at, u.is_active
+                 FROM login_tokens lt
+                 INNER JOIN users u ON u.id = lt.user_id
+                 WHERE lt.token_hash = :hash
+                 LIMIT 1' . $lockClause
+            );
+            $stmt->execute([':hash' => $tokenHash]);
+            $row = $stmt->fetch();
+
+            if (!is_array($row) || (int) $row['is_active'] !== 1) {
+                throw new RuntimeException('Inloggningslänken är ogiltig.');
+            }
+
+            $status = (string) ($row['status'] ?? 'pending');
+            if ($status !== 'pending' || $row['consumed_at'] !== null || strtotime((string) $row['expires_at']) < time()) {
+                if ($status === 'pending' && strtotime((string) $row['expires_at']) < time()) {
+                    $tx->prepare("UPDATE login_tokens SET status = 'expired' WHERE id = :id")
+                        ->execute([':id' => (int) $row['token_id']]);
+                }
+                throw new RuntimeException('Inloggningslänken har gått ut eller har redan använts.');
+            }
+
+            $tx->prepare("UPDATE login_tokens SET status = 'approved', approved_at = :now WHERE id = :id")
+                ->execute([':now' => $nowStr, ':id' => (int) $row['token_id']]);
+
+            return ['user_id' => (int) $row['user_id'], 'token_id' => (int) $row['token_id']];
+        });
+
+        self::auditLog(null, $approvedUser['user_id'], 'USER', 'AUTH_MAGIC_LINK_APPROVED', 'user', (string) $approvedUser['user_id']);
+
+        return [
+            'action'  => 'approve',
+            'status'  => 'approved',
+            'message' => 'Inloggningen har godkänts! Du kan nu stänga denna flik och återgå till din andra enhet.',
+        ];
+    }
+
+    /**
+     * Verifierar engångs Magic Link-token direkt (action: 'login_here') utan manuell kodinmatning
+     * och etablerar serververifierad session.
      */
     public static function verifyMagicLink(string $rawToken): TenantContext
     {
@@ -325,7 +485,7 @@ final class Auth
             $lockClause = $isSqlite ? '' : ' FOR UPDATE';
 
             $stmt = $tx->prepare(
-                'SELECT lt.id AS token_id, lt.user_id, lt.expires_at, lt.consumed_at,
+                'SELECT lt.id AS token_id, lt.user_id, lt.status, lt.expires_at, lt.consumed_at,
                         u.email, u.display_name, u.is_system_admin, u.is_active, u.session_idle_timeout_minutes
                  FROM login_tokens lt
                  INNER JOIN users u ON u.id = lt.user_id
@@ -339,11 +499,20 @@ final class Auth
                 throw new RuntimeException('Inloggningslänken är ogiltig eller har löpt ut.');
             }
 
-            if ($row['consumed_at'] !== null) {
+            $status = (string) ($row['status'] ?? 'pending');
+            if ($status === 'consumed' || $row['consumed_at'] !== null) {
                 throw new RuntimeException('Inloggningslänken har redan använts.');
             }
 
-            if (strtotime((string) $row['expires_at']) < time()) {
+            if ($status === 'approved') {
+                throw new RuntimeException('Inloggningen har redan godkänts på den andra enheten.');
+            }
+
+            if ($status !== 'pending' || strtotime((string) $row['expires_at']) < time()) {
+                if ($status === 'pending' && strtotime((string) $row['expires_at']) < time()) {
+                    $tx->prepare("UPDATE login_tokens SET status = 'expired' WHERE id = :id")
+                        ->execute([':id' => (int) $row['token_id']]);
+                }
                 throw new RuntimeException('Inloggningslänken har löpt ut. Begär en ny länk.');
             }
 
@@ -351,8 +520,8 @@ final class Auth
                 throw new RuntimeException('Användarkontot är inaktiverat.');
             }
 
-            $tx->prepare('UPDATE login_tokens SET consumed_at = :now WHERE id = :id')
-                ->execute([':now' => $nowStr, ':id' => (int) $row['token_id']]);
+            $tx->prepare("UPDATE login_tokens SET status = 'consumed', approved_at = :approved_at, consumed_at = :consumed_at WHERE id = :id")
+                ->execute([':approved_at' => $nowStr, ':consumed_at' => $nowStr, ':id' => (int) $row['token_id']]);
 
             $tx->prepare('UPDATE users SET last_login_at = :now WHERE id = :uid')
                 ->execute([':now' => $nowStr, ':uid' => (int) $row['user_id']]);
@@ -373,6 +542,113 @@ final class Auth
         );
 
         return $context;
+    }
+
+    /**
+     * Pollar status för en pågående Magic Link-inloggning.
+     * När länken godkänts ('approved') på annan enhet konsumeras den atomiskt och en session startas här.
+     *
+     * @return array{status: string, user?: array<string, mixed>, csrf_token?: string}
+     */
+    public static function pollMagicLinkLogin(string $rawPollToken): array
+    {
+        $pollToken = trim($rawPollToken);
+        if (!preg_match('/^[a-f0-9]{64}$/i', $pollToken)) {
+            throw new RuntimeException('Ogiltig poll-token.');
+        }
+
+        $pollTokenHash = hash('sha256', strtolower($pollToken));
+        $nowStr = date('Y-m-d H:i:s');
+        $pdo = Database::connection();
+
+        $stmt = $pdo->prepare(
+            'SELECT id, status, expires_at, consumed_at
+             FROM login_tokens
+             WHERE poll_token_hash = :hash
+             LIMIT 1'
+        );
+        $stmt->execute([':hash' => $pollTokenHash]);
+        $row = $stmt->fetch();
+
+        // Okänd token (t.ex. ej registrerad e-post) svarar alltid 'pending' (anti-enumerering)
+        if (!is_array($row)) {
+            return ['status' => 'pending'];
+        }
+
+        $status = (string) ($row['status'] ?? 'pending');
+        $isExpired = strtotime((string) $row['expires_at']) < time();
+
+        if ($status === 'pending') {
+            if ($isExpired) {
+                $pdo->prepare("UPDATE login_tokens SET status = 'expired' WHERE id = :id AND status = 'pending'")
+                    ->execute([':id' => (int) $row['id']]);
+                return ['status' => 'expired'];
+            }
+            return ['status' => 'pending'];
+        }
+
+        if ($status === 'consumed' || $row['consumed_at'] !== null) {
+            return ['status' => 'consumed'];
+        }
+
+        if ($status !== 'approved' || $isExpired) {
+            return ['status' => 'expired'];
+        }
+
+        $userRow = Database::transaction(static function (PDO $tx) use ($pollTokenHash, $nowStr): ?array {
+            $isSqlite = $tx->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
+            $lockClause = $isSqlite ? '' : ' FOR UPDATE';
+
+            $lockStmt = $tx->prepare(
+                'SELECT lt.id AS token_id, lt.user_id, lt.status, lt.expires_at,
+                        u.email, u.display_name, u.is_system_admin, u.is_active, u.session_idle_timeout_minutes
+                 FROM login_tokens lt
+                 INNER JOIN users u ON u.id = lt.user_id
+                 WHERE lt.poll_token_hash = :hash
+                 LIMIT 1' . $lockClause
+            );
+            $lockStmt->execute([':hash' => $pollTokenHash]);
+            $locked = $lockStmt->fetch();
+
+            if (
+                !is_array($locked)
+                || (string) $locked['status'] !== 'approved'
+                || strtotime((string) $locked['expires_at']) < time()
+                || (int) $locked['is_active'] !== 1
+            ) {
+                return null;
+            }
+
+            $tx->prepare("UPDATE login_tokens SET status = 'consumed', consumed_at = :now WHERE id = :id")
+                ->execute([':now' => $nowStr, ':id' => (int) $locked['token_id']]);
+
+            $tx->prepare('UPDATE users SET last_login_at = :now WHERE id = :uid')
+                ->execute([':now' => $nowStr, ':uid' => (int) $locked['user_id']]);
+
+            return $locked;
+        });
+
+        if ($userRow === null) {
+            return ['status' => 'expired'];
+        }
+
+        self::clearLoginContextCookie();
+        $context = self::establishSessionForUser($userRow);
+
+        self::auditLog(
+            $context->activeFamilyId,
+            $context->userId,
+            $context->actorRole(),
+            'AUTH_LOGIN_SUCCESS',
+            'user',
+            (string) $context->userId
+        );
+
+        return [
+            'status'     => 'authenticated',
+            'user'       => $context->toPublicArray(),
+            'csrf_token' => $context->csrfToken,
+        ];
     }
 
     /**

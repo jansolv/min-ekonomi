@@ -17,18 +17,29 @@ if ($method === 'GET') {
 
 $body = Response::readJsonBody();
 $token = trim((string) ($body['token'] ?? ''));
+$action = trim((string) ($body['action'] ?? 'login_here'));
 
 if ($token === '') {
     Response::error('Ogiltig inloggningslänk.', 400, 'INVALID_CREDENTIALS');
 }
 
+if (!in_array($action, ['approve', 'login_here'], true)) {
+    Response::error('Ogiltig åtgärd. Använd approve eller login_here.', 400, 'INVALID_ACTION');
+}
+
 try {
+    if ($action === 'approve') {
+        Response::ok(Auth::approveMagicLink($token));
+    }
+
     $ctx = Auth::verifyMagicLink($token);
 } catch (RuntimeException $e) {
     Response::error($e->getMessage(), 401, 'MAGIC_LINK_VERIFICATION_FAILED');
 }
 
 Response::ok([
+    'action'        => 'login_here',
+    'status'        => 'consumed',
     'authenticated' => true,
     'user'          => $ctx->toPublicArray(),
     'csrf_token'    => $ctx->csrfToken,

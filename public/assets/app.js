@@ -12,7 +12,20 @@ window.MinEkonomiApp = (() => {
     sidebarCollapsed: localStorage.getItem('minekonomi_sidebar_collapsed') === '1',
     userMenuOpen: false,
     chatDrawerOpen: false,
+    loginPollTimer: null,
+    loginCountdownTimer: null,
   };
+
+  function stopLoginTimers() {
+    if (state.loginPollTimer !== null) {
+      window.clearInterval(state.loginPollTimer);
+      state.loginPollTimer = null;
+    }
+    if (state.loginCountdownTimer !== null) {
+      window.clearInterval(state.loginCountdownTimer);
+      state.loginCountdownTimer = null;
+    }
+  }
 
   const NAV_ITEMS = [
     {
@@ -331,199 +344,369 @@ window.MinEkonomiApp = (() => {
   }
 
   function renderLoginView() {
+    stopLoginTimers();
     const params = new URLSearchParams(window.location.search);
     const urlToken = (params.get('token') || '').trim();
     const app = document.getElementById('app');
 
     document.title = 'Logga in – Min Ekonomi';
 
-    app.innerHTML = `
-      <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
-        <div class="w-full max-w-md">
-          <div class="mb-6 text-center">
-            <img src="/assets/icons/logo-mark.png?v=2.3.0" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
-            <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Min Ekonomi</h1>
-            <p class="mt-1 text-sm text-slate-600">Lösenordslös inloggning med Magic Link</p>
-          </div>
-
-          <div class="rounded-xl border border-slate-200 bg-white p-7">
-            <div id="login-step-request" class="${urlToken ? 'hidden' : ''}">
-              <h2 class="text-base font-semibold text-slate-800">Logga in via e-post</h2>
-              <p class="mt-1 text-sm text-slate-500">Ange din registrerade e-postadress så skickar vi en säker engångslänk till din inkorg.</p>
-
-              <form id="request-link-form" class="mt-5 space-y-4">
-                <div>
-                  <label for="login-email" class="block text-xs font-medium uppercase tracking-wider text-slate-600">E-postadress</label>
-                  <input
-                    id="login-email"
-                    name="email"
-                    type="email"
-                    required
-                    autocomplete="email"
-                    inputmode="email"
-                    placeholder="namn@exempel.se"
-                    class="mt-1.5 block min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
-                  >
-                </div>
-                <button
-                  type="submit"
-                  class="min-h-[44px] w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-1"
-                >
-                  Skicka inloggningslänk
-                </button>
-              </form>
-
-              <div id="request-link-feedback" class="mt-4 hidden space-y-3 rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
-                <p id="request-link-feedback-text" class="font-medium"></p>
-                <p class="text-xs text-emerald-800">Kolla din inkorg och klicka på länken för att logga in.</p>
-                <button type="button" id="resend-link-btn" class="text-xs font-semibold text-teal-800 underline hover:text-teal-900">
-                  Skicka en ny länk
-                </button>
-              </div>
+    const renderFrame = (innerHtml) => {
+      app.innerHTML = `
+        <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
+          <div class="w-full max-w-md">
+            <div class="mb-6 text-center">
+              <img src="/assets/icons/logo-mark.png?v=2.3.1" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
+              <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Min Ekonomi</h1>
             </div>
-
-            <div id="login-step-verify" class="${urlToken ? '' : 'hidden'}">
-              <div id="verify-status-box" class="space-y-4 text-center py-2">
-                <div class="mx-auto h-8 w-8 animate-spin rounded-full border-2 border-slate-200 border-t-teal-700"></div>
-                <div>
-                  <h2 class="text-base font-semibold text-slate-800">Verifierar inloggningslänk…</h2>
-                  <p class="mt-1 text-sm text-slate-500">Ett litet ögonblick.</p>
-                </div>
-              </div>
+            <div class="rounded-xl border border-slate-200 bg-white p-7">
+              ${innerHtml}
             </div>
+            <p class="mt-5 text-center text-xs text-slate-400">
+              Endast inbjudna familjer kan logga in. Kontakta din familje- eller systemadministratör vid behov.
+            </p>
+            ${
+              state.appVersion
+                ? `<p class="mt-2 text-center text-xs text-slate-400 tabular-nums">Min Ekonomi v${escapeHtml(state.appVersion)}</p>`
+                : ''
+            }
           </div>
-
-          <p class="mt-5 text-center text-xs text-slate-400">
-            Endast inbjudna familjer kan logga in. Kontakta din familje- eller systemadministratör vid behov.
-          </p>
-          ${
-            state.appVersion
-              ? `<p class="mt-2 text-center text-xs text-slate-400 tabular-nums">Min Ekonomi v${escapeHtml(state.appVersion)}</p>`
-              : ''
-          }
         </div>
-      </div>
-    `;
-
-    const requestForm = document.getElementById('request-link-form');
-    const feedback = document.getElementById('request-link-feedback');
-    const feedbackText = document.getElementById('request-link-feedback-text');
-    const requestStep = document.getElementById('login-step-request');
-    const verifyStep = document.getElementById('login-step-verify');
-    const verifyBox = document.getElementById('verify-status-box');
-
-    const backToRequest = () => {
-      verifyStep.classList.add('hidden');
-      requestStep.classList.remove('hidden');
-      window.history.replaceState({}, '', '/login');
-      document.getElementById('login-email')?.focus();
+      `;
     };
 
-    document.getElementById('resend-link-btn')?.addEventListener('click', () => {
-      feedback.classList.add('hidden');
-      requestForm?.classList.remove('hidden');
-      document.getElementById('login-email')?.focus();
-    });
+    const showEmailForm = (prefillEmail = '') => {
+      stopLoginTimers();
+      renderFrame(`
+        <div>
+          <h2 class="text-lg font-semibold text-slate-900">Logga in</h2>
+          <p class="mt-1 text-sm text-slate-500">Ange den e-postadress som är registrerad för ditt konto i Min Ekonomi.</p>
 
-    requestForm?.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const email = document.getElementById('login-email').value.trim();
-      const btn = requestForm.querySelector('button[type="submit"]');
-      btn.disabled = true;
-      feedback.classList.add('hidden');
-
-      try {
-        const res = await apiFetch('/api/auth/request-link.php', {
-          method: 'POST',
-          body: { email },
-        });
-        feedbackText.textContent = res.data.message;
-        feedback.classList.remove('hidden');
-        requestForm.classList.add('hidden');
-      } catch (err) {
-        toast(err.message || 'Kunde inte skicka inloggningslänk.', 'error');
-      } finally {
-        btn.disabled = false;
-      }
-    });
-
-    const completeDirectLogin = async (token) => {
-      try {
-        const res = await apiFetch('/api/auth/verify.php', {
-          method: 'POST',
-          body: { token },
-        });
-        state.authenticated = true;
-        state.user = res.data.user;
-        state.csrfToken = res.data.csrf_token;
-        registerServiceWorkerIfAllowed();
-        toast('Inloggning lyckades.', 'success');
-        const landing = state.user.is_system_admin && !state.user.active_family_id ? '/sysadmin' : '/';
-        navigate(landing, true);
-      } catch (err) {
-        verifyBox.innerHTML = `
-          <h2 class="text-base font-semibold text-rose-700">Inloggningen misslyckades</h2>
-          <p class="text-sm text-slate-600">${escapeHtml(err.message || 'Inloggningslänken är ogiltig eller har löpt ut.')}</p>
-          <button type="button" id="verify-retry-btn" class="min-h-[44px] w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800">
-            Begär en ny inloggningslänk
-          </button>
-        `;
-        document.getElementById('verify-retry-btn')?.addEventListener('click', backToRequest);
-      }
-    };
-
-    if (urlToken) {
-      // Skanningsskyddad GET-kontroll först (förbrukar ALDRIG token)
-      apiFetch(`/api/auth/verify.php?token=${encodeURIComponent(urlToken)}`)
-        .then(async (res) => {
-          const info = res.data || {};
-          if (!info.valid) {
-            verifyBox.innerHTML = `
-              <h2 class="text-base font-semibold text-rose-700">Länken kan inte användas</h2>
-              <p class="text-sm text-slate-600">${escapeHtml(info.message || 'Inloggningslänken är ogiltig eller har gått ut.')}</p>
-              <button type="button" id="verify-retry-btn" class="min-h-[44px] w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800">
-                Begär en ny inloggningslänk
-              </button>
-            `;
-            document.getElementById('verify-retry-btn')?.addEventListener('click', backToRequest);
-            return;
-          }
-
-          if (info.same_browser) {
-            await completeDirectLogin(urlToken);
-            return;
-          }
-
-          // Öppnad på annan enhet / e-postapp: 1-klicksknapp (skyddar mot e-postskannrar, inget kontrollnummer!)
-          verifyBox.innerHTML = `
-            <h2 class="text-base font-semibold text-slate-900">Klar att logga in</h2>
-            <p class="text-sm text-slate-600">Tryck på knappen nedan för att slutföra inloggningen direkt på den här enheten.</p>
-            <button type="button" id="confirm-direct-login-btn" class="min-h-[44px] w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800">
-              Logga in i Min Ekonomi
+          <form id="request-link-form" class="mt-5 space-y-4">
+            <div>
+              <label for="login-email" class="block text-xs font-medium uppercase tracking-wider text-slate-600">E-postadress</label>
+              <input
+                id="login-email"
+                name="email"
+                type="email"
+                required
+                autocomplete="email"
+                inputmode="email"
+                value="${escapeHtml(prefillEmail)}"
+                placeholder="namn@exempel.se"
+                class="mt-1.5 block min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20"
+              >
+              <p class="mt-1.5 text-xs text-slate-500">Vi skickar en engångslänk till din e-post — inget lösenord behövs.</p>
+            </div>
+            <div id="request-link-error" class="hidden rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-800" role="alert"></div>
+            <button
+              type="submit"
+              class="min-h-[44px] w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 focus-visible:ring-offset-1"
+            >
+              Skicka inloggningslänk
             </button>
-            <button type="button" id="verify-retry-btn" class="text-xs font-medium text-slate-500 hover:text-slate-900">
-              Begär en ny länk istället
-            </button>
-          `;
-          document.getElementById('confirm-direct-login-btn')?.addEventListener('click', async (ev) => {
-            ev.currentTarget.disabled = true;
-            ev.currentTarget.textContent = 'Loggar in…';
-            await completeDirectLogin(urlToken);
+          </form>
+        </div>
+      `);
+
+      const form = document.getElementById('request-link-form');
+      const emailInput = document.getElementById('login-email');
+      const errorBox = document.getElementById('request-link-error');
+      window.setTimeout(() => emailInput?.focus(), 30);
+
+      form?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const email = emailInput.value.trim();
+        const btn = form.querySelector('button[type="submit"]');
+        errorBox.classList.add('hidden');
+        if (!email) {
+          errorBox.textContent = 'Ange din e-postadress.';
+          errorBox.classList.remove('hidden');
+          emailInput.focus();
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = 'Skickar länk…';
+
+        try {
+          const res = await apiFetch('/api/auth/request-link.php', {
+            method: 'POST',
+            body: { email },
           });
-          document.getElementById('verify-retry-btn')?.addEventListener('click', backToRequest);
-        })
-        .catch((err) => {
-          verifyBox.innerHTML = `
-            <h2 class="text-base font-semibold text-rose-700">Kunde inte kontrollera länken</h2>
+          const d = res.data || {};
+          showWaitingView(
+            email,
+            d.poll_token || '',
+            String(d.verification_code || ''),
+            Number(d.expires_in || 900),
+            d.message || ''
+          );
+        } catch (err) {
+          errorBox.textContent = err.message || 'Kunde inte skicka inloggningslänk.';
+          errorBox.classList.remove('hidden');
+          btn.disabled = false;
+          btn.textContent = 'Skicka inloggningslänk';
+        }
+      });
+    };
+
+    const showWaitingView = (email, pollToken, verificationCode, expiresInSeconds, infoMessage) => {
+      stopLoginTimers();
+      let remainingSeconds = Math.max(0, Number(expiresInSeconds) || 900);
+      const formatTimer = (sec) => {
+        const m = Math.floor(sec / 60);
+        const s = sec % 60;
+        return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+      };
+
+      renderFrame(`
+        <div class="space-y-5">
+          <div>
+            <h2 class="text-lg font-semibold text-slate-900">Kontrollera din inkorg</h2>
+            <p class="mt-1 text-sm text-slate-600">${escapeHtml(infoMessage || `Vi har skickat en inloggningslänk till ${email}.`)}</p>
+          </div>
+
+          <div class="rounded-xl border border-teal-200 bg-teal-50/70 p-4 text-center" aria-label="Kontrollkod ${escapeHtml(verificationCode)}">
+            <div class="text-xs font-semibold uppercase tracking-wider text-teal-700">KONTROLLKOD</div>
+            <div class="mt-1 text-4xl font-bold tracking-[0.16em] text-slate-900 tabular-nums">${escapeHtml(verificationCode)}</div>
+            <p class="mt-1.5 text-xs text-slate-600">Om du öppnar länken på en annan enhet kontrollerar du att koden stämmer.</p>
+          </div>
+
+          <div id="login-poll-status" class="flex items-center justify-center gap-2 text-sm text-slate-600" role="status">
+            <span class="h-2.5 w-2.5 animate-pulse rounded-full bg-teal-600" aria-hidden="true"></span>
+            <span>Väntar på godkännande från länken i mejlet…</span>
+          </div>
+
+          <p class="text-center text-xs text-slate-500">
+            Länken är giltig i <span id="login-countdown" class="font-semibold tabular-nums">${formatTimer(remainingSeconds)}</span> min.
+          </p>
+
+          <button
+            type="button"
+            id="login-other-email-btn"
+            class="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          >
+            Använd en annan e-postadress
+          </button>
+        </div>
+      `);
+
+      const statusRow = document.getElementById('login-poll-status');
+      const timerLabel = document.getElementById('login-countdown');
+
+      document.getElementById('login-other-email-btn')?.addEventListener('click', () => {
+        showEmailForm(email);
+      });
+
+      const showPollMessage = (msg) => {
+        stopLoginTimers();
+        if (statusRow) {
+          statusRow.innerHTML = `<span class="text-center text-xs font-medium text-amber-800">${escapeHtml(msg)}</span>`;
+        }
+      };
+
+      let pollInFlight = false;
+      const checkPoll = async () => {
+        if (!pollToken || pollInFlight) return;
+        pollInFlight = true;
+        try {
+          const res = await apiFetch('/api/auth/poll-login.php', {
+            method: 'POST',
+            body: { poll_token: pollToken },
+          });
+          const d = res.data || {};
+          if (d.status === 'authenticated' && d.user) {
+            stopLoginTimers();
+            state.authenticated = true;
+            state.user = d.user;
+            state.csrfToken = d.csrf_token;
+            registerServiceWorkerIfAllowed();
+            toast(`Välkommen tillbaka, ${d.user.display_name || d.user.email}!`, 'success');
+            const landing = state.user.is_system_admin && !state.user.active_family_id ? '/sysadmin' : '/';
+            navigate(landing, true);
+            return;
+          }
+          if (d.status === 'consumed') {
+            showPollMessage('Inloggningen slutfördes på den andra enheten. Begär en ny länk för att logga in här.');
+            return;
+          }
+          if (d.status === 'expired') {
+            showPollMessage('Inloggningslänken har gått ut. Begär en ny länk nedan.');
+          }
+        } catch {
+          // Tillfälligt nätverksfel — fortsätt polla tyst
+        } finally {
+          pollInFlight = false;
+        }
+      };
+
+      state.loginPollTimer = window.setInterval(checkPoll, 2500);
+      state.loginCountdownTimer = window.setInterval(() => {
+        remainingSeconds = Math.max(0, remainingSeconds - 1);
+        if (timerLabel) timerLabel.textContent = formatTimer(remainingSeconds);
+        if (remainingSeconds <= 0) {
+          showPollMessage('Inloggningslänken har gått ut. Begär en ny länk nedan.');
+        }
+      }, 1000);
+    };
+
+    const showVerifyView = async (token) => {
+      stopLoginTimers();
+      const backToRequest = () => {
+        window.history.replaceState({}, '', '/login');
+        showEmailForm();
+      };
+
+      renderFrame(`
+        <div class="flex items-center justify-center gap-3 py-4">
+          <div class="h-6 w-6 animate-spin rounded-full border-2 border-slate-200 border-t-teal-700" role="status"></div>
+          <p class="text-sm text-slate-600">Kontrollerar inloggningslänken…</p>
+        </div>
+      `);
+
+      let check;
+      try {
+        const res = await apiFetch(`/api/auth/verify-link.php?token=${encodeURIComponent(token)}`);
+        check = res.data || {};
+      } catch (err) {
+        renderFrame(`
+          <div class="space-y-4 text-center">
+            <h2 class="text-base font-semibold text-rose-700">Kunde inte verifiera länken</h2>
             <p class="text-sm text-slate-600">${escapeHtml(err.message || 'Ett fel uppstod.')}</p>
+            <button type="button" id="verify-retry-btn" class="min-h-[44px] w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800">
+              Gå till inloggning
+            </button>
+          </div>
+        `);
+        document.getElementById('verify-retry-btn')?.addEventListener('click', backToRequest);
+        return;
+      }
+
+      if (!check.valid) {
+        renderFrame(`
+          <div class="space-y-4 text-center">
+            <h2 class="text-base font-semibold text-rose-700">Länken kan inte användas</h2>
+            <p class="text-sm text-slate-600">${escapeHtml(check.message || 'Inloggningslänken är ogiltig eller har gått ut.')}</p>
             <button type="button" id="verify-retry-btn" class="min-h-[44px] w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800">
               Begär en ny inloggningslänk
             </button>
-          `;
+          </div>
+        `);
+        document.getElementById('verify-retry-btn')?.addEventListener('click', backToRequest);
+        return;
+      }
+
+      const completeHere = async () => {
+        renderFrame(`
+          <div class="flex items-center justify-center gap-3 py-4">
+            <div class="h-6 w-6 animate-spin rounded-full border-2 border-slate-200 border-t-teal-700" role="status"></div>
+            <p class="text-sm text-slate-600">Loggar in i Min Ekonomi…</p>
+          </div>
+        `);
+        try {
+          const res = await apiFetch('/api/auth/verify-link.php', {
+            method: 'POST',
+            body: { token, action: 'login_here' },
+          });
+          state.authenticated = true;
+          state.user = res.data.user;
+          state.csrfToken = res.data.csrf_token;
+          registerServiceWorkerIfAllowed();
+          toast('Inloggning lyckades.', 'success');
+          const landing = state.user.is_system_admin && !state.user.active_family_id ? '/sysadmin' : '/';
+          navigate(landing, true);
+        } catch (err) {
+          renderFrame(`
+            <div class="space-y-4 text-center">
+              <h2 class="text-base font-semibold text-rose-700">Inloggningen misslyckades</h2>
+              <p class="text-sm text-slate-600">${escapeHtml(err.message || 'Länken har gått ut.')}</p>
+              <button type="button" id="verify-retry-btn" class="min-h-[44px] w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800">
+                Gå till inloggning
+              </button>
+            </div>
+          `);
           document.getElementById('verify-retry-btn')?.addEventListener('click', backToRequest);
-        });
+        }
+      };
+
+      // Samma webbläsare (HttpOnly-cookie matchar) -> logga in automatiskt via POST (inget kodsteg)
+      if (check.same_browser) {
+        await completeHere();
+        return;
+      }
+
+      // Annan enhet (Cross-Device) -> visa visuell kontrollkod och knapp "Godkänn inloggning" (ingen kodinmatning)
+      const deviceName = check.device_name || 'Okänd enhet';
+      const verificationCode = String(check.verification_code || '');
+
+      renderFrame(`
+        <div class="space-y-5">
+          <div>
+            <h2 class="text-lg font-semibold text-slate-900">Godkänn inloggning för ${escapeHtml(deviceName)}</h2>
+            <p class="mt-1 text-sm text-slate-600">Stämmer kontrollkoden ${escapeHtml(verificationCode)} med koden som visas på den andra enheten?</p>
+          </div>
+
+          <div class="rounded-xl border border-teal-200 bg-teal-50/70 p-4 text-center" aria-label="Kontrollkod ${escapeHtml(verificationCode)}">
+            <div class="text-xs font-semibold uppercase tracking-wider text-teal-700">KONTROLLKOD</div>
+            <div class="mt-1 text-4xl font-bold tracking-[0.16em] text-slate-900 tabular-nums">${escapeHtml(verificationCode)}</div>
+            <p class="mt-1.5 text-xs text-slate-600">Begärd från: <strong>${escapeHtml(deviceName)}</strong></p>
+          </div>
+
+          <div class="space-y-2.5">
+            <button
+              type="button"
+              id="approve-cross-device-btn"
+              class="min-h-[44px] w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800"
+            >
+              Godkänn inloggning
+            </button>
+            <button
+              type="button"
+              id="login-here-instead-btn"
+              class="min-h-[44px] w-full rounded-lg px-4 py-2 text-sm font-medium text-teal-700 hover:bg-teal-50"
+            >
+              Öppna Min Ekonomi här istället
+            </button>
+          </div>
+        </div>
+      `);
+
+      const approveBtn = document.getElementById('approve-cross-device-btn');
+      const hereBtn = document.getElementById('login-here-instead-btn');
+
+      approveBtn?.addEventListener('click', async () => {
+        approveBtn.disabled = true;
+        if (hereBtn) hereBtn.disabled = true;
+        approveBtn.textContent = 'Godkänner…';
+        try {
+          const res = await apiFetch('/api/auth/verify-link.php', {
+            method: 'POST',
+            body: { token, action: 'approve' },
+          });
+          renderFrame(`
+            <div class="space-y-3 text-center py-2">
+              <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50 text-xl font-bold text-emerald-700 border border-emerald-200">✓</div>
+              <h2 class="text-lg font-semibold text-slate-900">Inloggning godkänd</h2>
+              <p class="text-sm text-slate-600">${escapeHtml(res.data?.message || `Inloggningen på ${deviceName} har godkänts. Du kan nu stänga denna flik.`)}</p>
+            </div>
+          `);
+        } catch (err) {
+          toast(err.message || 'Kunde inte godkänna inloggningen.', 'error');
+          approveBtn.disabled = false;
+          if (hereBtn) hereBtn.disabled = false;
+          approveBtn.textContent = 'Godkänn inloggning';
+        }
+      });
+
+      hereBtn?.addEventListener('click', () => {
+        completeHere();
+      });
+    };
+
+    if (urlToken) {
+      showVerifyView(urlToken);
     } else {
-      document.getElementById('login-email')?.focus();
+      showEmailForm();
     }
   }
 
@@ -538,7 +721,7 @@ window.MinEkonomiApp = (() => {
       <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
         <div class="w-full max-w-md">
           <div class="mb-6 text-center">
-            <img src="/assets/icons/logo-mark.png?v=2.3.0" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
+            <img src="/assets/icons/logo-mark.png?v=2.3.1" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
             <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Min Ekonomi</h1>
             <p class="mt-1 text-sm text-slate-600">Familjeinbjudan</p>
           </div>
@@ -779,7 +962,7 @@ window.MinEkonomiApp = (() => {
         }">
           <div class="flex h-14 items-center justify-between border-b border-slate-200 px-3.5">
             <a href="/" data-spa-link class="flex items-center gap-2.5 overflow-hidden">
-              <img src="/assets/icons/logo-mark.png?v=2.3.0" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">
+              <img src="/assets/icons/logo-mark.png?v=2.3.1" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">
               <span class="brand-text truncate text-sm font-semibold tracking-tight text-slate-900">Min Ekonomi</span>
             </a>
             <button
@@ -1062,6 +1245,7 @@ window.MinEkonomiApp = (() => {
   }
 
   function renderRoute() {
+    stopLoginTimers();
     const path = currentPath();
 
     if (path === '/invite') {

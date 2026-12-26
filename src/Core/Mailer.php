@@ -33,44 +33,90 @@ final class Mailer
         $this->timeoutSeconds = $timeoutSeconds ?? 15;
     }
 
-    public function sendMagicLink(string $toEmail, string $loginUrl, int $ttlMinutes): void
-    {
-        $subject = 'Din inloggningslänk till Min Ekonomi';
-        $safeUrl = htmlspecialchars($loginUrl, ENT_QUOTES, 'UTF-8');
+    public function sendMagicLink(
+        string $toEmail,
+        string $displayName,
+        string $loginUrl,
+        string $verificationCode,
+        string $deviceName,
+        int $ttlMinutes
+    ): void {
+        $subject = sprintf('Din inloggningslänk till Min Ekonomi (kod: %s)', $verificationCode);
+        $cleanName = trim($displayName);
+        $firstName = $cleanName !== '' ? explode(' ', $cleanName)[0] : '';
+        $greeting = $firstName !== '' ? "Hej {$firstName}!" : 'Hej!';
+        $safeGreeting = htmlspecialchars($greeting, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $safeDevice = htmlspecialchars($deviceName !== '' ? $deviceName : 'Okänd enhet', ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $safeUrl = htmlspecialchars($loginUrl, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $safeCode = htmlspecialchars($verificationCode, ENT_QUOTES | ENT_HTML5, 'UTF-8');
 
         $textBody = implode("\n", [
-            'Hej!',
+            'Min Ekonomi — Logga in på ditt konto',
             '',
-            'Du har begärt en engångslänk för att logga in på Min Ekonomi.',
+            $greeting,
+            sprintf('En inloggning begärdes från %s.', $deviceName !== '' ? $deviceName : 'Okänd enhet'),
             '',
-            'Öppna länken nedan för att logga in direkt:',
+            sprintf('Kontrollkod: %s', $verificationCode),
+            '(Jämför koden med den som visas på din andra enhet.)',
+            '',
+            sprintf('Öppna länken nedan för att logga in (giltig i %d minuter):', $ttlMinutes),
             $loginUrl,
             '',
-            sprintf('Länken gäller i %d minuter och kan bara användas en gång.', $ttlMinutes),
-            'Om du inte begärde inloggningen kan du ignorera detta meddelande.',
+            'Om du inte begärde denna inloggning kan du ignorera detta mejl.',
         ]);
 
         $htmlBody = <<<HTML
 <!DOCTYPE html>
 <html lang="sv">
-<head><meta charset="UTF-8"><title>Inloggning – Min Ekonomi</title></head>
-<body style="margin:0;padding:24px;background:#F8FAFC;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0F172A;">
-  <div style="max-width:520px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:12px;padding:32px;">
-    <p style="margin:0 0 8px 0;font-size:12px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#0F766E;">Min Ekonomi</p>
-    <h1 style="margin:0 0 16px 0;font-size:20px;font-weight:600;color:#0F172A;">Logga in på ditt konto</h1>
-    <p style="margin:0 0 24px 0;font-size:14px;line-height:1.6;color:#475569;">
-      Klicka på knappen nedan för att logga in direkt på Min Ekonomi.
-    </p>
-    <p style="margin:0 0 24px 0;text-align:center;">
-      <a href="{$safeUrl}" style="display:inline-block;padding:12px 28px;background:#0F766E;color:#FFFFFF;text-decoration:none;font-size:14px;font-weight:600;border-radius:8px;">Logga in på Min Ekonomi</a>
-    </p>
-    <p style="margin:0 0 8px 0;font-size:12px;color:#64748B;">
-      Länken gäller i {$ttlMinutes} minuter och kan bara användas en gång. Om du inte begärde inloggningen kan du ignorera detta meddelande.
-    </p>
-    <p style="margin:0;font-size:12px;color:#94A3B8;word-break:break-all;">
-      Fungerar inte knappen? Kopiera länken: {$safeUrl}
-    </p>
-  </div>
+<head>
+<meta charset="UTF-8">
+<title>Logga in i Min Ekonomi</title>
+</head>
+<body style="margin:0;padding:0;background-color:#F8FAFC;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#0F172A;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F8FAFC;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:520px;background-color:#FFFFFF;border:1px solid #E2E8F0;border-radius:16px;overflow:hidden;">
+          <tr>
+            <td style="padding:28px 28px 16px 28px;">
+              <div style="font-size:18px;font-weight:700;color:#0F766E;letter-spacing:-0.01em;">Min Ekonomi</div>
+              <h1 style="margin:12px 0 8px 0;font-size:22px;line-height:1.3;color:#0F172A;">Logga in på ditt konto</h1>
+              <p style="margin:0;font-size:15px;line-height:1.6;color:#475569;">
+                {$safeGreeting} En inloggning begärdes från <strong>{$safeDevice}</strong>.
+              </p>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:8px 28px 20px 28px;">
+              <div style="background-color:#F0FDFA;border:1px solid #99F6E4;border-radius:12px;padding:16px;text-align:center;">
+                <div style="font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:0.06em;color:#0F766E;margin-bottom:6px;">Kontrollkod</div>
+                <div style="font-size:32px;font-weight:700;letter-spacing:0.14em;color:#0F172A;font-variant-numeric:tabular-nums;">{$safeCode}</div>
+                <div style="font-size:13px;color:#475569;margin-top:6px;">Jämför koden med den som visas på din andra enhet.</div>
+              </div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:0 28px 24px 28px;text-align:center;">
+              <a href="{$safeUrl}" style="display:inline-block;background-color:#0F766E;color:#FFFFFF;text-decoration:none;font-size:15px;font-weight:600;padding:13px 28px;border-radius:10px;">
+                Logga in i Min Ekonomi
+              </a>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:0 28px 28px 28px;">
+              <p style="margin:0 0 10px 0;font-size:13px;line-height:1.5;color:#475569;">
+                Länken är giltig i <strong>{$ttlMinutes} minuter</strong> och kan bara användas en gång. Om du inte begärde denna inloggning kan du ignorera mejlet.
+              </p>
+              <p style="margin:0;font-size:12px;line-height:1.5;color:#64748B;word-break:break-all;">
+                Fungerar inte knappen? Kopiera och klistra in länken i din webbläsare:<br>
+                <a href="{$safeUrl}" style="color:#0F766E;">{$safeUrl}</a>
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
 </body>
 </html>
 HTML;

@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.28)
+# Användarguide: Min Ekonomi (v1.29)
 
-> **Version:** v1.28 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.29 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -13,8 +13,10 @@
   3. Du loggas in automatiskt och kommer direkt till din familjs arbetsyta.
 - **Inloggning med Magic Link (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   1. Gå till `/login`, ange din registrerade e-postadress och klicka på **Skicka inloggningslänk**.
-  2. Kolla din inkorg och klicka på länken i e-postmeddelandet (giltig i 15 minuter, engångslänk).
-  3. Om du öppnar länken i samma webbläsare loggas du in direkt till appen. Öppnar du länken på en annan enhet trycker du på knappen **Logga in i Min Ekonomi** (ingen kontrollkod behövs).
+  2. Du ser vänteskärmen **Kontrollera din inkorg** med en visuell **2-siffrig kontrollkod**, live-nedräkning (`MM:SS`) och statusen *Väntar på godkännande från länken i mejlet…*.
+  3. Öppna e-postmeddelandet (giltigt i 15 minuter, visar vilken enhet som begärde inloggningen och samma 2-siffriga kontrollkod) och klicka på **Logga in i Min Ekonomi**:
+     - **Samma webbläsare:** Du loggas in automatiskt utan något extra steg.
+     - **Annan enhet (t.ex. mobilen när du startade från datorn eller PWA:n):** Jämför att den 2-siffriga koden stämmer och tryck på **Godkänn inloggning** — originalenheten loggas då in automatiskt utan att du behöver skriva in någon kod. (Vill du istället fortsätta i den webbläsare där länken öppnades väljer du *Öppna Min Ekonomi här istället*.)
 - **Mobilvy & installera som app (PWA — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - På skärmar under 768 px (eller via `?view=mobile` på PC) visas automatiskt mobilvyn med 4 bottenflikar: **Översikt** (månadsstatus, `Inkl. bostad/lån`, `Inkl. pension` & kontosaldon), **Granska** (svep höger för godkänn, vänster för byt kategori), **Ladda upp** (välj skärmdump/fil eller fota kvitto direkt med kameran) och **Chatt** (fullhöjd AI-chatt med historik).
   - Öppna toppmenyn (☰) för att nå **Investeringar**, **Pensionssparande**, **Nyheter & Veckobrev**, **Sessionstimeout** och **Logga ut**.
@@ -243,3 +245,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.26 | 2026-12-26 | Uppdaterade Avsnitt 5 & 7 (**v2.2.1**): stöd för Avanzas 13-kolumners UTF-8 BOM CSV (`Transaktionsvaluta`, `Valutakurs`, `Instrumentvaluta`, `Resultat`), automatisk paus i Steg A om en matchad profil tolkar `< 95 %` giltiga rader, ny knapp **Analysera format med AI** i Steg A (`FAMILY_ADMIN`) samt förtydligad rollback av karantänrader i `/import` → *Batchhistorik*. |
 | v1.27 | 2026-12-26 | Uppdaterade Avsnitt 5 & 7 (**v2.2.3**): förbättrad förifyllning i *Steg B* (kort banknamn och maskat kontonamn i stället för AI-beskrivning), stabil kontomatchning även om källnamn ändras i *Steg A*, automatisk 0-token-matchning av Avanzas 13-kolumners CSV samt stöd för **Återbetalning utländsk källskatt**. |
 | v1.28 | 2026-12-26 | Uppdaterade Avsnitt 1 (**Fas 2.2 — v2.3.0**): ny direktinloggning via Magic Link utan kontrollkod, guide för 4-fliks mobilvy (*Översikt*, *Granska*, *Ladda upp*, *Chatt*), kamerauppladdning samt installation som PWA-app på iPhone och Android. |
+| v1.29 | 2026-12-26 | Uppdaterade Avsnitt 1 (**v2.3.1**): 3-stegs Magic Link-flöde som matchar Min Lista med visuell 2-siffrig kontrollkod, polling-vänteskärm och godkännande från annan enhet (utan manuell kodinmatning). |

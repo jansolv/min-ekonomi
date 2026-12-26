@@ -14,11 +14,14 @@ if (PHP_SAPI !== 'cli') {
 }
 
 define('MIN_EKONOMI_SKIP_ENV_LOAD', true);
+ob_start();
 require_once dirname(__DIR__) . '/src/bootstrap.php';
 
 use MinEkonomi\Core\AppVersion;
+use MinEkonomi\Core\Auth;
 use MinEkonomi\Core\Config;
 use MinEkonomi\Core\CryptoService;
+use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\PiiScrubber;
 use MinEkonomi\Core\TenantContext;
@@ -179,6 +182,128 @@ $assertThrows(
 );
 $famCtx = new TenantContext(2, 'fam@example.se', 'Anna', false, 7, 'Familjen Test', TenantContext::ROLE_FAMILY_ADMIN, 60, 'csrf456');
 $assert($famCtx->requireFamilyId() === 7 && $famCtx->isFamilyAdmin(), 'TenantContext returnerar verifierat family_id och roll');
+
+// -----------------------------------------------------------------------------
+// 6. Min Lista 3-stegs Magic Link (visuell 2-siffrig kod, polling & ingen kodinmatning)
+// -----------------------------------------------------------------------------
+$pdo = new PDO('sqlite::memory:');
+$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+$pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+$pdo->exec('
+    CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, is_system_admin INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1, session_idle_timeout_minutes INTEGER NOT NULL DEFAULT 120, last_login_at TEXT NULL);
+    CREATE TABLE family_memberships (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE login_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        email TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        poll_token_hash TEXT NULL UNIQUE,
+        browser_cookie_hash TEXT NULL,
+        control_code TEXT NOT NULL,
+        challenge_id TEXT NOT NULL,
+        device_name TEXT NOT NULL DEFAULT "",
+        status TEXT NOT NULL DEFAULT "pending",
+        request_ip TEXT NULL,
+        user_agent TEXT NULL,
+        expires_at TEXT NOT NULL,
+        approved_at TEXT NULL,
+        consumed_at TEXT NULL,
+        created_at TEXT NOT NULL
+    );
+    CREATE TABLE user_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id_hash TEXT NOT NULL UNIQUE,
+        user_id INTEGER NOT NULL,
+        active_family_id INTEGER NULL,
+        ip_address TEXT NULL,
+        user_agent TEXT NULL,
+        idle_timeout_minutes INTEGER NOT NULL DEFAULT 120,
+        last_activity_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT NULL
+    );
+    CREATE TABLE audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NULL,
+        user_id INTEGER NULL,
+        actor_role TEXT NOT NULL,
+        action TEXT NOT NULL,
+        entity_type TEXT NULL,
+        entity_id TEXT NULL,
+        metadata_json TEXT NULL,
+        ip_address TEXT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+');
+$pdo->exec("INSERT INTO families (id, name, is_active) VALUES (1, 'Familjen Test', 1)");
+$pdo->exec("INSERT INTO users (id, email, display_name, is_system_admin, is_active) VALUES (1, 'janne@example.se', 'Janne Test', 0, 1)");
+$pdo->exec("INSERT INTO family_memberships (family_id, user_id, role, is_active) VALUES (1, 1, 'FAMILY_ADMIN', 1)");
+Database::setConnection($pdo);
+Config::loadArray([
+    'app' => ['url' => 'https://minekonomi.test'],
+    'security' => [
+        'magic_link_ttl_minutes' => 15,
+        'session_cookie_secure'  => false,
+        'session_save_path'      => sys_get_temp_dir(),
+        'session_cookie_name'    => 'me_phase1_1_sid',
+    ],
+]);
+$_SERVER['REMOTE_ADDR'] = '127.0.0.1';
+$_SERVER['HTTP_USER_AGENT'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/131.0';
+$_COOKIE = [];
+
+// 6a. Begär länk -> visuell 2-siffrig kod, poll_token, device_name & mejlinnehåll
+$mailCapture = [];
+$req1 = Auth::requestMagicLink('janne@example.se', static function (string $to, string $name, string $url, string $code, string $dev, int $ttl) use (&$mailCapture): void {
+    $mailCapture = compact('to', 'name', 'url', 'code', 'dev', 'ttl');
+});
+$assert(preg_match('/^\d{2}$/', $req1['verification_code']) === 1, 'requestMagicLink returnerar 2-siffrig visuell kontrollkod');
+$assert(preg_match('/^[a-f0-9]{64}$/', $req1['poll_token']) === 1, 'requestMagicLink returnerar 64-hex poll_token');
+$assert($req1['device_name'] === 'Edge på Windows', 'parseDeviceName identifierar Edge på Windows');
+$assert(str_starts_with($mailCapture['url'] ?? '', 'https://minekonomi.test/login/verify?token='), 'Mejllänken pekar på /login/verify?token=...');
+$assert(($mailCapture['code'] ?? '') === $req1['verification_code'], 'Mejlet får samma 2-siffriga visuella kontrollkod');
+$assert(($mailCapture['dev'] ?? '') === 'Edge på Windows', 'Mejlet får begärande enhetsnamn');
+
+parse_str((string) parse_url((string) $mailCapture['url'], PHP_URL_QUERY), $q1);
+$tok1 = (string) ($q1['token'] ?? '');
+$ins1 = Auth::inspectMagicLink($tok1);
+$assert($ins1['valid'] === true && $ins1['status'] === 'pending' && $ins1['verification_code'] === $req1['verification_code'] && $ins1['device_name'] === 'Edge på Windows', 'inspectMagicLink läser status/kod/enhet utan att förbruka token');
+$assert(Auth::pollMagicLinkLogin($req1['poll_token'])['status'] === 'pending', 'Polling svarar pending före godkännande');
+
+// 6b. Direktinloggning utan kodinmatning
+$ctxDirect = Auth::verifyMagicLink($tok1);
+$assert($ctxDirect->userId === 1 && $ctxDirect->activeFamilyId === 1, 'verifyMagicLink slutför inloggning utan manuell kodinmatning');
+$assert(Auth::pollMagicLinkLogin($req1['poll_token'])['status'] === 'consumed', 'Polling visar consumed efter direktinloggning');
+$assertThrows(static fn () => Auth::verifyMagicLink($tok1), 'Återanvändning av förbrukad token nekas');
+
+// 6c. Cross-Device: approveMagicLink -> pollMagicLinkLogin ger aktiv session på originalenheten
+$mailCapture2 = [];
+$req2 = Auth::requestMagicLink('janne@example.se', static function (string $to, string $name, string $url, string $code, string $dev, int $ttl) use (&$mailCapture2): void {
+    $mailCapture2 = compact('to', 'name', 'url', 'code', 'dev', 'ttl');
+});
+parse_str((string) parse_url((string) $mailCapture2['url'], PHP_URL_QUERY), $q2);
+$tok2 = (string) ($q2['token'] ?? '');
+$approveRes = Auth::approveMagicLink($tok2);
+$assert($approveRes['status'] === 'approved', 'approveMagicLink godkänner länk för originalenheten');
+$pollAuth = Auth::pollMagicLinkLogin($req2['poll_token']);
+$assert($pollAuth['status'] === 'authenticated' && ($pollAuth['user']['user_id'] ?? 0) === 1 && strlen((string) ($pollAuth['csrf_token'] ?? '')) === 64, 'pollMagicLinkLogin startar aktiv session på originalenheten efter godkännande');
+$assert(Auth::pollMagicLinkLogin($req2['poll_token'])['status'] === 'consumed', 'Samma poll_token kan inte logga in två gånger');
+
+// 6d. Utgången token nekas
+$expiredTok = bin2hex(random_bytes(32));
+$expiredPoll = bin2hex(random_bytes(32));
+$pdo->prepare("INSERT INTO login_tokens (user_id, email, token_hash, poll_token_hash, browser_cookie_hash, control_code, challenge_id, device_name, status, expires_at, created_at) VALUES (1, 'janne@example.se', :th, :ph, :ch, '42', 'cid_exp', 'Safari på iPhone', 'pending', :exp, :now)")
+    ->execute([
+        ':th'  => hash('sha256', $expiredTok),
+        ':ph'  => hash('sha256', $expiredPoll),
+        ':ch'  => hash('sha256', 'ctx'),
+        ':exp' => date('Y-m-d H:i:s', time() - 60),
+        ':now' => date('Y-m-d H:i:s', time() - 1000),
+    ]);
+$assert(Auth::inspectMagicLink($expiredTok)['status'] === 'expired', 'inspectMagicLink markerar utgången token som expired');
+$assert(Auth::pollMagicLinkLogin($expiredPoll)['status'] === 'expired', 'pollMagicLinkLogin returnerar expired för utgången token');
+$assertThrows(static fn () => Auth::verifyMagicLink($expiredTok), 'verifyMagicLink nekar utgången token');
 
 echo "\nResultat: {$passed} godkända, {$failed} misslyckade.\n";
 exit($failed > 0 ? 1 : 0);
