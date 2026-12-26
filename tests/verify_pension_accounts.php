@@ -940,15 +940,25 @@ file_put_contents($csv13Path, "\xEF\xBB\xBF" . implode("\n", [
     '2026-12-23;Mitt och Åsas sparkonto;Insättning;J Å SPARANDE;;;2000;SEK;;;;;',
     '2026-12-23;Mitt pensionsspar;Insättning;Mitt pensionssparande;;;1500;SEK;;;;;',
     '2026-12-22;6328575;Köp;JD.com ADR;107;26,455;-29963,23;SEK;74,76;10,558721;USD;US47215P1066;',
+    '2026-12-22;Mitt pensionsspar;Köp;JD.com ADR;71;26,44;-19870,77;SEK;49,52;10,558721;USD;US47215P1066;',
 ]));
 
 $up13 = $gate->processUpload($ctxAdmin, $csv13Path, 'transaktioner_2026-01-01_2026-12-26.csv');
 $assert(($up13['status'] ?? '') === 'NEEDS_CONFIRMATION', '13-kol Avanza med nya konton pausar i UniversalImportGate');
 $assert(($up13['match_type'] ?? '') === 'EXACT', '13-kol UTF-8 BOM Avanza matchar global profil exakt');
-$assert((int) ($up13['parse_stats']['valid_count'] ?? 0) === 3, '13-kol Avanza parsar 3/3 giltiga rader');
+$assert((int) ($up13['parse_stats']['valid_count'] ?? 0) === 4, '13-kol Avanza parsar 4/4 giltiga rader');
 $assert((int) ($up13['parse_stats']['invalid_count'] ?? 0) === 0, '13-kol Avanza har 0 ogiltiga rader');
 $assert((int) ($up13['parse_stats']['validity_pct'] ?? 0) === 100, '13-kol Avanza ger 100 % giltighetsgrad');
 $assert(empty($up13['requires_format_step']), '13-kol Avanza hoppar över formatsteg (EXACT + 100 %)');
+
+// Verifiera att tomma account_decisions stoppas med 422 i stället för att dumpa rader i karantän
+$assertThrowsCode(
+    static fn () => $gate->confirmStagingSession($ctxAdmin, (string) $up13['staging_token'], ['account_decisions' => []]),
+    422,
+    'confirmStagingSession stoppar commit (422) när okända konton saknar account_decisions'
+);
+$qAfterBlocked = (int) $pdo->query("SELECT COUNT(*) FROM import_staging_rows WHERE error_message = 'Ogiltig investeringsrad'")->fetchColumn();
+$assert($qAfterBlocked === 0, 'Inga "Ogiltig investeringsrad"-poster skrevs till import_staging_rows');
 
 $pensionUnk = null;
 $decisions13 = [];
@@ -958,6 +968,7 @@ foreach ($up13['unknown_accounts'] as $ua) {
         $pensionUnk = $ua;
         $decisions13[$ua['bidx']] = [
             'action'           => 'CREATE_NEW',
+            'label_masked'     => $lbl,
             'display_name'     => 'Mitt pensionsspar',
             'institution'      => 'Avanza',
             'account_category' => 'PENSION',
@@ -966,6 +977,7 @@ foreach ($up13['unknown_accounts'] as $ua) {
     } elseif (str_contains($lbl, 'sparkonto')) {
         $decisions13[$ua['bidx']] = [
             'action'           => 'CREATE_NEW',
+            'label_masked'     => $lbl,
             'display_name'     => 'Mitt och Åsas sparkonto',
             'institution'      => 'Avanza',
             'account_category' => 'LIQUID_BANK',
@@ -973,6 +985,7 @@ foreach ($up13['unknown_accounts'] as $ua) {
     } else {
         $decisions13[$ua['bidx']] = [
             'action'           => 'CREATE_NEW',
+            'label_masked'     => $lbl,
             'display_name'     => 'Avanza ISK 6328575',
             'institution'      => 'Avanza',
             'account_category' => 'INVESTMENT',
@@ -981,17 +994,70 @@ foreach ($up13['unknown_accounts'] as $ua) {
 }
 $assert($pensionUnk !== null && ($pensionUnk['suggested_account_category'] ?? '') === 'PENSION', 'Kontonamn "Mitt pensionsspar" auto-föreslås som PENSION');
 
+// Även om source_name justeras i Steg A ska label_masked matcha besluten korrekt
 $commit13 = $gate->confirmStagingSession($ctxAdmin, (string) $up13['staging_token'], [
+    'profile'           => ['source_name' => 'Avanza 2026'],
     'account_decisions' => $decisions13,
 ]);
-$assert((int) ($commit13['inserted_new'] ?? 0) === 3, '13-kol Avanza importerade 3/3 rader');
-$assert((int) ($commit13['quarantined_rows'] ?? -1) === 0, '13-kol Avanza gav 0 karantänrader');
+$assert((int) ($commit13['inserted_new'] ?? 0) === 4, '13-kol Avanza E2E importerade 4/4 rader (inkl. source_name-ändring via label_masked)');
+$assert((int) ($commit13['quarantined_rows'] ?? -1) === 0, '13-kol Avanza E2E gav 0 karantänrader');
 
-$jdRow = $pdo->query("SELECT currency, fx_rate, fee_sek, is_quarantined, amount_sek FROM investment_transactions WHERE import_batch_id = " . (int) $commit13['batch_id'] . " AND broker_type_raw = 'Köp' LIMIT 1")->fetch();
-$assert(is_array($jdRow) && $jdRow['currency'] === 'USD', 'JD.com ADR behåller Instrumentvaluta = USD');
-$assert(is_array($jdRow) && $jdRow['fx_rate'] === '10.558721', 'JD.com ADR behåller Valutakurs = 10.558721');
-$assert(is_array($jdRow) && (int) $jdRow['is_quarantined'] === 0, 'JD.com ADR karantänas INTE som FX=1.0');
-$assert(is_array($jdRow) && $jdRow['fee_sek'] === '74.76', 'JD.com ADR behåller Courtage = 74.76');
+$b13Id = (int) $commit13['batch_id'];
+$storedTx13 = $pdo->query("SELECT it.account_id, a.display_name, a.account_category, it.broker_type_raw, it.quantity, it.amount_sek, it.currency, it.fx_rate, it.fee_sek, it.is_quarantined
+    FROM investment_transactions it
+    INNER JOIN accounts a ON a.id = it.account_id
+    WHERE it.import_batch_id = {$b13Id}
+    ORDER BY it.transaction_date DESC, it.id ASC")->fetchAll();
+$assert(count($storedTx13) === 4, 'Alla 4 transaktioner finns lagrade i investment_transactions');
+
+$acctByDisplay = [];
+foreach ($storedTx13 as $r13) {
+    $acctByDisplay[$r13['display_name']] = (int) $r13['account_id'];
+}
+$assert(isset($acctByDisplay['Mitt och Åsas sparkonto'], $acctByDisplay['Mitt pensionsspar'], $acctByDisplay['Avanza ISK 6328575']), 'Alla 3 målkonton skapades och kopplades till rätt transaktioner');
+
+$jdRow = $pdo->query("SELECT currency, fx_rate, fee_sek, is_quarantined, amount_sek FROM investment_transactions WHERE import_batch_id = {$b13Id} AND account_id = " . (int) ($acctByDisplay['Avanza ISK 6328575'] ?? 0) . " AND broker_type_raw = 'Köp' LIMIT 1")->fetch();
+$assert(is_array($jdRow) && $jdRow['currency'] === 'USD', 'JD.com ADR (6328575) behåller Instrumentvaluta = USD');
+$assert(is_array($jdRow) && $jdRow['fx_rate'] === '10.558721', 'JD.com ADR (6328575) behåller Valutakurs = 10.558721');
+$assert(is_array($jdRow) && (int) $jdRow['is_quarantined'] === 0, 'JD.com ADR (6328575) karantänas INTE som FX=1.0');
+$assert(is_array($jdRow) && $jdRow['fee_sek'] === '74.76', 'JD.com ADR (6328575) behåller Courtage = 74.76');
+
+$penTxCnt = (int) $pdo->query("SELECT COUNT(*) FROM investment_transactions WHERE import_batch_id = {$b13Id} AND account_id = " . (int) ($acctByDisplay['Mitt pensionsspar'] ?? 0))->fetchColumn();
+$assert($penTxCnt === 2, 'Mitt pensionsspar (PENSION) fick båda raderna (Insättning 1500.00 + Köp 71 st JD.com ADR)');
+
+// Verifiera CorporateActionEngine-beräkning (107 + 71 = 178 st JD.com ADR, korrekt kassa per konto)
+$cae13 = (new \MinEkonomi\Services\Investments\CorporateActionEngine($pdo))->recalculateForFamily(1, true);
+$jdAssetId = (int) $pdo->query("SELECT id FROM family_assets WHERE family_id = 1 AND isin = 'US47215P1066' LIMIT 1")->fetchColumn();
+$assert($jdAssetId > 0, 'JD.com ADR (US47215P1066) skapades i family_assets');
+$jdTotalQty = (string) ($cae13['positions_by_root_asset'][$jdAssetId]['quantity'] ?? '0');
+$assert(DecimalMath::compare($jdTotalQty, '178.000000', 6) === 0, "CorporateActionEngine summerar 107 + 71 = 178 st JD.com ADR (faktisk={$jdTotalQty})");
+$penCash = (string) ($cae13['account_summaries'][$acctByDisplay['Mitt pensionsspar']]['cash_balance_sek'] ?? '0.00');
+$assert(DecimalMath::compare($penCash, '-18370.77', 2) === 0, "CorporateActionEngine kassa för Mitt pensionsspar: 1500 - 19870.77 = -18370.77 (faktisk={$penCash})");
+$iskCash = (string) ($cae13['account_summaries'][$acctByDisplay['Avanza ISK 6328575']]['cash_balance_sek'] ?? '0.00');
+$assert(DecimalMath::compare($iskCash, '-29963.23', 2) === 0, "CorporateActionEngine kassa för Avanza ISK 6328575: -29963.23 (faktisk={$iskCash})");
+
+// Statisk kontroll: inga återanvända namngivna PDO-parametrar i CanonicalImportDispatcher / AvanzaCsvImporter
+$reusedParamCount = 0;
+foreach ([
+    dirname(__DIR__) . '/src/Services/Import/CanonicalImportDispatcher.php',
+    dirname(__DIR__) . '/src/Services/Import/AvanzaCsvImporter.php',
+] as $impPath) {
+    $impSrc = file_get_contents($impPath) ?: '';
+    if (preg_match_all('/prepare\(\s*([\'"])([\s\S]*?)\1/s', $impSrc, $pm)) {
+        foreach ($pm[2] as $sqlText) {
+            if (preg_match_all('/:[a-zA-Z_][a-zA-Z0-9_]*/', $sqlText, $np)) {
+                $counts = array_count_values($np[0]);
+                foreach ($counts as $pName => $cnt) {
+                    if ($cnt > 1) {
+                        echo "  REUSED PARAM {$pName} ({$cnt}x) in {$impPath}\n";
+                        $reusedParamCount++;
+                    }
+                }
+            }
+        }
+    }
+}
+$assert($reusedParamCount === 0, 'Inga återanvända namngivna PDO-parametrar i CanonicalImportDispatcher eller AvanzaCsvImporter');
 
 // Testa numeriska kolumnindex i CanonicalImportDispatcher
 $dispatcher13 = new \MinEkonomi\Services\Import\CanonicalImportDispatcher($pdo);

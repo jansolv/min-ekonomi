@@ -875,6 +875,7 @@ window.MinEkonomiImport = (() => {
       ],
       INVESTMENT_TRANSACTIONS: [
         ['transaction_date', 'Transaktionsdatum *'],
+        ['account', 'Konto (kontokolumn)'],
         ['broker_type_raw', 'Transaktionstyp *'],
         ['instrument_name', 'Värdepapper / Namn'],
         ['isin', 'ISIN'],
@@ -2127,6 +2128,7 @@ window.MinEkonomiImport = (() => {
         gm.knownAccounts = pd.known_accounts || gm.knownAccounts;
         gm.unknownAccounts = pd.unknown_accounts || gm.unknownAccounts;
         gm.needsDefaultAccount = Boolean(pd.needs_default_account);
+        syncAccountDecisionsForModal(gm, gm.unknownAccounts);
         if (pd.gate_reasons) gm.data.gate_reasons = pd.gate_reasons;
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Kunde inte kontrollera saldon.', 'error');
@@ -2155,6 +2157,7 @@ window.MinEkonomiImport = (() => {
               header_row_index: Number(gm.profileDraft.profile_json.header_row_index || 0),
               column_map: gm.profileDraft.profile_json.column_map || {},
               parsing_rules: gm.profileDraft.profile_json.parsing_rules || {},
+              account_source: gm.profileDraft.profile_json.account_source || undefined,
             },
           },
         });
@@ -2163,9 +2166,14 @@ window.MinEkonomiImport = (() => {
         gm.previewRows = pd.preview_rows || [];
         gm.parseStats = pd.parse_stats || gm.parseStats;
         gm.unknownAccounts = pd.unknown_accounts || gm.unknownAccounts;
+        if (typeof pd.needs_default_account === 'boolean') {
+          gm.needsDefaultAccount = pd.needs_default_account;
+          gm.data.needs_default_account = pd.needs_default_account;
+        }
         if (pd.profile?.profile_json) {
           gm.profileDraft.profile_json = pd.profile.profile_json;
         }
+        syncAccountDecisionsForModal(gm, gm.unknownAccounts);
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Kunde inte uppdatera förhandsvisning.', 'error');
       } finally {
@@ -2210,6 +2218,9 @@ window.MinEkonomiImport = (() => {
 
     document.getElementById('ugate-source-name')?.addEventListener('input', (e) => {
       if (state.universalGateModal) state.universalGateModal.profileDraft.source_name = e.target.value;
+    });
+    document.getElementById('ugate-source-name')?.addEventListener('change', () => {
+      if (state.universalGateModal) triggerUniversalPreview();
     });
     document.getElementById('ugate-target-domain')?.addEventListener('change', (e) => {
       if (state.universalGateModal) {
@@ -2272,6 +2283,11 @@ window.MinEkonomiImport = (() => {
         gm.previewRows = rd.preview_rows || [];
         gm.parseStats = rd.parse_stats || gm.parseStats;
         gm.unknownAccounts = rd.unknown_accounts || gm.unknownAccounts;
+        if (typeof rd.needs_default_account === 'boolean') {
+          gm.needsDefaultAccount = rd.needs_default_account;
+          gm.data.needs_default_account = rd.needs_default_account;
+        }
+        syncAccountDecisionsForModal(gm, gm.unknownAccounts);
         gm.data.confidence_pct = rd.confidence_pct ?? gm.data.confidence_pct;
         gm.data.gate_reasons = rd.gate_reasons || gm.data.gate_reasons;
         gm.data.ai_error = rd.ai_error || null;
@@ -2297,7 +2313,13 @@ window.MinEkonomiImport = (() => {
       sel.addEventListener('change', () => {
         const key = sel.getAttribute('data-ugate-col');
         if (state.universalGateModal && key) {
-          state.universalGateModal.profileDraft.profile_json.column_map[key] = sel.value;
+          const pJson = state.universalGateModal.profileDraft.profile_json;
+          pJson.column_map[key] = sel.value;
+          if (key === 'account') {
+            pJson.account_source = sel.value
+              ? { mode: 'COLUMN', column_name: sel.value }
+              : { mode: 'NONE' };
+          }
           triggerUniversalPreview();
         }
       });
@@ -2360,6 +2382,13 @@ window.MinEkonomiImport = (() => {
     document.getElementById('ugate-confirm-btn')?.addEventListener('click', async () => {
       const gm = state.universalGateModal;
       if (!gm) return;
+      syncAccountDecisionsForModal(gm, gm.unknownAccounts || []);
+      if ((gm.unknownAccounts || []).length === 0 && !gm.defaultAccountId && (gm.needsDefaultAccount || gm.data?.needs_default_account)) {
+        gm.step = 'B';
+        window.MinEkonomiApp.toast('Välj ett målkonto i Steg B innan du bekräftar importen.', 'warning');
+        render();
+        return;
+      }
       try {
         const isAiDoc = (gm.data?.extraction_mode || '') === 'AI_DOCUMENT';
         const body = isAiDoc
@@ -2388,6 +2417,7 @@ window.MinEkonomiImport = (() => {
                 header_row_index: Number(gm.profileDraft.profile_json.header_row_index || 0),
                 column_map: gm.profileDraft.profile_json.column_map || {},
                 parsing_rules: gm.profileDraft.profile_json.parsing_rules || {},
+                account_source: gm.profileDraft.profile_json.account_source || undefined,
               },
             };
         const res = await window.MinEkonomiApp.apiFetch('/api/import/universal-confirm.php', {
@@ -2581,6 +2611,47 @@ window.MinEkonomiImport = (() => {
     };
   }
 
+  function syncAccountDecisionsForModal(gm, unknownAccounts) {
+    if (!gm) return;
+    const d = gm.data || {};
+    const selfId = Number(d.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
+    const memberPensionOnly = Boolean(d.member_pension_only_mode);
+    const isAiDoc = (d.extraction_mode || '') === 'AI_DOCUMENT';
+    const srcName = isAiDoc ? (gm.aiSourceName || d.source_name || '') : (gm.profileDraft?.source_name || d.source_name || '');
+    const prev = gm.accountDecisions || {};
+    const prevByLabel = {};
+    Object.values(prev).forEach((dec) => {
+      const lbl = String(dec?.label_masked || '').trim().toLowerCase();
+      if (lbl) prevByLabel[lbl] = dec;
+    });
+    const next = {};
+    for (const u of unknownAccounts || []) {
+      const lblKey = String(u.label_masked || '').trim().toLowerCase();
+      const existing = prev[u.bidx] || (lblKey ? prevByLabel[lblKey] : null);
+      if (existing) {
+        next[u.bidx] = Object.assign({}, existing, { label_masked: u.label_masked || existing.label_masked || '' });
+        if (next[u.bidx].account_category === 'PENSION' && !next[u.bidx].owner_user_id) {
+          next[u.bidx].owner_user_id = selfId;
+        }
+        continue;
+      }
+      const cat = memberPensionOnly
+        ? 'PENSION'
+        : (u.suggested_account_category || d.suggested_account_category || 'LIQUID_BANK');
+      next[u.bidx] = {
+        action: 'CREATE_NEW',
+        target_account_id: '',
+        label_masked: u.label_masked || '',
+        display_name: u.suggested_display_name || `${srcName || 'Konto'} ${u.label_masked || ''}`.trim(),
+        institution: u.suggested_institution || srcName || '',
+        account_category: cat,
+        owner_user_id: cat === 'PENSION' ? selfId : '',
+        reason: 'Privat pension',
+      };
+    }
+    gm.accountDecisions = next;
+  }
+
   function openUniversalGateModal(data) {
     if ((data.extraction_mode || '') === 'AI_DOCUMENT') {
       const selfId = Number(data.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
@@ -2665,6 +2736,7 @@ window.MinEkonomiImport = (() => {
       previewLoading: false,
       aiReanalyzing: false,
     };
+    syncAccountDecisionsForModal(state.universalGateModal, state.universalGateModal.unknownAccounts);
   }
 
   function mount(container) {

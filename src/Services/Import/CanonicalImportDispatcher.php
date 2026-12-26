@@ -164,6 +164,9 @@ final class CanonicalImportDispatcher
         $acctColIdx = ($acctMode === 'COLUMN' && isset($accountSource['column_name']))
             ? $this->resolveColIndex((string) $accountSource['column_name'], $colIdxByName)
             : null;
+        if ($acctColIdx === null && isset($colMap['account']) && (is_string($colMap['account']) || is_int($colMap['account']))) {
+            $acctColIdx = $this->resolveColIndex($colMap['account'], $colIdxByName);
+        }
 
         $skipFooterPatterns = is_array($rules['skip_footer_patterns'] ?? null)
             ? array_values(array_filter(array_map(static fn ($p): string => mb_strtolower(trim((string) $p), 'UTF-8'), $rules['skip_footer_patterns'])))
@@ -361,7 +364,7 @@ final class CanonicalImportDispatcher
                     'currency'                => substr($rawCurr, 0, 3),
                     'fx_rate'                 => $fx,
                     'realized_result_sek'     => $realizedResult,
-                    'error_message'           => $isValid ? null : 'Saknar datum, transaktionstyp eller belopp',
+                    'error_message'           => $isValid ? null : $this->buildInvestmentValidationError($txDate === null, $rawType === '', $amt === null),
                     'raw_row'                 => $assocRaw,
                 ];
             } elseif ($targetDomain === 'INVESTMENT_POSITIONS') {
@@ -605,6 +608,9 @@ final class CanonicalImportDispatcher
                     : ($defaultAccountId !== null ? (int) $defaultAccountId : 0);
 
                 if (empty($row['valid']) || $acctId <= 0) {
+                    $bankErr = empty($row['valid'])
+                        ? (trim((string) ($row['error_message'] ?? '')) ?: 'Ogiltig banktransaktionsrad.')
+                        : 'Saknar målkonto (account_id kunde inte kopplas — välj konto eller kontobeslut i Steg B).';
                     $insertStaging->execute([
                         ':fid'    => $familyId,
                         ':bid'    => $batchId,
@@ -615,7 +621,7 @@ final class CanonicalImportDispatcher
                             'amount_sek'        => $row['amount_sek'] ?? null,
                         ]),
                         ':raw'    => $scrubbedRaw,
-                        ':err'    => mb_substr((string) ($row['error_message'] ?? 'Ogiltig rad eller saknat konto'), 0, 255),
+                        ':err'    => mb_substr($bankErr, 0, 255),
                     ]);
                     $quarantinedRows++;
                     continue;
@@ -832,6 +838,9 @@ final class CanonicalImportDispatcher
                             $fallbackAmt = BankRowNormalizer::normalizeAmount($rawAmtCand) ?? $rawAmtCand;
                         }
                     }
+                    $invErr = empty($row['valid'])
+                        ? (trim((string) ($row['error_message'] ?? '')) ?: 'Ogiltig investeringsrad (saknar datum, transaktionstyp eller belopp).')
+                        : 'Saknar målkonto (account_id kunde inte kopplas — välj konto eller kontobeslut i Steg B).';
                     $insertStaging->execute([
                         ':fid'    => $familyId,
                         ':bid'    => $batchId,
@@ -848,83 +857,100 @@ final class CanonicalImportDispatcher
                             'fx_rate'           => $row['fx_rate'] ?? null,
                         ]),
                         ':raw'    => $scrubbedRaw,
-                        ':err'    => mb_substr((string) ($row['error_message'] ?? 'Ogiltig investeringsrad'), 0, 255),
+                        ':err'    => mb_substr($invErr, 0, 255),
                     ]);
                     $quarantinedRows++;
                     continue;
                 }
 
-                $txDate = (string) $row['transaction_date'];
-                $sDate = $row['settlement_date'] !== null ? (string) $row['settlement_date'] : null;
-                $bType = (string) $row['broker_type_raw'];
-                $code = self::normalizeCanonicalBehaviorCode((string) ($row['canonical_behavior_code'] ?? 'OTHER_FEE_OR_ADJUSTMENT'));
-                $instName = (string) $row['instrument_name'];
-                $isin = $row['isin'] !== null ? (string) $row['isin'] : null;
-                $qty = DecimalMath::normalize((string) $row['quantity'], 6);
-                $price = $row['price_native'] !== null ? DecimalMath::normalize((string) $row['price_native'], 6) : null;
-                $amtSek = DecimalMath::normalize((string) $row['amount_sek'], 2);
-                $fee = DecimalMath::normalize((string) $row['fee_sek'], 2);
-                $curr = strtoupper((string) ($row['currency'] ?? 'SEK'));
-                $fx = DecimalMath::normalize((string) ($row['fx_rate'] ?? '1.000000'), 6);
+                try {
+                    $txDate = (string) $row['transaction_date'];
+                    $sDate = $row['settlement_date'] !== null ? (string) $row['settlement_date'] : null;
+                    $bType = (string) $row['broker_type_raw'];
+                    $code = self::normalizeCanonicalBehaviorCode((string) ($row['canonical_behavior_code'] ?? 'OTHER_FEE_OR_ADJUSTMENT'));
+                    $instName = (string) $row['instrument_name'];
+                    $isin = $row['isin'] !== null ? (string) $row['isin'] : null;
+                    $qty = DecimalMath::normalize((string) $row['quantity'], 6);
+                    $price = $row['price_native'] !== null ? DecimalMath::normalize((string) $row['price_native'], 6) : null;
+                    $amtSek = DecimalMath::normalize((string) $row['amount_sek'], 2);
+                    $fee = DecimalMath::normalize((string) $row['fee_sek'], 2);
+                    $curr = strtoupper((string) ($row['currency'] ?? 'SEK'));
+                    $fx = DecimalMath::normalize((string) ($row['fx_rate'] ?? '1.000000'), 6);
 
-                $isQuar = 0;
-                $qReason = null;
-                if ($curr !== 'SEK' && in_array($code, self::FX_SENSITIVE_BEHAVIORS, true) && DecimalMath::compare($fx, '1.000000', 6) === 0) {
-                    $isQuar = 1;
-                    $qReason = 'Utländsk affär (' . $curr . ') saknar fastställd växelkurs (FX = 1.0).';
-                }
+                    $isQuar = 0;
+                    $qReason = null;
+                    if ($curr !== 'SEK' && in_array($code, self::FX_SENSITIVE_BEHAVIORS, true) && DecimalMath::compare($fx, '1.000000', 6) === 0) {
+                        $isQuar = 1;
+                        $qReason = 'Utländsk affär (' . $curr . ') saknar fastställd växelkurs (FX = 1.0).';
+                    }
 
-                $familyAssetId = null;
-                if ($isin !== null || ($instName !== '' && !in_array($code, ['CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'INTERNAL_TRANSFER', 'ACCOUNT_TAX', 'MARGIN_INTEREST', 'INTEREST_INCOME'], true))) {
-                    $familyAssetId = $this->upsertFamilyAsset($familyId, $isin, $instName, $curr, 'STOCK');
-                }
+                    $familyAssetId = null;
+                    if ($isin !== null || ($instName !== '' && !in_array($code, ['CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'INTERNAL_TRANSFER', 'ACCOUNT_TAX', 'MARGIN_INTEREST', 'INTEREST_INCOME'], true))) {
+                        $familyAssetId = $this->upsertFamilyAsset($familyId, $isin, $instName, $curr, 'STOCK');
+                    }
 
-                $isinOrName = $isin ?? $instName;
-                $dayKey = $acctId . '|' . $txDate . '|' . mb_strtolower($bType, 'UTF-8') . '|' . mb_strtoupper($isinOrName, 'UTF-8') . '|' . $qty . '|' . $amtSek;
-                $intraDayCounters[$dayKey] = ($intraDayCounters[$dayKey] ?? 0) + 1;
-                $seq = $intraDayCounters[$dayKey];
+                    $isinOrName = $isin ?? $instName;
+                    $dayKey = $acctId . '|' . $txDate . '|' . mb_strtolower($bType, 'UTF-8') . '|' . mb_strtoupper($isinOrName, 'UTF-8') . '|' . $qty . '|' . $amtSek;
+                    $intraDayCounters[$dayKey] = ($intraDayCounters[$dayKey] ?? 0) + 1;
+                    $seq = $intraDayCounters[$dayKey];
 
-                $rowHash = AvanzaCsvImporter::computeRowHash($familyId, $acctId, $txDate, $bType, $isinOrName, $qty, $amtSek, $seq);
-                $existsStmt->execute([':fid' => $familyId, ':hash' => $rowHash]);
-                if ($existsStmt->fetchColumn() !== false) {
-                    $skippedDuplicates++;
-                    continue;
-                }
+                    $rowHash = AvanzaCsvImporter::computeRowHash($familyId, $acctId, $txDate, $bType, $isinOrName, $qty, $amtSek, $seq);
+                    $existsStmt->execute([':fid' => $familyId, ':hash' => $rowHash]);
+                    if ($existsStmt->fetchColumn() !== false) {
+                        $skippedDuplicates++;
+                        continue;
+                    }
 
-                $insertInv->execute([
-                    ':fid'     => $familyId,
-                    ':aid'     => $acctId,
-                    ':bid'     => $batchId,
-                    ':faid'    => $familyAssetId,
-                    ':tdate'   => $txDate,
-                    ':sdate'   => $sDate,
-                    ':btype'   => mb_substr($bType, 0, 120),
-                    ':code'    => $code,
-                    ':qty'     => $qty,
-                    ':price'   => $price,
-                    ':amt_nat' => $amtSek,
-                    ':amt_sek' => $amtSek,
-                    ':fee'     => $fee,
-                    ':fx'      => $fx,
-                    ':curr'    => $curr,
-                    ':seq'     => $seq,
-                    ':hash'    => $rowHash,
-                    ':quar'    => $isQuar,
-                    ':qreason' => $qReason,
-                    ':raw'     => $scrubbedRaw,
-                ]);
-                if ($isQuar === 1) {
-                    $quarantinedRows++;
-                    $insertStaging->execute([
-                        ':fid'    => $familyId,
-                        ':bid'    => $batchId,
-                        ':ridx'   => (int) ($row['row_index'] ?? 0),
-                        ':parsed' => PiiScrubber::scrubToJson(['transaction_date' => $txDate, 'broker_type_raw' => $bType, 'amount_sek' => $amtSek, 'currency' => $curr]),
-                        ':raw'    => $scrubbedRaw,
-                        ':err'    => $qReason,
+                    $insertInv->execute([
+                        ':fid'     => $familyId,
+                        ':aid'     => $acctId,
+                        ':bid'     => $batchId,
+                        ':faid'    => $familyAssetId,
+                        ':tdate'   => $txDate,
+                        ':sdate'   => $sDate,
+                        ':btype'   => mb_substr($bType, 0, 120),
+                        ':code'    => $code,
+                        ':qty'     => $qty,
+                        ':price'   => $price,
+                        ':amt_nat' => $amtSek,
+                        ':amt_sek' => $amtSek,
+                        ':fee'     => $fee,
+                        ':fx'      => $fx,
+                        ':curr'    => $curr,
+                        ':seq'     => $seq,
+                        ':hash'    => $rowHash,
+                        ':quar'    => $isQuar,
+                        ':qreason' => $qReason,
+                        ':raw'     => $scrubbedRaw,
                     ]);
-                } else {
-                    $insertedNew++;
+                    if ($isQuar === 1) {
+                        $quarantinedRows++;
+                        $insertStaging->execute([
+                            ':fid'    => $familyId,
+                            ':bid'    => $batchId,
+                            ':ridx'   => (int) ($row['row_index'] ?? 0),
+                            ':parsed' => PiiScrubber::scrubToJson([
+                                'booking_date'      => $txDate,
+                                'transaction_date'  => $txDate,
+                                'description_clean' => $instName,
+                                'instrument_name'   => $instName,
+                                'broker_type_raw'   => $bType,
+                                'amount_sek'        => $amtSek,
+                                'currency'          => $curr,
+                            ]),
+                            ':raw'    => $scrubbedRaw,
+                            ':err'    => $qReason,
+                        ]);
+                    } else {
+                        $insertedNew++;
+                    }
+                } catch (\Throwable $e) {
+                    $errId = Response::logError($e);
+                    throw new RuntimeException(
+                        sprintf('Rad %d kunde inte sparas i investment_transactions (%s): %s', (int) ($row['row_index'] ?? 0), $errId, $e->getMessage()),
+                        0,
+                        $e
+                    );
                 }
             }
         });
@@ -1020,6 +1046,15 @@ final class CanonicalImportDispatcher
                  market_value_sek = :mkt, unrealized_pnl_sek = :unreal, import_batch_id = :bid
              WHERE id = :id AND family_id = :fid'
         );
+        $insertPosStaging = $this->pdo->prepare(
+            "INSERT INTO import_staging_rows (
+                family_id, import_batch_id, row_index, row_type, status,
+                parsed_json, raw_row_json, error_message
+             ) VALUES (
+                :fid, :bid, :ridx, 'INVESTMENT_POS', 'QUARANTINE',
+                :parsed, :raw, :err
+             )"
+        );
 
         Database::transaction(function () use (
             $parsed,
@@ -1029,6 +1064,7 @@ final class CanonicalImportDispatcher
             $findSnap,
             $insertSnap,
             $updateSnap,
+            $insertPosStaging,
             &$totalRows,
             &$insertedNew,
             &$skippedIgnored,
@@ -1044,6 +1080,22 @@ final class CanonicalImportDispatcher
                     : ($defaultAccountId !== null ? (int) $defaultAccountId : 0);
 
                 if (empty($row['valid']) || $acctId <= 0) {
+                    $posErr = empty($row['valid'])
+                        ? (trim((string) ($row['error_message'] ?? '')) ?: 'Ogiltig positionsrad.')
+                        : 'Saknar målkonto (account_id kunde inte kopplas — välj konto eller kontobeslut i Steg B).';
+                    $rawRow = is_array($row['raw_row'] ?? null) ? $row['raw_row'] : [];
+                    $insertPosStaging->execute([
+                        ':fid'    => $familyId,
+                        ':bid'    => $batchId,
+                        ':ridx'   => (int) ($row['row_index'] ?? 0),
+                        ':parsed' => PiiScrubber::scrubToJson([
+                            'booking_date'      => $row['snapshot_date'] ?? null,
+                            'description_clean' => $row['instrument_name'] ?? '',
+                            'amount_sek'        => $row['market_value_sek'] ?? null,
+                        ]),
+                        ':raw'    => PiiScrubber::scrubToJson($rawRow),
+                        ':err'    => mb_substr($posErr, 0, 255),
+                    ]);
                     $quarantinedRows++;
                     continue;
                 }
@@ -1559,6 +1611,21 @@ final class CanonicalImportDispatcher
             $parts[] = 'ogiltigt belopp';
         }
         return 'Rad avvisades: ' . implode(', ', $parts);
+    }
+
+    private function buildInvestmentValidationError(bool $badDate, bool $badType, bool $badAmt): string
+    {
+        $parts = [];
+        if ($badDate) {
+            $parts[] = 'saknar giltigt transaktionsdatum';
+        }
+        if ($badType) {
+            $parts[] = 'saknar transaktionstyp';
+        }
+        if ($badAmt) {
+            $parts[] = 'saknar giltigt belopp';
+        }
+        return 'Rad avvisades: ' . ($parts !== [] ? implode(', ', $parts) : 'okänt valideringsfel');
     }
 
     /**
