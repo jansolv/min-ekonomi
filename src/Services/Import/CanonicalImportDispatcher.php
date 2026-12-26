@@ -31,9 +31,6 @@ final class CanonicalImportDispatcher
     private const FX_SENSITIVE_BEHAVIORS = [
         'BUY',
         'SELL',
-        'DIVIDEND',
-        'WITHHOLDING_TAX',
-        'PRELIMINARY_TAX',
         'REDEMPTION',
         'SUBSCRIPTION',
         'RIGHTS_ISSUE',
@@ -352,6 +349,7 @@ final class CanonicalImportDispatcher
                 $rawPrice = $getCell('price_native', 'price');
                 $rawAmt = $getCell('amount_sek', 'amount', 'total_amount');
                 $rawFee = $getCell('fee_sek', 'fee', 'courtage');
+                $rawTxCurr = strtoupper(trim($getCell('transaction_currency')));
                 $rawCurr = strtoupper(trim($getCell('instrument_currency', 'currency', 'transaction_currency'))) ?: 'SEK';
                 $rawFx = $getCell('fx_rate', 'exchange_rate');
                 $rawResult = $getCell('realized_result_sek', 'result');
@@ -394,6 +392,8 @@ final class CanonicalImportDispatcher
                     'amount_sek'              => $amt,
                     'fee_sek'                 => DecimalMath::abs($fee, 2),
                     'currency'                => substr($rawCurr, 0, 3),
+                    'transaction_currency'    => $rawTxCurr !== '' ? substr($rawTxCurr, 0, 3) : null,
+                    'has_explicit_fx'         => ($rawFx !== ''),
                     'fx_rate'                 => $fx,
                     'realized_result_sek'     => $realizedResult,
                     'error_message'           => $isValid ? null : $this->buildInvestmentValidationError($txDate === null, $rawType === '', $amt === null),
@@ -911,14 +911,50 @@ final class CanonicalImportDispatcher
                     $amtSek = DecimalMath::normalize((string) $row['amount_sek'], 2);
                     $fee = DecimalMath::normalize((string) $row['fee_sek'], 2);
                     $curr = strtoupper((string) ($row['currency'] ?? 'SEK'));
+                    $txCurr = strtoupper(trim((string) ($row['transaction_currency'] ?? '')));
                     $fx = DecimalMath::normalize((string) ($row['fx_rate'] ?? '1.000000'), 6);
+                    $hasExplicitFx = !empty($row['has_explicit_fx']);
+                    $isFxSensitiveTrade = in_array($code, self::FX_SENSITIVE_BEHAVIORS, true);
 
                     $isQuar = 0;
                     $qReason = null;
-                    if ($curr !== 'SEK' && in_array($code, self::FX_SENSITIVE_BEHAVIORS, true) && DecimalMath::compare($fx, '1.000000', 6) === 0) {
-                        $isQuar = 1;
-                        $qReason = 'Utländsk affär (' . $curr . ') saknar fastställd växelkurs (FX = 1.0).';
+                    if ($curr !== 'SEK') {
+                        if ($isFxSensitiveTrade) {
+                            if (DecimalMath::compare($fx, '1.000000', 6) === 0 || DecimalMath::compare($fx, '0', 6) <= 0) {
+                                $isQuar = 1;
+                                $qReason = 'Utländsk affär (' . $curr . ') saknar fastställd växelkurs (FX = 1.0).';
+                            }
+                        } else {
+                            // Utdelning, skatt och övriga kassaflödesrader i SEK karantänsätts inte när Valutakurs saknas.
+                            // Härled implicit fx_rate deterministiskt om antal & pris finns i instrumentvalutan.
+                            $fxMissingOrOne = !$hasExplicitFx || DecimalMath::compare($fx, '1.000000', 6) === 0 || DecimalMath::compare($fx, '0', 6) <= 0;
+                            if ($fxMissingOrOne) {
+                                $absQty = DecimalMath::abs($qty, 6);
+                                $absAmt = DecimalMath::abs($amtSek, 2);
+                                if (DecimalMath::compare($absQty, '0', 6) > 0
+                                    && $price !== null
+                                    && DecimalMath::compare($price, '0', 6) > 0
+                                    && DecimalMath::compare($absAmt, '0', 2) > 0
+                                ) {
+                                    $nativeTotal = DecimalMath::mul($absQty, $price, 6);
+                                    if (DecimalMath::compare($nativeTotal, '0', 6) > 0) {
+                                        $impliedFx = DecimalMath::div($absAmt, $nativeTotal, 6);
+                                        if (DecimalMath::compare($impliedFx, '0', 6) > 0) {
+                                            $fx = $impliedFx;
+                                        }
+                                    }
+                                }
+                            }
+                            if ($txCurr !== '' && $txCurr !== 'SEK' && DecimalMath::compare($fx, '1.000000', 6) === 0) {
+                                // Om själva transaktionsvalutan inte är SEK och ingen kurs finns, logga men karantänsätt inte GAV-neutral rad
+                                $fx = '1.000000';
+                            }
+                        }
                     }
+
+                    $amtNative = ($curr !== 'SEK' && DecimalMath::compare($fx, '0', 6) > 0)
+                        ? DecimalMath::div($amtSek, $fx, 2)
+                        : $amtSek;
 
                     $familyAssetId = null;
                     if ($isin !== null || ($instName !== '' && !in_array($code, ['CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'INTERNAL_TRANSFER', 'ACCOUNT_TAX', 'MARGIN_INTEREST', 'INTEREST_INCOME'], true))) {
@@ -948,7 +984,7 @@ final class CanonicalImportDispatcher
                         ':code'    => $code,
                         ':qty'     => $qty,
                         ':price'   => $price,
-                        ':amt_nat' => $amtSek,
+                        ':amt_nat' => $amtNative,
                         ':amt_sek' => $amtSek,
                         ':fee'     => $fee,
                         ':fx'      => $fx,

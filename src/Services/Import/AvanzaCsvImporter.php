@@ -73,9 +73,6 @@ final class AvanzaCsvImporter
     private const FX_SENSITIVE_BEHAVIORS = [
         'BUY',
         'SELL',
-        'DIVIDEND',
-        'WITHHOLDING_TAX',
-        'PRELIMINARY_TAX',
         'REDEMPTION',
         'SUBSCRIPTION',
         'RIGHTS_ISSUE',
@@ -480,6 +477,21 @@ final class AvanzaCsvImporter
         }
 
         if (!in_array($behaviorCode, self::FX_SENSITIVE_BEHAVIORS, true)) {
+            $absQty = DecimalMath::abs($qty, 6);
+            $absAmt = DecimalMath::abs($amtSek, 2);
+            if (DecimalMath::compare($absQty, '0', 6) > 0
+                && $priceNative !== null
+                && DecimalMath::compare($priceNative, '0', 6) > 0
+                && DecimalMath::compare($absAmt, '0', 2) > 0
+            ) {
+                $nativeTotal = DecimalMath::mul($absQty, $priceNative, 6);
+                if (DecimalMath::compare($nativeTotal, '0', 6) > 0) {
+                    $impliedFx = DecimalMath::div($absAmt, $nativeTotal, 6);
+                    if (DecimalMath::compare($impliedFx, '0', 6) > 0 && !$this->isNearOne($impliedFx)) {
+                        return ['quarantine' => false, 'reason' => '', 'fx_rate' => $impliedFx];
+                    }
+                }
+            }
             $stored = $this->lookupFxRate($currency, $txDate);
             return ['quarantine' => false, 'reason' => '', 'fx_rate' => $stored ?? '1.000000'];
         }

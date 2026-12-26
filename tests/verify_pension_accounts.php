@@ -1334,6 +1334,49 @@ $bankImport->rollbackBatch($ctxAdmin, (int) $commitAi['batch_id']);
 // Återställ 13-kol-raden i DB
 $stmtProf->execute(['Avanza', 'CSV', $fp13, 'INVESTMENT_TRANSACTIONS', $tx13ProfJson]);
 
+echo "\n=== 5d. Utländska utdelningar i SEK utan Valutakurs vs preliminärt USD-köp (v2.2.4) ===\n";
+$csvDivPath = $tmpStorage . '/tmp_uploads/avanza_utdelningar_fx.csv';
+file_put_contents($csvDivPath, "\xEF\xBB\xBF" . implode("\n", [
+    'Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Transaktionsvaluta;Courtage;Valutakurs;Instrumentvaluta;ISIN;Resultat',
+    '2026-12-02;6328575;Utdelning;Enbridge;34;0,678957;237,7;SEK;;;USD;CA29250N1050;',
+    '2026-09-25;6328575;Utdelning;WOLTERS KLUWER;58;1,01;659,73;SEK;;;EUR;NL0000395903;',
+    '2026-12-10;6328575;Köp;Preliminär USD-affär;10;100,00;-1000,00;SEK;0,00;1,0;USD;US0378331005;',
+]));
+$upDiv = $gate->processUpload($ctxAdmin, $csvDivPath, 'avanza_utdelningar_fx.csv');
+$assert(
+    (($upDiv['status'] ?? '') === 'COMMITTED' && (int) ($upDiv['total_rows'] ?? 0) === 3)
+    || (int) ($upDiv['parse_stats']['valid_count'] ?? 0) === 3,
+    'Utdelning USD/EUR + preliminärt USD-köp parsades/importerades 3/3 (0 AI-tokens)'
+);
+$divDecs = [];
+foreach ($upDiv['unknown_accounts'] ?? [] as $ua) {
+    $divDecs[$ua['account_key']] = [
+        'action'              => 'MAP_EXISTING',
+        'account_key'         => $ua['account_key'],
+        'bidx'                => $ua['bidx'],
+        'label_masked'        => $ua['label_masked'],
+        'existing_account_id' => (int) $invAcc['id'],
+    ];
+}
+$commitDiv = ($upDiv['status'] ?? '') === 'NEEDS_CONFIRMATION'
+    ? $gate->confirmStagingSession($ctxAdmin, (string) $upDiv['staging_token'], ['account_decisions' => $divDecs])
+    : $upDiv;
+$bDivId = (int) $commitDiv['batch_id'];
+$assert((int) ($commitDiv['inserted_new'] ?? 0) === 2, 'Enbridge (USD) & Wolters Kluwer (EUR) importerades rent (inserted_new=2)');
+$assert((int) ($commitDiv['quarantined_rows'] ?? -1) === 1, 'Endast det preliminära USD-köpet (FX=1.0) hamnade i karantän (quarantined_rows=1)');
+
+$enbRow = $pdo->query("SELECT amount_sek, fx_rate, currency, is_quarantined FROM investment_transactions WHERE import_batch_id = {$bDivId} AND broker_type_raw = 'Utdelning' AND currency = 'USD' LIMIT 1")->fetch();
+$assert(is_array($enbRow) && (int) $enbRow['is_quarantined'] === 0 && $enbRow['amount_sek'] === '237.70', 'Enbridge USD-utdelning: ej karantän, amount_sek=237.70');
+$assert(is_array($enbRow) && str_starts_with((string) $enbRow['fx_rate'], '10.2969'), "Enbridge USD-utdelning härledde implicit fx_rate ({$enbRow['fx_rate']})");
+
+$wkRow = $pdo->query("SELECT amount_sek, fx_rate, currency, is_quarantined FROM investment_transactions WHERE import_batch_id = {$bDivId} AND broker_type_raw = 'Utdelning' AND currency = 'EUR' LIMIT 1")->fetch();
+$assert(is_array($wkRow) && (int) $wkRow['is_quarantined'] === 0 && $wkRow['amount_sek'] === '659.73', 'Wolters Kluwer EUR-utdelning: ej karantän, amount_sek=659.73');
+$assert(is_array($wkRow) && str_starts_with((string) $wkRow['fx_rate'], '11.2620'), "Wolters Kluwer EUR-utdelning härledde implicit fx_rate ({$wkRow['fx_rate']})");
+
+$buyQuarRow = $pdo->query("SELECT is_quarantined, quarantine_reason FROM investment_transactions WHERE import_batch_id = {$bDivId} AND broker_type_raw = 'Köp' LIMIT 1")->fetch();
+$assert(is_array($buyQuarRow) && (int) $buyQuarRow['is_quarantined'] === 1, 'Preliminärt USD-köp (FX=1.0) karantänsattes fortfarande');
+$bankImport->rollbackBatch($ctxAdmin, $bDivId);
+
 echo "\n=== 6. Statisk kontroll av Response::ok(..., <int>) ===\n";
 $apiPaths = [
     dirname(__DIR__) . '/public/api/pension/overview.php',
