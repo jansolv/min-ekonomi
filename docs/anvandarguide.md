@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.23)
+# Användarguide: Min Ekonomi (v1.24)
 
-> **Version:** v1.23 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.24 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -153,11 +153,11 @@
 - **Nyheter, Veckobrev & On-demand bolagsanalys (`/news`, `/investments`, `/investments/asset/{id}` & `/admin`):**
   - **Nyhetsremsa & Bolagsnyheter (`FAMILY_ADMIN`, `FAMILY_MEMBER`):** På `/investments` visas de senaste bolags- och makronyheterna med direktlänk till `/news`. På varje värdepapperssida (`/investments/asset/{id}`) finns kortet **Senaste analys** (prioriterar automatiskt en färsk *On-demand*-analys framför veckobrevets bedömning) med knappen **↻ Uppdatera analys** (åtkomlig för både `FAMILY_ADMIN` och `FAMILY_MEMBER`) samt sektionen **Senaste nyheter**.
   - **Nyheter & Veckobrev (`/news` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
-    - *Alla nyheter & makro:* Filtrera på bolag, omfattning (*Alla / Bolag / Makro*), sektor, sentiment (*Positiv / Neutral / Negativ*), tidsintervall och fritext. Klicka på matchade bolags-pills för att hoppa direkt till värdepappersdetaljen.
+    - *Alla nyheter & makro:* Filtrera på bolag, omfattning (*Alla / Bolag / Makro*), sektor, sentiment (*Positiv / Neutral / Negativ*), tidsintervall och fritext. Klicka på matchade bolags-pills för att hoppa direkt till värdepappersdetaljen. **`FAMILY_ADMIN`** har dessutom kontroller direkt i fliken för att köra manuellt nyhetssvep: välj **Alla innehav (batchar om upp till 4 bolag)** eller ett specifikt aktivt/indirekt/bevakat bolag, välj tidsperiod (**48 timmar (standard)** eller **7 dagar**) och klicka på **Kör nyhetssvep nu** (visar kvittensbanner med omfattning, period, antal sparade/överhoppade nyheter och AI-kostnad).
     - *Veckobrevsarkiv:* Bläddra mellan familjens veckoutgåvor med makroöversikt, portföljutveckling (1V/1M mot OMXSPI) och bolagskort med 3-zons värderingsmätare.
   - **Administration av nyheter & veckobrev (`/admin` → *Nyheter & Veckobrev* — endast `FAMILY_ADMIN`):**
     1. *Nyhetskällor & Makroämnen:* Lägg till/pausa/ta bort obligatoriska URL:er och makroteman eller ladda 5 svenska standard-makroämnen.
-    2. *Entitetsupptäckt & Dagligt Nyhetssvep:* Uppdatera bolagens sökprofiler (VD, styrelse, dotterbolag, makro) och kör manuellt nyhetssvep (`24–168 h`, bolag/makro).
+    2. *Entitetsupptäckt & Dagligt Nyhetssvep:* Uppdatera bolagens sökprofiler (VD, styrelse, dotterbolag, makro) och kör manuellt nyhetssvep för **Alla innehav (batchar om upp till 4 bolag)** + makro eller ett **specifikt bolag** (enbart bolagskörning med generella + bolagets egna käll-URL:er) med tidsperiod **48 timmar (standard)** eller **7 dagar**.
     3. *Fredags-veckobrev & Automatik:* Slå på/av familjens opt-in för automatiskt dagligt nyhetssvep (`cron/daily_news.php`) och fredags-veckobrev kl. 08:00 CET/CEST (`cron/weekly_newsletter.php`), välj mottagare (*Alla aktiva familjemedlemmar* eller *Utvalda medlemmar*), förhandsgranska e-postHTML, skicka testmail till dig själv eller skicka veckobrevet direkt.
 
 ## 8. AI-Chatt & Live AI-kostnadsvy
@@ -227,3 +227,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.21 | 2026-12-26 | Utökade Avsnitt 7 för **Fas 2.1b (v1.2.0)**: kvartalsrapportuppladdning (flerfil + 0-token JSON-import), 6-sektions rapportläsare, 21-begrepps ordlista med tooltips, 3-zons värderingsmätare & värderingsband i kursgrafen, svensk PDF-export samt underfliken *Rapportverktyg & PDF* (`FAMILY_ADMIN`) i `/admin`. |
 | v1.22 | 2026-12-26 | Utökade Avsnitt 7 för **Fas 2.1c (v1.3.0)**: nya SPA-vyn `/news` (*Alla nyheter & makro* och *Veckobrevsarkiv*), nyhetsremsan på `/investments`, kortet *Senaste analys* med `↻ Uppdatera analys` (`FAMILY_ADMIN` & `FAMILY_MEMBER`) och bolagsnyheter på `/investments/asset/{id}` samt fliken *Nyheter & Veckobrev* (`FAMILY_ADMIN`) i `/admin`. |
 | v1.23 | 2026-12-26 | Uppdaterade Avsnitt 7 & 8 för **Fas 2.1d (v2.0.0 — full Okalen-paritet)**: kompakt värderingsmätare i `/investments`-tabellen, *Fråga AI om detta bolag* på `/investments/asset/{id}`, GFM-tabeller/kopiering/`Shift+Enter`/bolagskontext-pill i chatten, redigerbar AI-baskontext (`FAMILY_ADMIN`, max 4 000 tecken) samt komplett 10-workflows AI-kostnadsöversikt inkl. `SYSTEM_CRON`. |
+| v1.24 | 2026-12-26 | Uppdaterade Avsnitt 7 (v2.1.0): `FAMILY_ADMIN` kan nu välja **Alla innehav (batchar om upp till 4 bolag)** eller ett specifikt aktivt/indirekt/bevakat bolag samt tidsperiod **48 timmar (standard)** eller **7 dagar** vid manuellt nyhetssvep både på `/news` och i `/admin` → *Nyheter & Veckobrev*. |

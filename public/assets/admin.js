@@ -78,7 +78,8 @@ window.MinEkonomiAdmin = (() => {
     newsLastResult: null,
     newsPreviewHtml: null,
     newsSweepLookback: 48,
-    newsSweepMode: 'ALL',
+    newsSweepAssetId: '',
+    newsSweepAssets: [],
   };
 
   function esc(val) {
@@ -220,11 +221,12 @@ window.MinEkonomiAdmin = (() => {
           state.invErrors.reports = extractErr(repRes.reason, 'Kunde inte ladda rapportverktygen.');
         }
       } else if (state.activeTab === 'news-newsletter') {
-        const [srcRes, setRes, memRes, nlRes] = await Promise.allSettled([
+        const [srcRes, setRes, memRes, nlRes, astRes] = await Promise.allSettled([
           window.MinEkonomiApp.apiFetch('/api/admin/news-sources.php'),
           window.MinEkonomiApp.apiFetch('/api/news/newsletter-settings.php'),
           window.MinEkonomiApp.apiFetch('/api/family/members.php'),
           window.MinEkonomiApp.apiFetch('/api/news/newsletters.php'),
+          window.MinEkonomiApp.apiFetch('/api/investments/assets.php?status=ALL'),
         ]);
         const extractErr = (reason, fallback) => ({
           message: reason?.message || fallback,
@@ -253,6 +255,18 @@ window.MinEkonomiAdmin = (() => {
           state.newsErrors.newsletters = null;
         } else {
           state.newsErrors.newsletters = extractErr(nlRes.reason, 'Kunde inte ladda senaste veckobrev.');
+        }
+        if (astRes.status === 'fulfilled') {
+          const allAst = astRes.value?.data?.assets || [];
+          state.newsSweepAssets = allAst
+            .filter((a) =>
+              (a.parent_asset_id === null || a.parent_asset_id === undefined)
+              && String(a.asset_type || '').toUpperCase() === 'STOCK'
+              && ['ACTIVE', 'INDIRECT_HOLDING', 'WATCHLIST'].includes(String(a.status || '').toUpperCase())
+            )
+            .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'sv'));
+        } else {
+          state.newsSweepAssets = [];
         }
       }
     } catch (err) {
@@ -3086,11 +3100,11 @@ window.MinEkonomiAdmin = (() => {
       });
     });
 
-    container.querySelector('#news-sweep-lookback')?.addEventListener('change', (e) => {
-      state.newsSweepLookback = Number(e.target.value) || 48;
+    container.querySelector('#news-sweep-asset')?.addEventListener('change', (e) => {
+      state.newsSweepAssetId = e.target.value || '';
     });
-    container.querySelector('#news-sweep-mode')?.addEventListener('change', (e) => {
-      state.newsSweepMode = e.target.value || 'ALL';
+    container.querySelector('#news-sweep-lookback')?.addEventListener('change', (e) => {
+      state.newsSweepLookback = Number(e.target.value) === 168 ? 168 : 48;
     });
 
     container.querySelector('#news-refresh-entities-btn')?.addEventListener('click', async () => {
@@ -3117,17 +3131,26 @@ window.MinEkonomiAdmin = (() => {
     });
 
     container.querySelector('#news-run-sweep-btn')?.addEventListener('click', async () => {
+      if (state.newsBusy) return;
       state.newsBusy = 'sweep';
+      state.newsLastResult = null;
       render(container);
       try {
+        const body = {
+          lookback_hours: Number(state.newsSweepLookback) === 168 ? 168 : 48,
+          refresh_missing_entities: true,
+        };
+        if (state.newsSweepAssetId && Number(state.newsSweepAssetId) > 0) {
+          body.family_asset_id = Number(state.newsSweepAssetId);
+        }
         const res = await window.MinEkonomiApp.apiFetch('/api/news/run-sweep.php', {
           method: 'POST',
-          body: { lookback_hours: state.newsSweepLookback || 48, mode: state.newsSweepMode || 'ALL' },
+          body,
         });
         const d = res?.data || {};
         state.newsLastResult = {
           ok: true,
-          text: d.message || `Nyhetssvep klart: ${d.articles_inserted ?? 0} nya artiklar (${d.articles_skipped_duplicates ?? 0} dubbletter).`,
+          text: d.message || `Nyhetssvep klart: ${d.inserted_count ?? d.articles_inserted ?? 0} nya artiklar (${d.skipped_count ?? d.articles_skipped_duplicates ?? 0} överhoppade).`,
         };
         window.MinEkonomiApp.toast(state.newsLastResult.text, 'success');
       } catch (err) {
@@ -3342,19 +3365,31 @@ window.MinEkonomiAdmin = (() => {
               <p class="mt-0.5 text-xs text-slate-500">Bygger sökprofiler (VD, styrelse, dotterbolag, makro) för aktiva/bevakade aktier och kör manuellt nyhetssvep.</p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
-              <select id="news-sweep-lookback" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                ${[24, 48, 72, 168].map((h) => `<option value="${h}" ${Number(state.newsSweepLookback) === h ? 'selected' : ''}>${h} timmar</option>`).join('')}
+              <select id="news-sweep-asset" ${busy ? 'disabled' : ''} title="Välj omfattning för manuellt nyhetssvep"
+                class="max-w-[260px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs disabled:opacity-60">
+                <option value="" ${!state.newsSweepAssetId ? 'selected' : ''}>Alla innehav (batchar om upp till 4 bolag)</option>
+                ${(state.newsSweepAssets || []).map((a) => {
+                  const st = String(a.status || '').toUpperCase();
+                  const stLbl = st === 'WATCHLIST' ? 'Bevakning' : (st === 'INDIRECT_HOLDING' ? 'Indirekt' : 'Aktiv');
+                  return `<option value="${a.id}" ${String(state.newsSweepAssetId) === String(a.id) ? 'selected' : ''}>${esc(a.name)}${a.ticker ? ' (' + esc(a.ticker) + ')' : ''} · ${stLbl}</option>`;
+                }).join('')}
               </select>
-              <select id="news-sweep-mode" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                <option value="ALL" ${state.newsSweepMode === 'ALL' ? 'selected' : ''}>Bolag + Makro</option>
-                <option value="ASSETS" ${state.newsSweepMode === 'ASSETS' ? 'selected' : ''}>Endast bolag</option>
-                <option value="MACRO" ${state.newsSweepMode === 'MACRO' ? 'selected' : ''}>Endast makro</option>
+              <select id="news-sweep-lookback" ${busy ? 'disabled' : ''} title="Välj tidsperiod för nyhetssvepet"
+                class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs disabled:opacity-60">
+                <option value="48" ${Number(state.newsSweepLookback) === 48 ? 'selected' : ''}>48 timmar (standard)</option>
+                <option value="168" ${Number(state.newsSweepLookback) === 168 ? 'selected' : ''}>7 dagar</option>
               </select>
               <button type="button" id="news-refresh-entities-btn" ${busy ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
                 ${busy === 'entities' ? 'Uppdaterar…' : 'Uppdatera bolagsprofiler'}
               </button>
-              <button type="button" id="news-run-sweep-btn" ${busy ? 'disabled' : ''} class="rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
-                ${busy === 'sweep' ? 'Söker nyheter…' : 'Kör nyhetssvep nu'}
+              <button type="button" id="news-run-sweep-btn" ${busy ? 'disabled' : ''} class="rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50 whitespace-nowrap">
+                ${busy === 'sweep' ? esc((() => {
+                  const p = Number(state.newsSweepLookback) === 168 ? '7 dagar' : '48 timmar';
+                  const sel = (state.newsSweepAssets || []).find((a) => String(a.id) === String(state.newsSweepAssetId));
+                  return sel
+                    ? `Kör nyhetssvep för ${sel.name}${sel.ticker ? ' (' + sel.ticker + ')' : ''} (${p})…`
+                    : `Kör nyhetssvep för alla innehav (${p})…`;
+                })()) : 'Kör nyhetssvep nu'}
               </button>
             </div>
           </div>

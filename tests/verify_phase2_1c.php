@@ -798,5 +798,129 @@ foreach ($apiFiles as $file) {
 }
 $assert($badCalls === [], '7a. Inga Response::ok(..., <int>) i någon av de 8 nya API-endpointsen');
 
+// --- 8. Manuellt nyhetssvep (Okalen-paritet: enskilt bolag vs. alla innehav + 48h/7d) ---
+$pdo->exec("INSERT INTO family_assets (id, family_id, isin, ticker, name, asset_type, currency, status) VALUES
+    (110, 1, 'SE0000106270', 'HM B', 'H&M B', 'STOCK', 'SEK', 'ACTIVE'),
+    (111, 1, 'SE0000108656', 'ERIC B', 'Ericsson B', 'STOCK', 'SEK', 'ACTIVE'),
+    (112, 1, 'SE0000112724', 'SCA B', 'SCA B', 'STOCK', 'SEK', 'INDIRECT_HOLDING'),
+    (113, 1, 'SE0000999888', 'OLD', 'Avslutat Bolag AB', 'STOCK', 'SEK', 'EXITED')");
+// Bolagsspecifika obligatoriska URL:er för 100 och 101 (101 ska inte läcka in vid svep av 100!)
+$sweepService->createSource(1, ['source_type' => 'MANDATORY_URL', 'label' => 'EVO IR', 'value_url_or_topic' => 'https://www.evolution.com/news/', 'family_asset_id' => 100]);
+$sweepService->createSource(1, ['source_type' => 'MANDATORY_URL', 'label' => 'VOLV IR', 'value_url_or_topic' => 'https://www.volvogroup.com/news/', 'family_asset_id' => 101]);
+
+$manualCalls = [];
+$d5Ago = date('Y-m-d H:i:s', time() - (5 * 86400));
+$d10Ago = date('Y-m-d H:i:s', time() - (10 * 86400));
+$manualTransport = static function (string $endpoint, array $payload) use (&$manualCalls, $d5Ago, $d10Ago): array {
+    $vars = is_array($payload['variables'] ?? null) ? $payload['variables'] : [];
+    $manualCalls[] = [
+        'sweep_mode'     => $vars['sweep_mode'] ?? '',
+        'lookback_hours' => $vars['lookback_hours'] ?? '',
+        'assets'         => json_decode((string) ($vars['assets_batch_json'] ?? '[]'), true) ?: [],
+        'mandatory_urls' => json_decode((string) ($vars['mandatory_urls_json'] ?? '[]'), true) ?: [],
+    ];
+    if (($vars['sweep_mode'] ?? '') === 'MACRO') {
+        return ['success' => true, 'result' => ['Output' => ['articles' => []]], 'billingCost' => '$0.005'];
+    }
+    return [
+        'success' => true,
+        'result' => [
+            'Output' => [
+                'articles' => [
+                    [
+                        'source_url' => 'https://example.com/news-5d-' . ($vars['lookback_hours'] ?? '0'),
+                        'headline' => 'Fem dagar gammal bolagsnyhet',
+                        'news_summary' => 'Ska passera 7d (168h) men stoppas av 48h.',
+                        'overall_sentiment' => 'POSITIVE',
+                        'published_at' => $d5Ago,
+                        'links' => [['asset_id' => 100, 'ticker' => 'EVO']],
+                    ],
+                    [
+                        'source_url' => 'https://example.com/news-10d-' . ($vars['lookback_hours'] ?? '0'),
+                        'headline' => 'Tio dagar gammal bolagsnyhet',
+                        'news_summary' => 'Ska stoppas även av 7d (168h + 24h = 8 dagar).',
+                        'overall_sentiment' => 'NEUTRAL',
+                        'published_at' => $d10Ago,
+                        'links' => [['asset_id' => 100, 'ticker' => 'EVO']],
+                    ],
+                ],
+            ],
+        ],
+        'billingCost' => '$0.010',
+    ];
+};
+
+$manualSweepSvc = new DailyNewsSweepService($pdo, new MindStudioClient($pdo, $manualTransport));
+
+// 8a. Specifikt bolag (100) + 7 dagar (168h) -> exakt 1 ASSETS-anrop, ingen MACRO, URL-filter, 5d in & 10d ut
+$manualCalls = [];
+$single7d = $manualSweepSvc->runSweep(1, [
+    'family_asset_id'          => 100,
+    'lookback_hours'           => 168,
+    'mode'                     => 'ALL', // ska tvingas till ASSETS utan MACRO vid specifikt bolag
+    'refresh_missing_entities' => false,
+    'user_id'                  => 1,
+]);
+$urlValues = array_column($manualCalls[0]['mandatory_urls'] ?? [], 'value');
+$assert(
+    count($manualCalls) === 1
+    && $manualCalls[0]['sweep_mode'] === 'ASSETS'
+    && $manualCalls[0]['lookback_hours'] === '168'
+    && count($manualCalls[0]['assets']) === 1
+    && (int) ($manualCalls[0]['assets'][0]['id'] ?? 0) === 100
+    && in_array('https://www.evolution.com/news/', $urlValues, true)
+    && in_array('https://www.di.se/', $urlValues, true)
+    && !in_array('https://www.volvogroup.com/news/', $urlValues, true)
+    && $single7d['scope'] === 'SINGLE_ASSET'
+    && (int) ($single7d['target_asset']['id'] ?? 0) === 100
+    && $single7d['inserted_count'] === 1
+    && $single7d['skipped_count'] === 1
+    && str_contains((string) ($single7d['message'] ?? ''), '7 dagar'),
+    '8a. Specifikt bolag (168h): exakt 1 ASSETS-anrop, filtrerade URL:er, 5d godkänns & 10d avvisas'
+);
+
+// 8b. Alla innehav + 48h -> 5 aktier ger 2 ASSETS-batchar (4 + 1) + 1 MACRO = 3 anrop, 5d avvisas
+$pdo->exec("DELETE FROM family_assets WHERE id = 199"); // ta bort ev. extra FAIL-bolag från test 6d
+$manualCalls = [];
+$all48 = $manualSweepSvc->runSweep(1, [
+    'family_asset_id'          => null,
+    'lookback_hours'           => 48,
+    'refresh_missing_entities' => false,
+    'user_id'                  => 1,
+]);
+$assetModes = array_column($manualCalls, 'sweep_mode');
+$assert(
+    count($manualCalls) === 3
+    && $assetModes === ['ASSETS', 'ASSETS', 'MACRO']
+    && count($manualCalls[0]['assets']) === 4
+    && count($manualCalls[1]['assets']) === 1
+    && $all48['scope'] === 'ALL'
+    && $all48['target_asset'] === null
+    && $all48['inserted_count'] === 0
+    && $all48['articles_filtered_noise'] >= 2,
+    '8b. Alla innehav (48h): 5 bolag batchas 4 + 1 + MACRO (=3 anrop) och 5d-artikel avvisas'
+);
+
+// 8c. Cross-tenant (404), EXITED (422) & RBAC i run-sweep.php
+$crossRejected = false;
+try {
+    $manualSweepSvc->runSweep(1, ['family_asset_id' => 200, 'lookback_hours' => 48, 'refresh_missing_entities' => false]);
+} catch (NewsSweepException $e) {
+    $crossRejected = $e->getHttpStatus() === 404 && $e->getErrorCode() === 'ASSET_NOT_FOUND';
+}
+$exitedRejected = false;
+try {
+    $manualSweepSvc->runSweep(1, ['family_asset_id' => 113, 'lookback_hours' => 48, 'refresh_missing_entities' => false]);
+} catch (NewsSweepException $e) {
+    $exitedRejected = $e->getHttpStatus() === 422 && $e->getErrorCode() === 'ASSET_NOT_SWEEPABLE';
+}
+$runSweepSrc = (string) file_get_contents(dirname(__DIR__) . '/public/api/news/run-sweep.php');
+$assert(
+    $crossRejected
+    && $exitedRejected
+    && str_contains($runSweepSrc, 'TenantGuard::requireFamilyAdmin(true)'),
+    '8c. Cross-tenant family_asset_id ger 404, EXITED ger 422 och run-sweep.php kräver FAMILY_ADMIN + CSRF'
+);
+
 echo "\n--- Resultat Fas 2.1c: {$passed} OK, {$failed} FAIL ---\n";
 exit($failed > 0 ? 1 : 0);

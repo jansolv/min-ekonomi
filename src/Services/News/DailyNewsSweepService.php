@@ -337,19 +337,39 @@ final class DailyNewsSweepService
             throw new NewsSweepException('INVALID_FAMILY_ID', 'Ogiltigt family_id.', 422);
         }
 
-        $assetId = isset($options['asset_id']) && is_numeric($options['asset_id']) && (int) $options['asset_id'] > 0
-            ? (int) $options['asset_id']
+        $rawAssetId = $options['family_asset_id'] ?? $options['asset_id'] ?? null;
+        $assetId = is_numeric($rawAssetId) && (int) $rawAssetId > 0
+            ? (int) $rawAssetId
             : null;
+
+        // Tidig tenant- och bolagsvalidering vid enskilt bolag (före ev. entitetsupptäckt)
+        $targetAsset = null;
+        if ($assetId !== null) {
+            $singleRow = $this->loadSingleSweepableAsset($familyId, $assetId);
+            $targetAsset = [
+                'id'     => (int) $singleRow['id'],
+                'name'   => (string) ($singleRow['name'] ?? ''),
+                'ticker' => isset($singleRow['ticker']) && $singleRow['ticker'] !== null && trim((string) $singleRow['ticker']) !== ''
+                    ? (string) $singleRow['ticker']
+                    : null,
+                'status' => strtoupper(trim((string) ($singleRow['status'] ?? 'ACTIVE'))),
+            ];
+        }
+
         $mode = strtoupper(trim((string) ($options['mode'] ?? 'ALL')));
         if (!in_array($mode, ['ALL', 'ASSETS', 'MACRO'], true)) {
             $mode = 'ALL';
         }
-        $runAssets = ($mode === 'ALL' || $mode === 'ASSETS');
-        $includeMacro = array_key_exists('include_macro', $options)
-            ? (bool) $options['include_macro']
-            : ($mode === 'ALL' || $mode === 'MACRO');
-        if ($assetId !== null && !array_key_exists('include_macro', $options)) {
+        if ($assetId !== null) {
+            // Okalen-paritet: specifikt bolag kör ALLTID exakt 1 ASSETS-anrop utan MACRO
+            $mode = 'ASSETS';
+            $runAssets = true;
             $includeMacro = false;
+        } else {
+            $runAssets = ($mode === 'ALL' || $mode === 'ASSETS');
+            $includeMacro = array_key_exists('include_macro', $options)
+                ? (bool) $options['include_macro']
+                : ($mode === 'ALL' || $mode === 'MACRO');
         }
 
         $lookbackHours = isset($options['lookback_hours']) && is_numeric($options['lookback_hours'])
@@ -514,9 +534,37 @@ final class DailyNewsSweepService
             }
         }
 
+        $scope = $assetId !== null ? 'SINGLE_ASSET' : 'ALL';
+        $skippedCount = $articlesSkippedDuplicates + $articlesFilteredNoise;
+        $periodLabel = match ($lookbackHours) {
+            168 => '7 dagar',
+            48  => '48 timmar',
+            default => "{$lookbackHours} timmar",
+        };
+        $targetLabel = $targetAsset !== null
+            ? ($targetAsset['name'] . ($targetAsset['ticker'] !== null ? " ({$targetAsset['ticker']})" : ''))
+            : 'alla innehav';
+        $errCount = count($errors);
+        $message = sprintf(
+            'Nyhetssvep klart för %s (%s): %d nya artiklar, %d dubbletter hoppades över%s, %d bolagskopplingar, %d uppdaterade sökprofiler. Kostnad: %s kr%s.',
+            $targetLabel,
+            $periodLabel,
+            $articlesInserted,
+            $articlesSkippedDuplicates,
+            $articlesFilteredNoise > 0 ? ", {$articlesFilteredNoise} brus/gamla filtrerades bort" : '',
+            $linksCreated,
+            $entitiesRefreshed,
+            str_replace('.', ',', $totalCostSek),
+            $errCount > 0 ? " ({$errCount} varningar/fel)" : ''
+        );
+
         return [
+            'scope'                       => $scope,
+            'target_asset'                => $targetAsset,
             'batches_run'                 => $batchesRun,
             'entities_refreshed'          => $entitiesRefreshed,
+            'inserted_count'              => $articlesInserted,
+            'skipped_count'               => $skippedCount,
             'articles_inserted'           => $articlesInserted,
             'articles_skipped_duplicates' => $articlesSkippedDuplicates,
             'articles_filtered_noise'     => $articlesFilteredNoise,
@@ -526,8 +574,10 @@ final class DailyNewsSweepService
             'lookback_hours'              => $lookbackHours,
             'include_macro'               => $includeMacro,
             'mode'                        => $mode,
+            'family_asset_id'             => $assetId,
             'asset_id'                    => $assetId,
             'errors'                      => $errors,
+            'message'                     => $message,
         ];
     }
 
@@ -679,7 +729,7 @@ final class DailyNewsSweepService
             }
         }
 
-        // Filteralternativ: familjens aktier & sektorer
+        // Filteralternativ: familjens aktier & sektorer + svepbara aktier (ACTIVE/INDIRECT_HOLDING/WATCHLIST)
         $aStmt = $db->prepare(
             "SELECT id, name, ticker, sector_id, status
              FROM family_assets
@@ -688,6 +738,21 @@ final class DailyNewsSweepService
         );
         $aStmt->execute([':fid' => $familyId]);
         $assetOptions = $aStmt->fetchAll() ?: [];
+
+        $sweepAssets = [];
+        foreach ($assetOptions as $opt) {
+            $st = strtoupper(trim((string) ($opt['status'] ?? '')));
+            if (in_array($st, ['ACTIVE', 'INDIRECT_HOLDING', 'WATCHLIST'], true)) {
+                $sweepAssets[] = [
+                    'id'     => (int) $opt['id'],
+                    'name'   => (string) ($opt['name'] ?? ''),
+                    'ticker' => isset($opt['ticker']) && $opt['ticker'] !== null && trim((string) $opt['ticker']) !== ''
+                        ? (string) $opt['ticker']
+                        : null,
+                    'status' => $st,
+                ];
+            }
+        }
 
         $sectors = [];
         try {
@@ -704,6 +769,7 @@ final class DailyNewsSweepService
             'items'          => $items,
             'counts'         => $counts,
             'assets_options' => $assetOptions,
+            'sweep_assets'   => $sweepAssets,
             'sectors'        => $sectors,
         ];
     }
@@ -907,26 +973,48 @@ final class DailyNewsSweepService
     // ==================== INTERNA DB-HJÄLPARE ====================
 
     /**
+     * Hämtar och validerar ett enskilt bolag för manuellt nyhetssvep (strikt family_id).
+     *
+     * @return array<string, mixed>
+     */
+    private function loadSingleSweepableAsset(int $familyId, int $assetId): array
+    {
+        $stmt = $this->db()->prepare(
+            'SELECT fa.id, fa.parent_asset_id, fa.isin, fa.ticker, fa.name, fa.asset_type,
+                    fa.country, fa.status, fa.search_profile_json, s.name AS sector_name
+             FROM family_assets fa
+             LEFT JOIN sectors s ON s.id = fa.sector_id
+             WHERE fa.id = :aid AND fa.family_id = :fid
+             LIMIT 1'
+        );
+        $stmt->execute([':aid' => $assetId, ':fid' => $familyId]);
+        $row = $stmt->fetch();
+        if (!is_array($row)) {
+            throw new NewsSweepException('ASSET_NOT_FOUND', 'Vald tillgång hittades inte i din familj.', 404);
+        }
+
+        $assetType = strtoupper(trim((string) ($row['asset_type'] ?? '')));
+        $status = strtoupper(trim((string) ($row['status'] ?? '')));
+        $isChild = $row['parent_asset_id'] !== null && (int) $row['parent_asset_id'] > 0;
+        if ($isChild || $assetType !== 'STOCK' || !in_array($status, ['ACTIVE', 'INDIRECT_HOLDING', 'WATCHLIST'], true)) {
+            throw new NewsSweepException(
+                'ASSET_NOT_SWEEPABLE',
+                'Valt värdepapper måste vara en aktiv, indirekt eller bevakad aktie för att kunna ingå i nyhetssvep.',
+                422
+            );
+        }
+
+        return $row;
+    }
+
+    /**
      * @return list<array<string, mixed>>
      */
     private function loadActiveHoldings(int $familyId, ?int $assetId): array
     {
         $db = $this->db();
         if ($assetId !== null) {
-            $stmt = $db->prepare(
-                'SELECT fa.id, fa.isin, fa.ticker, fa.name, fa.asset_type, fa.country,
-                        fa.status, fa.search_profile_json, s.name AS sector_name
-                 FROM family_assets fa
-                 LEFT JOIN sectors s ON s.id = fa.sector_id
-                 WHERE fa.id = :aid AND fa.family_id = :fid
-                 LIMIT 1'
-            );
-            $stmt->execute([':aid' => $assetId, ':fid' => $familyId]);
-            $row = $stmt->fetch();
-            if (!is_array($row)) {
-                throw new NewsSweepException('ASSET_NOT_FOUND', 'Vald tillgång hittades inte i din familj.', 404);
-            }
-            return [$this->formatHoldingForPrompt($row)];
+            return [$this->formatHoldingForPrompt($this->loadSingleSweepableAsset($familyId, $assetId))];
         }
 
         $stmt = $db->prepare(
@@ -951,11 +1039,16 @@ final class DailyNewsSweepService
      */
     private function formatHoldingForPrompt(array $row): array
     {
-        $profile = null;
+        $profile = [
+            'key_persons'                       => [],
+            'board_members'                     => [],
+            'group_companies'                   => [],
+            'macro_and_commodity_sensitivities' => [],
+        ];
         if (is_string($row['search_profile_json'] ?? null) && trim($row['search_profile_json']) !== '') {
             $decoded = json_decode($row['search_profile_json'], true);
             if (is_array($decoded)) {
-                $profile = $decoded;
+                $profile = array_merge($profile, $decoded);
             }
         }
         $status = strtoupper(trim((string) ($row['status'] ?? 'ACTIVE')));
