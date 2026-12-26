@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.9)
+# Implementeringsplan: Min Ekonomi (v1.10)
 
-> **Version:** v1.9 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.10 | **Senast uppdaterad:** 2026-12-26
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation** och **Arkitekturspecifikation**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -120,11 +120,19 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 
   * [x] **Verifiering & v1.0.0-release (`tests/verify_phase1_5.php`, migrering `2026_12_25_phase1_5_dashboard_chat_usage.sql`):** 18/18 tester godkända för Dashboard (`bcmath`), `ChatContextBuilder` (0 PII-läckage), `ChatService` (kryptering, 8-meddelandens fönster, diagramsanitisering, `FINANCE_CHAT`-loggning, RBAC/tenant-isolering) och `AiUsageService`; samtliga regressionssviter gröna. **Fas 1 komplett (v1.0.0).**
 
-### Fas 2.1: Avancerad Investerings-AI (v2.0 — Valbar utbyggnad från Okalen)
+### Fas 2.1: Avancerad Investerings-AI (v2.0 — Okalen-paritet)
 
-* 6-sektions kvartalsrapportanalys (`ReportIngestionService`, `ReportTextExtractor`, `ReportAnalysisService`) + pure-PHP PDF 1.4-export (`SimpleSwedishPdfWriter`).
+Detaljerad specifikation, gap-analys, databasmigrering (37 → 47 tabeller), MindStudio-kontrakt, RBAC-matris och deploychecklista finns i **[docs/implementeringsplan_fas2_1_okalen_paritet.md](implementeringsplan_fas2_1_okalen_paritet.md)**.
 
-* Dagligt nyhetssvep (`DailyNewsSweepService`) och fredags-veckobrev (`WeeklyNewsletterService`) anpassat per `family_id`.
+* **Spikade arkitekturbeslut:** Tenant-isolerad rapportlagring i `storage/reports/{raw,generated,backups}/<family_id>/` (privata bank-/Avanza-filer raderas fortsatt via `unlink()`), per-funktion MindStudio App-ID-nycklar med automatisk fallback till `mindstudio.app_id`, samt fyra separat verifierbara delsteg (`tests/verify_phase2_1a.php` – `tests/verify_phase2_1d.php`).
+
+* **Fas 2.1a — Databasgrund, Investeringskärna, Kurssynk-indikatorer & Tillgångsregister:** 5-stegs status (`ACTIVE`/`INDIRECT_HOLDING`/`WATCHLIST`/`EXITED`/`DELISTED_FROZEN`), `underlying_asset_id` (`LONG`/`INVERSE`), `CORPORATE_ACTION_SUB`-härdning, `Parent_Asset_ID`-länkare, `sectors`/`kpi_definitions`, Wilder's `RSI_14` + `1V`/`1M` + `AVANZA:<orderbookId>` + dynamiska FX-valutor, `Database::reset()/reconnect()`, MindStudio multi-step `_debugInfo` och CSRF auto-heal.
+
+* **Fas 2.1b — Kvartalsrapportanalys (6 sektioner), Lättläst omskrivning & Pure-PHP PDF-export:** `ReportTextExtractor`, `ReportIngestionService`, `ReportAnalysisService`, `SimpleSwedishPdfWriter` (PDF 1.4 med ÅÄÖ), `FinancialGlossaryLoader`, `valuation-gauge.js` samt batch-omskrivning med backup och låsta värderingsband.
+
+* **Fas 2.1c — Entitetsupptäckt, Dagligt nyhetssvep, Fredags-veckobrev & On-demand bolagsanalys:** `EntityDiscoveryService`, `DailyNewsSweepService`, `WeeklyNewsletterService` (Outlook-säker HTML), `/api/investments/refresh-analysis.php`, `cgi-fcgi`-säkra `cron/daily_news.php` & `cron/weekly_newsletter.php` med opt-in familjeloop samt ny SPA-vy `/news`.
+
+* **Fas 2.1d — AI-Chatt Djupkoppling, Familjens baskontext & UX-paritet:** Berikad `ChatContextBuilder` (värderingsband, RSI, statusar, fokuserat bolags 6-sektionsrapport + 5 nyheter, redigerbar `ai_base_context` per familj), GFM Markdown-tabeller, kopieringsknappar, `Shift+Enter`, `[[CHART:i]]` inline, *"Fråga AI om detta bolag"* och uppdaterad AI-kostnadsgraf.
 
 ### Fas 2.2: Mobilversion (v2.0 — PWA-anpassad)
 
@@ -146,3 +154,4 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | v1.7 | 2026-12-25 | Markerade samtliga leveranser i **Fas 1.4.5** (37-tabellers schema + migrationsfil, `TabularFileExtractor`, `ImportProfileMatcher`, `ImportFormatAnalyzer`, `UniversalImportGate`, `CanonicalImportDispatcher`, `BalanceImportService`, endpoints `/api/import/{universal,universal-confirm,profiles}.php`, `import.js` & `tests/verify_phase1_4_5.php`) som levererade. |
 | v1.8 | 2026-12-25 | Markerade `FR-4.4` (PDF- och skärmdumpsimport via MindStudio `extract_document_rows`, `bcmath`-saldokontroll och redigerbar staging i tvåspårsmodellen) som levererad i v0.8.0. |
 | v1.9 | 2026-12-25 | Markerade samtliga leveranser i **Fas 1.5** (`PC-Dashboard`, `3-nivåers drill-down`, `AI-chatt` med `finance_chat`, `Live AI-kostnadsvy` & `tests/verify_phase1_5.php`) som levererade samt **Fas 1 (v1.0.0)** som komplett. |
+| v1.10 | 2026-12-26 | Kompletterade Fas 2.1 med etappindelning (2.1a–2.1d) och länk till detaljerad implementeringsplan [implementeringsplan_fas2_1_okalen_paritet.md](implementeringsplan_fas2_1_okalen_paritet.md). |
