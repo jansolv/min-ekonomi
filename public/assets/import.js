@@ -882,8 +882,11 @@ window.MinEkonomiImport = (() => {
         ['price_native', 'Kurs'],
         ['amount_sek', 'Belopp (SEK) *'],
         ['fee_sek', 'Courtage / Avgift'],
-        ['currency', 'Valuta'],
+        ['instrument_currency', 'Instrumentvaluta'],
+        ['transaction_currency', 'Transaktionsvaluta'],
+        ['currency', 'Valuta (10/11-kol)'],
         ['fx_rate', 'Växelkurs'],
+        ['realized_result_sek', 'Resultat (SEK)'],
       ],
       INVESTMENT_POSITIONS: [
         ['instrument_name', 'Namn *'],
@@ -1001,7 +1004,11 @@ window.MinEkonomiImport = (() => {
                   </label>
                 ` : ''}
                 ${!readOnly ? `
-                  <label class="flex items-center gap-2 font-medium text-teal-800 ml-auto">
+                  <button type="button" id="ugate-reanalyze-ai-btn" ${gm.aiReanalyzing ? 'disabled' : ''}
+                    class="ml-auto rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50 disabled:cursor-not-allowed">
+                    ${gm.aiReanalyzing ? 'Analyserar med AI…' : 'Analysera format med AI'}
+                  </button>
+                  <label class="flex items-center gap-2 font-medium text-teal-800">
                     <input type="checkbox" id="ugate-save-profile" ${gm.saveProfile ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
                     Spara som verifierad formatprofil
                   </label>
@@ -1656,7 +1663,7 @@ window.MinEkonomiImport = (() => {
               : isAvanza
                 ? `Detta raderar samtliga <strong>${b.inserted_new}</strong> importerade Avanza-rader (investeringstransaktioner, positionssnapshots och ev. karantänposter) från filen <strong>${esc(b.original_filename)}</strong> samt räknar om portfölj- och kontovärden.`
                 : `Detta raderar samtliga <strong>${b.inserted_new}</strong> transaktioner, eventuella splittar, AI-förslag och transfer-länkar från filen <strong>${esc(b.original_filename)}</strong>.`
-            } Åtgärden sker i en databastransaktion och kan inte ångras.
+            }${Number(b.quarantined_rows || 0) > 0 ? ` Samtliga <strong>${Number(b.quarantined_rows)}</strong> karantänrader i batchen raderas också.` : ''} Åtgärden sker i en databastransaktion och kan inte ångras.
           </p>
           <div class="mt-5 flex justify-end gap-2">
             <button type="button" id="cancel-rollback-btn" class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
@@ -1846,10 +1853,12 @@ window.MinEkonomiImport = (() => {
           body: { import_batch_id: b.id },
         });
         state.rollbackModalBatch = null;
-        window.MinEkonomiApp.toast(
-          `Batch #${b.id} tillbakarullad (${res.data.deleted_transactions} transaktioner borttagna).`,
-          'success'
-        );
+        const delTx = Number(res.data.deleted_transactions || 0);
+        const delQ = Number(res.data.deleted_staging_rows || 0);
+        const rbMsg = delQ > 0
+          ? `Batch #${b.id} tillbakarullad (${delTx} transaktioner, ${delQ} karantänrader borttagna).`
+          : `Batch #${b.id} tillbakarullad (${delTx} transaktioner borttagna).`;
+        window.MinEkonomiApp.toast(rbMsg, 'success');
         loadAll();
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Rollback misslyckades.', 'error');
@@ -2235,6 +2244,49 @@ window.MinEkonomiImport = (() => {
     document.getElementById('ugate-save-profile')?.addEventListener('change', (e) => {
       if (state.universalGateModal) state.universalGateModal.saveProfile = e.target.checked;
     });
+    document.getElementById('ugate-reanalyze-ai-btn')?.addEventListener('click', async () => {
+      const gm = state.universalGateModal;
+      if (!gm || gm.aiReanalyzing) return;
+      gm.aiReanalyzing = true;
+      render();
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/import/universal-confirm.php', {
+          method: 'POST',
+          body: {
+            action: 'reanalyze_ai',
+            staging_token: gm.data.staging_token,
+          },
+        });
+        const rd = res.data || {};
+        if (rd.profile) {
+          gm.profileDraft = JSON.parse(JSON.stringify(rd.profile));
+          gm.profileDraft.profile_json = gm.profileDraft.profile_json || {};
+          gm.profileDraft.profile_json.column_map = gm.profileDraft.profile_json.column_map || {};
+          gm.profileDraft.profile_json.parsing_rules = gm.profileDraft.profile_json.parsing_rules || {
+            date_format: 'YYYY-MM-DD',
+            decimal_separator: ',',
+            invert_amount_sign: false,
+          };
+        }
+        gm.availableHeaders = rd.available_headers || gm.availableHeaders;
+        gm.previewRows = rd.preview_rows || [];
+        gm.parseStats = rd.parse_stats || gm.parseStats;
+        gm.unknownAccounts = rd.unknown_accounts || gm.unknownAccounts;
+        gm.data.confidence_pct = rd.confidence_pct ?? gm.data.confidence_pct;
+        gm.data.gate_reasons = rd.gate_reasons || gm.data.gate_reasons;
+        gm.data.ai_error = rd.ai_error || null;
+        if (rd.ai_error) {
+          window.MinEkonomiApp.toast(rd.ai_error, 'warning');
+        } else {
+          window.MinEkonomiApp.toast(`AI-formatanalys klar (${rd.parse_stats?.validity_pct ?? 0} % giltiga rader).`, 'success');
+        }
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte köra AI-formatanalys.', 'error');
+      } finally {
+        gm.aiReanalyzing = false;
+        render();
+      }
+    });
     document.getElementById('ugate-default-account')?.addEventListener('change', (e) => {
       if (state.universalGateModal) state.universalGateModal.defaultAccountId = e.target.value;
     });
@@ -2611,6 +2663,7 @@ window.MinEkonomiImport = (() => {
       snapshotDate: data.snapshot_date_resolved || new Date().toISOString().slice(0, 10),
       accountDecisions: decisions,
       previewLoading: false,
+      aiReanalyzing: false,
     };
   }
 

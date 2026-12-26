@@ -660,13 +660,16 @@ $pdo->exec("INSERT INTO transaction_type_mappings (scope_key, institution, broke
 // Seed globala Avanza CSV-formatprofiler (exakt samma SHA-256-fingeravtryck som database/seed.sql)
 $fp10 = '2d7ec1f9594d285a0351c099570f67e2315cf6fa566f122ebe79f26b198242a1';
 $fp11 = '5178afa9583e6e671b8014932ce50922587ce8a8f6bd22c7c2878cafe6b9778f';
+$fp13 = '585a65b2c5c17391c47b58cb1ba080695b6dcdefeec15c96a177a04968baa6ae';
 $fpPos = 'be3c9a2adad2f66258aa6f155947521a665e26b95b6e75aeae6748ac12662e72';
 $tx10ProfJson = '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Datum","Konto","Typ av transaktion","Värdepapper/beskrivning","Antal","Kurs","Belopp","Courtage","Valuta","ISIN"],"column_map":{"transaction_date":"Datum","account":"Konto","broker_type_raw":"Typ av transaktion","instrument_name":"Värdepapper/beskrivning","quantity":"Antal","price_native":"Kurs","amount_sek":"Belopp","fee_sek":"Courtage","currency":"Valuta","isin":"ISIN"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}';
 $tx11ProfJson = '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Datum","Konto","Typ av transaktion","Värdepapper/beskrivning","Antal","Kurs","Belopp","Courtage","Valuta","ISIN","Resultat"],"column_map":{"transaction_date":"Datum","account":"Konto","broker_type_raw":"Typ av transaktion","instrument_name":"Värdepapper/beskrivning","quantity":"Antal","price_native":"Kurs","amount_sek":"Belopp","fee_sek":"Courtage","currency":"Valuta","isin":"ISIN","realized_result_sek":"Resultat"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}';
+$tx13ProfJson = '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Datum","Konto","Typ av transaktion","Värdepapper/beskrivning","Antal","Kurs","Belopp","Transaktionsvaluta","Courtage","Valutakurs","Instrumentvaluta","ISIN","Resultat"],"column_map":{"transaction_date":"Datum","account":"Konto","broker_type_raw":"Typ av transaktion","instrument_name":"Värdepapper/beskrivning","quantity":"Antal","price_native":"Kurs","amount_sek":"Belopp","transaction_currency":"Transaktionsvaluta","fee_sek":"Courtage","fx_rate":"Valutakurs","instrument_currency":"Instrumentvaluta","isin":"ISIN","realized_result_sek":"Resultat"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}';
 $posProfJson  = '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Konto","Namn","Volym","GAV","Marknadsvärde","Valuta","ISIN","Typ"],"column_map":{"account":"Konto","instrument_name":"Namn","quantity":"Volym","avg_cost_sek":"GAV","market_value_sek":"Marknadsvärde","currency":"Valuta","isin":"ISIN","asset_type":"Typ"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}';
 $stmtProf = $pdo->prepare('INSERT INTO import_profiles (family_id, source_name, file_kind, format_fingerprint, target_domain, profile_json, is_verified) VALUES (NULL, ?, ?, ?, ?, ?, 1)');
 $stmtProf->execute(['Avanza', 'CSV', $fp10, 'INVESTMENT_TRANSACTIONS', $tx10ProfJson]);
 $stmtProf->execute(['Avanza', 'CSV', $fp11, 'INVESTMENT_TRANSACTIONS', $tx11ProfJson]);
+$stmtProf->execute(['Avanza', 'CSV', $fp13, 'INVESTMENT_TRANSACTIONS', $tx13ProfJson]);
 $stmtProf->execute(['Avanza', 'CSV', $fpPos, 'INVESTMENT_POSITIONS', $posProfJson]);
 
 $ctxAdmin = new TenantContext(1, 'anna@a.se', 'Anna Admin', false, 1, 'Familj A', 'FAMILY_ADMIN', 120, 'test-csrf-admin');
@@ -922,6 +925,153 @@ $assert((int) ($commitRes['inserted_new'] ?? 0) === 1, 'UniversalImportGate impo
 $bankImport = new BankImportService($pdo);
 $rb = $bankImport->rollbackBatch($ctxAdmin, (int) $commitRes['batch_id']);
 $assert((int) ($rb['deleted_transactions'] ?? 0) === 1, "Rollback rullade tillbaka universal Avanza-batch (raderade={$rb['deleted_transactions']})");
+
+echo "\n=== 5b. Avanza 13-kolumners UTF-8 BOM CSV, FX, 95%-spärr & karantän-rollback (v2.2.1) ===\n";
+$computedFp13 = \MinEkonomi\Services\Import\ImportProfileMatcher::computeFingerprint('CSV', [
+    'Datum', 'Konto', 'Typ av transaktion', 'Värdepapper/beskrivning', 'Antal', 'Kurs',
+    'Belopp', 'Transaktionsvaluta', 'Courtage', 'Valutakurs', 'Instrumentvaluta', 'ISIN', 'Resultat',
+]);
+$assert($computedFp13 === $fp13, "13-kol Avanza SHA-256-fingeravtryck matchar seed.sql ({$computedFp13})");
+$assert(\MinEkonomi\Services\Import\BankRowNormalizer::stripBom("\xEF\xBB\xBF\xEF\xBB\xBFDatum") === 'Datum', 'stripBom tar bort upprepade UTF-8 BOM');
+
+$csv13Path = $tmpStorage . '/tmp_uploads/transaktioner_2026-01-01_2026-12-26.csv';
+file_put_contents($csv13Path, "\xEF\xBB\xBF" . implode("\n", [
+    'Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Transaktionsvaluta;Courtage;Valutakurs;Instrumentvaluta;ISIN;Resultat',
+    '2026-12-23;Mitt och Åsas sparkonto;Insättning;J Å SPARANDE;;;2000;SEK;;;;;',
+    '2026-12-23;Mitt pensionsspar;Insättning;Mitt pensionssparande;;;1500;SEK;;;;;',
+    '2026-12-22;6328575;Köp;JD.com ADR;107;26,455;-29963,23;SEK;74,76;10,558721;USD;US47215P1066;',
+]));
+
+$up13 = $gate->processUpload($ctxAdmin, $csv13Path, 'transaktioner_2026-01-01_2026-12-26.csv');
+$assert(($up13['status'] ?? '') === 'NEEDS_CONFIRMATION', '13-kol Avanza med nya konton pausar i UniversalImportGate');
+$assert(($up13['match_type'] ?? '') === 'EXACT', '13-kol UTF-8 BOM Avanza matchar global profil exakt');
+$assert((int) ($up13['parse_stats']['valid_count'] ?? 0) === 3, '13-kol Avanza parsar 3/3 giltiga rader');
+$assert((int) ($up13['parse_stats']['invalid_count'] ?? 0) === 0, '13-kol Avanza har 0 ogiltiga rader');
+$assert((int) ($up13['parse_stats']['validity_pct'] ?? 0) === 100, '13-kol Avanza ger 100 % giltighetsgrad');
+$assert(empty($up13['requires_format_step']), '13-kol Avanza hoppar över formatsteg (EXACT + 100 %)');
+
+$pensionUnk = null;
+$decisions13 = [];
+foreach ($up13['unknown_accounts'] as $ua) {
+    $lbl = (string) ($ua['label_masked'] ?? '');
+    if (str_contains(mb_strtolower($lbl, 'UTF-8'), 'pensionsspar')) {
+        $pensionUnk = $ua;
+        $decisions13[$ua['bidx']] = [
+            'action'           => 'CREATE_NEW',
+            'display_name'     => 'Mitt pensionsspar',
+            'institution'      => 'Avanza',
+            'account_category' => 'PENSION',
+            'owner_user_id'    => 1,
+        ];
+    } elseif (str_contains($lbl, 'sparkonto')) {
+        $decisions13[$ua['bidx']] = [
+            'action'           => 'CREATE_NEW',
+            'display_name'     => 'Mitt och Åsas sparkonto',
+            'institution'      => 'Avanza',
+            'account_category' => 'LIQUID_BANK',
+        ];
+    } else {
+        $decisions13[$ua['bidx']] = [
+            'action'           => 'CREATE_NEW',
+            'display_name'     => 'Avanza ISK 6328575',
+            'institution'      => 'Avanza',
+            'account_category' => 'INVESTMENT',
+        ];
+    }
+}
+$assert($pensionUnk !== null && ($pensionUnk['suggested_account_category'] ?? '') === 'PENSION', 'Kontonamn "Mitt pensionsspar" auto-föreslås som PENSION');
+
+$commit13 = $gate->confirmStagingSession($ctxAdmin, (string) $up13['staging_token'], [
+    'account_decisions' => $decisions13,
+]);
+$assert((int) ($commit13['inserted_new'] ?? 0) === 3, '13-kol Avanza importerade 3/3 rader');
+$assert((int) ($commit13['quarantined_rows'] ?? -1) === 0, '13-kol Avanza gav 0 karantänrader');
+
+$jdRow = $pdo->query("SELECT currency, fx_rate, fee_sek, is_quarantined, amount_sek FROM investment_transactions WHERE import_batch_id = " . (int) $commit13['batch_id'] . " AND broker_type_raw = 'Köp' LIMIT 1")->fetch();
+$assert(is_array($jdRow) && $jdRow['currency'] === 'USD', 'JD.com ADR behåller Instrumentvaluta = USD');
+$assert(is_array($jdRow) && $jdRow['fx_rate'] === '10.558721', 'JD.com ADR behåller Valutakurs = 10.558721');
+$assert(is_array($jdRow) && (int) $jdRow['is_quarantined'] === 0, 'JD.com ADR karantänas INTE som FX=1.0');
+$assert(is_array($jdRow) && $jdRow['fee_sek'] === '74.76', 'JD.com ADR behåller Courtage = 74.76');
+
+// Testa numeriska kolumnindex i CanonicalImportDispatcher
+$dispatcher13 = new \MinEkonomi\Services\Import\CanonicalImportDispatcher($pdo);
+$extractor13 = new \MinEkonomi\Services\Import\TabularFileExtractor();
+$csvIdxPath = $tmpStorage . '/tmp_uploads/avanza_13_idx.csv';
+file_put_contents($csvIdxPath, "\xEF\xBB\xBF" . implode("\n", [
+    'Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Transaktionsvaluta;Courtage;Valutakurs;Instrumentvaluta;ISIN;Resultat',
+    '2026-12-22;6328575;Köp;JD.com ADR;107;26,455;-29963,23;SEK;74,76;10,558721;USD;US47215P1066;',
+]));
+$extractedIdx = $extractor13->extract($csvIdxPath, 'avanza_13_idx.csv');
+@unlink($csvIdxPath);
+$parsedByIdx = $dispatcher13->parseWithProfile(1, $extractedIdx, [
+    'source_name'   => 'Avanza',
+    'target_domain' => 'INVESTMENT_TRANSACTIONS',
+    'profile_json'  => [
+        'header_row_index' => 0,
+        'column_map'       => [
+            'transaction_date'    => 0,
+            'broker_type_raw'     => 2,
+            'instrument_name'     => 3,
+            'quantity'            => 4,
+            'price_native'        => 5,
+            'amount_sek'          => 6,
+            'transaction_currency'=> 7,
+            'fee_sek'             => 8,
+            'fx_rate'             => 9,
+            'instrument_currency' => 10,
+            'isin'                => 11,
+        ],
+        'parsing_rules'    => ['date_format' => 'YYYY-MM-DD', 'decimal_separator' => ',', 'invert_amount_sign' => false],
+        'account_source'   => ['mode' => 'COLUMN', 'column_name' => 'Konto'],
+    ],
+]);
+$assert((int) $parsedByIdx['valid_count'] === 1 && $parsedByIdx['rows'][0]['currency'] === 'USD' && $parsedByIdx['rows'][0]['fx_rate'] === '10.558721', 'CanonicalImportDispatcher stöder numeriska kolumnindex i column_map');
+
+// Testa 95%-giltighetsspärren med medvetet trasig familjespecifik profil för samma fingeravtryck
+$brokenProfJson = '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Datum","Konto","Typ av transaktion","Värdepapper/beskrivning","Antal","Kurs","Belopp","Transaktionsvaluta","Courtage","Valutakurs","Instrumentvaluta","ISIN","Resultat"],"column_map":{"transaction_date":"FEL_DATUM","broker_type_raw":"FEL_TYP","amount_sek":"FEL_BELOPP"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}';
+$pdo->prepare('INSERT INTO import_profiles (family_id, source_name, file_kind, format_fingerprint, target_domain, profile_json, is_verified) VALUES (1, ?, ?, ?, ?, ?, 1)')
+    ->execute(['Trasig Avanza', 'CSV', $fp13, 'INVESTMENT_TRANSACTIONS', $brokenProfJson]);
+
+$csvBrokenPath = $tmpStorage . '/tmp_uploads/avanza_13_broken.csv';
+file_put_contents($csvBrokenPath, "\xEF\xBB\xBF" . implode("\n", [
+    'Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Transaktionsvaluta;Courtage;Valutakurs;Instrumentvaluta;ISIN;Resultat',
+    '2026-12-23;Mitt och Åsas sparkonto;Insättning;J Å SPARANDE;;;2000;SEK;;;;;',
+    '2026-12-22;6328575;Köp;JD.com ADR;107;26,455;-29963,23;SEK;74,76;10,558721;USD;US47215P1066;',
+]));
+$upBroken = $gate->processUpload($ctxAdmin, $csvBrokenPath, 'avanza_13_broken.csv');
+$assert(($upBroken['status'] ?? '') === 'NEEDS_CONFIRMATION', 'Trasig profil (< 95 % giltiga rader) pausar i UniversalImportGate i stället för att auto-committa');
+$assert(!empty($upBroken['requires_format_step']), 'Trasig profil tvingar Steg A (requires_format_step=true)');
+$hasLowValWarn = false;
+foreach ($upBroken['gate_reasons'] ?? [] as $gr) {
+    if (str_contains((string) $gr, 'Profilen matchade men kunde bara tolka')) {
+        $hasLowValWarn = true;
+    }
+}
+$assert($hasLowValWarn, 'Trasig profil visar tydlig svensk varning om låg tolkningsgrad');
+$assertThrowsCode(
+    static fn () => $gate->confirmStagingSession($ctxAdmin, (string) $upBroken['staging_token'], ['save_profile' => true]),
+    422,
+    'confirmStagingSession stoppar commit & profilsparning när 0 giltiga rader tolkas (422)'
+);
+
+// Städa bort trasig profil
+$pdo->exec("DELETE FROM import_profiles WHERE family_id = 1 AND source_name = 'Trasig Avanza'");
+
+// Testa rollback av en 100 %-karantänad UNIVERSAL_IMPORT-batch (0 insatta, 2 karantänrader)
+$pdo->prepare("INSERT INTO import_batches (family_id, source_type, original_filename, status, total_rows, inserted_new, quarantined_rows, uploaded_by_user_id) VALUES (1, 'UNIVERSAL_IMPORT', 'quarantine_only.csv', 'COMMITTED', 2, 0, 2, 1)")
+    ->execute();
+$qBatchId = (int) $pdo->lastInsertId();
+$insQ = $pdo->prepare("INSERT INTO import_staging_rows (family_id, import_batch_id, row_index, row_type, status, parsed_json, raw_row_json, error_message) VALUES (1, ?, ?, 'INVESTMENT_TX', 'QUARANTINE', '{}', '{}', 'Testfel')");
+$insQ->execute([$qBatchId, 1]);
+$insQ->execute([$qBatchId, 2]);
+$rbQ = $bankImport->rollbackBatch($ctxAdmin, $qBatchId);
+$assert((int) ($rbQ['deleted_staging_rows'] ?? 0) === 2, 'Rollback av 100 %-karantänad batch raderar alla 2 import_staging_rows');
+$assert(($rbQ['status'] ?? '') === 'ROLLED_BACK', 'Rollback av karantänbatch sätter status = ROLLED_BACK');
+$remQ = (int) $pdo->query("SELECT COUNT(*) FROM import_staging_rows WHERE import_batch_id = {$qBatchId}")->fetchColumn();
+$assert($remQ === 0, '0 kvarvarande rader i import_staging_rows efter rollback');
+
+// Rulla tillbaka 13-kol batchen också så efterföljande kontroller inte påverkas
+$bankImport->rollbackBatch($ctxAdmin, (int) $commit13['batch_id']);
 
 echo "\n=== 6. Statisk kontroll av Response::ok(..., <int>) ===\n";
 $apiPaths = [

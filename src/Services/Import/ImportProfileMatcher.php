@@ -141,10 +141,10 @@ final class ImportProfileMatcher
             return [];
         }
         $cells = $rows[$headerRowIndex]['cells'] ?? [];
-        while ($cells !== [] && trim((string) end($cells)) === '') {
+        while ($cells !== [] && trim(BankRowNormalizer::stripBom((string) end($cells))) === '') {
             array_pop($cells);
         }
-        return array_values(array_map(static fn ($c): string => trim((string) $c), $cells));
+        return array_values(array_map(static fn ($c): string => trim(BankRowNormalizer::stripBom((string) $c)), $cells));
     }
 
     /**

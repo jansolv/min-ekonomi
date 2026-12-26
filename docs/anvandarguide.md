@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.25)
+# Användarguide: Min Ekonomi (v1.26)
 
-> **Version:** v1.25 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.26 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -75,7 +75,7 @@
      - **Spår 2 — PDF-dokument & skärmdumpar (`.pdf`, `.png`, `.jpg`, `.jpeg`, `.webp`, max 10 MB):** Skickas krypterat till AI-dokumentextraktion (`extract_document_rows`), raderas omedelbart från servern och verifieras deterministiskt med **`bcmath`-saldokontroll**. AI-extraherade dokument pausar **alltid** för mänsklig granskning innan något sparas (inga formatprofiler skapas för PDF/skärmdumpar).
   2. **Kända tabellformat (0 AI-tokens):** Om en CSV/Excel-fil matchar en sparad verifierad formatprofil (t.ex. Skandiabanken, Avanza eller en tidigare godkänd Nordnet-/Amex-/SBAB-profil) och alla konton känns igen importeras den direkt och en grön badge visas i kvittot (t.ex. *Känd profil: Nordnet · INVESTMENT_TRANSACTIONS · 0 AI-tokens*).
   3. **Universal Pre-Import Gate — Spår 1 (nytt eller ändrat tabellformat):** Vid nya/ändrade kolumner, osäker AI-analys (`< 90 %` eller osäkerhetsflaggor), okända konton eller saknat standardkonto pausas importen innan något skrivs till databasen (originalfilen raderas alltid omedelbart från disk och hålls krypterad i 24 timmar).
-     - **Steg A — Format & förhandsvisning:** Kontrollera och justera *Källa/Institut*, *Måldomän* (`BANK_TRANSACTIONS`, `INVESTMENT_TRANSACTIONS`, `INVESTMENT_POSITIONS`, `ACCOUNT_BALANCES`), rubrikrad, decimaltecken, *Invertera belopp (+/−)* och kolumnmappning med live-förhandsvisning av 5 tolkade rader. Kryssa i **Spara som verifierad formatprofil** så känns formatet igen automatiskt framöver.
+     - **Steg A — Format & förhandsvisning:** Kontrollera och justera *Källa/Institut*, *Måldomän* (`BANK_TRANSACTIONS`, `INVESTMENT_TRANSACTIONS`, `INVESTMENT_POSITIONS`, `ACCOUNT_BALANCES`), rubrikrad, decimaltecken, *Invertera belopp (+/−)* och kolumnmappning (inkl. *Instrumentvaluta*, *Transaktionsvaluta*, *Växelkurs* och *Resultat*) med live-förhandsvisning av 5 tolkade rader. Om en gammal profil matchat men gett `< 95 %` giltiga rader pausar importen automatiskt här — `FAMILY_ADMIN` kan då justera mappningen manuellt eller klicka på **Analysera format med AI** för att låta AI tolka om filformatet. Kryssa i **Spara som verifierad formatprofil** så känns formatet igen automatiskt framöver.
      - **Steg B — Konton & källa:** För varje nytt/okänt konto väljer du **Koppla till befintligt**, **Skapa nytt konto** (med kontoklass & institut) eller **Ignorera permanent** (t.ex. privat pension). Saknar filen kontokolumn väljer du målkonto och kan spara det som standardkonto för profilen.
   4. **Granska & redigera — Spår 2 (PDF & skärmdumpar):**
      - **Steg A — Granska & redigera extraherade rader:** Kontrollera *Källa/Institut*, *Måldomän*, AI-konfidens och **Saldokontroll-badgen** (grön *✓ Saldokontroll verifierad (bcmath)* eller amber *⚠ Saldoavvikelse på rad X*). Du kan redigera datum, beskrivning, belopp och saldo direkt i tabellen, ta bort felaktiga rader, klicka **+ Lägg till rad**, slå på *Invertera belopp (+/−)* och klicka **Räkna om & kontrollera saldo** för live-verifiering.
@@ -92,7 +92,7 @@
   - Rader med oläsbart datum, saknat belopp eller formatavvikelse hamnar i **Karantän** med tydligt felmeddelande. Du kan rätta datum, beskrivning och belopp direkt i listan och klicka på **Importera rad**, eller **Avfärda** raden.
 - **Batchhistorik & One-Click Rollback (`/import` → *Batchhistorik* — rollback endast `FAMILY_ADMIN`):**
   - I fliken **Batchhistorik** visas alla importer (`BANK_TRANSACTIONS`, Avanza, `UNIVERSAL_IMPORT`, `AI_DOCUMENT`, `VISION_OCR` och `ACCOUNT_BALANCES`) med antal nya rader, överhoppade dubbletter, karantänrader och status (`COMMITTED` / `ROLLED_BACK`).
-  - `FAMILY_ADMIN` kan klicka på **Rulla tillbaka batch** (med bekräftelsedialog) för att i en databastransaktion radera samtliga transaktioner, splittar, AI-förslag, transfer-länkar eller saldosnapshots som hör till den batchen.
+  - `FAMILY_ADMIN` kan klicka på **Rulla tillbaka batch** (med bekräftelsedialog) för att i en databastransaktion radera samtliga transaktioner, splittar, AI-förslag, transfer-länkar, saldosnapshots eller karantänrader som hör till den batchen (även för batcher där samtliga rader hamnat i karantän).
 
 ## 6. Transaktioner, Granskningskö, Splittar & Extraordinära poster (`/transactions` & `/admin`)
 - **Flikar & Filter (`/transactions` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
@@ -117,7 +117,7 @@
 
 ## 7. Investeringar, Pension & Fullmakter (`/investments`, `/pension` & `/import`)
 - **Importera Avanza CSV & Pensionsunderlag (konsoliderat i `/import` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
-  1. All Avanza-import (`transaktioner.csv` 10 eller 11 kolumner inkl. `Resultat`, samt `positioner.csv`) och pensionssaldoimport sker nu direkt i den **enhetliga uppladdningszonen** under **Import & Avstämning** (`/import`) — den tidigare separata Avanza-fliken är borttagen.
+  1. All Avanza-import (`transaktioner.csv` 10, 11 eller 13 kolumner inkl. `Transaktionsvaluta`, `Valutakurs`, `Instrumentvaluta` och `Resultat`, samt `positioner.csv`) och pensionssaldoimport sker nu direkt i den **enhetliga uppladdningszonen** under **Import & Avstämning** (`/import`) — den tidigare separata Avanza-fliken är borttagen.
   2. Globala verifierade formatprofiler känner igen Avanzas CSV-format deterministiskt med **0 AI-tokens**.
   3. **Steg B — Konton & källa (Pensionsskydd & ägare):** Om filen innehåller okända kontonummer eller kontonamn (t.ex. `Tjänstepension 9988`) pausas importen innan något sparas:
      - **Koppla till befintligt konto:** Matchar kontonamn/alias mot ett synligt befintligt konto.
@@ -236,3 +236,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.23 | 2026-12-26 | Uppdaterade Avsnitt 7 & 8 för **Fas 2.1d (v2.0.0 — full Okalen-paritet)**: kompakt värderingsmätare i `/investments`-tabellen, *Fråga AI om detta bolag* på `/investments/asset/{id}`, GFM-tabeller/kopiering/`Shift+Enter`/bolagskontext-pill i chatten, redigerbar AI-baskontext (`FAMILY_ADMIN`, max 4 000 tecken) samt komplett 10-workflows AI-kostnadsöversikt inkl. `SYSTEM_CRON`. |
 | v1.24 | 2026-12-26 | Uppdaterade Avsnitt 7 (v2.1.0): `FAMILY_ADMIN` kan nu välja **Alla innehav (batchar om upp till 4 bolag)** eller ett specifikt aktivt/indirekt/bevakat bolag samt tidsperiod **48 timmar (standard)** eller **7 dagar** vid manuellt nyhetssvep både på `/news` och i `/admin` → *Nyheter & Veckobrev*. |
 | v1.25 | 2026-12-26 | Uppdaterade Avsnitt 7 (**Fas 2.2 — v2.2.0**): konsoliderad Avanza-import via den enhetliga uppladdningen i `/import` (borttagen separat Avanza-flik, 11-kol Avanza CSV-stöd, *Ignorerade externa konton* under *Formatprofiler & Alias*, `FAMILY_MEMBER`-stöd för egna `PENSION`-konton), ny dedikerad vy **`/pension`** (*Översikt & Innehav* samt *Fullmakter & Delning* med `READ_ONLY`-fullmakter per konto eller alla egna), `Inkl. pension`-switch i Översikt samt 3-läges pensionsfilter i `/investments`. |
+| v1.26 | 2026-12-26 | Uppdaterade Avsnitt 5 & 7 (**v2.2.1**): stöd för Avanzas 13-kolumners UTF-8 BOM CSV (`Transaktionsvaluta`, `Valutakurs`, `Instrumentvaluta`, `Resultat`), automatisk paus i Steg A om en matchad profil tolkar `< 95 %` giltiga rader, ny knapp **Analysera format med AI** i Steg A (`FAMILY_ADMIN`) samt förtydligad rollback av karantänrader i `/import` → *Batchhistorik*. |

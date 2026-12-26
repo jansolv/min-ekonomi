@@ -84,7 +84,7 @@ final class TabularFileExtractor
         foreach ($rawRows as $cells) {
             $rows[] = [
                 'row_index' => $idx++,
-                'cells'     => array_values(array_map(static fn ($c): string => trim((string) $c), $cells)),
+                'cells'     => array_values(array_map(static fn ($c): string => trim(BankRowNormalizer::stripBom((string) $c)), $cells)),
             ];
         }
 

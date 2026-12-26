@@ -39,12 +39,17 @@ try {
         Response::ok($res, [], 201);
     }
 
+    if ($action === 'reanalyze_ai') {
+        $res = $gate->reanalyzeStagingSessionWithAi($ctx, $stagingToken);
+        Response::ok($res);
+    }
+
     if ($action === 'cancel') {
         $res = $gate->cancelStagingSession($ctx, $stagingToken);
         Response::ok($res);
     }
 
-    Response::error('Ogiltig åtgärd. Använd preview, commit eller cancel.', 400, 'INVALID_ACTION');
+    Response::error('Ogiltig åtgärd. Använd preview, commit, reanalyze_ai eller cancel.', 400, 'INVALID_ACTION');
 } catch (RuntimeException|InvalidArgumentException $e) {
     $status = $e->getCode() === 403 ? 403 : 422;
     Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'UNIVERSAL_CONFIRM_ERROR');

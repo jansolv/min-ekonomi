@@ -262,18 +262,29 @@ final class ImportFormatAnalyzer
         $sanitizedColMap = [];
         foreach ($rawColMap as $canonicalKey => $colName) {
             $key = trim((string) $canonicalKey);
-            if ($key === '' || $colName === null || !is_string($colName)) {
+            if ($key === '' || $colName === null) {
                 continue;
             }
-            $trimmedCol = trim($colName);
+            if (is_int($colName)) {
+                if (isset($actualHeaders[$colName]) && $actualHeaders[$colName] !== '') {
+                    $sanitizedColMap[$key] = $actualHeaders[$colName];
+                }
+                continue;
+            }
+            if (!is_string($colName)) {
+                continue;
+            }
+            $trimmedCol = trim(BankRowNormalizer::stripBom($colName));
             if ($trimmedCol === '') {
                 continue;
             }
-            // Matcha exakt först, därefter skiftlägesokänsligt trimmat mot vald rubrikrad
+            // Matcha exakt först, därefter skiftlägesokänsligt trimmat mot vald rubrikrad, sist numeriskt index
             if (isset($actualHeaderLookup[$trimmedCol])) {
                 $sanitizedColMap[$key] = $actualHeaderLookup[$trimmedCol];
             } elseif (isset($actualHeaderLowerLookup[mb_strtolower($trimmedCol, 'UTF-8')])) {
                 $sanitizedColMap[$key] = $actualHeaderLowerLookup[mb_strtolower($trimmedCol, 'UTF-8')];
+            } elseif (ctype_digit($trimmedCol) && isset($actualHeaders[(int) $trimmedCol]) && $actualHeaders[(int) $trimmedCol] !== '') {
+                $sanitizedColMap[$key] = $actualHeaders[(int) $trimmedCol];
             }
         }
 
@@ -290,6 +301,38 @@ final class ImportFormatAnalyzer
                 }
                 if (!isset($sanitizedColMap[$alias])) {
                     $sanitizedColMap[$alias] = $h;
+                }
+            }
+        }
+
+        // Svensk standardrubrik-fallback för INVESTMENT_TRANSACTIONS (t.ex. Avanza 10/11/13-kolumners CSV)
+        if ($targetDomain === 'INVESTMENT_TRANSACTIONS') {
+            $invAliases = [
+                'datum'                    => 'transaction_date',
+                'transaktionsdatum'        => 'transaction_date',
+                'konto'                    => 'account',
+                'typ av transaktion'       => 'broker_type_raw',
+                'transaktionstyp'          => 'broker_type_raw',
+                'värdepapper/beskrivning'  => 'instrument_name',
+                'värdepapper'              => 'instrument_name',
+                'antal'                    => 'quantity',
+                'kurs'                     => 'price_native',
+                'belopp'                   => 'amount_sek',
+                'transaktionsvaluta'       => 'transaction_currency',
+                'courtage'                 => 'fee_sek',
+                'valutakurs'               => 'fx_rate',
+                'instrumentvaluta'         => 'instrument_currency',
+                'valuta'                   => 'currency',
+                'isin'                     => 'isin',
+                'resultat'                 => 'realized_result_sek',
+            ];
+            foreach ($actualHeaders as $h) {
+                $normH = BankRowNormalizer::normalizeHeader($h);
+                if (isset($invAliases[$normH])) {
+                    $canonical = $invAliases[$normH];
+                    if (!isset($sanitizedColMap[$canonical])) {
+                        $sanitizedColMap[$canonical] = $h;
+                    }
                 }
             }
         }
@@ -348,14 +391,23 @@ final class ImportFormatAnalyzer
 
         if ($mode === 'COLUMN') {
             $colName = isset($rawAcctSrc['column_name']) && is_string($rawAcctSrc['column_name'])
-                ? trim($rawAcctSrc['column_name'])
+                ? trim(BankRowNormalizer::stripBom($rawAcctSrc['column_name']))
                 : '';
             if ($colName !== '' && isset($actualHeaderLookup[$colName])) {
                 $accountSource['column_name'] = $actualHeaderLookup[$colName];
+            } elseif ($colName !== '' && isset($actualHeaderLowerLookup[mb_strtolower($colName, 'UTF-8')])) {
+                $accountSource['column_name'] = $actualHeaderLowerLookup[mb_strtolower($colName, 'UTF-8')];
             } else {
                 $accountSource['mode'] = 'NONE';
             }
-        } elseif ($mode === 'METADATA_CELL') {
+        }
+        if ($accountSource['mode'] === 'NONE' && $targetDomain === 'INVESTMENT_TRANSACTIONS' && isset($actualHeaderLowerLookup['konto'])) {
+            $accountSource = [
+                'mode'        => 'COLUMN',
+                'column_name' => $actualHeaderLowerLookup['konto'],
+            ];
+        }
+        if ($mode === 'METADATA_CELL') {
             if (isset($rawAcctSrc['metadata_row_index']) && is_numeric($rawAcctSrc['metadata_row_index'])) {
                 $accountSource['metadata_row_index'] = max(0, min($maxRowIdx, (int) $rawAcctSrc['metadata_row_index']));
             }

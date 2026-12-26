@@ -14,6 +14,14 @@ use MinEkonomi\Core\DecimalMath;
 final class BankRowNormalizer
 {
     /**
+     * Tar bort inledande UTF-8 BOM (en eller flera förekomster).
+     */
+    public static function stripBom(string $value): string
+    {
+        return preg_replace('/^(?:\xEF\xBB\xBF)+/s', '', $value) ?? $value;
+    }
+
+    /**
      * Läser en text-/CSV-fil, konverterar UTF-8/Windows-1252/ISO-8859-1 till ren UTF-8
      * och delar upp i rader med auto-detekterad avgränsare (semikolon, komma eller tabb).
      *
@@ -26,21 +34,22 @@ final class BankRowNormalizer
             throw new InvalidArgumentException('Kunde inte läsa CSV-filen.');
         }
 
-        // Ta bort UTF-8 BOM om den finns
+        // Ta bort UTF-8 BOM om den finns (samt efter ev. UTF-16-konvertering)
         if (str_starts_with($raw, "\xEF\xBB\xBF")) {
-            $raw = substr($raw, 3);
+            $raw = self::stripBom($raw);
         } elseif (str_starts_with($raw, "\xFF\xFE") || str_starts_with($raw, "\xFE\xFF")) {
             $converted = @mb_convert_encoding($raw, 'UTF-8', 'UTF-16');
             if (is_string($converted)) {
-                $raw = $converted;
+                $raw = self::stripBom($converted);
             }
         } elseif (!mb_check_encoding($raw, 'UTF-8')) {
             // Svenska bankexporter (Skandiabanken, SHB, Swedbank m.fl.) använder ofta Windows-1252 / ISO-8859-1
             $converted = @mb_convert_encoding($raw, 'UTF-8', 'Windows-1252,ISO-8859-1');
             if (is_string($converted)) {
-                $raw = $converted;
+                $raw = self::stripBom($converted);
             }
         }
+        $raw = self::stripBom($raw);
 
         $raw = str_replace(["\r\n", "\r"], "\n", $raw);
         $lines = explode("\n", $raw);
@@ -53,7 +62,7 @@ final class BankRowNormalizer
                 continue;
             }
             $parsed = str_getcsv($line, $delimiter, '"', '\\');
-            $cleaned = array_map(static fn (?string $cell): string => trim((string) ($cell ?? '')), $parsed);
+            $cleaned = array_map(static fn (?string $cell): string => trim(self::stripBom((string) ($cell ?? ''))), $parsed);
             // Hoppa över helt tomma rader
             $hasContent = false;
             foreach ($cleaned as $c) {
@@ -230,7 +239,7 @@ final class BankRowNormalizer
      */
     public static function normalizeHeader(string $header): string
     {
-        $clean = str_replace(["\u{00A0}", "\u{202F}"], ' ', trim($header));
+        $clean = str_replace(["\u{00A0}", "\u{202F}"], ' ', trim(self::stripBom($header)));
         $clean = preg_replace('/\s+/u', ' ', $clean) ?? $clean;
         return mb_strtolower($clean, 'UTF-8');
     }

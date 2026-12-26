@@ -58,10 +58,16 @@ if (!is_uploaded_file($phpTmpName) || !move_uploaded_file($phpTmpName, $tmpPath)
     Response::error('Kunde inte ta emot den uppladdade filen säkert.', 500, 'UPLOAD_MOVE_FAILED');
 }
 
+$forceAiAnalysis = !empty($_POST['force_ai_analysis']) && (string) $_POST['force_ai_analysis'] !== '0';
+if ($forceAiAnalysis && !$ctx->isFamilyAdmin()) {
+    @unlink($tmpPath);
+    Response::error('Endast Familjeadministratör kan tvinga AI-formatanalys.', 403, 'FORBIDDEN');
+}
+
 $gate = new UniversalImportGate();
 
 try {
-    $result = $gate->processUpload($ctx, $tmpPath, $originalName);
+    $result = $gate->processUpload($ctx, $tmpPath, $originalName, false, $forceAiAnalysis);
     if (($result['status'] ?? '') === 'NEEDS_CONFIRMATION') {
         Response::ok($result, [], 202);
     }

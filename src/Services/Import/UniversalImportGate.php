@@ -85,11 +85,19 @@ final class UniversalImportGate
         TenantContext $ctx,
         string $tmpFilePath,
         string $originalFilename,
-        bool $forceTabular = false
+        bool $forceTabular = false,
+        bool $forceAiAnalysis = false
     ): array {
         $ext = strtolower(pathinfo($originalFilename, PATHINFO_EXTENSION));
         if (!$forceTabular && in_array($ext, self::AI_DOCUMENT_EXTENSIONS, true)) {
             return $this->processAiDocumentUpload($ctx, $tmpFilePath, $originalFilename);
+        }
+
+        if ($forceAiAnalysis && !$ctx->isFamilyAdmin()) {
+            if (is_file($tmpFilePath)) {
+                @unlink($tmpFilePath);
+            }
+            throw new RuntimeException('Endast Familjeadministratör kan tvinga AI-formatanalys.', 403);
         }
 
         $familyId = $ctx->requireFamilyId();
@@ -111,7 +119,7 @@ final class UniversalImportGate
         $suggestedAccountCategory = 'LIQUID_BANK';
         $requiresFormatConfirmation = false;
 
-        if ($match['match_type'] === 'EXACT' && is_array($match['profile'])) {
+        if (!$forceAiAnalysis && $match['match_type'] === 'EXACT' && is_array($match['profile'])) {
             $profile = $match['profile'];
             $confidencePct = 100;
             if (!$profile['is_verified']) {
@@ -120,7 +128,13 @@ final class UniversalImportGate
             }
         } else {
             $requiresFormatConfirmation = true;
-            if ($match['match_type'] === 'SCHEMA_DRIFT') {
+            $existingHint = $match['existing_profile_hint'];
+            if ($forceAiAnalysis) {
+                $gateReasons[] = 'Manuell AI-formatanalys begärd av Familjeadministratör.';
+                if ($existingHint === null && is_array($match['profile'])) {
+                    $existingHint = $match['profile'];
+                }
+            } elseif ($match['match_type'] === 'SCHEMA_DRIFT') {
                 $hintSrc = (string) ($match['existing_profile_hint']['source_name'] ?? 'befintlig profil');
                 $gateReasons[] = sprintf(
                     'SCHEMA_DRIFT: Formatet liknar "%s" (%d %% rubriköverlapp), men kolumnerna har ändrats.',
@@ -131,7 +145,7 @@ final class UniversalImportGate
                 $gateReasons[] = 'Nytt filformat upptäckt (ingen tidigare sparad formatprofil matchade).';
             }
 
-            $analysis = $this->analyzer->analyze($ctx, $extracted, $match['existing_profile_hint']);
+            $analysis = $this->analyzer->analyze($ctx, $extracted, $existingHint);
             if ($analysis['success'] && is_array($analysis['proposal'])) {
                 $prop = $analysis['proposal'];
                 $aiUsage = $analysis['usage'];
@@ -233,12 +247,26 @@ final class UniversalImportGate
             );
         }
 
-        if ($resolvedParse['total_data_rows'] === 0 || ($resolvedParse['validity_pct'] < 95 && ($resolvedParse['valid_count'] + $resolvedParse['invalid_count']) > 0)) {
+        $nonIgnoredRows = $resolvedParse['valid_count'] + $resolvedParse['invalid_count'];
+        $lowValidity = $resolvedParse['total_data_rows'] === 0
+            || ($nonIgnoredRows > 0 && $resolvedParse['validity_pct'] < 95)
+            || ($resolvedParse['valid_count'] === 0 && $resolvedParse['ignored_count'] === 0);
+
+        if ($lowValidity) {
             $requiresFormatConfirmation = true;
-            $gateReasons[] = sprintf(
-                'Parsningstestet gav %d %% giltiga rader (kräver minst 95 %% för direktimport).',
-                $resolvedParse['validity_pct']
-            );
+            if (!$forceAiAnalysis && $match['match_type'] === 'EXACT') {
+                $gateReasons[] = sprintf(
+                    'Profilen matchade men kunde bara tolka %d %% av raderna (%d av %d) — kontrollera kolumnmappningen eller analysera om formatet med AI.',
+                    $resolvedParse['validity_pct'],
+                    $resolvedParse['valid_count'],
+                    $nonIgnoredRows
+                );
+            } else {
+                $gateReasons[] = sprintf(
+                    'Parsningstestet gav %d %% giltiga rader (kräver minst 95 %% för direktimport).',
+                    $resolvedParse['validity_pct']
+                );
+            }
         }
 
         if ($acctEval['unknown_accounts'] !== []) {
@@ -253,12 +281,14 @@ final class UniversalImportGate
         }
 
         $autoImportAllowed = !$requiresFormatConfirmation
+            && !$forceAiAnalysis
             && $match['match_type'] === 'EXACT'
             && !empty($profile['is_verified'])
             && $acctEval['unknown_accounts'] === []
             && !$acctEval['needs_default_account']
             && $resolvedParse['unknown_transaction_types'] === []
             && $resolvedParse['validity_pct'] >= 95
+            && $resolvedParse['valid_count'] > 0
             && $resolvedParse['total_data_rows'] > 0;
 
         if ($autoImportAllowed) {
@@ -503,7 +533,7 @@ final class UniversalImportGate
         $accountDecisions = is_array($confirmPayload['account_decisions'] ?? null) ? $confirmPayload['account_decisions'] : [];
         $explicitResolutionMap = $this->applyAccountDecisions($ctx, $familyId, $sourceName, $accountDecisions, $rawAcctByBidx);
 
-        // Spara formatprofil om begärt (endast FAMILY_ADMIN)
+        // Förbered profilmetadata för ev. sparning (sparas först EFTER giltighetskontroll!)
         $saveProfile = $isAdmin && !empty($confirmPayload['save_profile']);
         $saveDefaultAccount = $isAdmin && !empty($confirmPayload['save_default_account']);
         $headerIdx = (int) ($profile['profile_json']['header_row_index'] ?? 0);
@@ -523,22 +553,7 @@ final class UniversalImportGate
             $profile['default_account_id'] = $fallbackAcctId;
         }
 
-        if ($saveProfile) {
-            $saved = $this->matcher->saveProfile($ctx, [
-                'source_name'        => $sourceName,
-                'file_kind'          => (string) $extracted['file_kind'],
-                'target_domain'      => $targetDomain,
-                'format_fingerprint' => $profile['format_fingerprint'],
-                'profile_json'       => $profile['profile_json'],
-                'default_account_id' => $saveDefaultAccount ? $fallbackAcctId : null,
-                'is_verified'        => true,
-            ], false);
-            if (!empty($saved['id'])) {
-                $profile['id'] = (int) $saved['id'];
-            }
-        }
-
-        // Utvärdera slutlig kontoresolution
+        // Utvärdera slutlig kontoresolution och kör minnesparsning innan sparning/commit
         $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId, $ctx->userId, $targetDomain);
         $finalResMap = array_merge($acctEval['resolution_map'], $explicitResolutionMap);
 
@@ -559,6 +574,32 @@ final class UniversalImportGate
             $fallbackAcctId ?? $acctEval['default_account_id'],
             $overrideSnapDate
         );
+
+        $finalNonIgnored = $finalParse['valid_count'] + $finalParse['invalid_count'];
+        if ($finalParse['valid_count'] === 0 && $finalParse['invalid_count'] > 0) {
+            throw new RuntimeException(
+                'Importen stoppades: 0 giltiga rader kunde tolkas med aktuell kolumnmappning. Kontrollera kolumnmappningen eller kör "Analysera format med AI" i Steg A.',
+                422
+            );
+        }
+
+        $profileIsVerified = $finalNonIgnored === 0 || $finalParse['validity_pct'] >= 95;
+        if ($saveProfile && $profileIsVerified) {
+            $saved = $this->matcher->saveProfile($ctx, [
+                'source_name'        => $sourceName,
+                'file_kind'          => (string) $extracted['file_kind'],
+                'target_domain'      => $targetDomain,
+                'format_fingerprint' => $profile['format_fingerprint'],
+                'profile_json'       => $profile['profile_json'],
+                'default_account_id' => $saveDefaultAccount ? $fallbackAcctId : null,
+                'is_verified'        => true,
+            ], false);
+            if (!empty($saved['id'])) {
+                $profile['id'] = (int) $saved['id'];
+            }
+        } else {
+            $saveProfile = false;
+        }
 
         $receipt = $this->dispatcher->dispatch($ctx, $finalParse, $profile, [
             'filename'         => (string) $session['original_filename_clean'],
@@ -591,6 +632,127 @@ final class UniversalImportGate
         $receipt['import_profile_id'] = !empty($profile['id']) ? (int) $profile['id'] : null;
 
         return $receipt;
+    }
+
+    /**
+     * Kör om AI-formatanalys (`analyze_import_format`) på en aktiv tabell-staging-session
+     * (endast FAMILY_ADMIN) och uppdaterar staging-sessionen i databasen.
+     *
+     * @return array<string, mixed>
+     */
+    public function reanalyzeStagingSessionWithAi(TenantContext $ctx, string $stagingToken): array
+    {
+        if (!$ctx->isFamilyAdmin()) {
+            throw new RuntimeException('Endast Familjeadministratör kan köra om AI-formatanalys.', 403);
+        }
+
+        $familyId = $ctx->requireFamilyId();
+        $session = $this->loadActiveSession($familyId, $stagingToken);
+        $payload = $this->crypto->decryptJsonPayload($familyId, (string) $session['payload_enc'], 'import_staging');
+        $proposedMeta = is_array($session['proposed_profile_json']) ? $session['proposed_profile_json'] : [];
+
+        if (($proposedMeta['extraction_mode'] ?? '') === 'AI_DOCUMENT') {
+            throw new RuntimeException('AI-dokumentextraktion (Spår 2) använder inte tabellformatanalys.', 422);
+        }
+
+        $extracted = is_array($payload['extracted'] ?? null) ? $payload['extracted'] : [];
+        $existingHint = is_array($proposedMeta['profile'] ?? null) ? $proposedMeta['profile'] : null;
+
+        $analysis = $this->analyzer->analyze($ctx, $extracted, $existingHint);
+        $gateReasons = ['Manuell AI-formatanalys körd från Universal Pre-Import Gate.'];
+        $aiError = null;
+        $aiUsage = $analysis['usage'] ?? null;
+        $confidencePct = 0;
+        $uncertainties = [];
+        $suggestedAccountCategory = (string) ($proposedMeta['suggested_account_category'] ?? 'LIQUID_BANK');
+
+        if ($analysis['success'] && is_array($analysis['proposal'])) {
+            $prop = $analysis['proposal'];
+            $confidencePct = (int) ($prop['confidence_pct'] ?? 50);
+            $uncertainties = is_array($prop['uncertainties'] ?? null) ? $prop['uncertainties'] : [];
+            $suggestedAccountCategory = (string) ($prop['suggested_account_category'] ?? $suggestedAccountCategory);
+            $profile = [
+                'id'                 => null,
+                'family_id'          => $familyId,
+                'source_name'        => (string) ($prop['source_name'] ?? ($existingHint['source_name'] ?? 'Okänd källa')),
+                'file_kind'          => (string) ($extracted['file_kind'] ?? 'CSV'),
+                'target_domain'      => (string) ($prop['target_domain'] ?? ($existingHint['target_domain'] ?? 'BANK_TRANSACTIONS')),
+                'format_fingerprint' => ImportProfileMatcher::computeFingerprint(
+                    (string) ($extracted['file_kind'] ?? 'CSV'),
+                    $prop['profile_json']['expected_headers'] ?? []
+                ),
+                'profile_json'       => $prop['profile_json'],
+                'default_account_id' => $existingHint['default_account_id'] ?? null,
+                'is_verified'        => false,
+            ];
+            foreach ($uncertainties as $u) {
+                $gateReasons[] = 'AI-osäkerhet: ' . $u;
+            }
+        } else {
+            $aiError = $analysis['error'] ?? 'AI-formatanalys misslyckades.';
+            $profile = $existingHint ?? [];
+            $gateReasons[] = 'AI-formatanalys kunde inte köras (' . $aiError . ').';
+        }
+
+        $sourceName = (string) ($profile['source_name'] ?? 'Okänd källa');
+        $targetDomain = (string) ($profile['target_domain'] ?? 'BANK_TRANSACTIONS');
+        $fallbackAcctId = isset($profile['default_account_id']) && (int) $profile['default_account_id'] > 0
+            ? (int) $profile['default_account_id']
+            : null;
+
+        $preParse = $this->dispatcher->parseWithProfile($familyId, $extracted, $profile, [], $fallbackAcctId);
+        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId, $ctx->userId, $targetDomain);
+        $resolvedParse = $this->dispatcher->parseWithProfile(
+            $familyId,
+            $extracted,
+            $profile,
+            $acctEval['resolution_map'],
+            $acctEval['default_account_id']
+        );
+
+        $proposedMeta['profile'] = $profile;
+        $proposedMeta['confidence_pct'] = $confidencePct;
+        $proposedMeta['uncertainties'] = $uncertainties;
+        $proposedMeta['suggested_account_category'] = $suggestedAccountCategory;
+        $proposedMeta['requires_format_step'] = true;
+        $proposedMeta['requires_account_step'] = ($acctEval['unknown_accounts'] !== [] || $acctEval['needs_default_account']);
+        $proposedMeta['unknown_transaction_types'] = $resolvedParse['unknown_transaction_types'];
+        $proposedMeta['ai_error'] = $aiError;
+        $proposedMeta['ai_usage'] = $aiUsage;
+
+        $this->pdo->prepare(
+            'UPDATE import_staging_sessions
+             SET proposed_profile_json = :pjson, gate_reasons_json = :reasons
+             WHERE id = :id AND family_id = :fid'
+        )->execute([
+            ':pjson'   => json_encode($proposedMeta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}',
+            ':reasons' => json_encode(array_values(array_unique($gateReasons)), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]',
+            ':id'      => (int) $session['id'],
+            ':fid'     => $familyId,
+        ]);
+
+        $headerIdx = (int) ($profile['profile_json']['header_row_index'] ?? 0);
+
+        return [
+            'profile'                   => $profile,
+            'confidence_pct'            => $confidencePct,
+            'uncertainties'             => $uncertainties,
+            'gate_reasons'              => array_values(array_unique($gateReasons)),
+            'available_headers'         => ImportProfileMatcher::extractHeadersAtRow($extracted['rows'] ?? [], $headerIdx),
+            'preview_rows'              => $this->buildPreviewRows($resolvedParse['rows']),
+            'parse_stats'               => [
+                'valid_count'     => $resolvedParse['valid_count'],
+                'invalid_count'   => $resolvedParse['invalid_count'],
+                'ignored_count'   => $resolvedParse['ignored_count'],
+                'total_data_rows' => $resolvedParse['total_data_rows'],
+                'validity_pct'    => $resolvedParse['validity_pct'],
+            ],
+            'unknown_transaction_types' => $resolvedParse['unknown_transaction_types'],
+            'unknown_accounts'          => $this->stripRawIdentifiers($acctEval['unknown_accounts'], $ctx->userId),
+            'needs_default_account'     => $acctEval['needs_default_account'],
+            'ai_error'                  => $aiError,
+            'ai_usage'                  => $aiUsage,
+        ];
     }
 
     /**
@@ -848,8 +1010,10 @@ final class UniversalImportGate
         if (isset($adjusted['column_map']) && is_array($adjusted['column_map'])) {
             $cleanMap = [];
             foreach ($adjusted['column_map'] as $k => $v) {
-                if (is_string($v) && trim($v) !== '') {
-                    $cleanMap[(string) $k] = trim($v);
+                if (is_int($v) && $v >= 0) {
+                    $cleanMap[(string) $k] = $v;
+                } elseif (is_string($v) && trim($v) !== '') {
+                    $cleanMap[(string) $k] = trim(BankRowNormalizer::stripBom($v));
                 }
             }
             $pJson['column_map'] = $cleanMap;

@@ -319,8 +319,9 @@ final class CanonicalImportDispatcher
                 $rawPrice = $getCell('price_native', 'price');
                 $rawAmt = $getCell('amount_sek', 'amount', 'total_amount');
                 $rawFee = $getCell('fee_sek', 'fee', 'courtage');
-                $rawCurr = strtoupper(trim($getCell('currency'))) ?: 'SEK';
+                $rawCurr = strtoupper(trim($getCell('instrument_currency', 'currency', 'transaction_currency'))) ?: 'SEK';
                 $rawFx = $getCell('fx_rate', 'exchange_rate');
+                $rawResult = $getCell('realized_result_sek', 'result');
 
                 $txDate = $this->normalizeDateWithFormat($rawDate, $dateFormat);
                 $settleDate = $rawSettle !== '' ? $this->normalizeDateWithFormat($rawSettle, $dateFormat) : null;
@@ -332,6 +333,7 @@ final class CanonicalImportDispatcher
                 }
                 $fee = $rawFee !== '' ? ($this->normalizeNumber($rawFee, $decimalSep, 2) ?? '0.00') : '0.00';
                 $fx = $rawFx !== '' ? ($this->normalizeNumber($rawFx, $decimalSep, 6) ?? '1.000000') : '1.000000';
+                $realizedResult = $rawResult !== '' ? $this->normalizeNumber($rawResult, $decimalSep, 2) : null;
 
                 $lowerType = mb_strtolower($rawType, 'UTF-8');
                 $behaviorCode = $typeLookup[$lowerType]['code'] ?? null;
@@ -358,6 +360,7 @@ final class CanonicalImportDispatcher
                     'fee_sek'                 => DecimalMath::abs($fee, 2),
                     'currency'                => substr($rawCurr, 0, 3),
                     'fx_rate'                 => $fx,
+                    'realized_result_sek'     => $realizedResult,
                     'error_message'           => $isValid ? null : 'Saknar datum, transaktionstyp eller belopp',
                     'raw_row'                 => $assocRaw,
                 ];
@@ -803,11 +806,47 @@ final class CanonicalImportDispatcher
                     : ($defaultAccountId !== null ? (int) $defaultAccountId : 0);
 
                 if (empty($row['valid']) || $acctId <= 0) {
+                    $rawLookup = [];
+                    foreach ($rawRow as $rk => $rv) {
+                        $rawLookup[BankRowNormalizer::normalizeHeader((string) $rk)] = trim((string) $rv);
+                    }
+                    $fallbackDate = $row['transaction_date'] ?? null;
+                    if ($fallbackDate === null || $fallbackDate === '') {
+                        $rawDateCand = $rawLookup['datum'] ?? $rawLookup['transaktionsdatum'] ?? $rawLookup['bokföringsdag'] ?? '';
+                        if ($rawDateCand !== '') {
+                            $fallbackDate = BankRowNormalizer::normalizeDate($rawDateCand) ?? $rawDateCand;
+                        }
+                    }
+                    $fallbackType = trim((string) ($row['broker_type_raw'] ?? ''));
+                    if ($fallbackType === '') {
+                        $fallbackType = $rawLookup['typ av transaktion'] ?? $rawLookup['transaktionstyp'] ?? '';
+                    }
+                    $fallbackName = trim((string) ($row['instrument_name'] ?? ''));
+                    if ($fallbackName === '') {
+                        $fallbackName = $rawLookup['värdepapper/beskrivning'] ?? $rawLookup['värdepapper'] ?? $rawLookup['beskrivning'] ?? $fallbackType;
+                    }
+                    $fallbackAmt = $row['amount_sek'] ?? null;
+                    if ($fallbackAmt === null || $fallbackAmt === '') {
+                        $rawAmtCand = $rawLookup['belopp'] ?? $rawLookup['belopp (sek)'] ?? '';
+                        if ($rawAmtCand !== '') {
+                            $fallbackAmt = BankRowNormalizer::normalizeAmount($rawAmtCand) ?? $rawAmtCand;
+                        }
+                    }
                     $insertStaging->execute([
                         ':fid'    => $familyId,
                         ':bid'    => $batchId,
                         ':ridx'   => (int) ($row['row_index'] ?? 0),
-                        ':parsed' => PiiScrubber::scrubToJson(['transaction_date' => $row['transaction_date'] ?? null, 'broker_type_raw' => $row['broker_type_raw'] ?? '']),
+                        ':parsed' => PiiScrubber::scrubToJson([
+                            'booking_date'      => $fallbackDate,
+                            'transaction_date'  => $fallbackDate,
+                            'description_clean' => $fallbackName,
+                            'instrument_name'   => $fallbackName,
+                            'broker_type_raw'   => $fallbackType,
+                            'amount_sek'        => $fallbackAmt,
+                            'isin'              => $row['isin'] ?? ($rawLookup['isin'] ?? null),
+                            'currency'          => $row['currency'] ?? null,
+                            'fx_rate'           => $row['fx_rate'] ?? null,
+                        ]),
                         ':raw'    => $scrubbedRaw,
                         ':err'    => mb_substr((string) ($row['error_message'] ?? 'Ogiltig investeringsrad'), 0, 255),
                     ]);
@@ -1413,13 +1452,21 @@ final class CanonicalImportDispatcher
      */
     private function readMappedCell(array $cells, array $colMap, array $colIdxByName, array $candidateKeys): string
     {
+        $cellCount = count($cells);
         foreach ($candidateKeys as $key) {
-            if (!isset($colMap[$key]) || !is_string($colMap[$key])) {
+            if (!isset($colMap[$key])) {
                 continue;
             }
-            $idx = $this->resolveColIndex($colMap[$key], $colIdxByName);
+            $target = $colMap[$key];
+            if (!is_string($target) && !is_int($target)) {
+                continue;
+            }
+            $idx = $this->resolveColIndex($target, $colIdxByName, $cellCount);
             if ($idx !== null && array_key_exists($idx, $cells)) {
-                return trim((string) $cells[$idx]);
+                $val = trim(BankRowNormalizer::stripBom((string) $cells[$idx]));
+                if ($val !== '') {
+                    return $val;
+                }
             }
         }
         return '';
@@ -1428,9 +1475,15 @@ final class CanonicalImportDispatcher
     /**
      * @param array<string, int> $colIdxByName
      */
-    private function resolveColIndex(string $headerName, array $colIdxByName): ?int
+    private function resolveColIndex(string|int $headerNameOrIndex, array $colIdxByName, int $cellCount = 0): ?int
     {
-        $trimmed = trim($headerName);
+        if (is_int($headerNameOrIndex)) {
+            if ($headerNameOrIndex < 0) {
+                return null;
+            }
+            return ($cellCount === 0 || $headerNameOrIndex < $cellCount) ? $headerNameOrIndex : null;
+        }
+        $trimmed = trim(BankRowNormalizer::stripBom($headerNameOrIndex));
         if ($trimmed === '') {
             return null;
         }
@@ -1438,7 +1491,16 @@ final class CanonicalImportDispatcher
             return $colIdxByName[$trimmed];
         }
         $norm = BankRowNormalizer::normalizeHeader($trimmed);
-        return $colIdxByName['__norm:' . $norm] ?? null;
+        if (isset($colIdxByName['__norm:' . $norm])) {
+            return $colIdxByName['__norm:' . $norm];
+        }
+        if (ctype_digit($trimmed)) {
+            $numIdx = (int) $trimmed;
+            if ($numIdx >= 0 && ($cellCount === 0 || $numIdx < $cellCount)) {
+                return $numIdx;
+            }
+        }
+        return null;
     }
 
     private function normalizeDateWithFormat(string $raw, string $dateFormat): ?string
