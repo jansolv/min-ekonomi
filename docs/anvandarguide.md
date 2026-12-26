@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.29)
+# Användarguide: Min Ekonomi (v1.30)
 
-> **Version:** v1.29 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.30 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -207,6 +207,10 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
     `/usr/local/bin/php -q <appmapp>/cron/backup_db.php >> <appmapp>/storage/logs/cron_backup_db.log 2>&1`
   - Nattlig städning av temporära uppladdningar (> 24 h):
     `/usr/local/bin/php -q <appmapp>/cron/cleanup_tmp_uploads.php >> <appmapp>/storage/logs/cron_cleanup_tmp.log 2>&1`
+- **Demofamilj för visning och test (`database/seed_demo_family.sql` — phpMyAdmin):**
+  - För att skapa en fristående, realistisk demofamilj (**Familjen Demo**) utan att påverka befintliga familjer eller globala tabeller: öppna `database/seed_demo_family.sql`, ändra `@demo_admin_email` (och vid behov `@demo_member_email`) högst upp i filen till adresser som kan ta emot Magic Link-mejl, och kör filen i phpMyAdmin (MySQL 8.0+ / MariaDB 10.6+).
+  - Demofamiljen innehåller samtliga 7 kontoklasser (inkl. `PENSION` med `READ_ONLY`-fullmakt), 12 månaders saldosnapshots, budget v1/v2, 151 banktransaktioner med splittar/överföringar/granskningskö, värdepappersportfölj med Q3 2026-rapporter, nyheter, 2 veckobrev och 15 syntetiska AI-kostnadsloggar (`chat_sessions`/`chat_messages` lämnas tomma).
+  - Skriptet är 100 % idempotent och kan köras om för att återställa demofamiljen. För att ta bort **endast** `Familjen Demo` och dess demo-användare, kör `database/cleanup_demo_family.sql` i phpMyAdmin.
 - **Aktuell appversion (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Installerad applikationsversion (t.ex. `v0.1.1`) visas alltid diskret längst ned i vänstermenyn, längst ned på inloggningssidan samt i systemöversikten under `/sysadmin`.
 
@@ -246,3 +250,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.27 | 2026-12-26 | Uppdaterade Avsnitt 5 & 7 (**v2.2.3**): förbättrad förifyllning i *Steg B* (kort banknamn och maskat kontonamn i stället för AI-beskrivning), stabil kontomatchning även om källnamn ändras i *Steg A*, automatisk 0-token-matchning av Avanzas 13-kolumners CSV samt stöd för **Återbetalning utländsk källskatt**. |
 | v1.28 | 2026-12-26 | Uppdaterade Avsnitt 1 (**Fas 2.2 — v2.3.0**): ny direktinloggning via Magic Link utan kontrollkod, guide för 4-fliks mobilvy (*Översikt*, *Granska*, *Ladda upp*, *Chatt*), kamerauppladdning samt installation som PWA-app på iPhone och Android. |
 | v1.29 | 2026-12-26 | Uppdaterade Avsnitt 1 (**v2.3.1**): 3-stegs Magic Link-flöde som matchar Min Lista med visuell 2-siffrig kontrollkod, polling-vänteskärm och godkännande från annan enhet (utan manuell kodinmatning). |
+| v1.30 | 2026-12-26 | Dokumenterade fristående SQL-seedning (`database/seed_demo_family.sql`) och rensning (`database/cleanup_demo_family.sql`) av **Familjen Demo** för phpMyAdmin i Avsnitt 9 (**v2.3.2**). |
