@@ -162,8 +162,11 @@ window.MinEkonomiValuationGauge = (() => {
         }">${esc(metrics.boundLabel)}</span>`
       : '';
 
+    const hasPrice = price !== null && price !== undefined && price !== '' && Number.isFinite(Number(price));
+    const formattedPrice = hasPrice ? formatCurrency(price, currency, 2) : '—';
+
     if (metrics.mode === '52w') {
-      const tooltip = `52V-spann: ${formatNumber(metrics.low, 0)}–${formatNumber(metrics.high, 0)} ${curSuffix} · Kurs: ${formatCurrency(price, currency, 2)}${
+      const tooltip = `52V-spann: ${formatNumber(metrics.low, 0)}–${formatNumber(metrics.high, 0)} ${curSuffix} · Kurs: ${formattedPrice}${
         metrics.boundLabel ? ` (${metrics.boundLabel})` : ''
       }`;
 
@@ -195,7 +198,7 @@ window.MinEkonomiValuationGauge = (() => {
               ${outOfRangePill}
             </div>
             <span class="text-xs text-slate-600 tabular-nums">
-              Nuvarande kurs: <strong class="font-semibold text-slate-900">${price !== null && price !== undefined ? formatCurrency(price, currency, 2) : '—'}</strong>
+              Nuvarande kurs: <strong class="font-semibold text-slate-900">${formattedPrice}</strong>
             </span>
           </div>
           <div class="val-gauge-wrap my-1" title="${esc(tooltip)}">
@@ -216,9 +219,7 @@ window.MinEkonomiValuationGauge = (() => {
     const tooltip = `Negativ: ${formatNumber(metrics.negMin, 0)}–${formatNumber(metrics.negMax, 0)} | Neutral: ${formatNumber(
       metrics.negMax,
       0
-    )}–${formatNumber(metrics.neuMax, 0)} | Positiv: ${formatNumber(metrics.neuMax, 0)}–${formatNumber(metrics.posMax, 0)} ${currency} · Kurs: ${
-      price !== null && price !== undefined ? formatCurrency(price, currency, 2) : '—'
-    }${metrics.boundLabel ? ` (${metrics.boundLabel})` : ''}`;
+    )}–${formatNumber(metrics.neuMax, 0)} | Positiv: ${formatNumber(metrics.neuMax, 0)}–${formatNumber(metrics.posMax, 0)} ${currency} · Kurs: ${formattedPrice}${metrics.boundLabel ? ` (${metrics.boundLabel})` : ''}`;
 
     if (compact) {
       return `
@@ -257,7 +258,7 @@ window.MinEkonomiValuationGauge = (() => {
             ${renderTaxonomyBadge(metrics.zone)}
             ${outOfRangePill}
             <span class="text-xs text-slate-600 tabular-nums">
-              Aktuell kurs: <strong class="font-semibold text-slate-900">${price !== null && price !== undefined ? formatCurrency(price, currency, 2) : '—'}</strong>
+              Aktuell kurs: <strong class="font-semibold text-slate-900">${formattedPrice}</strong>
             </span>
           </div>
           <span class="text-[11px] text-slate-500 tabular-nums">

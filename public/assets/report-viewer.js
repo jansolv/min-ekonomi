@@ -54,15 +54,19 @@ window.MinEkonomiReportViewer = (() => {
       const term = String(entry.term).trim();
       if (term.length < 3) return;
       const escapedTerm = esc(term).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`(?<![\\p{L}\\p{N}])${escapedTerm}(?![\\p{L}\\p{N}])`, 'giu');
-      html = html.replace(re, (match) => {
-        const idx = placeholders.length;
-        const tip = `${entry.term}: ${entry.explanation || ''}`;
-        placeholders.push(
-          `<span class="glossary-term" tabindex="0" title="${esc(tip)}" data-glossary-tip="${esc(tip)}">${match}</span>`
-        );
-        return `\u0000G${idx}\u0000`;
-      });
+      try {
+        const re = new RegExp(`(?<![\\p{L}\\p{N}])${escapedTerm}(?![\\p{L}\\p{N}])`, 'giu');
+        html = html.replace(re, (match) => {
+          const idx = placeholders.length;
+          const tip = `${entry.term}: ${entry.explanation || ''}`;
+          placeholders.push(
+            `<span class="glossary-term" tabindex="0" title="${esc(tip)}" data-glossary-tip="${esc(tip)}">${match}</span>`
+          );
+          return `\u0000G${idx}\u0000`;
+        });
+      } catch {
+        // Ignorera enskild ordlisteterm om regex inte stöds i webbläsaren
+      }
     });
 
     return html.replace(/\u0000G(\d+)\u0000/g, (_, idx) => placeholders[Number(idx)] || '');

@@ -17,6 +17,7 @@ window.MinEkonomiInvestments = (() => {
   const state = {
     assetId: null,
     loading: false,
+    loadError: null,
     syncing: false,
     accountId: '',
     statusFilter: 'ACTIVE', // ACTIVE | WATCHLIST | INDIRECT_HOLDING | EXITED | DELISTED_FROZEN | ALL
@@ -140,9 +141,35 @@ window.MinEkonomiInvestments = (() => {
     }
   }
 
+  function renderErrorFallback(message) {
+    const c = state.container;
+    if (!c) return;
+    const msg = String(message || 'Ett oväntat fel inträffade vid visning av investeringsdata.');
+    c.innerHTML = `
+      <div class="space-y-4">
+        ${state.assetId ? `
+          <a href="/investments" data-spa-link class="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-700 hover:text-teal-900">
+            ← Tillbaka till Investeringsportfölj
+          </a>
+        ` : ''}
+        <div class="rounded-xl border border-rose-200 bg-rose-50 p-6">
+          <h3 class="text-sm font-semibold text-rose-900">Kunde inte visa investeringsvyn</h3>
+          <p class="mt-1.5 text-xs text-rose-800">${esc(msg)}</p>
+          <div class="mt-4 flex flex-wrap items-center gap-2">
+            <button type="button" id="inv-error-retry-btn" class="rounded-lg border border-rose-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-100">
+              Försök igen
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById('inv-error-retry-btn')?.addEventListener('click', () => loadView());
+  }
+
   async function loadView() {
     if (!state.container) return;
     state.loading = true;
+    state.loadError = null;
     destroyChart();
     render();
 
@@ -163,10 +190,17 @@ window.MinEkonomiInvestments = (() => {
         state.detail = null;
       }
     } catch (err) {
-      window.MinEkonomiApp.toast(err.message || 'Kunde inte hämta investeringsdata.', 'error');
+      console.error('[MinEkonomiInvestments] loadView error:', err);
+      state.loadError = err?.message || 'Kunde inte hämta investeringsdata.';
+      window.MinEkonomiApp.toast(state.loadError, 'error');
     } finally {
       state.loading = false;
-      render();
+      try {
+        render();
+      } catch (renderErr) {
+        console.error('[MinEkonomiInvestments] render error after loadView:', renderErr);
+        renderErrorFallback(renderErr?.message || 'Ett oväntat renderingsfel inträffade.');
+      }
     }
   }
 
@@ -238,18 +272,32 @@ window.MinEkonomiInvestments = (() => {
       return;
     }
 
-    if (state.assetId && state.detail) {
-      c.innerHTML = renderAssetDetail(state.detail) + renderAssetModal();
-      bindDetailEvents();
-      bindModalEvents();
-      renderDetailChart(state.detail);
+    if (state.loadError) {
+      renderErrorFallback(state.loadError);
       return;
     }
 
-    c.innerHTML = renderOverview(state.overview || {}) + renderAssetModal();
-    bindOverviewEvents();
-    bindModalEvents();
-    renderOverviewChart(state.overview || {});
+    try {
+      if (state.assetId) {
+        if (!state.detail) {
+          renderErrorFallback('Värdepappersdatan saknas eller kunde inte hämtas.');
+          return;
+        }
+        c.innerHTML = renderAssetDetail(state.detail) + renderAssetModal();
+        bindDetailEvents();
+        bindModalEvents();
+        renderDetailChart(state.detail);
+        return;
+      }
+
+      c.innerHTML = renderOverview(state.overview || {}) + renderAssetModal();
+      bindOverviewEvents();
+      bindModalEvents();
+      renderOverviewChart(state.overview || {});
+    } catch (err) {
+      console.error('[MinEkonomiInvestments] render error:', err);
+      renderErrorFallback(err?.message || 'Ett oväntat renderingsfel inträffade.');
+    }
   }
 
   function renderOverview(data) {
@@ -598,7 +646,7 @@ window.MinEkonomiInvestments = (() => {
         <!-- Värderingsmätare (3-zons Negativ/Neutral/Positiv eller 52V-spann) -->
         ${(() => {
           if (!window.MinEkonomiValuationGauge?.renderValuationGauge) return '';
-          const lv = d.latest_valuation || null;
+          const lv = detail.latest_valuation || null;
           const valObj = lv ? {
             negMin: Number(lv.neg_min),
             negMax: Number(lv.neg_max),
@@ -669,7 +717,7 @@ window.MinEkonomiInvestments = (() => {
                 <label class="inline-flex items-center gap-1.5 cursor-pointer text-emerald-700">
                   <input type="checkbox" data-chart-toggle="trades" ${state.chartToggles.trades ? 'checked' : ''} class="rounded border-slate-300 text-emerald-600"> Köp/Sälj
                 </label>
-                ${(d.valuation_bands || []).length > 0 ? `
+                ${(detail.valuation_bands || []).length > 0 ? `
                   <span class="text-slate-200">|</span>
                   <label class="inline-flex items-center gap-1.5 text-slate-600">
                     <span>Band:</span>
