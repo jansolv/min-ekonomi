@@ -678,17 +678,20 @@ final class CorporateActionEngine
                 case 'WITHHOLDING_TAX':
                 case 'FOREIGN_TAX_CHARGE':
                 case 'FOREIGN_TAX_REFUND':
+                case 'TAX_REFUND':
+                case 'WITHHOLDING_TAX_REFUND':
                 case 'PRELIMINARY_TAX':
                 case 'ACCOUNT_TAX':
+                    $isTaxRefund = in_array($code, ['FOREIGN_TAX_REFUND', 'TAX_REFUND', 'WITHHOLDING_TAX_REFUND'], true);
                     $taxVal = DecimalMath::compare($absTax, '0', 2) > 0 ? $absTax : $absAmt;
                     if ($key !== null) {
-                        if ($code === 'FOREIGN_TAX_REFUND') {
+                        if ($isTaxRefund) {
                             $accAssetState[$key]['taxes_sek'] = DecimalMath::sub((string) $accAssetState[$key]['taxes_sek'], $taxVal, 2);
                         } else {
                             $accAssetState[$key]['taxes_sek'] = DecimalMath::add((string) $accAssetState[$key]['taxes_sek'], $taxVal, 2);
                         }
                     }
-                    if ($code === 'FOREIGN_TAX_REFUND') {
+                    if ($isTaxRefund) {
                         $accountSummaries[$accountId]['taxes_sek'] = DecimalMath::sub($accountSummaries[$accountId]['taxes_sek'], $taxVal, 2);
                     } else {
                         $accountSummaries[$accountId]['taxes_sek'] = DecimalMath::add($accountSummaries[$accountId]['taxes_sek'], $taxVal, 2);

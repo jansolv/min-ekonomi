@@ -19,6 +19,7 @@ VALUES
     (NULL, 'global:AVANZA:salj',                     'AVANZA', 'Sälj',                     'SELL',                    1, 1, 1, 'Försäljning av värdepapper (minskar antal, realiserar resultat)', 1),
     (NULL, 'global:AVANZA:utdelning',                'AVANZA', 'Utdelning',                'DIVIDEND',                0, 0, 1, 'Kontantutdelning', 1),
     (NULL, 'global:AVANZA:utlandsk_kallskatt',       'AVANZA', 'Utländsk källskatt',       'WITHHOLDING_TAX',         0, 0, 1, 'Utländsk källskatt på utdelning', 1),
+    (NULL, 'global:AVANZA:aterbetalning_utlandsk_kallskatt', 'AVANZA', 'Återbetalning utländsk källskatt', 'FOREIGN_TAX_REFUND', 0, 0, 1, 'Återbetalning av utländsk källskatt (positivt kassaflöde, minskar skatt)', 1),
     (NULL, 'global:AVANZA:preliminarskatt',          'AVANZA', 'Preliminärskatt',         'PRELIMINARY_TAX',         0, 0, 1, 'Preliminärskatt på utdelning/ränta', 1),
     (NULL, 'global:AVANZA:avkastningsskatt',         'AVANZA', 'Avkastningsskatt',         'ACCOUNT_TAX',             0, 0, 1, 'Schablon-/avkastningsskatt (KF m.fl.)', 1),
     (NULL, 'global:AVANZA:ranta',                    'AVANZA', 'Ränta',                    'INTEREST_INCOME',         0, 0, 1, 'Ränteintäkt på likvida medel', 1),

@@ -31,6 +31,8 @@ final class AvanzaCsvImporter
         'utdelning'                    => ['code' => 'DIVIDEND', 'qty' => 0, 'cost' => 0, 'cash' => 1],
         'utländsk källskatt'           => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
         'källskatt'                    => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'återbetalning utländsk källskatt' => ['code' => 'FOREIGN_TAX_REFUND', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'återbetalning källskatt'      => ['code' => 'FOREIGN_TAX_REFUND', 'qty' => 0, 'cost' => 0, 'cash' => 1],
         'prelskatt utdelning'          => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
         'preliminärskatt utdelning'     => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
         'preliminärskatt kapitalränta'  => ['code' => 'PRELIMINARY_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],

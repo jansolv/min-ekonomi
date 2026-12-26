@@ -48,6 +48,9 @@ final class CanonicalImportDispatcher
         'dividend'                       => ['code' => 'DIVIDEND', 'qty' => 0, 'cost' => 0, 'cash' => 1],
         'utländsk källskatt'             => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
         'källskatt'                      => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'återbetalning utländsk källskatt' => ['code' => 'FOREIGN_TAX_REFUND', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'återbetalning källskatt'        => ['code' => 'FOREIGN_TAX_REFUND', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'tax refund'                     => ['code' => 'FOREIGN_TAX_REFUND', 'qty' => 0, 'cost' => 0, 'cash' => 1],
         'prelskatt utdelning'            => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
         'preliminärskatt utdelning'       => ['code' => 'WITHHOLDING_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
         'preliminärskatt kapitalränta'   => ['code' => 'PRELIMINARY_TAX', 'qty' => 0, 'cost' => 0, 'cash' => 1],
@@ -164,8 +167,21 @@ final class CanonicalImportDispatcher
         $acctColIdx = ($acctMode === 'COLUMN' && isset($accountSource['column_name']))
             ? $this->resolveColIndex((string) $accountSource['column_name'], $colIdxByName)
             : null;
-        if ($acctColIdx === null && isset($colMap['account']) && (is_string($colMap['account']) || is_int($colMap['account']))) {
-            $acctColIdx = $this->resolveColIndex($colMap['account'], $colIdxByName);
+        if ($acctColIdx === null) {
+            foreach (['account', 'account_ref', 'account_name', 'external_account_ref', 'account_number'] as $acctAliasKey) {
+                if (isset($colMap[$acctAliasKey]) && (is_string($colMap[$acctAliasKey]) || is_int($colMap[$acctAliasKey]))) {
+                    $acctColIdx = $this->resolveColIndex($colMap[$acctAliasKey], $colIdxByName);
+                    if ($acctColIdx !== null) {
+                        break;
+                    }
+                }
+            }
+        }
+        if ($acctColIdx === null
+            && in_array($targetDomain, ['INVESTMENT_TRANSACTIONS', 'INVESTMENT_POSITIONS'], true)
+            && isset($colIdxByName['__norm:konto'])
+        ) {
+            $acctColIdx = $colIdxByName['__norm:konto'];
         }
 
         $skipFooterPatterns = is_array($rules['skip_footer_patterns'] ?? null)
@@ -228,14 +244,19 @@ final class CanonicalImportDispatcher
             }
 
             $acctBidx = null;
+            $acctKey = null;
+            $acctLabelMasked = null;
             $resolvedAcctId = $fallbackAccountId;
             $isIgnored = false;
             if ($rawAcctId !== null) {
                 $acctBidx = $this->crypto->buildSourceAccountBlindIndex($familyId, $sourceName, $rawAcctId);
+                $acctKey = self::computeStableAccountKey($familyId, $rawAcctId);
+                $acctLabelMasked = $this->crypto->formatAccountIdentifierLabel($rawAcctId);
                 if (!isset($detectedAccountsMap[$acctBidx])) {
                     $detectedAccountsMap[$acctBidx] = [
                         'bidx'           => $acctBidx,
-                        'label_masked'   => $this->crypto->formatAccountIdentifierLabel($rawAcctId),
+                        'account_key'    => $acctKey,
+                        'label_masked'   => $acctLabelMasked,
                         'raw_identifier' => $rawAcctId,
                         'row_count'      => 1,
                     ];
@@ -245,6 +266,13 @@ final class CanonicalImportDispatcher
 
                 if (array_key_exists($acctBidx, $accountResolutionMap)) {
                     $mapped = (int) $accountResolutionMap[$acctBidx];
+                    if ($mapped === 0) {
+                        $isIgnored = true;
+                    } elseif ($mapped > 0) {
+                        $resolvedAcctId = $mapped;
+                    }
+                } elseif (array_key_exists($acctKey, $accountResolutionMap)) {
+                    $mapped = (int) $accountResolutionMap[$acctKey];
                     if ($mapped === 0) {
                         $isIgnored = true;
                     } elseif ($mapped > 0) {
@@ -304,6 +332,8 @@ final class CanonicalImportDispatcher
                     'ignored'             => false,
                     'account_id'          => $resolvedAcctId,
                     'account_bidx'        => $acctBidx,
+                    'account_key'         => $acctKey,
+                    'account_label_masked'=> $acctLabelMasked,
                     'booking_date'        => $bookingDate,
                     'value_date'          => $valDate,
                     'description_clean'   => $descClean,
@@ -351,6 +381,8 @@ final class CanonicalImportDispatcher
                     'ignored'                 => false,
                     'account_id'              => $resolvedAcctId,
                     'account_bidx'            => $acctBidx,
+                    'account_key'             => $acctKey,
+                    'account_label_masked'    => $acctLabelMasked,
                     'transaction_date'        => $txDate,
                     'settlement_date'         => $settleDate,
                     'broker_type_raw'         => $rawType,
@@ -405,6 +437,8 @@ final class CanonicalImportDispatcher
                     'ignored'             => false,
                     'account_id'          => $resolvedAcctId,
                     'account_bidx'        => $acctBidx,
+                    'account_key'         => $acctKey,
+                    'account_label_masked'=> $acctLabelMasked,
                     'snapshot_date'       => $snapDate ?? date('Y-m-d'),
                     'instrument_name'     => $rawName,
                     'isin'                => $rawIsin !== '' ? $rawIsin : null,
@@ -438,6 +472,8 @@ final class CanonicalImportDispatcher
                     'ignored'       => false,
                     'account_id'    => $resolvedAcctId,
                     'account_bidx'  => $acctBidx,
+                    'account_key'   => $acctKey,
+                    'account_label_masked' => $acctLabelMasked,
                     'snapshot_date' => $snapDate,
                     'balance_sek'   => $balSek,
                     'note'          => BankRowNormalizer::cleanDescription($rawNote),
@@ -1176,19 +1212,40 @@ final class CanonicalImportDispatcher
     }
 
     /**
+     * Beräknar stabil, källoberoende SHA-256-nyckel för ett upptäckt konto i importflödet
+     * (påverkas inte av om användaren ändrar source_name i Steg A eller maskar numret i UI).
+     */
+    public static function computeStableAccountKey(int $familyId, string $rawIdentifier): string
+    {
+        $trimmed = trim($rawIdentifier);
+        if ($trimmed === '') {
+            return '';
+        }
+        $isNumeric = preg_match('/\d/', $trimmed) === 1 && preg_match('/\p{L}/u', $trimmed) !== 1;
+        if ($isNumeric) {
+            $digits = preg_replace('/\D+/', '', $trimmed) ?? $trimmed;
+            return hash('sha256', sprintf('acctkey:%d:num:%s', $familyId, $digits));
+        }
+        $collapsed = preg_replace('/\s+/u', ' ', $trimmed) ?? $trimmed;
+        return hash('sha256', sprintf('acctkey:%d:txt:%s', $familyId, mb_strtolower($collapsed, 'UTF-8')));
+    }
+
+    /**
      * Mappar kortformer från MindStudio `extract_document_rows` till databasens fullständiga kanoniska beteendekoder.
      */
     public static function normalizeCanonicalBehaviorCode(string $code): string
     {
         $upper = strtoupper(trim($code));
         return match ($upper) {
-            'DEPOSIT'      => 'CASH_DEPOSIT',
-            'WITHDRAWAL'   => 'CASH_WITHDRAWAL',
-            'INTEREST'     => 'INTEREST_INCOME',
-            'FEE', 'OTHER' => 'OTHER_FEE_OR_ADJUSTMENT',
+            'DEPOSIT'                => 'CASH_DEPOSIT',
+            'WITHDRAWAL'             => 'CASH_WITHDRAWAL',
+            'INTEREST'               => 'INTEREST_INCOME',
+            'TAX_REFUND',
+            'WITHHOLDING_TAX_REFUND' => 'FOREIGN_TAX_REFUND',
+            'FEE', 'OTHER'           => 'OTHER_FEE_OR_ADJUSTMENT',
             'TRANSFER_IN', 'TRANSFER_OUT' => 'INTERNAL_TRANSFER',
-            ''             => 'OTHER_FEE_OR_ADJUSTMENT',
-            default        => $upper,
+            ''                       => 'OTHER_FEE_OR_ADJUSTMENT',
+            default                  => $upper,
         };
     }
 

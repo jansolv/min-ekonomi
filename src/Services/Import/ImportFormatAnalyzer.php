@@ -20,6 +20,9 @@ final class ImportFormatAnalyzer
         'SELL',
         'DIVIDEND',
         'WITHHOLDING_TAX',
+        'FOREIGN_TAX_REFUND',
+        'TAX_REFUND',
+        'WITHHOLDING_TAX_REFUND',
         'PRELIMINARY_TAX',
         'ACCOUNT_TAX',
         'INTEREST_INCOME',
@@ -305,6 +308,13 @@ final class ImportFormatAnalyzer
             }
         }
 
+        // Normalisera kontokolumn-alias till kanoniska 'account' för investeringsdomäner
+        foreach (['account_ref', 'account_name', 'external_account_ref', 'account_number'] as $acctAliasKey) {
+            if (isset($sanitizedColMap[$acctAliasKey]) && !isset($sanitizedColMap['account'])) {
+                $sanitizedColMap['account'] = $sanitizedColMap[$acctAliasKey];
+            }
+        }
+
         // Svensk standardrubrik-fallback för INVESTMENT_TRANSACTIONS (t.ex. Avanza 10/11/13-kolumners CSV)
         if ($targetDomain === 'INVESTMENT_TRANSACTIONS') {
             $invAliases = [
@@ -401,11 +411,29 @@ final class ImportFormatAnalyzer
                 $accountSource['mode'] = 'NONE';
             }
         }
-        if ($accountSource['mode'] === 'NONE' && $targetDomain === 'INVESTMENT_TRANSACTIONS' && isset($actualHeaderLowerLookup['konto'])) {
-            $accountSource = [
-                'mode'        => 'COLUMN',
-                'column_name' => $actualHeaderLowerLookup['konto'],
-            ];
+        if ($accountSource['mode'] === 'NONE' && $targetDomain === 'INVESTMENT_TRANSACTIONS') {
+            if (isset($sanitizedColMap['account'])) {
+                $accountSource = [
+                    'mode'        => 'COLUMN',
+                    'column_name' => $sanitizedColMap['account'],
+                ];
+            } elseif (isset($actualHeaderLowerLookup['konto'])) {
+                $accountSource = [
+                    'mode'        => 'COLUMN',
+                    'column_name' => $actualHeaderLowerLookup['konto'],
+                ];
+            }
+        }
+        // Normalisera lång generisk AI-beskrivning till 'Avanza' när rubrikraden tydligt är Avanza-format
+        if (isset($actualHeaderLowerLookup['värdepapper/beskrivning'], $actualHeaderLowerLookup['typ av transaktion'], $actualHeaderLowerLookup['courtage'])) {
+            $srcLower = mb_strtolower($sourceName, 'UTF-8');
+            if (mb_strlen($sourceName, 'UTF-8') > 28
+                || str_contains($srcLower, 'bankfil')
+                || str_contains($srcLower, 'värdepappersaffärer')
+                || str_contains($srcLower, 'okänd källa')
+            ) {
+                $sourceName = 'Avanza';
+            }
         }
         if ($mode === 'METADATA_CELL') {
             if (isset($rawAcctSrc['metadata_row_index']) && is_numeric($rawAcctSrc['metadata_row_index'])) {

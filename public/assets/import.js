@@ -1082,38 +1082,39 @@ window.MinEkonomiImport = (() => {
                   ` : ''}
                 </div>
               ` : unknownAccounts.map((u) => {
-                const dec = gm.accountDecisions[u.bidx] || { action: 'CREATE_NEW', target_account_id: '', display_name: u.label_masked, account_category: d.suggested_account_category || 'LIQUID_BANK', institution: draft.source_name || '' };
+                const acctKey = u.account_key || u.bidx;
+                const dec = gm.accountDecisions[acctKey] || gm.accountDecisions[u.bidx] || { action: 'CREATE_NEW', target_account_id: '', account_key: u.account_key || '', bidx: u.bidx || '', label_masked: u.label_masked || '', display_name: u.suggested_display_name || u.label_masked, account_category: u.suggested_account_category || d.suggested_account_category || 'LIQUID_BANK', institution: u.suggested_institution || '' };
                 return `
                   <div class="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2.5">
                     <div class="flex items-center justify-between text-xs">
-                      <span class="font-semibold text-slate-900">Konto: <span class="tabular-nums">${esc(u.label_masked)}</span></span>
+                      <span class="font-semibold text-slate-900">Konto: <span class="tabular-nums">${esc(u.display_label || u.label_masked)}</span></span>
                       <span class="text-slate-500 tabular-nums">${u.row_count} rader</span>
                     </div>
                     <div class="grid grid-cols-3 gap-2 text-xs">
                       <label class="flex items-center gap-1.5 rounded border p-2 cursor-pointer ${dec.action === 'LINK_EXISTING' ? 'border-teal-600 bg-teal-50/50' : 'border-slate-200 bg-white'}">
-                        <input type="radio" name="ug_act_${esc(u.bidx)}" data-ug-act="${esc(u.bidx)}" value="LINK_EXISTING" ${dec.action === 'LINK_EXISTING' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
+                        <input type="radio" name="ug_act_${esc(acctKey)}" data-ug-act="${esc(acctKey)}" value="LINK_EXISTING" ${dec.action === 'LINK_EXISTING' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
                         Koppla till befintligt
                       </label>
                       <label class="flex items-center gap-1.5 rounded border p-2 cursor-pointer ${dec.action === 'CREATE_NEW' ? 'border-teal-600 bg-teal-50/50' : 'border-slate-200 bg-white'}">
-                        <input type="radio" name="ug_act_${esc(u.bidx)}" data-ug-act="${esc(u.bidx)}" value="CREATE_NEW" ${dec.action === 'CREATE_NEW' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
+                        <input type="radio" name="ug_act_${esc(acctKey)}" data-ug-act="${esc(acctKey)}" value="CREATE_NEW" ${dec.action === 'CREATE_NEW' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
                         Skapa nytt konto
                       </label>
                       <label class="flex items-center gap-1.5 rounded border p-2 cursor-pointer ${dec.action === 'IGNORE_PERMANENT' ? 'border-rose-500 bg-rose-50/50' : 'border-slate-200 bg-white'}">
-                        <input type="radio" name="ug_act_${esc(u.bidx)}" data-ug-act="${esc(u.bidx)}" value="IGNORE_PERMANENT" ${dec.action === 'IGNORE_PERMANENT' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
+                        <input type="radio" name="ug_act_${esc(acctKey)}" data-ug-act="${esc(acctKey)}" value="IGNORE_PERMANENT" ${dec.action === 'IGNORE_PERMANENT' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
                         Ignorera permanent
                       </label>
                     </div>
                     ${dec.action === 'LINK_EXISTING' ? `
-                      <select data-ug-target="${esc(u.bidx)}" ${readOnly ? 'disabled' : ''} class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                      <select data-ug-target="${esc(acctKey)}" ${readOnly ? 'disabled' : ''} class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
                         <option value="">Välj befintligt konto…</option>
                         ${familyAccounts.map((a) => `<option value="${a.id}" ${String(dec.target_account_id) === String(a.id) ? 'selected' : ''}>${esc(a.display_name)}${a.account_number_masked ? ` (${esc(a.account_number_masked)})` : ''}</option>`).join('')}
                       </select>
                     ` : dec.action === 'CREATE_NEW' ? `
                       <div class="space-y-2">
                         <div class="grid grid-cols-3 gap-2">
-                          <input type="text" data-ug-name="${esc(u.bidx)}" value="${esc(dec.display_name || '')}" placeholder="Visningsnamn" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                          <input type="text" data-ug-inst="${esc(u.bidx)}" value="${esc(dec.institution || draft.source_name || '')}" placeholder="Institut" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                          <select data-ug-cat="${esc(u.bidx)}" ${readOnly || memberPensionOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs">
+                          <input type="text" data-ug-name="${esc(acctKey)}" value="${esc(dec.display_name || '')}" placeholder="Visningsnamn" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                          <input type="text" data-ug-inst="${esc(acctKey)}" value="${esc(dec.institution || '')}" placeholder="T.ex. Avanza" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                          <select data-ug-cat="${esc(acctKey)}" ${readOnly || memberPensionOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs">
                             ${memberPensionOnly ? '<option value="PENSION" selected>Pensionssparande</option>' : `
                               <option value="LIQUID_BANK" ${dec.account_category === 'LIQUID_BANK' ? 'selected' : ''}>Bankkonto</option>
                               <option value="CREDIT_CARD" ${dec.account_category === 'CREDIT_CARD' ? 'selected' : ''}>Kreditkort</option>
@@ -1129,7 +1130,7 @@ window.MinEkonomiImport = (() => {
                           <div class="rounded border border-amber-200 bg-amber-50/70 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                             <span class="font-medium text-amber-950">Ägare (familjemedlem) * <span class="font-normal text-amber-800">— kontot blir privat tills fullmakt ges</span></span>
                             ${!memberPensionOnly && familyMembers.length > 0 ? `
-                              <select data-ug-owner="${esc(u.bidx)}" ${readOnly ? 'disabled' : ''} class="rounded border border-amber-300 bg-white px-2 py-1 text-xs">
+                              <select data-ug-owner="${esc(acctKey)}" ${readOnly ? 'disabled' : ''} class="rounded border border-amber-300 bg-white px-2 py-1 text-xs">
                                 ${familyMembers.map((m) => {
                                   const uid = Number(m.user_id || m.id);
                                   const sel = Number(dec.owner_user_id || selfId) === uid;
@@ -1141,7 +1142,7 @@ window.MinEkonomiImport = (() => {
                         ` : ''}
                       </div>
                     ` : `
-                      <input type="text" data-ug-reason="${esc(u.bidx)}" value="${esc(dec.reason || 'Privat pension')}" placeholder="Orsak (valfri)" ${readOnly ? 'disabled' : ''} class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                      <input type="text" data-ug-reason="${esc(acctKey)}" value="${esc(dec.reason || 'Privat pension')}" placeholder="Orsak (valfri)" ${readOnly ? 'disabled' : ''} class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
                     `}
                   </div>
                 `;
@@ -2611,39 +2612,66 @@ window.MinEkonomiImport = (() => {
     };
   }
 
+  function deriveShortInstitution(sourceName, headers) {
+    const hdrs = (headers || []).map((h) => String(h || '').trim().toLowerCase());
+    const looksAvanza = hdrs.includes('värdepapper/beskrivning') && hdrs.includes('typ av transaktion') && hdrs.includes('courtage');
+    const trimmed = String(sourceName || '').trim();
+    const lower = trimmed.toLowerCase();
+    const isGeneric = !trimmed
+      || trimmed.length > 28
+      || /(bankfil|värdepappersaffärer|transaktioner|kontoutdrag|export|fil\s+med|okänd\s+källa|manuell\s+källa)/i.test(lower);
+    if (isGeneric) {
+      return looksAvanza ? 'Avanza' : '';
+    }
+    return trimmed;
+  }
+
   function syncAccountDecisionsForModal(gm, unknownAccounts) {
     if (!gm) return;
     const d = gm.data || {};
     const selfId = Number(d.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
     const memberPensionOnly = Boolean(d.member_pension_only_mode);
     const isAiDoc = (d.extraction_mode || '') === 'AI_DOCUMENT';
-    const srcName = isAiDoc ? (gm.aiSourceName || d.source_name || '') : (gm.profileDraft?.source_name || d.source_name || '');
+    const rawSrcName = isAiDoc ? (gm.aiSourceName || d.source_name || '') : (gm.profileDraft?.source_name || d.source_name || '');
+    const shortInst = deriveShortInstitution(rawSrcName, gm.availableHeaders || d.available_headers || []);
     const prev = gm.accountDecisions || {};
     const prevByLabel = {};
+    const prevByBidx = {};
     Object.values(prev).forEach((dec) => {
       const lbl = String(dec?.label_masked || '').trim().toLowerCase();
       if (lbl) prevByLabel[lbl] = dec;
+      if (dec?.bidx) prevByBidx[String(dec.bidx)] = dec;
     });
     const next = {};
     for (const u of unknownAccounts || []) {
-      const lblKey = String(u.label_masked || '').trim().toLowerCase();
-      const existing = prev[u.bidx] || (lblKey ? prevByLabel[lblKey] : null);
+      const acctKey = u.account_key || u.bidx;
+      const lbl = String(u.display_label || u.label_masked || '').trim();
+      const lblKey = lbl.toLowerCase();
+      const existing = prev[acctKey] || prev[u.bidx] || (u.bidx ? prevByBidx[u.bidx] : null) || (lblKey ? prevByLabel[lblKey] : null);
       if (existing) {
-        next[u.bidx] = Object.assign({}, existing, { label_masked: u.label_masked || existing.label_masked || '' });
-        if (next[u.bidx].account_category === 'PENSION' && !next[u.bidx].owner_user_id) {
-          next[u.bidx].owner_user_id = selfId;
+        next[acctKey] = Object.assign({}, existing, {
+          account_key: u.account_key || existing.account_key || '',
+          bidx: u.bidx || existing.bidx || '',
+          label_masked: u.label_masked || existing.label_masked || '',
+        });
+        if (next[acctKey].account_category === 'PENSION' && !next[acctKey].owner_user_id) {
+          next[acctKey].owner_user_id = selfId;
         }
         continue;
       }
       const cat = memberPensionOnly
         ? 'PENSION'
         : (u.suggested_account_category || d.suggested_account_category || 'LIQUID_BANK');
-      next[u.bidx] = {
+      const isMaskedNumeric = lbl.startsWith('****');
+      const fallbackDisplayName = (isMaskedNumeric && shortInst) ? `${shortInst} ${lbl}` : lbl;
+      next[acctKey] = {
         action: 'CREATE_NEW',
         target_account_id: '',
+        account_key: u.account_key || '',
+        bidx: u.bidx || '',
         label_masked: u.label_masked || '',
-        display_name: u.suggested_display_name || `${srcName || 'Konto'} ${u.label_masked || ''}`.trim(),
-        institution: u.suggested_institution || srcName || '',
+        display_name: u.suggested_display_name || fallbackDisplayName,
+        institution: (u.suggested_institution !== undefined && u.suggested_institution !== null) ? u.suggested_institution : shortInst,
         account_category: cat,
         owner_user_id: cat === 'PENSION' ? selfId : '',
         reason: 'Privat pension',
@@ -2696,29 +2724,19 @@ window.MinEkonomiImport = (() => {
     const profileCopy = JSON.parse(JSON.stringify(data.profile || {}));
     profileCopy.profile_json = profileCopy.profile_json || {};
     profileCopy.profile_json.column_map = profileCopy.profile_json.column_map || {};
+    if (!profileCopy.profile_json.column_map.account
+      && profileCopy.profile_json.account_source?.mode === 'COLUMN'
+      && profileCopy.profile_json.account_source?.column_name
+    ) {
+      profileCopy.profile_json.column_map.account = profileCopy.profile_json.account_source.column_name;
+    }
     profileCopy.profile_json.parsing_rules = profileCopy.profile_json.parsing_rules || {
       date_format: 'YYYY-MM-DD',
       decimal_separator: ',',
       invert_amount_sign: false,
     };
 
-    const selfId = Number(data.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
-    const memberPensionOnly = Boolean(data.member_pension_only_mode);
     const decisions = {};
-    for (const u of data.unknown_accounts || []) {
-      const cat = memberPensionOnly
-        ? 'PENSION'
-        : (u.suggested_account_category || data.suggested_account_category || 'LIQUID_BANK');
-      decisions[u.bidx] = {
-        action: 'CREATE_NEW',
-        target_account_id: '',
-        display_name: `${profileCopy.source_name || 'Konto'} ${u.label_masked || ''}`.trim(),
-        institution: profileCopy.source_name || '',
-        account_category: cat,
-        owner_user_id: cat === 'PENSION' ? selfId : '',
-        reason: 'Privat pension',
-      };
-    }
 
     state.universalGateModal = {
       step: data.requires_format_step ? 'A' : 'B',

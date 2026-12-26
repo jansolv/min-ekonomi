@@ -1139,6 +1139,201 @@ $assert($remQ === 0, '0 kvarvarande rader i import_staging_rows efter rollback')
 // Rulla tillbaka 13-kol batchen också så efterföljande kontroller inte påverkas
 $bankImport->rollbackBatch($ctxAdmin, (int) $commit13['batch_id']);
 
+echo "\n=== 5c. Avanza 13-kol 5 konton & 9 transaktionstyper + AI verbose source_name (v2.2.3) ===\n";
+// Ta bort 13-kol-raden ur import_profiles för att verifiera att inbyggd globalSystemProfileDefinitions()-fallback fungerar (0 AI-tokens)
+$pdo->exec("DELETE FROM import_profiles WHERE family_id IS NULL AND format_fingerprint = '{$fp13}'");
+
+$csvFullPath = $tmpStorage . '/tmp_uploads/transaktioner_5konton_9typer.csv';
+file_put_contents($csvFullPath, "\xEF\xBB\xBF" . implode("\n", [
+    'Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Transaktionsvaluta;Courtage;Valutakurs;Instrumentvaluta;ISIN;Resultat',
+    '2026-12-23;Mitt och Åsas sparkonto;Insättning;J Å SPARANDE;;;2000;SEK;;;;;',
+    '2026-12-23;Mitt pensionsspar;Insättning;Mitt pensionssparande;;;1500;SEK;;;;;',
+    '2026-12-22;6328575;Köp;JD.com ADR;107;26,455;-29963,23;SEK;74,76;10,558721;USD;US47215P1066;',
+    '2026-12-21;6328575;Sälj;JD.com ADR;-7;27,00;1880,00;SEK;10,00;10,558721;USD;US47215P1066;50,00',
+    '2026-12-20;6328575;Utdelning;JD.com ADR;100;0,50;500,00;SEK;0,00;10,000000;USD;US47215P1066;',
+    '2026-12-20;6328575;Utländsk källskatt;JD.com ADR;;;-75,00;SEK;0,00;10,000000;USD;US47215P1066;',
+    '2026-12-19;Bilspar;Återbetalning utländsk källskatt;JD.com ADR;;;25,00;SEK;0,00;10,000000;USD;US47215P1066;',
+    '2026-12-18;Mitt och Åsas konto;Utbetalning aktielån;Aktielån;;;42,50;SEK;;;;;',
+    '2026-12-17;Mitt pensionsspar;Avkastningsskatt;Schablonskatt;;;-120,00;SEK;;;;;',
+]));
+
+// Lägg även till Uttag för att täcka exakt alla 9 typer? Byt ej — lägg till 10:e raden Uttag (10 rader, 9 typer? Vi testar alla 9!)
+// Raderna ovan har: Insättning(2), Köp, Sälj, Utdelning, Utländsk källskatt, Återbetalning utländsk källskatt, Utbetalning aktielån, Avkastningsskatt + lägg till Uttag:
+file_put_contents($csvFullPath, file_get_contents($csvFullPath) . "\n2026-12-16;Mitt och Åsas sparkonto;Uttag;Överföring ut;;;-500,00;SEK;;;;;");
+
+$upFull = $gate->processUpload($ctxAdmin, $csvFullPath, 'transaktioner_5konton_9typer.csv');
+$assert(($upFull['match_type'] ?? '') === 'EXACT', '13-kol Avanza matchar global inbyggd mall även utan DB-rad (0 AI-tokens)');
+$assert(($upFull['unknown_transaction_types'] ?? []) === [], '0 okända transaktionstyper inkl. Återbetalning utländsk källskatt & Utbetalning aktielån');
+$assert((int) ($upFull['parse_stats']['valid_count'] ?? 0) === 10, '10/10 giltiga rader i 5-kontons CSV');
+
+// Verifiera ren förifyllning + stabil account_key på samtliga konton
+$fullDecisions = [];
+$prefillBad = 0;
+$seenAccountKeys = 0;
+foreach ($upFull['unknown_accounts'] as $ua) {
+    $ak = (string) ($ua['account_key'] ?? '');
+    if ($ak !== '') {
+        $seenAccountKeys++;
+    }
+    $sName = (string) ($ua['suggested_display_name'] ?? '');
+    $sInst = (string) ($ua['suggested_institution'] ?? '');
+    if (str_contains(mb_strtolower($sName, 'UTF-8'), 'bankfil') || str_contains(mb_strtolower($sInst, 'UTF-8'), 'bankfil')) {
+        $prefillBad++;
+    }
+    $lbl = (string) ($ua['label_masked'] ?? '');
+    if ($lbl === '****8575') {
+        $assert($sName === 'Avanza ****8575' && $sInst === 'Avanza', "Maskat numeriskt konto får ren förifyllning: '{$sName}' / '{$sInst}'");
+        // Skicka som MAP_EXISTING (alias) nycklat på account_key precis som import.js
+        $fullDecisions[$ak] = [
+            'action'              => 'MAP_EXISTING',
+            'account_key'         => $ak,
+            'bidx'                => $ua['bidx'],
+            'label_masked'        => $lbl,
+            'existing_account_id' => (int) $invAcc['id'],
+        ];
+    } elseif (str_contains(mb_strtolower($lbl, 'UTF-8'), 'pensionsspar')) {
+        $assert($sName === 'Mitt pensionsspar' && $sInst === 'Avanza', "Pensionskonto får ren förifyllning: '{$sName}' / '{$sInst}'");
+        $fullDecisions[$ak] = [
+            'action'           => 'CREATE_NEW',
+            'account_key'      => $ak,
+            'bidx'             => $ua['bidx'],
+            'label_masked'     => $lbl,
+            'new_account_name' => 'Mitt pensionsspar v223',
+            'institution'      => 'Avanza',
+            'account_category' => 'PENSION',
+            'owner_user_id'    => 1,
+        ];
+    } else {
+        $fullDecisions[$ak] = [
+            'action'           => 'CREATE_NEW',
+            'account_key'      => $ak,
+            'bidx'             => $ua['bidx'],
+            'label_masked'     => $lbl,
+            'display_name'     => $lbl . ' v223',
+            'institution'      => 'Avanza',
+            'account_category' => str_contains($lbl, 'sparkonto') ? 'LIQUID_BANK' : 'INVESTMENT',
+        ];
+    }
+}
+$assert($prefillBad === 0, 'Ingen förifyllning innehåller generiska beskrivningsmeningar');
+$assert($seenAccountKeys === count($upFull['unknown_accounts']), 'Samtliga okända konton har stabil account_key');
+
+$commitFull = $gate->confirmStagingSession($ctxAdmin, (string) $upFull['staging_token'], [
+    'account_decisions' => $fullDecisions,
+]);
+$assert((int) ($commitFull['inserted_new'] ?? 0) === 10, '5-kontons CSV med 9 transaktionstyper committade 10/10 rader');
+$assert((int) ($commitFull['quarantined_rows'] ?? -1) === 0, '5-kontons CSV gav 0 karantänrader');
+
+$bFullId = (int) $commitFull['batch_id'];
+$refundRow = $pdo->query("SELECT canonical_behavior_code, amount_sek FROM investment_transactions WHERE import_batch_id = {$bFullId} AND broker_type_raw = 'Återbetalning utländsk källskatt' LIMIT 1")->fetch();
+$assert(is_array($refundRow) && $refundRow['canonical_behavior_code'] === 'FOREIGN_TAX_REFUND' && $refundRow['amount_sek'] === '25.00', 'Återbetalning utländsk källskatt mappades till FOREIGN_TAX_REFUND (+25.00)');
+$lendingRow = $pdo->query("SELECT canonical_behavior_code, amount_sek FROM investment_transactions WHERE import_batch_id = {$bFullId} AND broker_type_raw = 'Utbetalning aktielån' LIMIT 1")->fetch();
+$assert(is_array($lendingRow) && $lendingRow['canonical_behavior_code'] === 'LENDING_INTEREST' && $lendingRow['amount_sek'] === '42.50', 'Utbetalning aktielån mappades till LENDING_INTEREST (+42.50)');
+
+$caeFull = (new \MinEkonomi\Services\Investments\CorporateActionEngine($pdo))->recalculateForFamily(1, true);
+$bilsparId = (int) $pdo->query("SELECT id FROM accounts WHERE family_id = 1 AND display_name = 'Bilspar v223' LIMIT 1")->fetchColumn();
+$bilsparTax = (string) ($caeFull['account_summaries'][$bilsparId]['taxes_sek'] ?? '0.00');
+$bilsparCash = (string) ($caeFull['account_summaries'][$bilsparId]['cash_balance_sek'] ?? '0.00');
+$assert(DecimalMath::compare($bilsparTax, '-25.00', 2) === 0 && DecimalMath::compare($bilsparCash, '25.00', 2) === 0, "CorporateActionEngine: FOREIGN_TAX_REFUND minskar taxes_sek (-25.00) och ökar kassa (+25.00)");
+
+$moaId = (int) $pdo->query("SELECT id FROM accounts WHERE family_id = 1 AND display_name = 'Mitt och Åsas konto v223' LIMIT 1")->fetchColumn();
+$moaCash = (string) ($caeFull['account_summaries'][$moaId]['cash_balance_sek'] ?? '0.00');
+$assert(DecimalMath::compare($moaCash, '42.50', 2) === 0, "CorporateActionEngine: LENDING_INTEREST ökar kassa (+42.50)");
+
+$bankImport->rollbackBatch($ctxAdmin, $bFullId);
+
+// Test 2: AI-vägen (simulerat okänt format med verbose AI source_name och account_name-alias)
+$assert(\MinEkonomi\Services\Import\UniversalImportGate::deriveShortInstitutionName(
+    'Bankfil med värdepappersaffärer (transaktioner)',
+    ['Datum', 'Konto', 'Typ av transaktion', 'Värdepapper/beskrivning', 'Courtage']
+) === 'Avanza', 'deriveShortInstitutionName normaliserar lång AI-mening till "Avanza"');
+$assert(\MinEkonomi\Services\Import\UniversalImportGate::deriveShortInstitutionName(
+    'Bankfil med värdepappersaffärer (transaktioner)',
+    ['Datum', 'Beskrivning', 'Belopp']
+) === '', 'deriveShortInstitutionName returnerar tom sträng för okänt generiskt format');
+
+$csvAiPath = $tmpStorage . '/tmp_uploads/avanza_ai_verbose.csv';
+file_put_contents($csvAiPath, "\xEF\xBB\xBF" . implode("\n", [
+    'Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Transaktionsvaluta;Courtage;Valutakurs;Instrumentvaluta;ISIN;Resultat;Notering',
+    '2026-12-22;9988776;Köp;Testbolag X;10;100,00;-1000,00;SEK;0,00;1,000000;SEK;SE0000999999;;AI-test',
+]));
+// Skapa staging-session via processUpload (AI ej konfigurerat -> manuell profil) och simulera verbose AI-förslag
+$upAi = $gate->processUpload($ctxAdmin, $csvAiPath, 'avanza_ai_verbose.csv');
+$aiTokenHash = hash('sha256', (string) $upAi['staging_token']);
+$simAiMeta = [
+    'profile' => [
+        'id'                 => null,
+        'family_id'          => 1,
+        'source_name'        => 'Bankfil med värdepappersaffärer (transaktioner)',
+        'file_kind'          => 'CSV',
+        'target_domain'      => 'INVESTMENT_TRANSACTIONS',
+        'format_fingerprint' => 'dummy-ai-fp',
+        'profile_json'       => [
+            'header_row_index' => 0,
+            'expected_headers' => ['Datum', 'Konto', 'Typ av transaktion', 'Värdepapper/beskrivning', 'Antal', 'Kurs', 'Belopp', 'Transaktionsvaluta', 'Courtage', 'Valutakurs', 'Instrumentvaluta', 'ISIN', 'Resultat', 'Notering'],
+            'column_map'       => [
+                'transaction_date'    => 'Datum',
+                'account_name'        => 'Konto',
+                'broker_type_raw'     => 'Typ av transaktion',
+                'instrument_name'     => 'Värdepapper/beskrivning',
+                'quantity'            => 'Antal',
+                'price_native'        => 'Kurs',
+                'amount_sek'          => 'Belopp',
+                'fee_sek'             => 'Courtage',
+                'instrument_currency' => 'Instrumentvaluta',
+                'fx_rate'             => 'Valutakurs',
+                'isin'                => 'ISIN',
+            ],
+            'parsing_rules'    => ['date_format' => 'YYYY-MM-DD', 'decimal_separator' => ',', 'invert_amount_sign' => false],
+            'account_source'   => ['mode' => 'COLUMN', 'column_name' => 'Konto'],
+            'value_mappings'   => [],
+        ],
+        'default_account_id' => null,
+        'is_verified'        => false,
+    ],
+    'requires_format_step' => true,
+    'requires_account_step' => true,
+];
+$pdo->prepare('UPDATE import_staging_sessions SET proposed_profile_json = ? WHERE token_hash = ?')
+    ->execute([json_encode($simAiMeta, JSON_UNESCAPED_UNICODE), $aiTokenHash]);
+
+$aiPreview = $gate->previewStagingSession($ctxAdmin, (string) $upAi['staging_token'], []);
+$aiUnk = $aiPreview['unknown_accounts'][0] ?? null;
+$assert($aiUnk !== null && ($aiUnk['suggested_institution'] ?? '') === 'Avanza', 'AI-vägen ger kort suggested_institution="Avanza" (inte lång beskrivning)');
+$assert($aiUnk !== null && ($aiUnk['suggested_display_name'] ?? '') === 'Avanza ****776' || ($aiUnk['suggested_display_name'] ?? '') === 'Avanza ****8776', 'AI-vägen ger rent kontonamn utan beskrivningsmening');
+
+// Ändra source_name till 'Avanza', skicka account_key och tomt account i column_map -> account_source måste bevaras!
+$commitAi = $gate->confirmStagingSession($ctxAdmin, (string) $upAi['staging_token'], [
+    'profile' => [
+        'source_name' => 'Avanza',
+        'column_map'  => [
+            'transaction_date' => 'Datum',
+            'broker_type_raw'  => 'Typ av transaktion',
+            'instrument_name'  => 'Värdepapper/beskrivning',
+            'quantity'         => 'Antal',
+            'price_native'     => 'Kurs',
+            'amount_sek'       => 'Belopp',
+            'account'          => '',
+        ],
+    ],
+    'account_decisions' => [
+        $aiUnk['account_key'] => [
+            'action'           => 'CREATE_NEW',
+            'account_key'      => $aiUnk['account_key'],
+            'bidx'             => $aiUnk['bidx'],
+            'label_masked'     => $aiUnk['label_masked'],
+            'display_name'     => 'Avanza AI 9988776',
+            'institution'      => 'Avanza',
+            'account_category' => 'INVESTMENT',
+        ],
+    ],
+]);
+$assert((int) ($commitAi['inserted_new'] ?? 0) === 1 && (int) ($commitAi['quarantined_rows'] ?? -1) === 0, 'AI-vägen committade 1/1 rad med 0 karantän även vid ändrat source_name & tomt account i column_map');
+$bankImport->rollbackBatch($ctxAdmin, (int) $commitAi['batch_id']);
+
+// Återställ 13-kol-raden i DB
+$stmtProf->execute(['Avanza', 'CSV', $fp13, 'INVESTMENT_TRANSACTIONS', $tx13ProfJson]);
+
 echo "\n=== 6. Statisk kontroll av Response::ok(..., <int>) ===\n";
 $apiPaths = [
     dirname(__DIR__) . '/public/api/pension/overview.php',

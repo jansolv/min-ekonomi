@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.26)
+# Användarguide: Min Ekonomi (v1.27)
 
-> **Version:** v1.26 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.27 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -237,3 +237,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.24 | 2026-12-26 | Uppdaterade Avsnitt 7 (v2.1.0): `FAMILY_ADMIN` kan nu välja **Alla innehav (batchar om upp till 4 bolag)** eller ett specifikt aktivt/indirekt/bevakat bolag samt tidsperiod **48 timmar (standard)** eller **7 dagar** vid manuellt nyhetssvep både på `/news` och i `/admin` → *Nyheter & Veckobrev*. |
 | v1.25 | 2026-12-26 | Uppdaterade Avsnitt 7 (**Fas 2.2 — v2.2.0**): konsoliderad Avanza-import via den enhetliga uppladdningen i `/import` (borttagen separat Avanza-flik, 11-kol Avanza CSV-stöd, *Ignorerade externa konton* under *Formatprofiler & Alias*, `FAMILY_MEMBER`-stöd för egna `PENSION`-konton), ny dedikerad vy **`/pension`** (*Översikt & Innehav* samt *Fullmakter & Delning* med `READ_ONLY`-fullmakter per konto eller alla egna), `Inkl. pension`-switch i Översikt samt 3-läges pensionsfilter i `/investments`. |
 | v1.26 | 2026-12-26 | Uppdaterade Avsnitt 5 & 7 (**v2.2.1**): stöd för Avanzas 13-kolumners UTF-8 BOM CSV (`Transaktionsvaluta`, `Valutakurs`, `Instrumentvaluta`, `Resultat`), automatisk paus i Steg A om en matchad profil tolkar `< 95 %` giltiga rader, ny knapp **Analysera format med AI** i Steg A (`FAMILY_ADMIN`) samt förtydligad rollback av karantänrader i `/import` → *Batchhistorik*. |
+| v1.27 | 2026-12-26 | Uppdaterade Avsnitt 5 & 7 (**v2.2.3**): förbättrad förifyllning i *Steg B* (kort banknamn och maskat kontonamn i stället för AI-beskrivning), stabil kontomatchning även om källnamn ändras i *Steg A*, automatisk 0-token-matchning av Avanzas 13-kolumners CSV samt stöd för **Återbetalning utländsk källskatt**. |

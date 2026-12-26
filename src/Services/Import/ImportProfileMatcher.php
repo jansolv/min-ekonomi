@@ -730,6 +730,76 @@ final class ImportProfileMatcher
             [
                 'source_name'   => 'Avanza',
                 'file_kind'     => 'CSV',
+                'target_domain' => 'INVESTMENT_TRANSACTIONS',
+                'headers'       => ['Datum', 'Konto', 'Typ av transaktion', 'Värdepapper/beskrivning', 'Antal', 'Kurs', 'Belopp', 'Courtage', 'Valuta', 'ISIN', 'Resultat'],
+                'profile_json'  => [
+                    'adapter'            => 'AVANZA',
+                    'header_row_index'   => 0,
+                    'expected_headers'   => ['Datum', 'Konto', 'Typ av transaktion', 'Värdepapper/beskrivning', 'Antal', 'Kurs', 'Belopp', 'Courtage', 'Valuta', 'ISIN', 'Resultat'],
+                    'column_map'         => [
+                        'transaction_date'    => 'Datum',
+                        'account'             => 'Konto',
+                        'broker_type_raw'     => 'Typ av transaktion',
+                        'instrument_name'     => 'Värdepapper/beskrivning',
+                        'quantity'            => 'Antal',
+                        'price_native'        => 'Kurs',
+                        'amount_sek'          => 'Belopp',
+                        'fee_sek'             => 'Courtage',
+                        'currency'            => 'Valuta',
+                        'isin'                => 'ISIN',
+                        'realized_result_sek' => 'Resultat',
+                    ],
+                    'parsing_rules'      => [
+                        'date_format'        => 'YYYY-MM-DD',
+                        'decimal_separator'  => ',',
+                        'invert_amount_sign' => false,
+                    ],
+                    'account_source'     => [
+                        'mode'        => 'COLUMN',
+                        'column_name' => 'Konto',
+                    ],
+                    'value_mappings'     => [],
+                ],
+            ],
+            [
+                'source_name'   => 'Avanza',
+                'file_kind'     => 'CSV',
+                'target_domain' => 'INVESTMENT_TRANSACTIONS',
+                'headers'       => ['Datum', 'Konto', 'Typ av transaktion', 'Värdepapper/beskrivning', 'Antal', 'Kurs', 'Belopp', 'Transaktionsvaluta', 'Courtage', 'Valutakurs', 'Instrumentvaluta', 'ISIN', 'Resultat'],
+                'profile_json'  => [
+                    'adapter'            => 'AVANZA',
+                    'header_row_index'   => 0,
+                    'expected_headers'   => ['Datum', 'Konto', 'Typ av transaktion', 'Värdepapper/beskrivning', 'Antal', 'Kurs', 'Belopp', 'Transaktionsvaluta', 'Courtage', 'Valutakurs', 'Instrumentvaluta', 'ISIN', 'Resultat'],
+                    'column_map'         => [
+                        'transaction_date'     => 'Datum',
+                        'account'              => 'Konto',
+                        'broker_type_raw'      => 'Typ av transaktion',
+                        'instrument_name'      => 'Värdepapper/beskrivning',
+                        'quantity'             => 'Antal',
+                        'price_native'         => 'Kurs',
+                        'amount_sek'           => 'Belopp',
+                        'transaction_currency' => 'Transaktionsvaluta',
+                        'fee_sek'              => 'Courtage',
+                        'fx_rate'              => 'Valutakurs',
+                        'instrument_currency'  => 'Instrumentvaluta',
+                        'isin'                 => 'ISIN',
+                        'realized_result_sek'  => 'Resultat',
+                    ],
+                    'parsing_rules'      => [
+                        'date_format'        => 'YYYY-MM-DD',
+                        'decimal_separator'  => ',',
+                        'invert_amount_sign' => false,
+                    ],
+                    'account_source'     => [
+                        'mode'        => 'COLUMN',
+                        'column_name' => 'Konto',
+                    ],
+                    'value_mappings'     => [],
+                ],
+            ],
+            [
+                'source_name'   => 'Avanza',
+                'file_kind'     => 'CSV',
                 'target_domain' => 'INVESTMENT_POSITIONS',
                 'headers'       => ['Konto', 'Namn', 'Volym', 'GAV', 'Marknadsvärde', 'Valuta', 'ISIN', 'Typ'],
                 'profile_json'  => [
@@ -795,7 +865,57 @@ final class ImportProfileMatcher
              END ASC, last_used_at DESC, id DESC'
         );
         $stmt->execute([':fid' => $familyId, ':fk' => $fileKind]);
-        return array_map([$this, 'hydrateProfileRow'], $stmt->fetchAll());
+        $hydrated = array_map([$this, 'hydrateProfileRow'], $stmt->fetchAll());
+
+        // Samla alla globala fingeravtryck som finns i DB (inkl. inaktiverade is_verified = 0)
+        // så manuell inaktivering i /sysadmin alltid respekteras.
+        $existingGlobalFps = [];
+        try {
+            $gStmt = $this->pdo->prepare(
+                'SELECT format_fingerprint FROM import_profiles WHERE family_id IS NULL AND file_kind = :fk'
+            );
+            $gStmt->execute([':fk' => $fileKind]);
+            foreach ($gStmt->fetchAll(PDO::FETCH_COLUMN) as $fpVal) {
+                if (is_string($fpVal) && $fpVal !== '') {
+                    $existingGlobalFps[$fpVal] = true;
+                }
+            }
+        } catch (\Throwable) {
+            // Ignorera i isolerade tester utan kolumnen
+        }
+
+        // Lägg inbyggda CSV/XLSX-systemmallar (t.ex. Avanza 13-kolumners CSV) som fallback
+        // om de ännu inte hunnit seedas via SQL-migrering i produktionsdatabasen.
+        foreach (self::globalSystemProfileDefinitions() as $def) {
+            if (strtoupper((string) ($def['file_kind'] ?? '')) !== strtoupper($fileKind)) {
+                continue;
+            }
+            $fp = (string) ($def['format_fingerprint'] ?? '');
+            if ($fp === '' || isset($existingGlobalFps[$fp])) {
+                continue;
+            }
+            $hydrated[] = [
+                'id'                     => null,
+                'family_id'              => null,
+                'is_global'              => true,
+                'has_global_match'       => false,
+                'source_name'            => (string) $def['source_name'],
+                'file_kind'              => (string) $def['file_kind'],
+                'target_domain'          => (string) $def['target_domain'],
+                'format_fingerprint'     => $fp,
+                'profile_json'           => $def['profile_json'],
+                'default_account_id'     => null,
+                'default_account_name'   => null,
+                'default_account_masked' => null,
+                'is_verified'            => true,
+                'alias_count'            => 0,
+                'last_used_at'           => null,
+                'created_at'             => '',
+                'updated_at'             => '',
+            ];
+        }
+
+        return $hydrated;
     }
 
     /**

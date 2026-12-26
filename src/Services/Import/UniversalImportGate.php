@@ -74,6 +74,36 @@ final class UniversalImportGate
     }
 
     /**
+     * Härleder ett kort, användbart institutnamn för förifyllning i Steg B.
+     * Filtrerar bort långa generiska AI-beskrivningar som "Bankfil med värdepappersaffärer (transaktioner)".
+     *
+     * @param list<string> $headers
+     */
+    public static function deriveShortInstitutionName(?string $sourceName, array $headers = []): string
+    {
+        $lowerHeaders = [];
+        foreach ($headers as $h) {
+            $n = BankRowNormalizer::normalizeHeader((string) $h);
+            if ($n !== '') {
+                $lowerHeaders[$n] = true;
+            }
+        }
+        $looksAvanza = isset($lowerHeaders['värdepapper/beskrivning'], $lowerHeaders['typ av transaktion'], $lowerHeaders['courtage']);
+
+        $trimmed = trim((string) ($sourceName ?? ''));
+        $lower = mb_strtolower($trimmed, 'UTF-8');
+        $isGeneric = $trimmed === ''
+            || mb_strlen($trimmed, 'UTF-8') > 28
+            || preg_match('/(bankfil|värdepappersaffärer|transaktioner|kontoutdrag|export|fil\s+med|okänd\s+källa|manuell\s+källa)/iu', $lower) === 1;
+
+        if ($isGeneric) {
+            return $looksAvanza ? 'Avanza' : '';
+        }
+
+        return $trimmed;
+    }
+
+    /**
      * Tar emot en uppladdad temporär fil, raderar alltid originalfilen i try ... finally,
      * och routar enligt tvåspårsmodellen:
      *   - Spår 1 (.csv, .xlsx, .xlsm, .txt): formatprofiler + auto-commit eller gate
@@ -585,6 +615,7 @@ final class UniversalImportGate
 
         $effectiveFallbackAcctId = $fallbackAcctId ?? $acctEval['default_account_id'];
         $unresolvedValidRows = 0;
+        $unresolvedLabels = [];
         foreach ($finalParse['rows'] as $fRow) {
             if (!empty($fRow['ignored']) || empty($fRow['valid'])) {
                 continue;
@@ -594,13 +625,21 @@ final class UniversalImportGate
                 : ($effectiveFallbackAcctId !== null ? (int) $effectiveFallbackAcctId : 0);
             if ($rowAcctId <= 0) {
                 $unresolvedValidRows++;
+                $lbl = trim((string) ($fRow['account_label_masked'] ?? ''));
+                if ($lbl !== '') {
+                    $unresolvedLabels[$lbl] = $lbl;
+                }
             }
         }
         if ($unresolvedValidRows > 0) {
+            $detailSuffix = $unresolvedLabels !== []
+                ? ' Saknade konton: ' . implode(', ', array_slice(array_values($unresolvedLabels), 0, 8)) . '.'
+                : ' (Inga konton detekterades i filen — kontrollera kontokolumnen i Steg A.)';
             throw new RuntimeException(
                 sprintf(
-                    'Importen stoppades: %d giltiga rader saknar kopplat målkonto. Gå till Steg B och välj eller skapa konto för samtliga konton i filen.',
-                    $unresolvedValidRows
+                    'Importen stoppades: %d giltiga rader saknar kopplat målkonto. Gå till Steg B och välj eller skapa konto för samtliga konton i filen.%s',
+                    $unresolvedValidRows,
+                    $detailSuffix
                 ),
                 422
             );
@@ -937,18 +976,36 @@ final class UniversalImportGate
                 }
 
                 $resolutionMap[$bidx] = (int) $acctRow['id'];
+                if (!empty($da['account_key'])) {
+                    $resolutionMap[(string) $da['account_key']] = (int) $acctRow['id'];
+                }
                 $known[] = [
                     'bidx'             => $bidx,
+                    'account_key'      => (string) ($da['account_key'] ?? ''),
                     'account_id'       => (int) $acctRow['id'],
                     'account_category' => $matchedCat,
                     'display_name'     => (string) $acctRow['display_name'],
                     'row_count'        => $da['row_count'],
                 ];
             } else {
-                $isPensionHint = self::looksLikePensionAccountName((string) ($da['raw_identifier'] ?? ''))
-                    || self::looksLikePensionAccountName((string) ($da['label_masked'] ?? ''));
+                $rawIdStr = (string) ($da['raw_identifier'] ?? '');
+                $lblStr = trim((string) ($da['label_masked'] ?? ''));
+                $isPensionHint = self::looksLikePensionAccountName($rawIdStr)
+                    || self::looksLikePensionAccountName($lblStr);
+                $expectedHeaders = is_array($profile['profile_json']['expected_headers'] ?? null)
+                    ? $profile['profile_json']['expected_headers']
+                    : [];
+                $shortInst = self::deriveShortInstitutionName($sourceName, $expectedHeaders);
+                $isMaskedNumeric = str_starts_with($lblStr, '****');
+                $suggestedName = $isMaskedNumeric && $shortInst !== ''
+                    ? ($shortInst . ' ' . $lblStr)
+                    : $lblStr;
+
+                $da['account_key'] = (string) ($da['account_key'] ?? CanonicalImportDispatcher::computeStableAccountKey($familyId, $rawIdStr));
+                $da['display_label'] = $lblStr;
                 $da['suggested_account_category'] = $isPensionHint ? 'PENSION' : $defaultCat;
-                $da['suggested_display_name'] = trim((string) ($da['label_masked'] ?? ''));
+                $da['suggested_display_name'] = $suggestedName;
+                $da['suggested_institution'] = $shortInst;
                 $unknown[] = $da;
             }
         }
@@ -1032,10 +1089,17 @@ final class UniversalImportGate
         if (isset($adjusted['column_map']) && is_array($adjusted['column_map'])) {
             $cleanMap = [];
             foreach ($adjusted['column_map'] as $k => $v) {
+                $keyStr = (string) $k;
                 if (is_int($v) && $v >= 0) {
-                    $cleanMap[(string) $k] = $v;
+                    $cleanMap[$keyStr] = $v;
                 } elseif (is_string($v) && trim($v) !== '') {
-                    $cleanMap[(string) $k] = trim(BankRowNormalizer::stripBom($v));
+                    $cleanMap[$keyStr] = trim(BankRowNormalizer::stripBom($v));
+                }
+            }
+            // Normalisera kontokolumn-alias till kanoniska 'account'
+            foreach (['account_ref', 'account_name', 'external_account_ref', 'account_number'] as $acctAliasKey) {
+                if (isset($cleanMap[$acctAliasKey]) && !isset($cleanMap['account'])) {
+                    $cleanMap['account'] = $cleanMap[$acctAliasKey];
                 }
             }
             $pJson['column_map'] = $cleanMap;
@@ -1058,20 +1122,16 @@ final class UniversalImportGate
         }
         if (isset($adjusted['column_map']) && is_array($adjusted['column_map'])) {
             $acctColVal = $pJson['column_map']['account'] ?? null;
-            $curMode = strtoupper((string) ($pJson['account_source']['mode'] ?? 'NONE'));
             $hasExplicitMetadata = isset($adjusted['account_source'])
                 && is_array($adjusted['account_source'])
                 && strtoupper((string) ($adjusted['account_source']['mode'] ?? '')) === 'METADATA_CELL';
-            if (!$hasExplicitMetadata) {
-                if (is_int($acctColVal) || (is_string($acctColVal) && trim($acctColVal) !== '')) {
-                    $pJson['account_source'] = [
-                        'mode'        => 'COLUMN',
-                        'column_name' => is_int($acctColVal) ? (string) $acctColVal : trim($acctColVal),
-                    ];
-                } elseif (array_key_exists('account', $adjusted['column_map']) && $curMode === 'COLUMN') {
-                    $pJson['account_source'] = ['mode' => 'NONE'];
-                }
+            if (!$hasExplicitMetadata && (is_int($acctColVal) || (is_string($acctColVal) && trim($acctColVal) !== ''))) {
+                $pJson['account_source'] = [
+                    'mode'        => 'COLUMN',
+                    'column_name' => is_int($acctColVal) ? (string) $acctColVal : trim($acctColVal),
+                ];
             }
+            // Bevara befintlig account_source (mode = COLUMN) om klienten bara råkade skicka tom account i column_map
         }
         $profile['profile_json'] = $pJson;
         return $profile;
@@ -1183,10 +1243,13 @@ final class UniversalImportGate
     {
         return array_map(static fn (array $a): array => [
             'bidx'                       => (string) $a['bidx'],
+            'account_key'                => (string) ($a['account_key'] ?? ''),
+            'display_label'              => (string) ($a['display_label'] ?? $a['label_masked']),
             'label_masked'               => (string) $a['label_masked'],
             'row_count'                  => (int) $a['row_count'],
             'suggested_account_category' => (string) ($a['suggested_account_category'] ?? 'LIQUID_BANK'),
             'suggested_display_name'     => (string) ($a['suggested_display_name'] ?? $a['label_masked']),
+            'suggested_institution'      => (string) ($a['suggested_institution'] ?? ''),
             'suggested_owner_user_id'    => $defaultOwnerUserId,
         ], $accounts);
     }
@@ -1813,9 +1876,14 @@ final class UniversalImportGate
     ): array {
         $explicitResolutionMap = [];
 
+        $byAccountKey = [];
         $byLabelLower = [];
         $labelCounts = [];
         foreach ($rawAcctByBidx as $rk => $da) {
+            $ak = (string) ($da['account_key'] ?? '');
+            if ($ak !== '') {
+                $byAccountKey[$ak] = (string) $rk;
+            }
             $lbl = mb_strtolower(trim((string) ($da['label_masked'] ?? '')), 'UTF-8');
             if ($lbl !== '') {
                 $labelCounts[$lbl] = ($labelCounts[$lbl] ?? 0) + 1;
@@ -1823,39 +1891,59 @@ final class UniversalImportGate
             }
         }
 
-        foreach ($accountDecisions as $bidx => $decision) {
+        foreach ($accountDecisions as $mapKey => $decision) {
             if (!is_array($decision)) {
                 continue;
             }
             $resolvedKey = null;
-            if (isset($rawAcctByBidx[$bidx])) {
-                $resolvedKey = (string) $bidx;
-            } elseif (isset($decision['label_masked']) && is_string($decision['label_masked'])) {
-                $lblKey = mb_strtolower(trim($decision['label_masked']), 'UTF-8');
-                if ($lblKey !== '' && ($labelCounts[$lblKey] ?? 0) === 1 && isset($byLabelLower[$lblKey])) {
-                    $resolvedKey = $byLabelLower[$lblKey];
+            $candAcctKey = trim((string) ($decision['account_key'] ?? $decision['external_ref'] ?? $decision['source_ref'] ?? ''));
+            $candBidx = trim((string) ($decision['bidx'] ?? ''));
+            $mapKeyStr = (string) $mapKey;
+
+            if ($candAcctKey !== '' && isset($byAccountKey[$candAcctKey])) {
+                $resolvedKey = $byAccountKey[$candAcctKey];
+            } elseif (isset($byAccountKey[$mapKeyStr])) {
+                $resolvedKey = $byAccountKey[$mapKeyStr];
+            } elseif ($candBidx !== '' && isset($rawAcctByBidx[$candBidx])) {
+                $resolvedKey = $candBidx;
+            } elseif (isset($rawAcctByBidx[$mapKeyStr])) {
+                $resolvedKey = $mapKeyStr;
+            } else {
+                $candLabel = trim((string) ($decision['label_masked'] ?? $decision['display_label'] ?? ''));
+                if ($candLabel !== '') {
+                    $lblKey = mb_strtolower($candLabel, 'UTF-8');
+                    if (($labelCounts[$lblKey] ?? 0) === 1 && isset($byLabelLower[$lblKey])) {
+                        $resolvedKey = $byLabelLower[$lblKey];
+                    }
                 }
             }
             if ($resolvedKey === null) {
                 continue;
             }
-            $action = strtoupper(trim((string) ($decision['action'] ?? '')));
+            $action = strtoupper(trim((string) ($decision['action'] ?? $decision['decision'] ?? '')));
             $rawId = (string) $rawAcctByBidx[$resolvedKey]['raw_identifier'];
             $maskedLabel = (string) $rawAcctByBidx[$resolvedKey]['label_masked'];
+            $resolvedAcctKey = (string) ($rawAcctByBidx[$resolvedKey]['account_key'] ?? '');
             $bidx = $resolvedKey;
 
-            if ($action === 'LINK_EXISTING' || $action === 'LINK_EXISTING_ACCOUNT') {
-                $targetId = (int) ($decision['target_account_id'] ?? 0);
+            if (in_array($action, ['LINK_EXISTING', 'MAP_EXISTING', 'LINK_EXISTING_ACCOUNT'], true)) {
+                $targetId = (int) ($decision['target_account_id'] ?? $decision['account_id'] ?? $decision['existing_account_id'] ?? 0);
                 if ($targetId <= 0) {
                     throw new InvalidArgumentException('Välj ett befintligt målkonto för kontot "' . $maskedLabel . '" i Steg B.');
                 }
                 $this->assertImportTargetAccountAllowed($ctx, $targetId, 'Målkontot för koppling tillhör inte din familj.');
                 $this->upsertAccountAlias($familyId, $targetId, $sourceName, (string) $bidx, $maskedLabel);
                 $explicitResolutionMap[(string) $bidx] = $targetId;
+                if ($resolvedAcctKey !== '') {
+                    $explicitResolutionMap[$resolvedAcctKey] = $targetId;
+                }
             } elseif ($action === 'CREATE_NEW' || $action === 'ADD_FAMILY_ACCOUNT') {
-                $displayName = trim((string) ($decision['display_name'] ?? ''));
+                $displayName = trim((string) ($decision['display_name'] ?? $decision['new_account_name'] ?? ''));
                 if ($displayName === '') {
-                    $displayName = $sourceName . ' ' . $maskedLabel;
+                    $shortInstFallback = self::deriveShortInstitutionName($sourceName);
+                    $displayName = str_starts_with($maskedLabel, '****') && $shortInstFallback !== ''
+                        ? ($shortInstFallback . ' ' . $maskedLabel)
+                        : $maskedLabel;
                 }
                 $cat = strtoupper(trim((string) ($decision['account_category'] ?? 'LIQUID_BANK')));
                 if (!in_array($cat, ImportFormatAnalyzer::VALID_ACCOUNT_CATEGORIES, true)) {
@@ -1880,9 +1968,10 @@ final class UniversalImportGate
                 } elseif (!$ctx->isFamilyAdmin()) {
                     throw new RuntimeException('Som familjemedlem kan du endast skapa egna privata pensionskonton (PENSION).', 403);
                 }
-                $inst = trim((string) ($decision['institution'] ?? $sourceName));
+                $shortInstFallback = self::deriveShortInstitutionName($sourceName);
+                $inst = trim((string) ($decision['institution'] ?? $shortInstFallback));
                 if ($inst === '') {
-                    $inst = $sourceName;
+                    $inst = $shortInstFallback !== '' ? $shortInstFallback : 'Övrigt';
                 }
 
                 $encNum = $this->crypto->isNumericAccountIdentifier($rawId)
@@ -1933,7 +2022,10 @@ final class UniversalImportGate
                 $newAcctId = (int) $this->pdo->lastInsertId();
                 $this->upsertAccountAlias($familyId, $newAcctId, $sourceName, (string) $bidx, $maskedLabel);
                 $explicitResolutionMap[(string) $bidx] = $newAcctId;
-            } elseif ($action === 'IGNORE_PERMANENT') {
+                if ($resolvedAcctKey !== '') {
+                    $explicitResolutionMap[$resolvedAcctKey] = $newAcctId;
+                }
+            } elseif ($action === 'IGNORE_PERMANENT' || $action === 'IGNORE') {
                 $reason = mb_substr(trim((string) ($decision['reason'] ?? 'Ignorerat via importgate')), 0, 160);
                 $chkIgn = $this->pdo->prepare(
                     'SELECT id FROM ignored_external_accounts WHERE family_id = :fid AND account_number_bidx = :bidx LIMIT 1'
@@ -1956,6 +2048,9 @@ final class UniversalImportGate
                     ]);
                 }
                 $explicitResolutionMap[(string) $bidx] = 0;
+                if ($resolvedAcctKey !== '') {
+                    $explicitResolutionMap[$resolvedAcctKey] = 0;
+                }
             }
         }
 
