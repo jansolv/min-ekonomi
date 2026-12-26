@@ -12,6 +12,7 @@ use MinEkonomi\Core\Database;
 use MinEkonomi\Core\PiiScrubber;
 use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use MinEkonomi\Services\AI\MindStudioClient;
 use PDO;
 use RuntimeException;
@@ -39,6 +40,7 @@ final class UniversalImportGate
     private ImportProfileMatcher $matcher;
     private ImportFormatAnalyzer $analyzer;
     private CanonicalImportDispatcher $dispatcher;
+    private AccountVisibilityService $visibility;
 
     public function __construct(
         ?PDO $pdo = null,
@@ -52,6 +54,23 @@ final class UniversalImportGate
         $this->matcher = new ImportProfileMatcher($this->pdo);
         $this->analyzer = new ImportFormatAnalyzer($this->pdo, $aiClient);
         $this->dispatcher = new CanonicalImportDispatcher($this->pdo, $this->crypto);
+        $this->visibility = new AccountVisibilityService($this->pdo);
+    }
+
+    public static function looksLikePensionAccountName(?string $name): bool
+    {
+        if ($name === null || trim($name) === '') {
+            return false;
+        }
+        return preg_match('/(pension|tjänstepension|tjanstepension|avtalspension|inkomstpension|premiepension|\bips\b|\bppm\b)/iu', $name) === 1;
+    }
+
+    public static function defaultCategoryForDomain(string $targetDomain): string
+    {
+        $dom = strtoupper(trim($targetDomain));
+        return in_array($dom, ['INVESTMENT_TRANSACTIONS', 'INVESTMENT_POSITIONS'], true)
+            ? 'INVESTMENT'
+            : 'LIQUID_BANK';
     }
 
     /**
@@ -179,13 +198,21 @@ final class UniversalImportGate
             }
         }
 
-        // Konto-gate + minnesparsning
+        // Konto-gate + minnesparsning (respekterar ägarskap för privata pensionskonton)
         $sourceName = (string) ($profile['source_name'] ?? 'Okänd källa');
+        $targetDomain = (string) ($profile['target_domain'] ?? 'BANK_TRANSACTIONS');
         $fallbackAcctId = isset($profile['default_account_id']) && (int) $profile['default_account_id'] > 0
             ? (int) $profile['default_account_id']
             : null;
+        if ($fallbackAcctId !== null && $this->isOtherMembersPensionAccount($familyId, $ctx->userId, $fallbackAcctId)) {
+            $fallbackAcctId = null;
+        }
         $preParse = $this->dispatcher->parseWithProfile($familyId, $extracted, $profile, [], $fallbackAcctId);
-        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId);
+        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId, $ctx->userId, $targetDomain);
+
+        if (!$requiresFormatConfirmation) {
+            $suggestedAccountCategory = self::defaultCategoryForDomain($targetDomain);
+        }
 
         // Parsa om med upplösta konton (inkl. ignorerade konton)
         $resolvedParse = $this->dispatcher->parseWithProfile(
@@ -303,14 +330,22 @@ final class UniversalImportGate
 
         $sessionId = (int) $this->pdo->lastInsertId();
 
+        $canConfirm = $ctx->isFamilyAdmin() || !$requiresFormatConfirmation;
+        $memberPensionOnlyMode = !$ctx->isFamilyAdmin();
+
         return [
             'status'                     => 'NEEDS_CONFIRMATION',
             'staging_session_id'         => $sessionId,
             'staging_token'              => $rawToken,
-            'can_confirm'                => $ctx->isFamilyAdmin(),
+            'can_confirm'                => $canConfirm,
+            'member_pension_only_mode'   => $memberPensionOnlyMode,
+            'current_user_id'            => $ctx->userId,
+            'family_members'             => $this->visibility->listActiveFamilyMembers($familyId),
             'rb_message'                 => $ctx->isFamilyAdmin()
                 ? null
-                : 'Filen kräver ny formatprofil eller nytt konto och väntar nu på bekräftelse av Familjeadministratör.',
+                : ($requiresFormatConfirmation
+                    ? 'Nytt filformat kräver bekräftelse av Familjeadministratör innan import.'
+                    : 'Som familjemedlem kan du importera och skapa dina egna privata pensionskonton (PENSION). Delade familjekonton kräver Familjeadministratör.'),
             'filename'                   => $extracted['filename_clean'],
             'file_kind'                  => $extracted['file_kind'],
             'source_deleted'             => !is_file($tmpFilePath),
@@ -334,10 +369,10 @@ final class UniversalImportGate
                 'validity_pct'    => $resolvedParse['validity_pct'],
             ],
             'unknown_transaction_types'  => $resolvedParse['unknown_transaction_types'],
-            'unknown_accounts'           => $this->stripRawIdentifiers($acctEval['unknown_accounts']),
+            'unknown_accounts'           => $this->stripRawIdentifiers($acctEval['unknown_accounts'], $ctx->userId),
             'known_accounts_count'       => count($acctEval['known_accounts']),
             'ignored_rows_count'         => $resolvedParse['ignored_count'],
-            'family_accounts'            => $this->loadFamilyAccountsForUi($familyId),
+            'family_accounts'            => $this->loadFamilyAccountsForUi($familyId, $ctx->userId, $ctx->isFamilyAdmin()),
             'snapshot_date_resolved'     => $resolvedParse['snapshot_date_resolved'],
             'expires_at'                 => $expiresAt,
             'ai_error'                   => $aiError,
@@ -361,7 +396,7 @@ final class UniversalImportGate
         $proposedMeta = is_array($session['proposed_profile_json']) ? $session['proposed_profile_json'] : [];
 
         if (($proposedMeta['extraction_mode'] ?? '') === 'AI_DOCUMENT') {
-            return $this->previewAiDocumentSession($familyId, $proposedMeta, $payload, $adjustedProfile);
+            return $this->previewAiDocumentSession($familyId, $proposedMeta, $payload, $adjustedProfile, $ctx->userId);
         }
 
         $extracted = $payload['extracted'];
@@ -369,13 +404,14 @@ final class UniversalImportGate
 
         $mergedProfile = $this->mergeAdjustedProfile($baseProfile, $adjustedProfile, $extracted);
         $sourceName = (string) ($mergedProfile['source_name'] ?? 'Okänd källa');
+        $targetDomain = (string) ($mergedProfile['target_domain'] ?? 'BANK_TRANSACTIONS');
         $fallbackAcctId = isset($mergedProfile['default_account_id']) && (int) $mergedProfile['default_account_id'] > 0
             ? (int) $mergedProfile['default_account_id']
             : null;
         $overrideSnapDate = isset($adjustedProfile['snapshot_date']) ? (string) $adjustedProfile['snapshot_date'] : null;
 
         $preParse = $this->dispatcher->parseWithProfile($familyId, $extracted, $mergedProfile, [], $fallbackAcctId, $overrideSnapDate);
-        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $mergedProfile, $fallbackAcctId);
+        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $mergedProfile, $fallbackAcctId, $ctx->userId, $targetDomain);
         $parsed = $this->dispatcher->parseWithProfile($familyId, $extracted, $mergedProfile, $acctEval['resolution_map'], $acctEval['default_account_id'], $overrideSnapDate);
 
         $headerIdx = (int) ($mergedProfile['profile_json']['header_row_index'] ?? 0);
@@ -392,7 +428,7 @@ final class UniversalImportGate
                 'validity_pct'    => $parsed['validity_pct'],
             ],
             'unknown_transaction_types' => $parsed['unknown_transaction_types'],
-            'unknown_accounts'          => $this->stripRawIdentifiers($acctEval['unknown_accounts']),
+            'unknown_accounts'          => $this->stripRawIdentifiers($acctEval['unknown_accounts'], $ctx->userId),
             'needs_default_account'     => $acctEval['needs_default_account'],
             'snapshot_date_resolved'    => $parsed['snapshot_date_resolved'],
         ];
@@ -410,10 +446,6 @@ final class UniversalImportGate
         string $stagingToken,
         array $confirmPayload
     ): array {
-        if (!$ctx->isFamilyAdmin()) {
-            throw new RuntimeException('Endast Familjeadministratör kan bekräfta nya formatprofiler eller kontobeslut.');
-        }
-
         $familyId = $ctx->requireFamilyId();
         $session = $this->loadActiveSession($familyId, $stagingToken);
         $payload = $this->crypto->decryptJsonPayload($familyId, (string) $session['payload_enc'], 'import_staging');
@@ -423,16 +455,25 @@ final class UniversalImportGate
             return $this->confirmAiDocumentSession($ctx, $session, $proposedMeta, $payload, $confirmPayload);
         }
 
+        $isAdmin = $ctx->isFamilyAdmin();
+        if (!$isAdmin && !empty($proposedMeta['requires_format_step'])) {
+            throw new RuntimeException('Endast Familjeadministratör kan bekräfta nya formatprofiler.', 403);
+        }
+        if (!$isAdmin && (!empty($confirmPayload['save_profile']) || !empty($confirmPayload['save_default_account']))) {
+            throw new RuntimeException('Endast Familjeadministratör kan spara formatprofiler eller standardkonton.', 403);
+        }
+
         $extracted = $payload['extracted'];
         $baseProfile = is_array($proposedMeta['profile'] ?? null) ? $proposedMeta['profile'] : [];
 
-        $adjustedProfile = is_array($confirmPayload['profile'] ?? null) ? $confirmPayload['profile'] : [];
+        $adjustedProfile = $isAdmin && is_array($confirmPayload['profile'] ?? null) ? $confirmPayload['profile'] : [];
         $profile = $this->mergeAdjustedProfile($baseProfile, $adjustedProfile, $extracted);
         $sourceName = (string) ($profile['source_name'] ?? 'Okänd källa');
+        $targetDomain = (string) ($profile['target_domain'] ?? 'BANK_TRANSACTIONS');
         $overrideSnapDate = isset($confirmPayload['snapshot_date']) ? (string) $confirmPayload['snapshot_date'] : null;
 
-        // Spara ev. transaktionstypsmappningar från UI
-        $txTypeMappings = is_array($confirmPayload['transaction_type_mappings'] ?? null)
+        // Spara ev. transaktionstypsmappningar från UI (endast FAMILY_ADMIN)
+        $txTypeMappings = $isAdmin && is_array($confirmPayload['transaction_type_mappings'] ?? null)
             ? $confirmPayload['transaction_type_mappings']
             : [];
         if ($txTypeMappings !== []) {
@@ -448,11 +489,7 @@ final class UniversalImportGate
             : (isset($profile['default_account_id']) && (int) $profile['default_account_id'] > 0 ? (int) $profile['default_account_id'] : null);
 
         if ($fallbackAcctId !== null) {
-            $chk = $this->pdo->prepare('SELECT id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
-            $chk->execute([':aid' => $fallbackAcctId, ':fid' => $familyId]);
-            if ($chk->fetch() === false) {
-                throw new InvalidArgumentException('Valt målkonto tillhör inte din familj.');
-            }
+            $this->assertImportTargetAccountAllowed($ctx, $fallbackAcctId, 'Valt målkonto tillhör inte din familj.');
         }
 
         // Hämta råa kontoidentifierare från den krypterade staging-sessionen
@@ -462,95 +499,13 @@ final class UniversalImportGate
             $rawAcctByBidx[$da['bidx']] = $da;
         }
 
-        // Verkställ kontobeslut (LINK_EXISTING / CREATE_NEW / IGNORE_PERMANENT)
+        // Verkställ kontobeslut (LINK_EXISTING / CREATE_NEW / IGNORE_PERMANENT) med strikt pensions-RBAC
         $accountDecisions = is_array($confirmPayload['account_decisions'] ?? null) ? $confirmPayload['account_decisions'] : [];
-        $explicitResolutionMap = [];
+        $explicitResolutionMap = $this->applyAccountDecisions($ctx, $familyId, $sourceName, $accountDecisions, $rawAcctByBidx);
 
-        foreach ($accountDecisions as $bidx => $decision) {
-            if (!is_array($decision) || !isset($rawAcctByBidx[$bidx])) {
-                continue;
-            }
-            $action = strtoupper(trim((string) ($decision['action'] ?? '')));
-            $rawId = (string) $rawAcctByBidx[$bidx]['raw_identifier'];
-            $maskedLabel = (string) $rawAcctByBidx[$bidx]['label_masked'];
-
-            if ($action === 'LINK_EXISTING' || $action === 'LINK_EXISTING_ACCOUNT') {
-                $targetId = (int) ($decision['target_account_id'] ?? 0);
-                $chk = $this->pdo->prepare('SELECT id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
-                $chk->execute([':aid' => $targetId, ':fid' => $familyId]);
-                if ($chk->fetch() === false) {
-                    throw new InvalidArgumentException('Målkontot för koppling tillhör inte din familj.');
-                }
-                $this->upsertAccountAlias($familyId, $targetId, $sourceName, $bidx, $maskedLabel);
-                $explicitResolutionMap[$bidx] = $targetId;
-            } elseif ($action === 'CREATE_NEW' || $action === 'ADD_FAMILY_ACCOUNT') {
-                $displayName = trim((string) ($decision['display_name'] ?? ''));
-                if ($displayName === '') {
-                    $displayName = $sourceName . ' ' . $maskedLabel;
-                }
-                $cat = strtoupper(trim((string) ($decision['account_category'] ?? 'LIQUID_BANK')));
-                if (!in_array($cat, ImportFormatAnalyzer::VALID_ACCOUNT_CATEGORIES, true)) {
-                    $cat = 'LIQUID_BANK';
-                }
-                $inst = trim((string) ($decision['institution'] ?? $sourceName));
-                if ($inst === '') {
-                    $inst = $sourceName;
-                }
-
-                $encNum = $this->crypto->isNumericAccountIdentifier($rawId)
-                    ? $this->crypto->encryptAccountNumber($familyId, $rawId)
-                    : null;
-                $this->pdo->prepare(
-                    'INSERT INTO accounts (
-                        family_id, account_category, institution, display_name,
-                        account_number_enc, account_number_bidx, account_number_masked,
-                        currency, opening_balance_sek, include_in_net_worth, is_active
-                     ) VALUES (
-                        :fid, :cat, :inst, :name,
-                        :enc, :bidx, :masked,
-                        \'SEK\', 0.00, 1, 1
-                     )'
-                )->execute([
-                    ':fid'    => $familyId,
-                    ':cat'    => $cat,
-                    ':inst'   => mb_substr($inst, 0, 80),
-                    ':name'   => mb_substr($displayName, 0, 120),
-                    ':enc'    => $encNum,
-                    ':bidx'   => $bidx,
-                    ':masked' => $maskedLabel,
-                ]);
-                $newAcctId = (int) $this->pdo->lastInsertId();
-                $this->upsertAccountAlias($familyId, $newAcctId, $sourceName, $bidx, $maskedLabel);
-                $explicitResolutionMap[$bidx] = $newAcctId;
-            } elseif ($action === 'IGNORE_PERMANENT') {
-                $reason = mb_substr(trim((string) ($decision['reason'] ?? 'Ignorerat via importgate')), 0, 160);
-                $chkIgn = $this->pdo->prepare(
-                    'SELECT id FROM ignored_external_accounts WHERE family_id = :fid AND account_number_bidx = :bidx LIMIT 1'
-                );
-                $chkIgn->execute([':fid' => $familyId, ':bidx' => $bidx]);
-                if ($chkIgn->fetchColumn() === false) {
-                    $this->pdo->prepare(
-                        'INSERT INTO ignored_external_accounts (
-                            family_id, institution, account_number_bidx, label_masked, reason, created_by_user_id
-                         ) VALUES (
-                            :fid, :inst, :bidx, :lbl, :reason, :uid
-                         )'
-                    )->execute([
-                        ':fid'    => $familyId,
-                        ':inst'   => mb_substr($sourceName, 0, 80),
-                        ':bidx'   => $bidx,
-                        ':lbl'    => $maskedLabel,
-                        ':reason' => $reason !== '' ? $reason : null,
-                        ':uid'    => $ctx->userId,
-                    ]);
-                }
-                $explicitResolutionMap[$bidx] = 0;
-            }
-        }
-
-        // Spara formatprofil om begärt
-        $saveProfile = !empty($confirmPayload['save_profile']);
-        $saveDefaultAccount = !empty($confirmPayload['save_default_account']);
+        // Spara formatprofil om begärt (endast FAMILY_ADMIN)
+        $saveProfile = $isAdmin && !empty($confirmPayload['save_profile']);
+        $saveDefaultAccount = $isAdmin && !empty($confirmPayload['save_default_account']);
         $headerIdx = (int) ($profile['profile_json']['header_row_index'] ?? 0);
         $actualHeaders = ImportProfileMatcher::extractHeadersAtRow($extracted['rows'], $headerIdx);
         $profile['profile_json']['expected_headers'] = $actualHeaders;
@@ -572,7 +527,7 @@ final class UniversalImportGate
             $saved = $this->matcher->saveProfile($ctx, [
                 'source_name'        => $sourceName,
                 'file_kind'          => (string) $extracted['file_kind'],
-                'target_domain'      => (string) $profile['target_domain'],
+                'target_domain'      => $targetDomain,
                 'format_fingerprint' => $profile['format_fingerprint'],
                 'profile_json'       => $profile['profile_json'],
                 'default_account_id' => $saveDefaultAccount ? $fallbackAcctId : null,
@@ -584,8 +539,17 @@ final class UniversalImportGate
         }
 
         // Utvärdera slutlig kontoresolution
-        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId);
+        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId, $ctx->userId, $targetDomain);
         $finalResMap = array_merge($acctEval['resolution_map'], $explicitResolutionMap);
+
+        // För FAMILY_MEMBER: tillåt slutlig import enbart till egna PENSION-konton (eller ignorerade rader)
+        if (!$isAdmin) {
+            foreach ($finalResMap as $mappedAid) {
+                if ((int) $mappedAid > 0) {
+                    $this->assertMemberOwnsPensionAccount($ctx, (int) $mappedAid);
+                }
+            }
+        }
 
         $finalParse = $this->dispatcher->parseWithProfile(
             $familyId,
@@ -697,11 +661,16 @@ final class UniversalImportGate
         string $sourceName,
         array $detectedAccounts,
         array $profile,
-        ?int $fallbackAcctId
+        ?int $fallbackAcctId,
+        ?int $currentUserId = null,
+        string $targetDomain = 'BANK_TRANSACTIONS'
     ): array {
         $resolutionMap = [];
         $known = [];
         $unknown = [];
+        $hasOwnerCol = $this->visibility->hasOwnerColumn();
+        $ownerSel = $hasOwnerCol ? ', owner_user_id' : ', NULL AS owner_user_id';
+        $defaultCat = self::defaultCategoryForDomain($targetDomain);
 
         $ignoredStmt = $this->pdo->prepare(
             'SELECT id, label_masked FROM ignored_external_accounts WHERE family_id = :fid AND account_number_bidx = :bidx LIMIT 1'
@@ -710,13 +679,13 @@ final class UniversalImportGate
             'SELECT account_id FROM account_import_aliases WHERE family_id = :fid AND alias_bidx = :bidx LIMIT 1'
         );
         $acctByBidxStmt = $this->pdo->prepare(
-            'SELECT id, display_name, account_number_masked, account_category FROM accounts WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1 LIMIT 1'
+            "SELECT id, display_name, account_number_masked, account_category{$ownerSel} FROM accounts WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1 LIMIT 1"
         );
         $legacyAliasStmt = $this->pdo->prepare(
             "SELECT canonical_field FROM column_header_aliases WHERE family_id = :fid AND source_profile = 'AVANZA_ACCOUNT_ALIAS' AND source_header = :bidx AND is_active = 1 LIMIT 1"
         );
         $acctByIdStmt = $this->pdo->prepare(
-            'SELECT id, display_name, account_number_masked, account_category FROM accounts WHERE id = :id AND family_id = :fid AND is_active = 1 LIMIT 1'
+            "SELECT id, display_name, account_number_masked, account_category{$ownerSel} FROM accounts WHERE id = :id AND family_id = :fid AND is_active = 1 LIMIT 1"
         );
 
         foreach ($detectedAccounts as $da) {
@@ -775,14 +744,26 @@ final class UniversalImportGate
             }
 
             if (is_array($acctRow)) {
+                $matchedCat = strtoupper((string) ($acctRow['account_category'] ?? ''));
+                $matchedOwnerId = $acctRow['owner_user_id'] !== null ? (int) $acctRow['owner_user_id'] : 0;
+                // Blockera import till annan familjemedlems privata pensionskonto utan att avslöja namn/saldo
+                if ($matchedCat === 'PENSION' && $currentUserId !== null && $matchedOwnerId !== $currentUserId) {
+                    throw new RuntimeException('Filen innehåller ett privat pensionskonto som tillhör en annan familjemedlem och kan inte importeras av dig.', 403);
+                }
+
                 $resolutionMap[$bidx] = (int) $acctRow['id'];
                 $known[] = [
-                    'bidx'         => $bidx,
-                    'account_id'   => (int) $acctRow['id'],
-                    'display_name' => (string) $acctRow['display_name'],
-                    'row_count'    => $da['row_count'],
+                    'bidx'             => $bidx,
+                    'account_id'       => (int) $acctRow['id'],
+                    'account_category' => $matchedCat,
+                    'display_name'     => (string) $acctRow['display_name'],
+                    'row_count'        => $da['row_count'],
                 ];
             } else {
+                $isPensionHint = self::looksLikePensionAccountName((string) ($da['raw_identifier'] ?? ''))
+                    || self::looksLikePensionAccountName((string) ($da['label_masked'] ?? ''));
+                $da['suggested_account_category'] = $isPensionHint ? 'PENSION' : $defaultCat;
+                $da['suggested_display_name'] = trim((string) ($da['label_masked'] ?? ''));
                 $unknown[] = $da;
             }
         }
@@ -995,34 +976,112 @@ final class UniversalImportGate
      * @param list<array<string, mixed>> $accounts
      * @return list<array<string, mixed>>
      */
-    private function stripRawIdentifiers(array $accounts): array
+    private function stripRawIdentifiers(array $accounts, ?int $defaultOwnerUserId = null): array
     {
         return array_map(static fn (array $a): array => [
-            'bidx'         => (string) $a['bidx'],
-            'label_masked' => (string) $a['label_masked'],
-            'row_count'    => (int) $a['row_count'],
+            'bidx'                       => (string) $a['bidx'],
+            'label_masked'               => (string) $a['label_masked'],
+            'row_count'                  => (int) $a['row_count'],
+            'suggested_account_category' => (string) ($a['suggested_account_category'] ?? 'LIQUID_BANK'),
+            'suggested_display_name'     => (string) ($a['suggested_display_name'] ?? $a['label_masked']),
+            'suggested_owner_user_id'    => $defaultOwnerUserId,
         ], $accounts);
     }
 
     /**
      * @return list<array<string, mixed>>
      */
-    private function loadFamilyAccountsForUi(int $familyId): array
+    private function loadFamilyAccountsForUi(int $familyId, ?int $userId = null, bool $isAdmin = true): array
     {
+        $hasOwner = $this->visibility->hasOwnerColumn();
+        $visibleIds = $this->visibility->getVisibleAccountIds($familyId, $userId, 'include', false);
+        if ($visibleIds === []) {
+            return [];
+        }
+        $ownerSel = $hasOwner ? ', owner_user_id' : ', NULL AS owner_user_id';
+        $ph = implode(',', array_fill(0, count($visibleIds), '?'));
         $stmt = $this->pdo->prepare(
-            'SELECT id, account_category, institution, display_name, account_number_masked
+            "SELECT id, account_category, institution, display_name, account_number_masked{$ownerSel}
              FROM accounts
-             WHERE family_id = :fid AND is_active = 1
-             ORDER BY display_name ASC'
+             WHERE family_id = ? AND is_active = 1 AND id IN ({$ph})
+             ORDER BY display_name ASC"
         );
-        $stmt->execute([':fid' => $familyId]);
-        return array_map(static fn (array $r): array => [
-            'id'                    => (int) $r['id'],
-            'account_category'      => (string) $r['account_category'],
-            'institution'           => (string) $r['institution'],
-            'display_name'          => (string) $r['display_name'],
-            'account_number_masked' => $r['account_number_masked'] !== null ? (string) $r['account_number_masked'] : null,
-        ], $stmt->fetchAll());
+        $stmt->execute(array_merge([$familyId], $visibleIds));
+        $out = [];
+        foreach ($stmt->fetchAll() as $r) {
+            $cat = strtoupper((string) $r['account_category']);
+            $ownerId = $r['owner_user_id'] !== null ? (int) $r['owner_user_id'] : null;
+            // Exponera aldrig annans PENSION-konto (inte ens via fullmakt) som importmål
+            if ($cat === 'PENSION' && $userId !== null && $ownerId !== $userId) {
+                continue;
+            }
+            if (!$isAdmin && $cat !== 'PENSION') {
+                continue;
+            }
+            $out[] = [
+                'id'                    => (int) $r['id'],
+                'account_category'      => $cat,
+                'owner_user_id'         => $ownerId,
+                'is_owner'              => $cat === 'PENSION' && $userId !== null && $ownerId === $userId,
+                'institution'           => (string) $r['institution'],
+                'display_name'          => (string) $r['display_name'],
+                'account_number_masked' => $r['account_number_masked'] !== null ? (string) $r['account_number_masked'] : null,
+            ];
+        }
+        return $out;
+    }
+
+    private function isOtherMembersPensionAccount(int $familyId, int $userId, int $accountId): bool
+    {
+        if (!$this->visibility->hasOwnerColumn()) {
+            return false;
+        }
+        $stmt = $this->pdo->prepare('SELECT account_category, owner_user_id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
+        $stmt->execute([':aid' => $accountId, ':fid' => $familyId]);
+        $row = $stmt->fetch();
+        if (!is_array($row)) {
+            return false;
+        }
+        return strtoupper((string) $row['account_category']) === 'PENSION' && (int) ($row['owner_user_id'] ?? 0) !== $userId;
+    }
+
+    private function assertImportTargetAccountAllowed(TenantContext $ctx, int $accountId, string $notFoundMsg): void
+    {
+        $familyId = $ctx->requireFamilyId();
+        $hasOwner = $this->visibility->hasOwnerColumn();
+        $ownerSel = $hasOwner ? ', owner_user_id' : ', NULL AS owner_user_id';
+        $chk = $this->pdo->prepare("SELECT id, account_category{$ownerSel} FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1");
+        $chk->execute([':aid' => $accountId, ':fid' => $familyId]);
+        $row = $chk->fetch();
+        if (!is_array($row)) {
+            throw new InvalidArgumentException($notFoundMsg);
+        }
+        $cat = strtoupper((string) $row['account_category']);
+        $ownerId = $row['owner_user_id'] !== null ? (int) $row['owner_user_id'] : 0;
+        if ($cat === 'PENSION' && $ownerId !== $ctx->userId) {
+            throw new RuntimeException('Du kan inte importera till en annan familjemedlems privata pensionskonto.', 403);
+        }
+        if (!$ctx->isFamilyAdmin() && $cat !== 'PENSION') {
+            throw new RuntimeException('Som familjemedlem kan du endast importera till dina egna privata pensionskonton.', 403);
+        }
+    }
+
+    private function assertMemberOwnsPensionAccount(TenantContext $ctx, int $accountId): void
+    {
+        $familyId = $ctx->requireFamilyId();
+        $hasOwner = $this->visibility->hasOwnerColumn();
+        $ownerSel = $hasOwner ? ', owner_user_id' : ', NULL AS owner_user_id';
+        $chk = $this->pdo->prepare("SELECT account_category{$ownerSel} FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1");
+        $chk->execute([':aid' => $accountId, ':fid' => $familyId]);
+        $row = $chk->fetch();
+        if (!is_array($row)) {
+            throw new RuntimeException('Åtkomst nekad till målkontot.', 403);
+        }
+        $cat = strtoupper((string) $row['account_category']);
+        $ownerId = $row['owner_user_id'] !== null ? (int) $row['owner_user_id'] : 0;
+        if ($cat !== 'PENSION' || $ownerId !== $ctx->userId) {
+            throw new RuntimeException('Som familjemedlem kan du endast importera till dina egna privata pensionskonton.', 403);
+        }
     }
 
     // =========================================================================
@@ -1077,7 +1136,7 @@ final class UniversalImportGate
             $gateReasons[] = 'AI-osäkerhet: ' . $u;
         }
 
-        $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $rows, $docAcctId, $docAcctName, $suggestedCategory);
+        $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $rows, $docAcctId, $docAcctName, $suggestedCategory, $ctx->userId);
         if ($acctEval['unknown_accounts'] !== []) {
             $gateReasons[] = sprintf(
                 '%d nya eller okända konton hittades i dokumentet och kräver beslut.',
@@ -1154,10 +1213,13 @@ final class UniversalImportGate
             'extraction_mode'            => 'AI_DOCUMENT',
             'staging_session_id'         => $sessionId,
             'staging_token'              => $rawToken,
-            'can_confirm'                => $ctx->isFamilyAdmin(),
+            'can_confirm'                => true,
+            'member_pension_only_mode'   => !$ctx->isFamilyAdmin(),
+            'current_user_id'            => $ctx->userId,
+            'family_members'             => $this->visibility->listActiveFamilyMembers($familyId),
             'rb_message'                 => $ctx->isFamilyAdmin()
                 ? null
-                : 'AI-extraherade dokument väntar på bekräftelse av Familjeadministratör innan de sparas.',
+                : 'Som familjemedlem kan du importera och skapa dina egna privata pensionskonton (PENSION). Delade familjekonton kräver Familjeadministratör.',
             'filename'                   => (string) $extracted['filename_clean'],
             'file_kind'                  => (string) $extracted['file_kind'],
             'mime_type'                  => (string) $extracted['mime_type'],
@@ -1182,9 +1244,9 @@ final class UniversalImportGate
             'parse_stats'                => $parseStats,
             'known_accounts'             => $acctEval['known_accounts'],
             'known_accounts_count'       => count($acctEval['known_accounts']),
-            'unknown_accounts'           => $this->stripAiAccountRawIdentifiers($acctEval['unknown_accounts']),
+            'unknown_accounts'           => $this->stripAiAccountRawIdentifiers($acctEval['unknown_accounts'], $ctx->userId),
             'ignored_accounts'           => $acctEval['ignored_accounts'],
-            'family_accounts'            => $this->loadFamilyAccountsForUi($familyId),
+            'family_accounts'            => $this->loadFamilyAccountsForUi($familyId, $ctx->userId, $ctx->isFamilyAdmin()),
             'expires_at'                 => $expiresAt,
         ];
     }
@@ -1201,7 +1263,8 @@ final class UniversalImportGate
         int $familyId,
         array $proposedMeta,
         array $payload,
-        array $input
+        array $input,
+        ?int $currentUserId = null
     ): array {
         $sourceName = isset($input['source_name']) && trim((string) $input['source_name']) !== ''
             ? mb_substr(PiiScrubber::scrubString(trim((string) $input['source_name'])), 0, 80)
@@ -1232,7 +1295,7 @@ final class UniversalImportGate
         $effectiveRows = AiDocumentExtractor::sanitizeRows($mergedInputRows, $targetDomain, $snapshotDate, $invertSign);
         $balanceCheck = AiDocumentExtractor::verifyRunningBalances($effectiveRows, $targetDomain);
         $parseStats = self::computeAiRowStats($effectiveRows);
-        $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $effectiveRows, $docAcctId, $docAcctName, $suggestedCategory);
+        $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $effectiveRows, $docAcctId, $docAcctName, $suggestedCategory, $currentUserId);
 
         $gateReasons = [
             'AI-extraherat dokument kräver alltid mänsklig granskning och bekräftelse innan import (FR-4.4).',
@@ -1272,7 +1335,7 @@ final class UniversalImportGate
             'gate_reasons'          => array_values(array_unique($gateReasons)),
             'known_accounts'        => $acctEval['known_accounts'],
             'known_accounts_count'  => count($acctEval['known_accounts']),
-            'unknown_accounts'      => $this->stripAiAccountRawIdentifiers($acctEval['unknown_accounts']),
+            'unknown_accounts'      => $this->stripAiAccountRawIdentifiers($acctEval['unknown_accounts'], $currentUserId),
             'ignored_accounts'      => $acctEval['ignored_accounts'],
             'needs_default_account' => $acctEval['needs_default_account'],
         ];
@@ -1339,14 +1402,10 @@ final class UniversalImportGate
             ? (int) $confirmPayload['default_account_id']
             : null;
         if ($fallbackAcctId !== null) {
-            $chk = $this->pdo->prepare('SELECT id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
-            $chk->execute([':aid' => $fallbackAcctId, ':fid' => $familyId]);
-            if ($chk->fetch() === false) {
-                throw new InvalidArgumentException('Valt målkonto tillhör inte din familj.');
-            }
+            $this->assertImportTargetAccountAllowed($ctx, $fallbackAcctId, 'Valt målkonto tillhör inte din familj.');
         }
 
-        $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $sanitizedRows, $docAcctId, $docAcctName, $suggestedCategory);
+        $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $sanitizedRows, $docAcctId, $docAcctName, $suggestedCategory, $ctx->userId);
         $rawAcctByBidx = $acctEval['detected_by_bidx'];
         if (isset($payload['bidx_to_raw']) && is_array($payload['bidx_to_raw'])) {
             foreach ($payload['bidx_to_raw'] as $bidx => $rawId) {
@@ -1374,6 +1433,14 @@ final class UniversalImportGate
             $finalResMap,
             $fallbackAcctId
         );
+
+        if (!$ctx->isFamilyAdmin()) {
+            foreach ($finalResMap as $mappedAid) {
+                if ((int) $mappedAid > 0) {
+                    $this->assertMemberOwnsPensionAccount($ctx, (int) $mappedAid);
+                }
+            }
+        }
 
         // Validera att åtminstone en icke-ignorerad rad har ett upplöst konto
         $hasRoutedRow = false;
@@ -1445,7 +1512,8 @@ final class UniversalImportGate
         array $rows,
         ?string $docAcctId,
         ?string $docAcctName,
-        string $suggestedCategory
+        string $suggestedCategory,
+        ?int $currentUserId = null
     ): array {
         $detected = [];
         $bidxToRaw = [];
@@ -1488,7 +1556,8 @@ final class UniversalImportGate
             $sourceName,
             array_values($detected),
             ['profile_json' => ['account_source' => ['mode' => $detected === [] ? 'NONE' : 'COLUMN']]],
-            null
+            null,
+            $currentUserId
         );
 
         $ignoredList = [];
@@ -1504,10 +1573,13 @@ final class UniversalImportGate
 
         $enrichedUnknown = [];
         foreach ($eval['unknown_accounts'] as $ua) {
+            $isPensionHint = self::looksLikePensionAccountName((string) ($docAcctName ?? ''))
+                || self::looksLikePensionAccountName((string) ($ua['raw_identifier'] ?? ''))
+                || self::looksLikePensionAccountName((string) ($ua['label_masked'] ?? ''));
             $enrichedUnknown[] = array_merge($ua, [
                 'suggested_display_name'     => $docAcctName !== null && $docAcctName !== '' ? $docAcctName : ($sourceName . ' ' . $ua['label_masked']),
                 'suggested_institution'      => $sourceName,
-                'suggested_account_category' => $suggestedCategory,
+                'suggested_account_category' => $isPensionHint ? 'PENSION' : $suggestedCategory,
             ]);
         }
 
@@ -1548,11 +1620,7 @@ final class UniversalImportGate
 
             if ($action === 'LINK_EXISTING' || $action === 'LINK_EXISTING_ACCOUNT') {
                 $targetId = (int) ($decision['target_account_id'] ?? 0);
-                $chk = $this->pdo->prepare('SELECT id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
-                $chk->execute([':aid' => $targetId, ':fid' => $familyId]);
-                if ($chk->fetch() === false) {
-                    throw new InvalidArgumentException('Målkontot för koppling tillhör inte din familj.');
-                }
+                $this->assertImportTargetAccountAllowed($ctx, $targetId, 'Målkontot för koppling tillhör inte din familj.');
                 $this->upsertAccountAlias($familyId, $targetId, $sourceName, (string) $bidx, $maskedLabel);
                 $explicitResolutionMap[(string) $bidx] = $targetId;
             } elseif ($action === 'CREATE_NEW' || $action === 'ADD_FAMILY_ACCOUNT') {
@@ -1564,6 +1632,25 @@ final class UniversalImportGate
                 if (!in_array($cat, ImportFormatAnalyzer::VALID_ACCOUNT_CATEGORIES, true)) {
                     $cat = 'LIQUID_BANK';
                 }
+                $ownerUserId = null;
+                if ($cat === 'PENSION') {
+                    if (!$this->visibility->hasOwnerColumn()) {
+                        throw new RuntimeException('Databasschemat saknar stöd för pensionskonton (owner_user_id). Kör Fas 2.2-migreringen.', 500);
+                    }
+                    $reqOwner = $decision['owner_user_id'] ?? null;
+                    $hasReqOwner = $reqOwner !== null && $reqOwner !== '';
+                    if ($ctx->isFamilyAdmin()) {
+                        $ownerUserId = $hasReqOwner ? (int) $reqOwner : $ctx->userId;
+                    } else {
+                        if ($hasReqOwner && (int) $reqOwner !== $ctx->userId) {
+                            throw new RuntimeException('Som familjemedlem kan du endast skapa pensionskonton åt dig själv.', 403);
+                        }
+                        $ownerUserId = $ctx->userId;
+                    }
+                    $this->visibility->assertActiveFamilyMember($familyId, $ownerUserId);
+                } elseif (!$ctx->isFamilyAdmin()) {
+                    throw new RuntimeException('Som familjemedlem kan du endast skapa egna privata pensionskonton (PENSION).', 403);
+                }
                 $inst = trim((string) ($decision['institution'] ?? $sourceName));
                 if ($inst === '') {
                     $inst = $sourceName;
@@ -1572,25 +1659,48 @@ final class UniversalImportGate
                 $encNum = $this->crypto->isNumericAccountIdentifier($rawId)
                     ? $this->crypto->encryptAccountNumber($familyId, $rawId)
                     : null;
-                $this->pdo->prepare(
-                    'INSERT INTO accounts (
-                        family_id, account_category, institution, display_name,
-                        account_number_enc, account_number_bidx, account_number_masked,
-                        currency, opening_balance_sek, include_in_net_worth, is_active
-                     ) VALUES (
-                        :fid, :cat, :inst, :name,
-                        :enc, :bidx, :masked,
-                        \'SEK\', 0.00, 1, 1
-                     )'
-                )->execute([
-                    ':fid'    => $familyId,
-                    ':cat'    => $cat,
-                    ':inst'   => mb_substr($inst, 0, 80),
-                    ':name'   => mb_substr($displayName, 0, 120),
-                    ':enc'    => $encNum,
-                    ':bidx'   => (string) $bidx,
-                    ':masked' => $maskedLabel,
-                ]);
+                if ($this->visibility->hasOwnerColumn()) {
+                    $this->pdo->prepare(
+                        'INSERT INTO accounts (
+                            family_id, account_category, owner_user_id, institution, display_name,
+                            account_number_enc, account_number_bidx, account_number_masked,
+                            currency, opening_balance_sek, include_in_net_worth, is_active
+                         ) VALUES (
+                            :fid, :cat, :owner_uid, :inst, :name,
+                            :enc, :bidx, :masked,
+                            \'SEK\', 0.00, 1, 1
+                         )'
+                    )->execute([
+                        ':fid'       => $familyId,
+                        ':cat'       => $cat,
+                        ':owner_uid' => $ownerUserId,
+                        ':inst'      => mb_substr($inst, 0, 80),
+                        ':name'      => mb_substr($displayName, 0, 120),
+                        ':enc'       => $encNum,
+                        ':bidx'      => (string) $bidx,
+                        ':masked'    => $maskedLabel,
+                    ]);
+                } else {
+                    $this->pdo->prepare(
+                        'INSERT INTO accounts (
+                            family_id, account_category, institution, display_name,
+                            account_number_enc, account_number_bidx, account_number_masked,
+                            currency, opening_balance_sek, include_in_net_worth, is_active
+                         ) VALUES (
+                            :fid, :cat, :inst, :name,
+                            :enc, :bidx, :masked,
+                            \'SEK\', 0.00, 1, 1
+                         )'
+                    )->execute([
+                        ':fid'    => $familyId,
+                        ':cat'    => $cat,
+                        ':inst'   => mb_substr($inst, 0, 80),
+                        ':name'   => mb_substr($displayName, 0, 120),
+                        ':enc'    => $encNum,
+                        ':bidx'   => (string) $bidx,
+                        ':masked' => $maskedLabel,
+                    ]);
+                }
                 $newAcctId = (int) $this->pdo->lastInsertId();
                 $this->upsertAccountAlias($familyId, $newAcctId, $sourceName, (string) $bidx, $maskedLabel);
                 $explicitResolutionMap[(string) $bidx] = $newAcctId;
@@ -1831,7 +1941,7 @@ final class UniversalImportGate
      * @param list<array<string, mixed>> $accounts
      * @return list<array<string, mixed>>
      */
-    private function stripAiAccountRawIdentifiers(array $accounts): array
+    private function stripAiAccountRawIdentifiers(array $accounts, ?int $defaultOwnerUserId = null): array
     {
         return array_map(static fn (array $a): array => [
             'bidx'                       => (string) $a['bidx'],
@@ -1840,6 +1950,7 @@ final class UniversalImportGate
             'suggested_display_name'     => (string) ($a['suggested_display_name'] ?? ''),
             'suggested_institution'      => (string) ($a['suggested_institution'] ?? ''),
             'suggested_account_category' => (string) ($a['suggested_account_category'] ?? 'LIQUID_BANK'),
+            'suggested_owner_user_id'    => $defaultOwnerUserId,
         ], $accounts);
     }
 

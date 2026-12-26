@@ -44,8 +44,16 @@ window.MinEkonomiApp = (() => {
       label: 'Investeringar',
       phase: 'Fas 1.4',
       title: 'Investeringsportfölj',
-      desc: 'Här följer du familjens inkluderade Avanza-konton (helt isolerade från privata pensionskonton), GAV, realiserat/orealiserat resultat, utdelningar och utveckling mot OMXSPI.',
+      desc: 'Här följer du familjens investeringskonton (med valfritt 3-läges pensionsfilter), GAV, realiserat/orealiserat resultat, utdelningar och utveckling mot OMXSPI.',
       icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6" />',
+    },
+    {
+      path: '/pension',
+      label: 'Pension',
+      phase: 'Fas 2.2',
+      title: 'Pensionsöversikt',
+      desc: 'Dedikerad "Endast pension"-vy för dina privata pensionskonton och konton med beviljad läsfullmakt (strikt privata som standard).',
+      icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />',
     },
     {
       path: '/news',
@@ -58,9 +66,9 @@ window.MinEkonomiApp = (() => {
     {
       path: '/import',
       label: 'Import & Avstämning',
-      phase: 'v1.0',
+      phase: 'v2.2',
       title: 'Import & Avstämning',
-      desc: 'Enhetlig tvåspårsimport (CSV/Excel med formatprofiler + PDF/skärmdumpar med AI-extraktion och bcmath-saldokontroll), Avanza-pensionsfilter, karantän och rollback.',
+      desc: 'Enhetlig tvåspårsimport för bank, Avanza, pension och kontosaldon (CSV/Excel med formatprofiler + PDF/skärmdumpar med AI-extraktion och bcmath-saldokontroll), karantän och rollback.',
       icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />',
     },
     {
@@ -905,6 +913,14 @@ window.MinEkonomiApp = (() => {
       } else {
         window.MinEkonomiInvestments.mount(pageContent, assetDetailMatch ? Number(assetDetailMatch[1]) : null);
       }
+    } else if (activePath === '/pension') {
+      if (!user.active_family_id) {
+        renderPlaceholderView(pageContent, currentNav);
+      } else if (window.MinEkonomiPension) {
+        window.MinEkonomiPension.mount(pageContent);
+      } else {
+        renderPlaceholderView(pageContent, currentNav);
+      }
     } else if (activePath === '/news') {
       if (!user.active_family_id) {
         renderPlaceholderView(pageContent, currentNav);
@@ -1016,7 +1032,7 @@ window.MinEkonomiApp = (() => {
       return;
     }
 
-    const allowedPaths = ['/', '/transactions', '/budget', '/investments', '/news', '/import', '/chat', '/admin', '/sysadmin'];
+    const allowedPaths = ['/', '/transactions', '/budget', '/investments', '/pension', '/news', '/import', '/chat', '/admin', '/sysadmin'];
     const isAssetDetail = /^\/investments\/asset\/\d+$/.test(path);
     const normalized = (allowedPaths.includes(path) || isAssetDetail) ? path : '/';
     renderShell(normalized);

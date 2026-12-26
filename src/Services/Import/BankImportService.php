@@ -239,7 +239,7 @@ final class BankImportService
      *
      * @return list<array<string, mixed>>
      */
-    public function listBatches(int $familyId, int $limit = 30): array
+    public function listBatches(int $familyId, int $limit = 30, ?int $userId = null): array
     {
         $limit = max(1, min(100, $limit));
         $stmt = $this->pdo->prepare(
@@ -250,17 +250,28 @@ final class BankImportService
              FROM import_batches b
              LEFT JOIN accounts a ON a.id = b.account_id AND a.family_id = b.family_id
              WHERE b.family_id = :fid
-               AND b.source_type IN ('SKANDIABANKEN_XLSX', 'SKANDIABANKEN_CSV', 'GENERIC_CSV', 'PDF_TEXT', 'ACCOUNT_BALANCES', 'UNIVERSAL_IMPORT', 'AI_DOCUMENT', 'VISION_OCR')
+               AND b.source_type IN ('SKANDIABANKEN_XLSX', 'SKANDIABANKEN_CSV', 'GENERIC_CSV', 'PDF_TEXT', 'ACCOUNT_BALANCES', 'UNIVERSAL_IMPORT', 'AI_DOCUMENT', 'VISION_OCR', 'AVANZA_TRANSACTIONS', 'AVANZA_POSITIONS')
              ORDER BY b.created_at DESC, b.id DESC
              LIMIT {$limit}"
         );
         $stmt->execute([':fid' => $familyId]);
+        $rows = $stmt->fetchAll();
 
-        return array_map(static function (array $r): array {
+        $hiddenPensionSet = [];
+        if ($userId !== null) {
+            $hiddenPensionSet = array_flip((new \MinEkonomi\Services\Accounts\AccountVisibilityService($this->pdo))->getHiddenPensionAccountIds($familyId, $userId));
+        }
+
+        $out = [];
+        foreach ($rows as $r) {
+            $aid = $r['account_id'] !== null ? (int) $r['account_id'] : null;
+            if ($aid !== null && isset($hiddenPensionSet[$aid])) {
+                continue;
+            }
             $summary = is_string($r['summary_json']) ? json_decode($r['summary_json'], true) : null;
-            return [
+            $out[] = [
                 'id'                    => (int) $r['id'],
-                'account_id'            => $r['account_id'] !== null ? (int) $r['account_id'] : null,
+                'account_id'            => $aid,
                 'account_display_name'  => $r['account_display_name'] !== null ? (string) $r['account_display_name'] : null,
                 'account_number_masked' => $r['account_number_masked'] !== null ? (string) $r['account_number_masked'] : null,
                 'source_type'           => (string) $r['source_type'],
@@ -275,7 +286,8 @@ final class BankImportService
                 'rolled_back_at'        => $r['rolled_back_at'] !== null ? (string) $r['rolled_back_at'] : null,
                 'created_at'            => (string) $r['created_at'],
             ];
-        }, $stmt->fetchAll());
+        }
+        return $out;
     }
 
     /**
@@ -544,7 +556,7 @@ final class BankImportService
                 } catch (\Throwable) {
                 }
 
-                if ($isAvanzaBatch) {
+                if ($isAvanzaBatch || ($isUniversalBatch && ($deletedInvestmentTx > 0 || $deletedPositionSnaps > 0))) {
                     $delStaging = $tx->prepare(
                         'DELETE FROM import_staging_rows WHERE family_id = :fid AND import_batch_id = :bid'
                     );
@@ -556,6 +568,11 @@ final class BankImportService
                          SET status = 'ROLLED_BACK', rolled_back_at = CURRENT_TIMESTAMP
                          WHERE id = :bid AND family_id = :fid"
                     )->execute([':bid' => $batchId, ':fid' => $familyId]);
+
+                    try {
+                        (new \MinEkonomi\Services\Investments\CorporateActionEngine($tx))->recalculateForFamily($familyId, true);
+                    } catch (\Throwable) {
+                    }
 
                     return [
                         'batch_id'                        => $batchId,
@@ -570,10 +587,6 @@ final class BankImportService
                         'deleted_transfer_links'          => 0,
                         'deleted_staging_rows'            => $deletedStaging,
                     ];
-                }
-
-                if ($deletedInvestmentTx > 0 || $deletedPositionSnaps > 0) {
-                    $isAvanzaBatch = true;
                 }
             }
 

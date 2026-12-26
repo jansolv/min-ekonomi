@@ -1,5 +1,5 @@
 -- =============================================================================
--- Min Ekonomi — Komplett Multi-Tenant Databasschema (Fas 1 + Fas 2.1a–2.1c, 47 tabeller)
+-- Min Ekonomi — Komplett Multi-Tenant Databasschema (Fas 1 + Fas 2.1 + Fas 2.2, 48 tabeller)
 -- Kompatibel med MySQL 8.0+ och MariaDB 10.6+ (InnoDB, utf8mb4_unicode_ci)
 --
 -- Kör denna fil i phpMyAdmin på Miss Hosting följt av database/seed.sql.
@@ -139,14 +139,15 @@ CREATE TABLE IF NOT EXISTS `audit_logs` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
--- DOMÄN 2: Konton, Skulder & Filter (5 tabeller; inkl. account_import_aliases i Fas 1.4.5)
+-- DOMÄN 2: Konton, Skulder, Fullmakter & Filter (6 tabeller; inkl. account_import_aliases & account_access_grants)
 -- (import_profiles och import_batches skapas före account_balance_snapshots för FK-stöd)
 -- -----------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS `accounts` (
     `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
     `family_id` INT UNSIGNED NOT NULL,
-    `account_category` ENUM('LIQUID_BANK', 'CREDIT_CARD', 'INVESTMENT', 'RECEIVABLE', 'LIABILITY', 'MANUAL_ASSET') NOT NULL,
+    `account_category` ENUM('LIQUID_BANK', 'CREDIT_CARD', 'INVESTMENT', 'PENSION', 'RECEIVABLE', 'LIABILITY', 'MANUAL_ASSET') NOT NULL,
+    `owner_user_id` INT UNSIGNED NULL COMMENT 'Obligatorisk för PENSION (privat ägare inom samma family_id)',
     `institution` VARCHAR(80) NOT NULL,
     `display_name` VARCHAR(120) NOT NULL,
     `account_number_enc` TEXT NULL,
@@ -165,7 +166,26 @@ CREATE TABLE IF NOT EXISTS `accounts` (
     PRIMARY KEY (`id`),
     KEY `idx_accounts_family_bidx` (`family_id`, `account_number_bidx`),
     KEY `idx_accounts_family_category` (`family_id`, `account_category`, `is_active`),
-    CONSTRAINT `fk_accounts_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE
+    KEY `idx_accounts_family_owner` (`family_id`, `owner_user_id`),
+    CONSTRAINT `fk_accounts_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_accounts_owner_user` FOREIGN KEY (`owner_user_id`) REFERENCES `users` (`id`) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `account_access_grants` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `account_id` INT UNSIGNED NOT NULL,
+    `granted_to_user_id` INT UNSIGNED NOT NULL,
+    `granted_by_user_id` INT UNSIGNED NOT NULL,
+    `access_level` ENUM('READ_ONLY') NOT NULL DEFAULT 'READ_ONLY',
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_account_access_grants_acct_user` (`family_id`, `account_id`, `granted_to_user_id`),
+    KEY `idx_account_access_grants_grantee` (`family_id`, `granted_to_user_id`, `account_id`),
+    CONSTRAINT `fk_acct_access_grants_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_acct_access_grants_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_acct_access_grants_grantee` FOREIGN KEY (`granted_to_user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_acct_access_grants_grantor` FOREIGN KEY (`granted_by_user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `account_import_aliases` (

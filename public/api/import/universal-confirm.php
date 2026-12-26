@@ -35,9 +35,6 @@ try {
     }
 
     if ($action === 'commit') {
-        if (!$ctx->isFamilyAdmin()) {
-            Response::error('Endast Familjeadministratör kan bekräfta nya formatprofiler eller kontobeslut.', 403, 'FORBIDDEN_FAMILY_ADMIN_ONLY');
-        }
         $res = $gate->confirmStagingSession($ctx, $stagingToken, $body);
         Response::ok($res, [], 201);
     }
@@ -49,7 +46,8 @@ try {
 
     Response::error('Ogiltig åtgärd. Använd preview, commit eller cancel.', 400, 'INVALID_ACTION');
 } catch (RuntimeException|InvalidArgumentException $e) {
-    Response::error($e->getMessage(), 422, 'UNIVERSAL_CONFIRM_ERROR');
+    $status = $e->getCode() === 403 ? 403 : 422;
+    Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'UNIVERSAL_CONFIRM_ERROR');
 } catch (Throwable $e) {
     Response::handleException($e);
 }

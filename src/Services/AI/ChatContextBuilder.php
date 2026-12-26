@@ -9,10 +9,12 @@ use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\PiiScrubber;
 use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use MinEkonomi\Services\Dashboard\DashboardAnalyticsService;
 use MinEkonomi\Services\Investments\AssetDetailService;
 use MinEkonomi\Services\Investments\CorporateActionEngine;
 use MinEkonomi\Services\Investments\PortfolioOverviewService;
+use MinEkonomi\Services\Pension\PensionOverviewService;
 use PDO;
 use Throwable;
 
@@ -195,16 +197,24 @@ final class ChatContextBuilder
      * @param array<string, mixed> $filters
      * @return array<string, mixed>
      */
-    public function build(int $familyId, array $filters = [], ?int $contextFamilyAssetId = null): array
+    public function build(int $familyId, array $filters = [], ?int $contextFamilyAssetId = null, ?int $userId = null): array
     {
         $db = $this->db();
+        $visibility = new AccountVisibilityService($db);
 
-        // Verifiera tidigt att ev. fokuserat bolag verkligen tillhör sessionens familj
+        $pensionOnly = !empty($filters['pension_only']) && in_array(strtolower((string) $filters['pension_only']), ['1', 'true', 'yes', 'on'], true);
+        $includePension = $pensionOnly || (!empty($filters['include_pension']) && in_array(strtolower((string) $filters['include_pension']), ['1', 'true', 'yes', 'on'], true));
+        $filters['include_pension'] = $includePension ? '1' : '0';
+
+        // Verifiera tidigt att ev. fokuserat bolag verkligen tillhör sessionens familj och är synligt för användaren
         if ($contextFamilyAssetId !== null && $contextFamilyAssetId > 0) {
             $this->assertFamilyOwnsAsset($db, $familyId, $contextFamilyAssetId);
+            if (!$visibility->canViewAsset($familyId, $userId, $contextFamilyAssetId)) {
+                throw new ChatException('CONTEXT_ASSET_NOT_FOUND', 'Valt värdepapper hittades inte eller kräver pensionsfullmakt.', 403);
+            }
         }
 
-        $dashboard = (new DashboardAnalyticsService($db))->getOverview($familyId, $filters);
+        $dashboard = (new DashboardAnalyticsService($db))->getOverview($familyId, $filters, $userId);
 
         $budgetByGroup = [];
         $allSubcats = [];
@@ -296,7 +306,8 @@ final class ChatContextBuilder
         ];
 
         try {
-            $poAll = (new PortfolioOverviewService($db))->getOverview($familyId, null, true, 'ALL');
+            $invPensionMode = $pensionOnly ? 'only' : ($includePension ? 'include' : 'exclude');
+            $poAll = (new PortfolioOverviewService($db))->getOverview($familyId, null, true, 'ALL', $userId, $invPensionMode);
             if (is_array($poAll['kpis'] ?? null)) {
                 $investmentsSummary['total_market_value_sek'] = (string) ($poAll['kpis']['total_market_value_sek'] ?? '0.00');
                 $investmentsSummary['total_cost_basis_sek'] = (string) ($poAll['kpis']['total_cost_basis_sek'] ?? '0.00');
@@ -387,9 +398,31 @@ final class ChatContextBuilder
             ['investments' => PiiScrubber::scrubPublicFinanceArray($investmentsDetailed)]
         );
 
+        // Dedikerad pensionssummering (strikt filtrerad på användarens synliga pensionskonton)
+        if ($includePension && $userId !== null && $userId > 0) {
+            try {
+                $penOverview = (new PensionOverviewService($db))->getOverview($familyId, $userId);
+                $context['pension_summary'] = PiiScrubber::scrubArray([
+                    'pension_only' => $pensionOnly,
+                    'kpis'         => $penOverview['kpis'] ?? [],
+                    'accounts'     => array_map(static fn (array $a): array => [
+                        'display_name'          => (string) ($a['display_name'] ?? ''),
+                        'institution'           => (string) ($a['institution'] ?? ''),
+                        'account_number_masked' => $a['account_number_masked'] ?? null,
+                        'owner_name'            => $a['owner_name'] ?? null,
+                        'is_owner'              => !empty($a['is_owner']),
+                        'is_shared_via_grant'   => !empty($a['is_shared_via_grant']),
+                        'is_securities_account' => !empty($a['is_securities_account']),
+                        'total_value_sek'       => (string) ($a['total_value_sek'] ?? '0.00'),
+                    ], $penOverview['accounts'] ?? []),
+                ]);
+            } catch (Throwable) {
+            }
+        }
+
         // Fokuserat bolag (när användaren klickat "Fråga AI om detta bolag" eller angett context_asset_id)
         if ($contextFamilyAssetId !== null && $contextFamilyAssetId > 0) {
-            $focused = $this->buildFocusedAssetContext($db, $familyId, $contextFamilyAssetId);
+            $focused = $this->buildFocusedAssetContext($db, $familyId, $contextFamilyAssetId, $userId);
             if ($focused !== null) {
                 $context['focused_asset'] = PiiScrubber::scrubPublicFinanceArray($focused);
             }
@@ -456,9 +489,9 @@ final class ChatContextBuilder
     /**
      * @return ?array<string, mixed>
      */
-    private function buildFocusedAssetContext(PDO $db, int $familyId, int $familyAssetId): ?array
+    private function buildFocusedAssetContext(PDO $db, int $familyId, int $familyAssetId, ?int $userId = null): ?array
     {
-        $detail = (new AssetDetailService($db))->getAssetDetail($familyId, $familyAssetId);
+        $detail = (new AssetDetailService($db))->getAssetDetail($familyId, $familyAssetId, $userId);
         $a = $detail['asset'] ?? null;
         if (!is_array($a) || empty($a['id'])) {
             return null;

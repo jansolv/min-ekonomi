@@ -7,7 +7,7 @@
  */
 window.MinEkonomiImport = (() => {
   const state = {
-    activeTab: 'upload', // upload | avanza | profiles | quarantine | history
+    activeTab: 'upload', // upload | profiles | quarantine | history
     loading: false,
     uploading: false,
     universalUploading: false,
@@ -74,26 +74,37 @@ window.MinEkonomiImport = (() => {
     render();
 
     try {
-      const [bankRes, quarRes, avRes, profRes] = await Promise.all([
+      const [bankRes, quarRes, ignRes, profRes] = await Promise.allSettled([
         window.MinEkonomiApp.apiFetch('/api/import/bank.php'),
         window.MinEkonomiApp.apiFetch('/api/import/quarantine.php'),
-        window.MinEkonomiApp.apiFetch('/api/import/avanza.php'),
-        window.MinEkonomiApp.apiFetch('/api/import/profiles.php').catch(() => ({ data: {} })),
+        window.MinEkonomiApp.apiFetch('/api/import/ignored-accounts.php'),
+        window.MinEkonomiApp.apiFetch('/api/import/profiles.php'),
       ]);
-      state.batches = bankRes.data?.batches || [];
-      state.accounts = bankRes.data?.accounts || [];
-      state.aliases = bankRes.data?.aliases || [];
-      state.canRollback = Boolean(bankRes.data?.can_rollback);
-      state.quarantineRows = quarRes.data?.rows || [];
-      state.avanzaBatches = avRes.data?.batches || [];
-      state.ignoredAccounts = avRes.data?.ignored_accounts || [];
-      state.investmentAccounts = avRes.data?.investment_accounts || [];
-      state.canResolveGate = Boolean(avRes.data?.can_resolve_gate);
-      state.profiles = profRes.data?.profiles || [];
-      state.importAliases = profRes.data?.aliases || [];
-      state.pendingSessions = profRes.data?.pending_sessions || [];
-      state.canManageProfiles = Boolean(profRes.data?.can_manage);
-      state.isSystemAdmin = Boolean(profRes.data?.is_system_admin);
+      if (bankRes.status === 'fulfilled') {
+        state.batches = bankRes.value.data?.batches || [];
+        state.accounts = bankRes.value.data?.accounts || [];
+        state.aliases = bankRes.value.data?.aliases || [];
+        state.canRollback = Boolean(bankRes.value.data?.can_rollback);
+      }
+      if (quarRes.status === 'fulfilled') {
+        state.quarantineRows = quarRes.value.data?.rows || [];
+      }
+      if (ignRes.status === 'fulfilled') {
+        state.ignoredAccounts = ignRes.value.data?.ignored_accounts || [];
+        state.canResolveGate = true;
+      } else {
+        state.ignoredAccounts = [];
+        state.canResolveGate = false;
+      }
+      state.avanzaBatches = [];
+      state.investmentAccounts = (state.accounts || []).filter((a) => a.account_category === 'INVESTMENT' || a.account_category === 'PENSION');
+      if (profRes.status === 'fulfilled') {
+        state.profiles = profRes.value.data?.profiles || [];
+        state.importAliases = profRes.value.data?.aliases || [];
+        state.pendingSessions = profRes.value.data?.pending_sessions || [];
+        state.canManageProfiles = Boolean(profRes.value.data?.can_manage);
+        state.isSystemAdmin = Boolean(profRes.value.data?.is_system_admin);
+      }
     } catch (err) {
       window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda importdata.', 'error');
     } finally {
@@ -107,10 +118,10 @@ window.MinEkonomiImport = (() => {
     if (!c) return;
 
     const qCount = state.quarantineRows.length;
-    const allBatchesCount = state.batches.length + state.avanzaBatches.length;
+    const allBatchesCount = state.batches.length;
+    if (state.activeTab === 'avanza') state.activeTab = 'upload';
     const tabs = [
       { id: 'upload', label: 'Ladda upp fil' },
-      { id: 'avanza', label: 'Avanza (Investeringar)' },
       ...(state.canManageProfiles ? [{ id: 'profiles', label: 'Formatprofiler & Alias', count: state.profiles.length }] : []),
       { id: 'quarantine', label: 'Karantän', count: qCount, warn: qCount > 0 },
       { id: 'history', label: 'Batchhistorik', count: allBatchesCount },
@@ -148,7 +159,6 @@ window.MinEkonomiImport = (() => {
         </div>
 
         ${state.activeTab === 'upload' ? renderUploadTab() : ''}
-        ${state.activeTab === 'avanza' ? renderAvanzaTab() : ''}
         ${state.activeTab === 'profiles' ? renderProfilesTab() : ''}
         ${state.activeTab === 'quarantine' ? renderQuarantineTab() : ''}
         ${state.activeTab === 'history' ? renderHistoryTab() : ''}
@@ -174,10 +184,11 @@ window.MinEkonomiImport = (() => {
           <div class="col-span-7 space-y-4 rounded-xl border border-teal-200 bg-white p-6">
             <div class="flex items-start justify-between gap-3">
               <div>
-                <h2 class="text-base font-semibold text-slate-900">Enhetlig tvåspårsimport (valfri bank, mäklare, PDF eller skärmdump)</h2>
+                <h2 class="text-base font-semibold text-slate-900">Enhetlig tvåspårsimport (Bank, Avanza, Pension, PDF &amp; Skärmdump)</h2>
                 <p class="mt-1 text-xs text-slate-500">
-                  <strong>Spår 1 (CSV / Excel):</strong> Självlärande formatprofil (<strong>0 AI-tokens</strong> från andra gången).<br>
-                  <strong>Spår 2 (PDF / PNG / JPG / WebP):</strong> AI-dokumentextraktion (<code>extract_document_rows</code>) med deterministisk <code>bcmath</code>-saldokontroll och obligatorisk granskning.
+                  <strong>Spår 1 (CSV / Excel):</strong> Självlärande formatprofil inkl. globala mallar för Avanza transaktioner &amp; positioner (<strong>0 AI-tokens</strong>).<br>
+                  <strong>Spår 2 (PDF / PNG / JPG / WebP):</strong> AI-dokumentextraktion (<code>extract_document_rows</code>) med deterministisk <code>bcmath</code>-saldokontroll och obligatorisk granskning.<br>
+                  <strong>Pensionskonton:</strong> Välj kontoklass <em>Pensionssparande</em> i Steg B (eller ignorera externt konto) — privata pensionskonton synliggörs enbart för vald ägare tills läsfullmakt ges under <a href="/pension" data-spa-link class="font-semibold text-teal-700 underline">/pension</a>.
                 </p>
               </div>
               <span class="shrink-0 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-800">Tvåspårsmodell</span>
@@ -450,6 +461,33 @@ window.MinEkonomiImport = (() => {
             </table>
           `}
         </div>
+
+        <div class="overflow-hidden rounded-xl border border-slate-200 bg-white">
+          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-3.5">
+            <div>
+              <h2 class="text-sm font-semibold text-slate-900">Ignorerade externa konton (${state.ignoredAccounts.length})</h2>
+              <p class="text-xs text-slate-500">Konton som hoppas över helt vid import (0 rader sparas). Tips: vill du följa ett privat pensionskonto utan att dela det med familjen, ta bort det här och importera som kontoklass <strong>Pensionssparande</strong> i stället.</p>
+            </div>
+            <span class="text-[11px] text-slate-400">Endast maskat suffix lagras</span>
+          </div>
+          ${state.ignoredAccounts.length === 0 ? `
+            <div class="p-6 text-center text-xs text-slate-400">Inga ignorerade konton registrerade.</div>
+          ` : `
+            <div class="divide-y divide-slate-100">
+              ${state.ignoredAccounts.map((ign) => `
+                <div class="flex items-center justify-between px-5 py-2.5 text-xs">
+                  <div>
+                    <span class="font-semibold text-slate-800 tabular-nums">${esc(ign.label_masked)}</span>
+                    <span class="ml-2 text-slate-500">${esc(ign.reason || 'Ignorerat konto')}</span>
+                  </div>
+                  ${state.canResolveGate ? `
+                    <button type="button" data-delete-ignored="${ign.id}" class="font-semibold text-rose-600 hover:underline">Ta bort</button>
+                  ` : ''}
+                </div>
+              `).join('')}
+            </div>
+          `}
+        </div>
       </div>
     `;
   }
@@ -513,6 +551,9 @@ window.MinEkonomiImport = (() => {
     const knownAccounts = gm.knownAccounts || d.known_accounts || [];
     const unknownAccounts = gm.unknownAccounts || [];
     const familyAccounts = d.family_accounts || state.accounts || [];
+    const familyMembers = d.family_members || [];
+    const memberPensionOnly = Boolean(d.member_pension_only_mode);
+    const selfId = Number(d.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
 
     return `
       <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
@@ -745,17 +786,36 @@ window.MinEkonomiImport = (() => {
                         ${familyAccounts.map((a) => `<option value="${a.id}" ${String(dec.target_account_id) === String(a.id) ? 'selected' : ''}>${esc(a.display_name)}${a.account_number_masked ? ` (${esc(a.account_number_masked)})` : ''}</option>`).join('')}
                       </select>
                     ` : dec.action === 'CREATE_NEW' ? `
-                      <div class="grid grid-cols-3 gap-2">
-                        <input type="text" data-ug-name="${esc(u.bidx)}" value="${esc(dec.display_name || '')}" placeholder="Visningsnamn" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                        <input type="text" data-ug-inst="${esc(u.bidx)}" value="${esc(dec.institution || gm.aiSourceName || '')}" placeholder="Institut" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                        <select data-ug-cat="${esc(u.bidx)}" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs">
-                          <option value="LIQUID_BANK" ${dec.account_category === 'LIQUID_BANK' ? 'selected' : ''}>Bankkonto</option>
-                          <option value="CREDIT_CARD" ${dec.account_category === 'CREDIT_CARD' ? 'selected' : ''}>Kreditkort</option>
-                          <option value="INVESTMENT" ${dec.account_category === 'INVESTMENT' ? 'selected' : ''}>Investering</option>
-                          <option value="RECEIVABLE" ${dec.account_category === 'RECEIVABLE' ? 'selected' : ''}>Fordran</option>
-                          <option value="LIABILITY" ${dec.account_category === 'LIABILITY' ? 'selected' : ''}>Skuld / Lån</option>
-                          <option value="MANUAL_ASSET" ${dec.account_category === 'MANUAL_ASSET' ? 'selected' : ''}>Manuell tillgång</option>
-                        </select>
+                      <div class="space-y-2">
+                        <div class="grid grid-cols-3 gap-2">
+                          <input type="text" data-ug-name="${esc(u.bidx)}" value="${esc(dec.display_name || '')}" placeholder="Visningsnamn" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                          <input type="text" data-ug-inst="${esc(u.bidx)}" value="${esc(dec.institution || gm.aiSourceName || '')}" placeholder="Institut" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                          <select data-ug-cat="${esc(u.bidx)}" ${readOnly || memberPensionOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs">
+                            ${memberPensionOnly ? '<option value="PENSION" selected>Pensionssparande</option>' : `
+                              <option value="LIQUID_BANK" ${dec.account_category === 'LIQUID_BANK' ? 'selected' : ''}>Bankkonto</option>
+                              <option value="CREDIT_CARD" ${dec.account_category === 'CREDIT_CARD' ? 'selected' : ''}>Kreditkort</option>
+                              <option value="INVESTMENT" ${dec.account_category === 'INVESTMENT' ? 'selected' : ''}>Investering</option>
+                              <option value="PENSION" ${dec.account_category === 'PENSION' ? 'selected' : ''}>Pensionssparande</option>
+                              <option value="RECEIVABLE" ${dec.account_category === 'RECEIVABLE' ? 'selected' : ''}>Fordran</option>
+                              <option value="LIABILITY" ${dec.account_category === 'LIABILITY' ? 'selected' : ''}>Skuld / Lån</option>
+                              <option value="MANUAL_ASSET" ${dec.account_category === 'MANUAL_ASSET' ? 'selected' : ''}>Manuell tillgång</option>
+                            `}
+                          </select>
+                        </div>
+                        ${dec.account_category === 'PENSION' ? `
+                          <div class="rounded border border-amber-200 bg-amber-50/70 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span class="font-medium text-amber-950">Ägare (familjemedlem) * <span class="font-normal text-amber-800">— kontot blir privat tills fullmakt ges</span></span>
+                            ${!memberPensionOnly && familyMembers.length > 0 ? `
+                              <select data-ug-owner="${esc(u.bidx)}" ${readOnly ? 'disabled' : ''} class="rounded border border-amber-300 bg-white px-2 py-1 text-xs">
+                                ${familyMembers.map((m) => {
+                                  const uid = Number(m.user_id || m.id);
+                                  const sel = Number(dec.owner_user_id || selfId) === uid;
+                                  return `<option value="${uid}" ${sel ? 'selected' : ''}>${esc(m.display_name || m.email)}${uid === selfId ? ' (jag)' : ''}</option>`;
+                                }).join('')}
+                              </select>
+                            ` : `<span class="font-semibold text-amber-900">${esc(window.MinEkonomiApp.getUser()?.display_name || 'Jag')}</span>`}
+                          </div>
+                        ` : ''}
                       </div>
                     ` : `
                       <input type="text" data-ug-reason="${esc(u.bidx)}" value="${esc(dec.reason || 'Privat pension')}" placeholder="Orsak (valfri)" ${readOnly ? 'disabled' : ''} class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
@@ -845,6 +905,9 @@ window.MinEkonomiImport = (() => {
     const previewRows = gm.previewRows || [];
     const unknownAccounts = gm.unknownAccounts || [];
     const familyAccounts = d.family_accounts || state.accounts || [];
+    const familyMembers = d.family_members || [];
+    const memberPensionOnly = Boolean(d.member_pension_only_mode);
+    const selfId = Number(d.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
 
     return `
       <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
@@ -1038,17 +1101,36 @@ window.MinEkonomiImport = (() => {
                         ${familyAccounts.map((a) => `<option value="${a.id}" ${String(dec.target_account_id) === String(a.id) ? 'selected' : ''}>${esc(a.display_name)}${a.account_number_masked ? ` (${esc(a.account_number_masked)})` : ''}</option>`).join('')}
                       </select>
                     ` : dec.action === 'CREATE_NEW' ? `
-                      <div class="grid grid-cols-3 gap-2">
-                        <input type="text" data-ug-name="${esc(u.bidx)}" value="${esc(dec.display_name || '')}" placeholder="Visningsnamn" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                        <input type="text" data-ug-inst="${esc(u.bidx)}" value="${esc(dec.institution || draft.source_name || '')}" placeholder="Institut" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                        <select data-ug-cat="${esc(u.bidx)}" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs">
-                          <option value="LIQUID_BANK" ${dec.account_category === 'LIQUID_BANK' ? 'selected' : ''}>Bankkonto</option>
-                          <option value="CREDIT_CARD" ${dec.account_category === 'CREDIT_CARD' ? 'selected' : ''}>Kreditkort</option>
-                          <option value="INVESTMENT" ${dec.account_category === 'INVESTMENT' ? 'selected' : ''}>Investering</option>
-                          <option value="RECEIVABLE" ${dec.account_category === 'RECEIVABLE' ? 'selected' : ''}>Fordran</option>
-                          <option value="LIABILITY" ${dec.account_category === 'LIABILITY' ? 'selected' : ''}>Skuld / Lån</option>
-                          <option value="MANUAL_ASSET" ${dec.account_category === 'MANUAL_ASSET' ? 'selected' : ''}>Manuell tillgång</option>
-                        </select>
+                      <div class="space-y-2">
+                        <div class="grid grid-cols-3 gap-2">
+                          <input type="text" data-ug-name="${esc(u.bidx)}" value="${esc(dec.display_name || '')}" placeholder="Visningsnamn" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                          <input type="text" data-ug-inst="${esc(u.bidx)}" value="${esc(dec.institution || draft.source_name || '')}" placeholder="Institut" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                          <select data-ug-cat="${esc(u.bidx)}" ${readOnly || memberPensionOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs">
+                            ${memberPensionOnly ? '<option value="PENSION" selected>Pensionssparande</option>' : `
+                              <option value="LIQUID_BANK" ${dec.account_category === 'LIQUID_BANK' ? 'selected' : ''}>Bankkonto</option>
+                              <option value="CREDIT_CARD" ${dec.account_category === 'CREDIT_CARD' ? 'selected' : ''}>Kreditkort</option>
+                              <option value="INVESTMENT" ${dec.account_category === 'INVESTMENT' ? 'selected' : ''}>Investering</option>
+                              <option value="PENSION" ${dec.account_category === 'PENSION' ? 'selected' : ''}>Pensionssparande</option>
+                              <option value="RECEIVABLE" ${dec.account_category === 'RECEIVABLE' ? 'selected' : ''}>Fordran</option>
+                              <option value="LIABILITY" ${dec.account_category === 'LIABILITY' ? 'selected' : ''}>Skuld / Lån</option>
+                              <option value="MANUAL_ASSET" ${dec.account_category === 'MANUAL_ASSET' ? 'selected' : ''}>Manuell tillgång</option>
+                            `}
+                          </select>
+                        </div>
+                        ${dec.account_category === 'PENSION' ? `
+                          <div class="rounded border border-amber-200 bg-amber-50/70 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span class="font-medium text-amber-950">Ägare (familjemedlem) * <span class="font-normal text-amber-800">— kontot blir privat tills fullmakt ges</span></span>
+                            ${!memberPensionOnly && familyMembers.length > 0 ? `
+                              <select data-ug-owner="${esc(u.bidx)}" ${readOnly ? 'disabled' : ''} class="rounded border border-amber-300 bg-white px-2 py-1 text-xs">
+                                ${familyMembers.map((m) => {
+                                  const uid = Number(m.user_id || m.id);
+                                  const sel = Number(dec.owner_user_id || selfId) === uid;
+                                  return `<option value="${uid}" ${sel ? 'selected' : ''}>${esc(m.display_name || m.email)}${uid === selfId ? ' (jag)' : ''}</option>`;
+                                }).join('')}
+                              </select>
+                            ` : `<span class="font-semibold text-amber-900">${esc(window.MinEkonomiApp.getUser()?.display_name || 'Jag')}</span>`}
+                          </div>
+                        ` : ''}
                       </div>
                     ` : `
                       <input type="text" data-ug-reason="${esc(u.bidx)}" value="${esc(dec.reason || 'Privat pension')}" placeholder="Orsak (valfri)" ${readOnly ? 'disabled' : ''} class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
@@ -2199,7 +2281,21 @@ window.MinEkonomiImport = (() => {
     c.querySelectorAll('[data-ug-cat]').forEach((sel) => {
       sel.addEventListener('change', () => {
         const bidx = sel.getAttribute('data-ug-cat');
-        if (state.universalGateModal && bidx) state.universalGateModal.accountDecisions[bidx].account_category = sel.value;
+        if (state.universalGateModal && bidx) {
+          state.universalGateModal.accountDecisions[bidx].account_category = sel.value;
+          if (sel.value === 'PENSION' && !state.universalGateModal.accountDecisions[bidx].owner_user_id) {
+            state.universalGateModal.accountDecisions[bidx].owner_user_id = Number(state.universalGateModal.data?.current_user_id || window.MinEkonomiApp.getUser()?.id || 0) || '';
+          }
+          render();
+        }
+      });
+    });
+    c.querySelectorAll('[data-ug-owner]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const bidx = sel.getAttribute('data-ug-owner');
+        if (state.universalGateModal && bidx) {
+          state.universalGateModal.accountDecisions[bidx].owner_user_id = sel.value ? Number(sel.value) : '';
+        }
       });
     });
     c.querySelectorAll('[data-ug-reason]').forEach((inp) => {
@@ -2435,14 +2531,20 @@ window.MinEkonomiImport = (() => {
 
   function openUniversalGateModal(data) {
     if ((data.extraction_mode || '') === 'AI_DOCUMENT') {
+      const selfId = Number(data.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
+      const memberPensionOnly = Boolean(data.member_pension_only_mode);
       const decisions = {};
       for (const u of data.unknown_accounts || []) {
+        const cat = memberPensionOnly
+          ? 'PENSION'
+          : (u.suggested_account_category || data.suggested_account_category || 'LIQUID_BANK');
         decisions[u.bidx] = {
           action: 'CREATE_NEW',
           target_account_id: '',
           display_name: u.suggested_display_name || `${data.source_name || 'Konto'} ${u.label_masked || ''}`.trim(),
           institution: u.suggested_institution || data.source_name || '',
-          account_category: u.suggested_account_category || data.suggested_account_category || 'LIQUID_BANK',
+          account_category: cat,
+          owner_user_id: cat === 'PENSION' ? selfId : '',
           reason: 'Privat pension',
         };
       }
@@ -2477,14 +2579,20 @@ window.MinEkonomiImport = (() => {
       invert_amount_sign: false,
     };
 
+    const selfId = Number(data.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
+    const memberPensionOnly = Boolean(data.member_pension_only_mode);
     const decisions = {};
     for (const u of data.unknown_accounts || []) {
+      const cat = memberPensionOnly
+        ? 'PENSION'
+        : (u.suggested_account_category || data.suggested_account_category || 'LIQUID_BANK');
       decisions[u.bidx] = {
         action: 'CREATE_NEW',
         target_account_id: '',
         display_name: `${profileCopy.source_name || 'Konto'} ${u.label_masked || ''}`.trim(),
         institution: profileCopy.source_name || '',
-        account_category: data.suggested_account_category || 'LIQUID_BANK',
+        account_category: cat,
+        owner_user_id: cat === 'PENSION' ? selfId : '',
         reason: 'Privat pension',
       };
     }

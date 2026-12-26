@@ -9,6 +9,7 @@ use MinEkonomi\Core\Auth;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use PDO;
 use RuntimeException;
 
@@ -31,8 +32,12 @@ final class TransactionService
      * @param array<string, mixed> $filters
      * @return array<string, mixed>
      */
-    public function listTransactions(int $familyId, array $filters = []): array
+    public function listTransactions(int $familyId, array $filters = [], ?int $userId = null): array
     {
+        $visibility = new AccountVisibilityService($this->pdo);
+        $visibleAccountIds = $visibility->getVisibleAccountIds($familyId, $userId, 'include', true);
+        $visibleSet = array_flip($visibleAccountIds);
+
         $tab = strtolower(trim((string) ($filters['tab'] ?? 'all')));
         $search = trim((string) ($filters['q'] ?? ''));
         $accountId = isset($filters['account_id']) && ctype_digit((string) $filters['account_id'])
@@ -76,10 +81,13 @@ final class TransactionService
         $perPage = max(10, min(200, (int) ($filters['per_page'] ?? 50)));
         $offset = ($page - 1) * $perPage;
 
-        $counts = $this->loadTabCounts($familyId);
+        $counts = $this->loadTabCounts($familyId, $visibleAccountIds);
 
         $selectedAccount = null;
         if ($accountId !== null && $accountId > 0) {
+            if ($visibility->isAccountHiddenPrivatePension($familyId, $userId, $accountId)) {
+                throw new RuntimeException('Åtkomst nekad till detta privata pensionskonto.', 403);
+            }
             $accStmt = $this->pdo->prepare(
                 'SELECT id, account_category, display_name, account_number_masked, institution
                  FROM accounts
@@ -96,7 +104,7 @@ final class TransactionService
                     'account_number_masked' => $accRow['account_number_masked'] !== null ? (string) $accRow['account_number_masked'] : null,
                     'institution'           => (string) $accRow['institution'],
                 ];
-                if (strtoupper($selectedAccount['account_category']) === 'INVESTMENT') {
+                if (in_array(strtoupper($selectedAccount['account_category']), ['INVESTMENT', 'PENSION'], true)) {
                     return $this->listInvestmentTransactionsForAccount(
                         $familyId,
                         $selectedAccount,
@@ -111,8 +119,30 @@ final class TransactionService
             }
         }
 
+        if ($visibleAccountIds === []) {
+            return [
+                'mode'             => 'BANK',
+                'selected_account' => $selectedAccount,
+                'transactions'     => [],
+                'counts'           => $counts,
+                'pagination'       => [
+                    'total'    => 0,
+                    'page'     => $page,
+                    'per_page' => $perPage,
+                    'pages'    => 1,
+                ],
+            ];
+        }
+
         $where = ["bt.family_id = :fid", "bt.review_status <> 'QUARANTINE'"];
         $params = [':fid' => $familyId];
+        $visPh = [];
+        foreach (array_values($visibleAccountIds) as $vi => $vid) {
+            $pk = ':vis_aid_' . $vi;
+            $visPh[] = $pk;
+            $params[$pk] = $vid;
+        }
+        $where[] = 'bt.account_id IN (' . implode(',', $visPh) . ')';
 
         if ($tab === 'review') {
             $where[] = "bt.review_status = 'NEEDS_REVIEW'";
@@ -350,7 +380,7 @@ final class TransactionService
                 'account_id'              => (int) $r['account_id'],
                 'account_display_name'    => (string) $account['display_name'],
                 'account_number_masked'   => $account['account_number_masked'],
-                'account_category'        => 'INVESTMENT',
+                'account_category'        => (string) ($account['account_category'] ?? 'INVESTMENT'),
                 'import_batch_id'         => $r['import_batch_id'] !== null ? (int) $r['import_batch_id'] : null,
                 'family_asset_id'         => $r['family_asset_id'] !== null ? (int) $r['family_asset_id'] : null,
                 'instrument_name'         => $assetName,
@@ -488,7 +518,7 @@ final class TransactionService
         $familyId = $ctx->requireFamilyId();
 
         $stmt = $this->pdo->prepare(
-            'SELECT id, category_id, is_extraordinary, extraordinary_note, is_split, review_status
+            'SELECT id, account_id, category_id, is_extraordinary, extraordinary_note, is_split, review_status
              FROM bank_transactions
              WHERE id = :id AND family_id = :fid
              LIMIT 1'
@@ -497,6 +527,17 @@ final class TransactionService
         $existing = $stmt->fetch();
         if (!is_array($existing)) {
             throw new RuntimeException('Transaktionen hittades inte i din familj.');
+        }
+
+        $visibility = new AccountVisibilityService($this->pdo);
+        $txAccId = (int) ($existing['account_id'] ?? 0);
+        if (!$visibility->canViewAccount($familyId, $ctx->userId, $txAccId)) {
+            throw new RuntimeException('Åtkomst nekad till denna transaktion.', 403);
+        }
+        $txAccStmt = $this->pdo->prepare('SELECT account_category FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
+        $txAccStmt->execute([':aid' => $txAccId, ':fid' => $familyId]);
+        if (strtoupper((string) $txAccStmt->fetchColumn()) === 'PENSION' && !$visibility->canManageAccount($familyId, $ctx->userId, $ctx->actorRole(), $txAccId)) {
+            throw new RuntimeException('Åtkomst nekad. Kontot delas med läsfullmakt (READ_ONLY).', 403);
         }
 
         $sets = [];
@@ -567,10 +608,25 @@ final class TransactionService
     }
 
     /**
+     * @param ?list<int> $visibleAccountIds
      * @return array{all: int, review: int, extraordinary: int, transfers: int}
      */
-    private function loadTabCounts(int $familyId): array
+    private function loadTabCounts(int $familyId, ?array $visibleAccountIds = null): array
     {
+        if ($visibleAccountIds === []) {
+            return ['all' => 0, 'review' => 0, 'extraordinary' => 0, 'transfers' => 0];
+        }
+        $accFilter = '';
+        $params = [':fid' => $familyId];
+        if (is_array($visibleAccountIds)) {
+            $ph = [];
+            foreach (array_values($visibleAccountIds) as $vi => $vid) {
+                $pk = ':cnt_aid_' . $vi;
+                $ph[] = $pk;
+                $params[$pk] = $vid;
+            }
+            $accFilter = ' AND account_id IN (' . implode(',', $ph) . ')';
+        }
         $stmt = $this->pdo->prepare(
             "SELECT
                 COUNT(*) AS total_all,
@@ -583,9 +639,9 @@ final class TransactionService
                 ) THEN 1 ELSE 0 END) AS total_extra,
                 SUM(CASE WHEN is_internal_transfer = 1 THEN 1 ELSE 0 END) AS total_transfers
              FROM bank_transactions
-             WHERE family_id = :fid AND review_status <> 'QUARANTINE'"
+             WHERE family_id = :fid AND review_status <> 'QUARANTINE'{$accFilter}"
         );
-        $stmt->execute([':fid' => $familyId]);
+        $stmt->execute($params);
         $row = $stmt->fetch() ?: [];
 
         return [

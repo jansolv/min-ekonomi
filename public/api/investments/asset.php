@@ -21,8 +21,9 @@ if ($assetId <= 0) {
 $service = new PortfolioOverviewService();
 
 try {
-    $detail = $service->getAssetDetail($familyId, $assetId);
+    $detail = $service->getAssetDetail($familyId, $assetId, $ctx->userId);
     Response::ok($detail);
 } catch (RuntimeException $e) {
-    Response::error($e->getMessage(), 404, 'ASSET_NOT_FOUND');
+    $status = $e->getCode() === 403 ? 403 : 404;
+    Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'ASSET_NOT_FOUND');
 }

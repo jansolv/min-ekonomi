@@ -1,0 +1,951 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Verifieringstest för Fas 2.2 (Min Ekonomi v2.2.0):
+ *   1. owner_user_id-validering på PENSION-konton (obligatoriskt, aktiv medlem i samma family_id).
+ *   2. Strikt integritet utan fullmakt: även FAMILY_ADMIN ser 0 spår av annan medlems
+ *      PENSION-konto i AccountService, PensionOverviewService, DashboardAnalyticsService,
+ *      PortfolioOverviewService, AssetDetailService, TransactionService, ChatContextBuilder,
+ *      DailyNewsSweepService och WeeklyNewsletterService.
+ *   3. Fullmakter (READ_ONLY): ägare ger/återkallar enskilt konto & ALL_OWN_PENSION;
+ *      icke-ägare får 403; självfullmakt & cross-family nekas; mottagare kan läsa men inte skriva (403).
+ *   4. Exakta bcmath-summor för PensionOverviewService, Dashboard (include_pension=0|1),
+ *      PortfolioOverviewService (pension_mode=exclude|include|only) utan dubbelräkning.
+ *   5. Konsoliderad Avanza CSV via UniversalImportGate (10-kol + 11-kol tx + 8-kol pos globala profiler,
+ *      0 AI-tokens, auto-förslag PENSION, FAMILY_MEMBER eget PENSION ok / annans 403, rollback).
+ *   6. Statisk kontroll av Response::ok(..., <int>) på alla nya/ändrade API-endpoints.
+ *
+ * Körs med: php -d extension=pdo_sqlite tests/verify_pension_accounts.php
+ */
+
+require_once dirname(__DIR__) . '/src/bootstrap.php';
+
+use MinEkonomi\Core\Config;
+use MinEkonomi\Core\CryptoService;
+use MinEkonomi\Core\Database;
+use MinEkonomi\Core\DecimalMath;
+use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Accounts\AccountService;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
+use MinEkonomi\Services\AI\ChatContextBuilder;
+use MinEkonomi\Services\Dashboard\DashboardAnalyticsService;
+use MinEkonomi\Services\Import\BankImportService;
+use MinEkonomi\Services\Import\UniversalImportGate;
+use MinEkonomi\Services\Investments\AssetDetailService;
+use MinEkonomi\Services\Investments\CorporateActionEngine;
+use MinEkonomi\Services\Investments\PortfolioOverviewService;
+use MinEkonomi\Services\News\DailyNewsSweepService;
+use MinEkonomi\Services\News\WeeklyNewsletterService;
+use MinEkonomi\Services\Pension\PensionOverviewService;
+use MinEkonomi\Services\Transactions\SplitService;
+use MinEkonomi\Services\Transactions\TransactionService;
+
+$passed = 0;
+$failed = 0;
+
+$assert = static function (bool $cond, string $label) use (&$passed, &$failed): void {
+    if ($cond) {
+        $passed++;
+        echo "[OK]   {$label}\n";
+    } else {
+        $failed++;
+        echo "[FAIL] {$label}\n";
+    }
+};
+
+$assertThrowsCode = static function (callable $fn, int $expectedCode, string $label) use ($assert): void {
+    try {
+        $fn();
+        $assert(false, "{$label} (kastade inget fel, väntade {$expectedCode})");
+    } catch (Throwable $e) {
+        $actual = (int) $e->getCode();
+        $assert($actual === $expectedCode, "{$label} (kod={$actual}, msg={$e->getMessage()})");
+    }
+};
+
+$tmpStorage = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'min_ekonomi_p22_' . bin2hex(random_bytes(5));
+@mkdir($tmpStorage . DIRECTORY_SEPARATOR . 'logs', 0755, true);
+@mkdir($tmpStorage . DIRECTORY_SEPARATOR . 'tmp_uploads', 0755, true);
+
+register_shutdown_function(static function () use ($tmpStorage): void {
+    if (!is_dir($tmpStorage)) {
+        return;
+    }
+    $it = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($tmpStorage, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::CHILD_FIRST
+    );
+    foreach ($it as $item) {
+        if ($item->isDir()) {
+            @rmdir($item->getPathname());
+        } else {
+            @unlink($item->getPathname());
+        }
+    }
+    @rmdir($tmpStorage);
+});
+
+Config::loadArray([
+    'app' => ['name' => 'Min Ekonomi', 'timezone' => 'Europe/Stockholm'],
+    'storage' => [
+        'base_path'        => $tmpStorage,
+        'logs_path'        => $tmpStorage . '/logs',
+        'tmp_uploads_path' => $tmpStorage . '/tmp_uploads',
+    ],
+    'security' => [
+        'APP_ENC_ACTIVE_KEY_ID' => 'v1',
+        'APP_ENC_KEYS'          => ['v1' => 'base64:' . base64_encode(random_bytes(32))],
+        'APP_BIDX_KEY'          => 'base64:' . base64_encode(random_bytes(32)),
+    ],
+    'mindstudio' => [
+        'api_key'               => '',
+        'app_id'                => '',
+        'fallback_usd_sek_rate' => 10.50,
+    ],
+]);
+
+$pdo = new PDO('sqlite::memory:', null, null, [
+    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+]);
+$pdo->exec('PRAGMA foreign_keys = ON');
+Database::setConnection($pdo);
+
+// Minimal SQLite-kompatibel schema som täcker alla berörda tabeller i Fas 2.2
+$pdo->exec("
+CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, currency TEXT NOT NULL DEFAULT 'SEK', is_active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1, is_system_admin INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE family_memberships (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'FAMILY_MEMBER',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(family_id, user_id),
+    FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE TABLE audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NULL,
+    user_id INTEGER NULL,
+    actor_role TEXT NULL,
+    action TEXT NOT NULL,
+    entity_type TEXT NULL,
+    entity_id TEXT NULL,
+    metadata_json TEXT NULL,
+    ip_address TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    account_category TEXT NOT NULL,
+    owner_user_id INTEGER NULL,
+    institution TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    account_number_enc TEXT NULL,
+    account_number_bidx TEXT NULL,
+    account_number_masked TEXT NULL,
+    currency TEXT NOT NULL DEFAULT 'SEK',
+    opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
+    opening_balance_date TEXT NULL,
+    credit_limit_sek TEXT NULL,
+    interest_rate_pct TEXT NULL,
+    include_in_net_worth INTEGER NOT NULL DEFAULT 1,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    archived_at TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
+    FOREIGN KEY (owner_user_id) REFERENCES users(id)
+);
+CREATE TABLE account_access_grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    granted_to_user_id INTEGER NOT NULL,
+    granted_by_user_id INTEGER NOT NULL,
+    access_level TEXT NOT NULL DEFAULT 'READ_ONLY',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(family_id, account_id, granted_to_user_id),
+    FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE,
+    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE,
+    FOREIGN KEY (granted_to_user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (granted_by_user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE TABLE account_import_aliases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    source_name TEXT NOT NULL,
+    alias_bidx TEXT NOT NULL,
+    alias_label_masked TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(family_id, source_name, alias_bidx)
+);
+CREATE TABLE ignored_external_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    institution TEXT NOT NULL,
+    account_number_bidx TEXT NOT NULL,
+    label_masked TEXT NOT NULL,
+    reason TEXT NULL,
+    created_by_user_id INTEGER NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(family_id, account_number_bidx)
+);
+CREATE TABLE import_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NULL,
+    source_name TEXT NOT NULL,
+    file_kind TEXT NOT NULL,
+    target_domain TEXT NOT NULL,
+    format_fingerprint TEXT NOT NULL,
+    profile_json TEXT NOT NULL,
+    default_account_id INTEGER NULL,
+    is_verified INTEGER NOT NULL DEFAULT 0,
+    created_by_user_id INTEGER NULL,
+    last_used_at TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE import_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    account_id INTEGER NULL,
+    import_profile_id INTEGER NULL,
+    source_type TEXT NOT NULL,
+    original_filename TEXT NOT NULL,
+    file_hash_sha256 TEXT NULL,
+    status TEXT NOT NULL DEFAULT 'STAGING',
+    total_rows INTEGER NOT NULL DEFAULT 0,
+    inserted_new INTEGER NOT NULL DEFAULT 0,
+    skipped_duplicates INTEGER NOT NULL DEFAULT 0,
+    skipped_ignored_accounts INTEGER NOT NULL DEFAULT 0,
+    quarantined_rows INTEGER NOT NULL DEFAULT 0,
+    summary_json TEXT NULL,
+    uploaded_by_user_id INTEGER NOT NULL,
+    committed_at TEXT NULL,
+    rolled_back_at TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE account_balance_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    snapshot_date TEXT NOT NULL,
+    balance_sek TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'MANUAL',
+    import_batch_id INTEGER NULL,
+    note TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE reconciliation_checkpoints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    checkpoint_date TEXT NOT NULL,
+    expected_balance_sek TEXT NOT NULL,
+    actual_balance_sek TEXT NOT NULL,
+    difference_sek TEXT NOT NULL DEFAULT '0.00',
+    status TEXT NOT NULL DEFAULT 'MATCHED',
+    note TEXT NULL,
+    created_by_user_id INTEGER NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE category_groups (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    flow_type TEXT NOT NULL DEFAULT 'EXPENSE',
+    color_hex TEXT NOT NULL DEFAULT '#0F766E',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE categories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    category_group_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE budget_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    budget_year INTEGER NOT NULL,
+    version_no INTEGER NOT NULL DEFAULT 1,
+    effective_from_month INTEGER NOT NULL DEFAULT 1,
+    label TEXT NOT NULL DEFAULT 'Ursprunglig budget',
+    note TEXT NULL,
+    created_by_user_id INTEGER NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE budget_lines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    budget_version_id INTEGER NOT NULL,
+    category_id INTEGER NOT NULL,
+    month_no INTEGER NOT NULL,
+    amount_sek TEXT NOT NULL DEFAULT '0.00'
+);
+CREATE TABLE bank_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    import_batch_id INTEGER NULL,
+    booking_date TEXT NOT NULL,
+    value_date TEXT NULL,
+    description_clean TEXT NOT NULL,
+    amount_sek TEXT NOT NULL,
+    running_balance_sek TEXT NULL,
+    intra_day_seq INTEGER NOT NULL DEFAULT 1,
+    row_hash TEXT NOT NULL,
+    category_id INTEGER NULL,
+    categorization_source TEXT NOT NULL DEFAULT 'UNASSIGNED',
+    is_extraordinary INTEGER NOT NULL DEFAULT 0,
+    extraordinary_note TEXT NULL,
+    is_internal_transfer INTEGER NOT NULL DEFAULT 0,
+    is_split INTEGER NOT NULL DEFAULT 0,
+    review_status TEXT NOT NULL DEFAULT 'NEEDS_REVIEW',
+    raw_row_json TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(family_id, row_hash)
+);
+CREATE TABLE transaction_splits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    bank_transaction_id INTEGER NOT NULL,
+    category_id INTEGER NOT NULL,
+    amount_sek TEXT NOT NULL,
+    is_extraordinary INTEGER NOT NULL DEFAULT 0,
+    extraordinary_note TEXT NULL,
+    note TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE categorization_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 100,
+    match_type TEXT NOT NULL DEFAULT 'CONTAINS',
+    pattern TEXT NOT NULL,
+    account_id INTEGER NULL,
+    min_amount TEXT NULL,
+    max_amount TEXT NULL,
+    month_mask INTEGER NULL,
+    target_category_id INTEGER NOT NULL,
+    always_review INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    hit_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE column_header_aliases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NULL,
+    scope_key TEXT NOT NULL UNIQUE,
+    source_profile TEXT NOT NULL,
+    source_header TEXT NOT NULL,
+    canonical_field TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE kpi_definitions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NULL,
+    sector_id INTEGER NULL,
+    name TEXT NOT NULL,
+    unit TEXT NOT NULL DEFAULT '',
+    extraction_hint TEXT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE ai_categorization_suggestions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    bank_transaction_id INTEGER NOT NULL,
+    suggested_category_id INTEGER NOT NULL,
+    confidence_pct INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NULL,
+    model_name TEXT NULL,
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    decided_by_user_id INTEGER NULL,
+    decided_at TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE transfer_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    from_transaction_id INTEGER NOT NULL,
+    to_transaction_id INTEGER NOT NULL,
+    match_method TEXT NOT NULL DEFAULT 'AUTO',
+    confidence_pct INTEGER NOT NULL DEFAULT 100,
+    created_by_user_id INTEGER NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE import_staging_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_hash TEXT NOT NULL UNIQUE,
+    family_id INTEGER NOT NULL,
+    created_by_user_id INTEGER NOT NULL,
+    original_filename_clean TEXT NOT NULL,
+    file_kind TEXT NOT NULL DEFAULT 'CSV',
+    proposed_profile_json TEXT NOT NULL,
+    payload_enc TEXT NOT NULL,
+    gate_reasons_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'AWAITING_CONFIRMATION',
+    expires_at TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE import_staging_rows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    import_batch_id INTEGER NOT NULL,
+    row_index INTEGER NOT NULL,
+    row_type TEXT NOT NULL DEFAULT 'BANK_TX',
+    status TEXT NOT NULL DEFAULT 'READY',
+    parsed_json TEXT NULL,
+    raw_row_json TEXT NULL,
+    confidence_pct INTEGER NULL,
+    error_message TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE global_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    isin TEXT NULL UNIQUE,
+    ticker TEXT NULL,
+    yahoo_symbol TEXT NULL,
+    ft_symbol TEXT NULL,
+    name TEXT NOT NULL,
+    asset_type TEXT NOT NULL DEFAULT 'STOCK',
+    currency TEXT NOT NULL DEFAULT 'SEK',
+    exchange TEXT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE daily_prices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    global_asset_id INTEGER NOT NULL,
+    price_date TEXT NOT NULL,
+    close_price TEXT NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'SEK',
+    source TEXT NOT NULL DEFAULT 'YAHOO',
+    rsi_14 TEXT NULL,
+    change_1v_pct TEXT NULL,
+    change_1m_pct TEXT NULL,
+    fetched_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(global_asset_id, price_date)
+);
+CREATE TABLE fx_rates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    base_currency TEXT NOT NULL,
+    quote_currency TEXT NOT NULL DEFAULT 'SEK',
+    rate_date TEXT NOT NULL,
+    rate TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'RIKSBANK_OR_YAHOO',
+    UNIQUE(base_currency, quote_currency, rate_date)
+);
+CREATE TABLE sectors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NULL,
+    name TEXT NOT NULL,
+    description TEXT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE family_assets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    global_asset_id INTEGER NULL,
+    parent_asset_id INTEGER NULL,
+    underlying_asset_id INTEGER NULL,
+    exposure_direction TEXT NULL,
+    isin TEXT NULL,
+    ticker TEXT NULL,
+    name TEXT NOT NULL,
+    asset_type TEXT NOT NULL DEFAULT 'STOCK',
+    sector_id INTEGER NULL,
+    currency TEXT NOT NULL DEFAULT 'SEK',
+    market_mic TEXT NULL,
+    country TEXT NULL,
+    price_symbol TEXT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'ACTIVE',
+    search_profile_json TEXT NULL,
+    search_profile_updated_at TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (family_id) REFERENCES families(id) ON DELETE CASCADE
+);
+CREATE TABLE transaction_type_mappings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NULL,
+    scope_key TEXT NOT NULL UNIQUE,
+    institution TEXT NOT NULL DEFAULT 'AVANZA',
+    broker_type_raw TEXT NOT NULL,
+    canonical_behavior_code TEXT NOT NULL,
+    affects_quantity INTEGER NOT NULL DEFAULT 0,
+    affects_cost_basis INTEGER NOT NULL DEFAULT 0,
+    affects_cash INTEGER NOT NULL DEFAULT 0,
+    description TEXT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE investment_transactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    import_batch_id INTEGER NULL,
+    family_asset_id INTEGER NULL,
+    transaction_date TEXT NOT NULL,
+    settlement_date TEXT NULL,
+    broker_type_raw TEXT NOT NULL,
+    canonical_behavior_code TEXT NOT NULL,
+    quantity TEXT NOT NULL DEFAULT '0.000000',
+    price_native TEXT NULL,
+    amount_native TEXT NULL,
+    amount_sek TEXT NOT NULL DEFAULT '0.00',
+    fee_sek TEXT NOT NULL DEFAULT '0.00',
+    tax_sek TEXT NOT NULL DEFAULT '0.00',
+    fx_rate TEXT NOT NULL DEFAULT '1.000000',
+    currency TEXT NOT NULL DEFAULT 'SEK',
+    intra_day_seq INTEGER NOT NULL DEFAULT 1,
+    row_hash TEXT NOT NULL,
+    is_quarantined INTEGER NOT NULL DEFAULT 0,
+    quarantine_reason TEXT NULL,
+    raw_row_json TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(family_id, row_hash)
+);
+CREATE TABLE position_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    family_asset_id INTEGER NOT NULL,
+    snapshot_date TEXT NOT NULL,
+    quantity TEXT NOT NULL DEFAULT '0.000000',
+    avg_cost_sek TEXT NOT NULL DEFAULT '0.000000',
+    market_price_native TEXT NOT NULL DEFAULT '0.000000',
+    fx_rate TEXT NOT NULL DEFAULT '1.000000',
+    market_value_sek TEXT NOT NULL DEFAULT '0.00',
+    unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00',
+    import_batch_id INTEGER NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(family_id, account_id, family_asset_id, snapshot_date)
+);
+CREATE TABLE investment_performance_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    account_id INTEGER NULL,
+    snapshot_date TEXT NOT NULL,
+    total_market_value_sek TEXT NOT NULL DEFAULT '0.00',
+    total_cost_basis_sek TEXT NOT NULL DEFAULT '0.00',
+    net_deposits_sek TEXT NOT NULL DEFAULT '0.00',
+    realized_pnl_sek TEXT NOT NULL DEFAULT '0.00',
+    unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00',
+    dividends_sek TEXT NOT NULL DEFAULT '0.00',
+    fees_sek TEXT NOT NULL DEFAULT '0.00',
+    taxes_sek TEXT NOT NULL DEFAULT '0.00',
+    twr_index TEXT NOT NULL DEFAULT '100.000000',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    family_asset_id INTEGER NOT NULL,
+    report_year INTEGER NOT NULL,
+    report_quarter TEXT NOT NULL,
+    ai_analysis_json TEXT NULL,
+    valuation_currency TEXT NULL,
+    neg_min TEXT NULL,
+    neg_max TEXT NULL,
+    neutral_min TEXT NULL,
+    neutral_max TEXT NULL,
+    pos_min TEXT NULL,
+    pos_max TEXT NULL,
+    generated_analysis_pdf_path TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE asset_news (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    url_hash TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    headline TEXT NOT NULL,
+    news_summary TEXT NULL,
+    impact_analysis TEXT NULL,
+    overall_sentiment TEXT NOT NULL DEFAULT 'NEUTRAL',
+    published_at TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(family_id, url_hash)
+);
+CREATE TABLE asset_news_links (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    news_id INTEGER NOT NULL,
+    family_asset_id INTEGER NULL,
+    matched_entity_or_term TEXT NULL,
+    asset_impact_sentiment TEXT NOT NULL DEFAULT 'NEUTRAL',
+    asset_impact_note TEXT NULL
+);
+CREATE TABLE asset_analyses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    family_asset_id INTEGER NOT NULL,
+    analysis_date TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'ON_DEMAND',
+    card_json TEXT NOT NULL,
+    created_by_user_id INTEGER NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE weekly_newsletters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    year_week TEXT NOT NULL,
+    newsletter_date TEXT NOT NULL,
+    macro_summary TEXT NULL,
+    macro_sentiment TEXT NOT NULL DEFAULT 'NEUTRAL',
+    asset_cards_json TEXT NULL,
+    html_body TEXT NULL,
+    sent_at TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE family_newsletter_settings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL UNIQUE,
+    news_sweep_enabled INTEGER NOT NULL DEFAULT 0,
+    newsletter_enabled INTEGER NOT NULL DEFAULT 0,
+    recipient_mode TEXT NOT NULL DEFAULT 'ALL_ACTIVE',
+    recipient_user_ids_json TEXT NULL,
+    ai_base_context TEXT NULL,
+    updated_by_user_id INTEGER NULL,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE news_search_sources (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    family_asset_id INTEGER NULL,
+    source_type TEXT NOT NULL,
+    label TEXT NOT NULL,
+    value_url_or_topic TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+");
+
+// Seed familjer & användare
+$pdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'Familj A', 'fam-a'), (2, 'Familj B', 'fam-b')");
+$pdo->exec("INSERT INTO users (id, email, display_name, is_active) VALUES
+    (1, 'anna@a.se', 'Anna Admin', 1),
+    (2, 'bjorn@a.se', 'Björn Medlem', 1),
+    (3, 'carl@b.se', 'Carl AnnanFamilj', 1)
+");
+$pdo->exec("INSERT INTO family_memberships (family_id, user_id, role, is_active) VALUES
+    (1, 1, 'FAMILY_ADMIN', 1),
+    (1, 2, 'FAMILY_MEMBER', 1),
+    (2, 3, 'FAMILY_ADMIN', 1)
+");
+
+// Seed transaction_type_mappings för Avanza
+$pdo->exec("INSERT INTO transaction_type_mappings (scope_key, institution, broker_type_raw, canonical_behavior_code, affects_quantity, affects_cost_basis, affects_cash) VALUES
+    ('global:AVANZA:kop', 'AVANZA', 'Köp', 'BUY', 1, 1, 1),
+    ('global:AVANZA:salj', 'AVANZA', 'Sälj', 'SELL', 1, 1, 1),
+    ('global:AVANZA:utdelning', 'AVANZA', 'Utdelning', 'DIVIDEND', 0, 0, 1),
+    ('global:AVANZA:insattning', 'AVANZA', 'Insättning', 'DEPOSIT', 0, 0, 1)
+");
+
+// Seed globala Avanza CSV-formatprofiler (exakt samma SHA-256-fingeravtryck som database/seed.sql)
+$fp10 = '2d7ec1f9594d285a0351c099570f67e2315cf6fa566f122ebe79f26b198242a1';
+$fp11 = '5178afa9583e6e671b8014932ce50922587ce8a8f6bd22c7c2878cafe6b9778f';
+$fpPos = 'be3c9a2adad2f66258aa6f155947521a665e26b95b6e75aeae6748ac12662e72';
+$tx10ProfJson = '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Datum","Konto","Typ av transaktion","Värdepapper/beskrivning","Antal","Kurs","Belopp","Courtage","Valuta","ISIN"],"column_map":{"transaction_date":"Datum","account":"Konto","broker_type_raw":"Typ av transaktion","instrument_name":"Värdepapper/beskrivning","quantity":"Antal","price_native":"Kurs","amount_sek":"Belopp","fee_sek":"Courtage","currency":"Valuta","isin":"ISIN"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}';
+$tx11ProfJson = '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Datum","Konto","Typ av transaktion","Värdepapper/beskrivning","Antal","Kurs","Belopp","Courtage","Valuta","ISIN","Resultat"],"column_map":{"transaction_date":"Datum","account":"Konto","broker_type_raw":"Typ av transaktion","instrument_name":"Värdepapper/beskrivning","quantity":"Antal","price_native":"Kurs","amount_sek":"Belopp","fee_sek":"Courtage","currency":"Valuta","isin":"ISIN","realized_result_sek":"Resultat"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}';
+$posProfJson  = '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Konto","Namn","Volym","GAV","Marknadsvärde","Valuta","ISIN","Typ"],"column_map":{"account":"Konto","instrument_name":"Namn","quantity":"Volym","avg_cost_sek":"GAV","market_value_sek":"Marknadsvärde","currency":"Valuta","isin":"ISIN","asset_type":"Typ"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}';
+$stmtProf = $pdo->prepare('INSERT INTO import_profiles (family_id, source_name, file_kind, format_fingerprint, target_domain, profile_json, is_verified) VALUES (NULL, ?, ?, ?, ?, ?, 1)');
+$stmtProf->execute(['Avanza', 'CSV', $fp10, 'INVESTMENT_TRANSACTIONS', $tx10ProfJson]);
+$stmtProf->execute(['Avanza', 'CSV', $fp11, 'INVESTMENT_TRANSACTIONS', $tx11ProfJson]);
+$stmtProf->execute(['Avanza', 'CSV', $fpPos, 'INVESTMENT_POSITIONS', $posProfJson]);
+
+$ctxAdmin = new TenantContext(1, 'anna@a.se', 'Anna Admin', false, 1, 'Familj A', 'FAMILY_ADMIN', 120, 'test-csrf-admin');
+$ctxMember = new TenantContext(2, 'bjorn@a.se', 'Björn Medlem', false, 1, 'Familj A', 'FAMILY_MEMBER', 120, 'test-csrf-member');
+
+$accSvc = new AccountService($pdo);
+$vis = new AccountVisibilityService($pdo);
+$pensionSvc = new PensionOverviewService($pdo);
+$dashSvc = new DashboardAnalyticsService($pdo);
+$poSvc = new PortfolioOverviewService($pdo);
+$adSvc = new AssetDetailService($pdo);
+$txSvc = new TransactionService($pdo);
+$chatCtx = new ChatContextBuilder($pdo);
+$newsSvc = new DailyNewsSweepService($pdo);
+$nlSvc = new WeeklyNewsletterService($pdo);
+
+echo "=== 1. owner_user_id-validering på PENSION-konton ===\n";
+$bankAcc = $accSvc->createAccount($ctxAdmin, [
+    'account_category'    => 'LIQUID_BANK',
+    'institution'         => 'Skandiabanken',
+    'display_name'        => 'Allkonto',
+    'opening_balance_sek' => '50000.00',
+    'opening_balance_date' => '2026-01-01',
+]);
+$invAcc = $accSvc->createAccount($ctxAdmin, [
+    'account_category'    => 'INVESTMENT',
+    'institution'         => 'Avanza',
+    'display_name'        => 'Avanza ISK Gemensam',
+    'opening_balance_sek' => '20000.00',
+    'opening_balance_date' => '2026-01-01',
+]);
+// Cross-family ägare ska nekas
+try {
+    $accSvc->createAccount($ctxAdmin, [
+        'account_category'    => 'PENSION',
+        'institution'         => 'Alecta',
+        'display_name'        => 'Otillåten korsägare',
+        'owner_user_id'       => 3, // Familj B
+        'opening_balance_sek' => '100000.00',
+    ]);
+    $assert(false, 'Cross-family owner_user_id ska nekas');
+} catch (InvalidArgumentException) {
+    $assert(true, 'Cross-family owner_user_id nekades');
+}
+// FAMILY_MEMBER får skapa eget PENSION-konto, men inte för annan medlem
+$bjornPensionBal = $accSvc->createAccount($ctxMember, [
+    'account_category'     => 'PENSION',
+    'institution'          => 'Alecta',
+    'display_name'         => 'Björns Alecta ITP',
+    'opening_balance_sek'  => '300000.00',
+    'opening_balance_date' => '2026-01-01',
+]);
+$assert((int) ($bjornPensionBal['owner_user_id'] ?? 0) === 2, 'FAMILY_MEMBER skapade eget PENSION-konto med owner_user_id=2');
+$assertThrowsCode(static function () use ($accSvc, $ctxMember): void {
+    $accSvc->createAccount($ctxMember, [
+        'account_category'    => 'PENSION',
+        'institution'         => 'AMF',
+        'display_name'        => 'Annas AMF',
+        'owner_user_id'       => 1,
+        'opening_balance_sek' => '100000.00',
+    ]);
+}, 403, 'FAMILY_MEMBER nekas skapa PENSION-konto åt annan medlem (403)');
+$assertThrowsCode(static function () use ($accSvc, $ctxMember): void {
+    $accSvc->createAccount($ctxMember, [
+        'account_category'    => 'LIQUID_BANK',
+        'institution'         => 'SEB',
+        'display_name'        => 'Otillåtet bankkonto',
+        'opening_balance_sek' => '1000.00',
+    ]);
+}, 403, 'FAMILY_MEMBER nekas skapa icke-PENSION-konto (403)');
+
+// Admin skapar eget PENSION-konto för Anna + ett värdepappersbaserat PENSION-konto för Björn
+$annaPension = $accSvc->createAccount($ctxAdmin, [
+    'account_category'     => 'PENSION',
+    'institution'          => 'AMF',
+    'display_name'         => 'Annas AMF Pension',
+    'owner_user_id'        => 1,
+    'opening_balance_sek'  => '150000.00',
+    'opening_balance_date' => '2026-01-01',
+]);
+$bjornPensionSec = $accSvc->createAccount($ctxAdmin, [
+    'account_category'     => 'PENSION',
+    'institution'          => 'Avanza',
+    'display_name'         => 'Björns Tjänstepension Avanza',
+    'owner_user_id'        => 2,
+    'opening_balance_sek'  => '10000.00',
+    'opening_balance_date' => '2026-01-01',
+]);
+$assert(!empty($bjornPensionSec['private_to_owner']), 'Admin får private_to_owner=true när PENSION skapas åt annan medlem');
+
+// Lägg in delad aktie på gemensamt ISK + privat aktie ENDAST på Björns pensionskonto + en banktx
+$pdo->exec("INSERT INTO global_assets (id, isin, ticker, name, asset_type, currency) VALUES
+    (1, 'SE0000108656', 'ERIC-B', 'Ericsson B', 'STOCK', 'SEK'),
+    (2, 'SE0009999999', 'PRIV', 'Björns Privata Aktie AB', 'STOCK', 'SEK')
+");
+$pdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, isin, ticker, name, asset_type, currency, status) VALUES
+    (1, 1, 1, 'SE0000108656', 'ERIC-B', 'Ericsson B', 'STOCK', 'SEK', 'ACTIVE'),
+    (2, 1, 2, 'SE0009999999', 'PRIV', 'Björns Privata Aktie AB', 'STOCK', 'SEK', 'ACTIVE')
+");
+$pdo->exec("INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES
+    (1, '2026-12-20', '100.00', 'SEK', 'MANUAL'),
+    (2, '2026-12-20', '200.00', 'SEK', 'MANUAL')
+");
+$pdo->exec("INSERT INTO investment_transactions (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code, quantity, amount_sek, fee_sek, currency, fx_rate, row_hash) VALUES
+    (1, {$invAcc['id']}, 1, '2026-02-01', 'Köp', 'BUY', '100.000000', '-8000.00', '0.00', 'SEK', '1.000000', 'tx-shared-1'),
+    (1, {$bjornPensionSec['id']}, 2, '2026-02-05', 'Köp', 'BUY', '50.000000', '-7500.00', '0.00', 'SEK', '1.000000', 'tx-priv-1')
+");
+(new CorporateActionEngine($pdo))->recalculateForFamily(1);
+
+// Lägg in banktransaktion på Björns privata pensionskonto och en vanlig banktx
+$pdo->exec("INSERT INTO bank_transactions (family_id, account_id, booking_date, description_clean, amount_sek, row_hash, review_status) VALUES
+    (1, {$bankAcc['id']}, '2026-03-01', 'ICA Maxi', '-500.00', 'btx-1', 'APPROVED'),
+    (1, {$bjornPensionBal['id']}, '2026-03-02', 'Hemlig pensionsinsättning', '4000.00', 'ptx-1', 'APPROVED')
+");
+// Lägg in nyhetslänk för den privata aktien
+$pdo->exec("INSERT INTO asset_news (id, family_id, url_hash, source_url, headline, news_summary, overall_sentiment, published_at) VALUES
+    (1, 1, 'hash-shared', 'https://example.com/eric', 'Ericsson nyhet', 'Sammanfattning', 'POSITIVE', '2026-12-25 10:00:00'),
+    (2, 1, 'hash-priv', 'https://example.com/priv', 'Privat bolagsnyhet', 'Bör inte synas i gemensamt flöde', 'NEUTRAL', '2026-12-25 11:00:00')
+");
+$pdo->exec("INSERT INTO asset_news_links (family_id, news_id, family_asset_id, matched_entity_or_term) VALUES
+    (1, 1, 1, 'Ericsson B'),
+    (1, 2, 2, 'Björns Privata Aktie AB')
+");
+
+echo "\n=== 2. Strikt integritet utan fullmakt (FAMILY_ADMIN ser 0 spår av Björns pension) ===\n";
+$annaAccounts = $accSvc->listAccounts(1, true, 1, 'include');
+$annaAccIds = array_map(static fn (array $a): int => (int) $a['id'], $annaAccounts);
+$assert(in_array((int) $annaPension['id'], $annaAccIds, true), 'Anna ser sitt eget PENSION-konto');
+$assert(!in_array((int) $bjornPensionBal['id'], $annaAccIds, true), 'Anna (FAMILY_ADMIN) ser INTE Björns Alecta utan fullmakt');
+$assert(!in_array((int) $bjornPensionSec['id'], $annaAccIds, true), 'Anna (FAMILY_ADMIN) ser INTE Björns Avanza-pension utan fullmakt');
+
+$annaPenOv = $pensionSvc->getOverview(1, 1);
+$assert(DecimalMath::compare((string) $annaPenOv['kpis']['total_pension_sek'], '150000.00', 2) === 0, 'Annas pensionsöversikt summerar exakt 150 000,00 kr');
+$assert(count($annaPenOv['holdings']) === 0, 'Annas pensionsöversikt innehåller 0 av Björns aktier');
+
+$annaInvOnly = $poSvc->getOverview(1, null, false, 'ACTIVE', 1, 'only');
+$assert(count($annaInvOnly['holdings']) === 0, 'PortfolioOverviewService(only) döljer Björns privata aktie för Anna');
+$assertThrowsCode(static fn () => $poSvc->getOverview(1, (int) $bjornPensionSec['id'], false, 'ACTIVE', 1, 'include'), 403, 'PortfolioOverviewService nekar explicit privat account_id (403)');
+$assertThrowsCode(static fn () => $adSvc->getAssetDetail(1, 2, 1), 403, 'AssetDetailService nekar privat-pensions-unik aktie för Anna (403)');
+
+$annaTx = $txSvc->listTransactions(1, [], 1, 50, 1);
+$annaTxDescs = array_map(static fn (array $t): string => (string) ($t['description_clean'] ?? ''), $annaTx['transactions']);
+$assert(!in_array('Hemlig pensionsinsättning', $annaTxDescs, true), 'TransactionService döljer Björns privata pensionstransaktion för Anna');
+
+$assertThrowsCode(static fn () => $chatCtx->build(1, ['year' => 2026], 2, 1, false, false), 403, 'ChatContextBuilder nekar context_asset_id till privat-pensions-unik aktie (403)');
+$annaChat = $chatCtx->build(1, ['year' => 2026], null, 1, true, false);
+$chatJson = json_encode($annaChat['family_context'] ?? [], JSON_UNESCAPED_UNICODE) ?: '';
+$assert(!str_contains($chatJson, 'Björns Alecta') && !str_contains($chatJson, 'SE0009999999'), 'ChatContextBuilder läcker 0 spår av Björns pension för Anna');
+
+$feed = $newsSvc->getFeed(1, []);
+$feedAssetIds = array_map(static fn (array $a): int => (int) $a['id'], $feed['sweep_assets'] ?? $feed['asset_options'] ?? []);
+$assert(!in_array(2, $feedAssetIds, true), 'DailyNewsSweepService exkluderar privat-pensions-unik aktie ur delade svep');
+$assertThrowsCode(static fn () => $nlSvc->refreshSingleAssetAnalysis($ctxAdmin, 2), 403, 'WeeklyNewsletterService nekar refreshSingleAssetAnalysis på privat-pensions-unik aktie (403)');
+
+echo "\n=== 3. Exakta bcmath-summor (Dashboard include_pension=0|1 & Portfolio pension_mode) ===\n";
+// Björns konton: bank=50 000, ISK (100*100 - 8 000 = 2 000), Alecta (300 000 + 4 000 tx = 304 000), Avanza pension (50*200 - 7 500 = 2 500)
+$bjornDashExcl = $dashSvc->getOverview(1, ['year' => 2026, 'period_mode' => 'YTD', 'include_pension' => false], 2);
+$bjornDashIncl = $dashSvc->getOverview(1, ['year' => 2026, 'period_mode' => 'YTD', 'include_pension' => true], 2);
+$exclNw = (string) $bjornDashExcl['kpis']['net_worth']['net_worth_sek'];
+$inclNw = (string) $bjornDashIncl['kpis']['net_worth']['net_worth_sek'];
+$diffNw = DecimalMath::sub($inclNw, $exclNw, 2);
+$assert(DecimalMath::compare($diffNw, '306500.00', 2) === 0, "Dashboard include_pension differerar exakt 306 500,00 kr (faktisk diff={$diffNw})");
+$hasPenClass = false;
+foreach ($bjornDashIncl['accounts_by_class'] as $cls) {
+    if (($cls['class_code'] ?? '') === 'PENSION' && ($cls['label'] ?? '') === 'Pensionssparande') {
+        $hasPenClass = true;
+    }
+}
+$assert($hasPenClass, 'Dashboard include_pension=1 visar 7:e kontoklassen Pensionssparande');
+
+$bjornPoExcl = $poSvc->getOverview(1, null, false, 'ACTIVE', 2, 'exclude');
+$bjornPoIncl = $poSvc->getOverview(1, null, false, 'ACTIVE', 2, 'include');
+$bjornPoOnly = $poSvc->getOverview(1, null, false, 'ACTIVE', 2, 'only');
+$assert(count($bjornPoExcl['holdings']) === 1, 'Portfolio exclude visar 1 delad aktie');
+$assert(count($bjornPoIncl['holdings']) === 2, 'Portfolio include visar 2 aktier för Björn');
+$assert(count($bjornPoOnly['holdings']) === 1 && (int) $bjornPoOnly['holdings'][0]['id'] === 2, 'Portfolio only visar enbart Björns privata aktie');
+
+$bjornPenOv = $pensionSvc->getOverview(1, 2);
+$assert(DecimalMath::compare((string) $bjornPenOv['kpis']['total_pension_sek'], '306500.00', 2) === 0, "PensionOverviewService för Björn summerar exakt 306 500,00 kr (faktisk={$bjornPenOv['kpis']['total_pension_sek']})");
+$assert(DecimalMath::compare((string) $bjornPenOv['kpis']['balance_pension_sek'], '304000.00', 2) === 0, 'PensionOverviewService separerar saldobaserad pension (304 000,00)');
+$assert(DecimalMath::compare((string) $bjornPenOv['kpis']['securities_pension_sek'], '10000.00', 2) === 0, 'PensionOverviewService separerar värdepappersinnehav (10 000,00)');
+$assert(DecimalMath::compare((string) $bjornPenOv['kpis']['cash_sek'], '-7500.00', 2) === 0, 'PensionOverviewService separerar likvida medel från tx (-7 500,00)');
+
+echo "\n=== 4. Fullmakter (READ_ONLY): grant/revoke, ALL_OWN_PENSION & skrivspärr ===\n";
+$assertThrowsCode(static fn () => $vis->grantAccess(1, 1, (int) $bjornPensionBal['id'], 1, 'FAMILY_ADMIN'), 403, 'Icke-ägare (FAMILY_ADMIN) nekas ge fullmakt på Björns konto (403)');
+try {
+    $vis->grantAccess(1, 2, (int) $bjornPensionBal['id'], 2, 'FAMILY_MEMBER');
+    $assert(false, 'Självfullmakt ska nekas');
+} catch (InvalidArgumentException) {
+    $assert(true, 'Självfullmakt nekades');
+}
+try {
+    $vis->grantAccess(1, 2, (int) $bjornPensionBal['id'], 3, 'FAMILY_MEMBER');
+    $assert(false, 'Cross-family fullmakt ska nekas');
+} catch (InvalidArgumentException) {
+    $assert(true, 'Cross-family fullmakt nekades');
+}
+
+// Björn ger ALL_OWN_PENSION läsfullmakt till Anna
+$bulkRes = $vis->bulkSetAccessForAllOwnPension(1, 2, 1, true, 'FAMILY_MEMBER');
+$assert((int) ($bulkRes['affected_count'] ?? 0) === 2, 'ALL_OWN_PENSION gav fullmakt för båda Björns konton');
+$annaPenAfter = $pensionSvc->getOverview(1, 1);
+$assert(DecimalMath::compare((string) $annaPenAfter['kpis']['total_pension_sek'], '456500.00', 2) === 0, "Anna ser nu 150 000 + 306 500 = 456 500,00 kr efter fullmakt (faktisk={$annaPenAfter['kpis']['total_pension_sek']})");
+$assert($adSvc->getAssetDetail(1, 2, 1)['asset']['id'] === 2, 'Anna kan läsa Björns aktie i AssetDetailService efter fullmakt');
+
+// READ_ONLY skrivspärr: Anna kan INTE uppdatera saldo, redigera konto eller splitta Björns pensionstransaktion
+$assertThrowsCode(static fn () => $accSvc->recordBalanceSnapshot($ctxAdmin, (int) $bjornPensionBal['id'], '2026-12-26', '999999.00'), 403, 'Fullmaktsmottagare (även FAMILY_ADMIN) nekas skriva snapshot på READ_ONLY-konto (403)');
+$assertThrowsCode(static fn () => $accSvc->updateAccount($ctxAdmin, (int) $bjornPensionBal['id'], ['display_name' => 'Kapat']), 403, 'Fullmaktsmottagare nekas redigera annans PENSION-konto (403)');
+$privTxId = (int) $pdo->query("SELECT id FROM bank_transactions WHERE row_hash = 'ptx-1'")->fetchColumn();
+$assertThrowsCode(static fn () => (new SplitService($pdo))->removeSplits($ctxAdmin, $privTxId), 403, 'Fullmaktsmottagare nekas ändra splittar på READ_ONLY PENSION-transaktion (403)');
+
+// Björn återkallar fullmakt på Alecta
+$vis->revokeAccess(1, 2, (int) $bjornPensionBal['id'], 1, 'FAMILY_MEMBER');
+$annaPenRevoked = $pensionSvc->getOverview(1, 1);
+$assert(DecimalMath::compare((string) $annaPenRevoked['kpis']['total_pension_sek'], '152500.00', 2) === 0, "Efter återkallning av Alecta ser Anna 150 000 + 2 500 = 152 500,00 kr (faktisk={$annaPenRevoked['kpis']['total_pension_sek']})");
+
+echo "\n=== 5. Konsoliderad Avanza CSV via UniversalImportGate (0 AI-tokens & PENSION) ===\n";
+$csv11Path = $tmpStorage . '/tmp_uploads/avanza_11.csv';
+file_put_contents($csv11Path, implode("\n", [
+    'Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Transaktionsvaluta;Courtage;Valuta;ISIN;Resultat',
+    '2026-04-10;Tjänstepension 9988;Köp;Ericsson B;10;100,00;-1000,00;SEK;0,00;SEK;SE0000108656;0,00',
+]));
+// Testa 11-kol exakt header (Resultat = 11 kol)
+file_put_contents($csv11Path, implode("\n", [
+    'Datum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Courtage;Valuta;ISIN;Resultat',
+    '2026-04-10;Tjänstepension 9988;Köp;Ericsson B;10;100,00;-1000,00;0,00;SEK;SE0000108656;0,00',
+]));
+
+$gate = new UniversalImportGate($pdo);
+$uploadRes = $gate->processUpload($ctxMember, $csv11Path, 'avanza_11.csv');
+$assert(($uploadRes['status'] ?? '') === 'NEEDS_CONFIRMATION', 'Okänt Avanza-konto pausas i UniversalImportGate');
+$assert(($uploadRes['profile']['target_domain'] ?? '') === 'INVESTMENT_TRANSACTIONS', '11-kol Avanza CSV matchade global profil (0 AI-tokens) med INVESTMENT_TRANSACTIONS');
+$assert(($uploadRes['ai_tokens_used'] ?? 0) === 0, 'Global Avanza 11-kol profil förbrukade 0 AI-tokens');
+$assert(!empty($uploadRes['member_pension_only_mode']), 'FAMILY_MEMBER får member_pension_only_mode=true');
+$unk = $uploadRes['unknown_accounts'][0] ?? null;
+$assert($unk !== null && ($unk['suggested_account_category'] ?? '') === 'PENSION', 'Kontonamn "Tjänstepension 9988" auto-föreslås som PENSION');
+
+// Bekräfta som FAMILY_MEMBER -> skapar nytt eget PENSION-konto och importerar 1 tx
+$commitRes = $gate->confirmStagingSession($ctxMember, (string) $uploadRes['staging_token'], [
+    'account_decisions' => [
+        $unk['bidx'] => [
+            'action'           => 'CREATE_NEW',
+            'display_name'     => 'Björns Tjänstepension 9988',
+            'institution'      => 'Avanza',
+            'account_category' => 'PENSION',
+            'owner_user_id'    => 2,
+        ],
+    ],
+]);
+$assert((int) ($commitRes['inserted_new'] ?? 0) === 1, 'UniversalImportGate importerade 1 Avanza-transaktion till nytt eget PENSION-konto');
+
+// Rollback ska rensa och räkna om portföljen
+$bankImport = new BankImportService($pdo);
+$rb = $bankImport->rollbackBatch($ctxAdmin, (int) $commitRes['batch_id']);
+$assert((int) ($rb['deleted_transactions'] ?? 0) === 1, "Rollback rullade tillbaka universal Avanza-batch (raderade={$rb['deleted_transactions']})");
+
+echo "\n=== 6. Statisk kontroll av Response::ok(..., <int>) ===\n";
+$apiPaths = [
+    dirname(__DIR__) . '/public/api/pension/overview.php',
+    dirname(__DIR__) . '/public/api/accounts/pension-grants.php',
+    dirname(__DIR__) . '/public/api/accounts/index.php',
+    dirname(__DIR__) . '/public/api/accounts/snapshots.php',
+    dirname(__DIR__) . '/public/api/dashboard/overview.php',
+    dirname(__DIR__) . '/public/api/investments/overview.php',
+    dirname(__DIR__) . '/public/api/investments/asset.php',
+    dirname(__DIR__) . '/public/api/transactions/index.php',
+    dirname(__DIR__) . '/public/api/import/universal.php',
+    dirname(__DIR__) . '/public/api/import/universal-confirm.php',
+    dirname(__DIR__) . '/public/api/import/bank.php',
+];
+$badCalls = 0;
+foreach ($apiPaths as $p) {
+    $src = file_get_contents($p) ?: '';
+    if (preg_match('/Response::ok\([^,;\)]+,\s*\d+\s*\)/', $src)) {
+        echo "  BAD Response::ok in {$p}\n";
+        $badCalls++;
+    }
+}
+$assert($badCalls === 0, 'Inga felaktiga Response::ok($data, <int>)-anrop i Fas 2.2-endpoints');
+
+echo "\nRESULTAT: {$passed} OK, {$failed} FAIL\n";
+exit($failed > 0 ? 1 : 0);

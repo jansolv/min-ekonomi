@@ -8,6 +8,7 @@ use DateTimeImmutable;
 use MinEkonomi\Core\Config;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use MinEkonomi\Services\Reports\FinancialGlossaryLoader;
 use MinEkonomi\Services\Reports\ReportIngestionService;
 use PDO;
@@ -30,15 +31,21 @@ final class AssetDetailService
     /**
      * @return array<string, mixed>
      */
-    public function getAssetDetail(int $familyId, int $assetId): array
+    public function getAssetDetail(int $familyId, int $assetId, ?int $userId = null): array
     {
         $assets = $this->loadFamilyAssets($familyId);
         if (!isset($assets[$assetId])) {
-            throw new RuntimeException('Värdepapperet hittades inte i din familj.');
+            throw new RuntimeException('Värdepapperet hittades inte i din familj.', 404);
         }
 
         $rootMap = $this->buildRootMap($assets);
         $rootId = $rootMap[$assetId] ?? $assetId;
+        $visibility = new AccountVisibilityService($this->pdo);
+        if (!$visibility->canViewAsset($familyId, $userId, $rootId)) {
+            throw new RuntimeException('Åtkomst nekad till detta värdepapper.', 403);
+        }
+        $hiddenAssetIds = array_flip($visibility->getHiddenPrivatePensionAssetIds($familyId, $userId));
+
         $rootAsset = $assets[$rootId];
         $childrenByRoot = $this->buildChildrenMap($assets, $rootMap);
 
@@ -60,7 +67,7 @@ final class AssetDetailService
         }
 
         $accounts = [];
-        foreach ($this->loadInvestmentAccounts($familyId) as $acc) {
+        foreach ($this->loadInvestmentAccounts($familyId, $userId) as $acc) {
             $accounts[(int) $acc['id']] = $acc;
         }
 
@@ -93,6 +100,9 @@ final class AssetDetailService
                 continue;
             }
             $aid = (int) $st['account_id'];
+            if (!isset($accounts[$aid])) {
+                continue;
+            }
             $qty = (string) $st['quantity'];
             $cost = DecimalMath::round((string) $st['cost_basis_sek'], 2);
 
@@ -110,10 +120,21 @@ final class AssetDetailService
                 ? DecimalMath::sub($val['market_value_sek'], $cost, 2)
                 : '0.00';
 
+            $accMeta = $accounts[$aid];
+            $accCat = strtoupper((string) ($accMeta['account_category'] ?? 'INVESTMENT'));
+            $accOwnerId = isset($accMeta['owner_user_id']) && $accMeta['owner_user_id'] !== null ? (int) $accMeta['owner_user_id'] : null;
+            $accOwnerName = isset($accMeta['owner_display_name']) && $accMeta['owner_display_name'] !== null && trim((string) $accMeta['owner_display_name']) !== ''
+                ? trim((string) $accMeta['owner_display_name'])
+                : ($accMeta['owner_email'] ?? null);
+
             $perAccount[] = [
                 'account_id'            => $aid,
-                'display_name'          => (string) ($accounts[$aid]['display_name'] ?? 'Konto'),
-                'account_number_masked' => (string) ($accounts[$aid]['account_number_masked'] ?? ''),
+                'account_category'      => $accCat,
+                'owner_user_id'         => $accOwnerId,
+                'owner_name'            => $accOwnerName !== null ? (string) $accOwnerName : null,
+                'is_shared_via_grant'   => $accCat === 'PENSION' && $userId !== null && $accOwnerId !== null && $accOwnerId !== $userId,
+                'display_name'          => (string) ($accMeta['display_name'] ?? 'Konto'),
+                'account_number_masked' => (string) ($accMeta['account_number_masked'] ?? ''),
                 'quantity'              => $qty,
                 'avg_cost_sek'          => DecimalMath::round((string) $st['avg_cost_sek'], 2),
                 'cost_basis_sek'        => $cost,
@@ -137,6 +158,9 @@ final class AssetDetailService
                 continue;
             }
             $aid = (int) $sr['account_id'];
+            if (!isset($accounts[$aid])) {
+                continue;
+            }
             $srRoot = $rootMap[(int) $sr['family_asset_id']] ?? (int) $sr['family_asset_id'];
             if ($srRoot !== $rootId) {
                 continue;
@@ -159,10 +183,21 @@ final class AssetDetailService
                 ? DecimalMath::sub($val['market_value_sek'], $cost, 2)
                 : '0.00';
 
+            $accMeta = $accounts[$aid];
+            $accCat = strtoupper((string) ($accMeta['account_category'] ?? 'INVESTMENT'));
+            $accOwnerId = isset($accMeta['owner_user_id']) && $accMeta['owner_user_id'] !== null ? (int) $accMeta['owner_user_id'] : null;
+            $accOwnerName = isset($accMeta['owner_display_name']) && $accMeta['owner_display_name'] !== null && trim((string) $accMeta['owner_display_name']) !== ''
+                ? trim((string) $accMeta['owner_display_name'])
+                : ($accMeta['owner_email'] ?? null);
+
             $perAccount[] = [
                 'account_id'            => $aid,
-                'display_name'          => (string) ($accounts[$aid]['display_name'] ?? 'Konto'),
-                'account_number_masked' => (string) ($accounts[$aid]['account_number_masked'] ?? ''),
+                'account_category'      => $accCat,
+                'owner_user_id'         => $accOwnerId,
+                'owner_name'            => $accOwnerName !== null ? (string) $accOwnerName : null,
+                'is_shared_via_grant'   => $accCat === 'PENSION' && $userId !== null && $accOwnerId !== null && $accOwnerId !== $userId,
+                'display_name'          => (string) ($accMeta['display_name'] ?? 'Konto'),
+                'account_number_masked' => (string) ($accMeta['account_number_masked'] ?? ''),
                 'quantity'              => $qty,
                 'avg_cost_sek'          => DecimalMath::round($gav, 2),
                 'cost_basis_sek'        => $cost,
@@ -188,23 +223,30 @@ final class AssetDetailService
             ? (DecimalMath::percent($totalUnreal, $totalCost, 2) ?? '0.00')
             : '0.00';
 
-        // Ladda samtliga transaktioner för rot + historiska underposter
-        $ph = implode(',', array_fill(0, count($treeAssetIds), '?'));
-        $txStmt = $this->pdo->prepare(
-            "SELECT it.id, it.account_id, it.family_asset_id, it.transaction_date, it.settlement_date,
-                    it.broker_type_raw, it.canonical_behavior_code, it.quantity, it.price_native,
-                    it.amount_native, it.amount_sek, it.fee_sek, it.tax_sek, it.fx_rate, it.currency,
-                    a.display_name AS account_display_name, a.account_number_masked,
-                    fa.isin AS asset_isin, fa.name AS asset_name
-             FROM investment_transactions it
-             INNER JOIN accounts a ON a.id = it.account_id AND a.family_id = it.family_id
-             LEFT JOIN family_assets fa ON fa.id = it.family_asset_id AND fa.family_id = it.family_id
-             WHERE it.family_id = ? AND it.is_quarantined = 0 AND it.family_asset_id IN ({$ph})
-             ORDER BY it.transaction_date DESC, it.id DESC"
-        );
-        $txStmt->execute(array_merge([$familyId], $treeAssetIds));
-
-        $txRows = $txStmt->fetchAll();
+        // Ladda samtliga transaktioner för rot + historiska underposter (enbart synliga konton)
+        $visibleAccIds = array_keys($accounts);
+        if ($visibleAccIds === []) {
+            $txRows = [];
+        } else {
+            $ph = implode(',', array_fill(0, count($treeAssetIds), '?'));
+            $accPh = implode(',', array_fill(0, count($visibleAccIds), '?'));
+            $txStmt = $this->pdo->prepare(
+                "SELECT it.id, it.account_id, it.family_asset_id, it.transaction_date, it.settlement_date,
+                        it.broker_type_raw, it.canonical_behavior_code, it.quantity, it.price_native,
+                        it.amount_native, it.amount_sek, it.fee_sek, it.tax_sek, it.fx_rate, it.currency,
+                        a.display_name AS account_display_name, a.account_number_masked, a.account_category,
+                        fa.isin AS asset_isin, fa.name AS asset_name
+                 FROM investment_transactions it
+                 INNER JOIN accounts a ON a.id = it.account_id AND a.family_id = it.family_id
+                 LEFT JOIN family_assets fa ON fa.id = it.family_asset_id AND fa.family_id = it.family_id
+                 WHERE it.family_id = ? AND it.is_quarantined = 0
+                   AND it.family_asset_id IN ({$ph})
+                   AND it.account_id IN ({$accPh})
+                 ORDER BY it.transaction_date DESC, it.id DESC"
+            );
+            $txStmt->execute(array_merge([$familyId], $treeAssetIds, $visibleAccIds));
+            $txRows = $txStmt->fetchAll();
+        }
         $transactions = array_map(static function (array $r) use ($calc): array {
             $txId = (int) $r['id'];
             $run = $calc['tx_running_state'][$txId] ?? [];
@@ -278,6 +320,9 @@ final class AssetDetailService
 
         $linkedCertificates = [];
         foreach ($assets as $cid => $cand) {
+            if (isset($hiddenAssetIds[$cid])) {
+                continue;
+            }
             if ($cand['underlying_asset_id'] === null || (int) $cand['underlying_asset_id'] !== $rootId) {
                 continue;
             }
@@ -288,7 +333,7 @@ final class AssetDetailService
             $cQty = '0.000000';
             $cMkt = '0.00';
             foreach ($calc['positions_by_account_asset'] as $cKey => $cSt) {
-                if ((int) $cSt['root_asset_id'] === $cid) {
+                if ((int) $cSt['root_asset_id'] === $cid && isset($accounts[(int) $cSt['account_id']])) {
                     $cQty = DecimalMath::add($cQty, (string) $cSt['quantity'], 6);
                     $cVal = $this->resolveMarketValuation(
                         $cand,
@@ -323,6 +368,9 @@ final class AssetDetailService
             'DELISTED_FROZEN'  => 4,
         ];
         foreach ($assets as $sid => $sa) {
+            if (isset($hiddenAssetIds[$sid])) {
+                continue;
+            }
             if ($sa['parent_asset_id'] !== null || strtoupper((string) $sa['asset_type']) === 'CORPORATE_ACTION_SUB') {
                 continue;
             }
@@ -1207,15 +1255,28 @@ final class AssetDetailService
     /**
      * @return list<array<string, mixed>>
      */
-    private function loadInvestmentAccounts(int $familyId): array
+    private function loadInvestmentAccounts(int $familyId, ?int $userId = null): array
     {
+        $visibility = new AccountVisibilityService($this->pdo);
+        $visibleIds = $visibility->getVisibleAccountIds($familyId, $userId, 'include', false);
+        if ($visibleIds === []) {
+            return [];
+        }
+        $hasOwner = $visibility->hasOwnerColumn();
+        $ownerSelect = $hasOwner
+            ? ', a.owner_user_id, u.display_name AS owner_display_name, u.email AS owner_email'
+            : ', NULL AS owner_user_id, NULL AS owner_display_name, NULL AS owner_email';
+        $ownerJoin = $hasOwner ? 'LEFT JOIN users u ON u.id = a.owner_user_id' : '';
+        $ph = implode(',', array_fill(0, count($visibleIds), '?'));
         $stmt = $this->pdo->prepare(
-            "SELECT id, display_name, account_number_masked
-             FROM accounts
-             WHERE family_id = :fid AND account_category = 'INVESTMENT' AND is_active = 1
-             ORDER BY display_name ASC"
+            "SELECT a.id, a.account_category, a.display_name, a.account_number_masked{$ownerSelect}
+             FROM accounts a
+             {$ownerJoin}
+             WHERE a.family_id = ? AND a.account_category IN ('INVESTMENT', 'PENSION') AND a.is_active = 1
+               AND a.id IN ({$ph})
+             ORDER BY a.display_name ASC"
         );
-        $stmt->execute([':fid' => $familyId]);
+        $stmt->execute(array_merge([$familyId], $visibleIds));
         return $stmt->fetchAll();
     }
 

@@ -179,6 +179,17 @@ WHERE NOT EXISTS (
 
 INSERT INTO `import_profiles`
     (`family_id`, `source_name`, `file_kind`, `target_domain`, `format_fingerprint`, `profile_json`, `is_verified`)
+SELECT NULL, 'Avanza', 'CSV', 'INVESTMENT_TRANSACTIONS',
+       '5178afa9583e6e671b8014932ce50922587ce8a8f6bd22c7c2878cafe6b9778f',
+       '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Datum","Konto","Typ av transaktion","Värdepapper/beskrivning","Antal","Kurs","Belopp","Courtage","Valuta","ISIN","Resultat"],"column_map":{"transaction_date":"Datum","account":"Konto","broker_type_raw":"Typ av transaktion","instrument_name":"Värdepapper/beskrivning","quantity":"Antal","price_native":"Kurs","amount_sek":"Belopp","fee_sek":"Courtage","currency":"Valuta","isin":"ISIN","realized_result_sek":"Resultat"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}',
+       1
+WHERE NOT EXISTS (
+    SELECT 1 FROM `import_profiles`
+    WHERE `family_id` IS NULL AND `format_fingerprint` = '5178afa9583e6e671b8014932ce50922587ce8a8f6bd22c7c2878cafe6b9778f'
+);
+
+INSERT INTO `import_profiles`
+    (`family_id`, `source_name`, `file_kind`, `target_domain`, `format_fingerprint`, `profile_json`, `is_verified`)
 SELECT NULL, 'Avanza', 'CSV', 'INVESTMENT_POSITIONS',
        'be3c9a2adad2f66258aa6f155947521a665e26b95b6e75aeae6748ac12662e72',
        '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Konto","Namn","Volym","GAV","Marknadsvärde","Valuta","ISIN","Typ"],"column_map":{"account":"Konto","instrument_name":"Namn","quantity":"Volym","avg_cost_sek":"GAV","market_value_sek":"Marknadsvärde","currency":"Valuta","isin":"ISIN","asset_type":"Typ"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Konto"},"value_mappings":[]}',

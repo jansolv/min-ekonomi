@@ -113,7 +113,7 @@ window.MinEkonomiCharts = (() => {
     });
   }
 
-  function renderNetWorthChart(el, netWorthSeries, includeRealEstate = true) {
+  function renderNetWorthChart(el, netWorthSeries, includeRealEstate = true, includePension = false) {
     if (!el || !netWorthSeries || !Array.isArray(netWorthSeries.labels) || netWorthSeries.labels.length === 0) return null;
     const series = [
       { name: 'Nettoförmögenhet', data: (netWorthSeries.net_worth || []).map(Number) },
@@ -126,6 +126,12 @@ window.MinEkonomiCharts = (() => {
         series.push({ name: 'Fastigheter & skulder', data: netWorthSeries.real_estate_debt.map(Number) });
       }
     }
+    if (includePension && Array.isArray(netWorthSeries.pension)) {
+      const hasAnyPension = netWorthSeries.pension.some((v) => Number(v) !== 0);
+      if (hasAnyPension) {
+        series.push({ name: 'Pension', data: netWorthSeries.pension.map(Number) });
+      }
+    }
 
     return mount('dash_networth', el, {
       chart: {
@@ -134,8 +140,8 @@ window.MinEkonomiCharts = (() => {
         toolbar: { show: false },
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
       },
-      colors: ['#0F766E', '#2563EB', '#059669', '#475569'],
-      stroke: { curve: 'smooth', width: [2.5, 2, 1.75, 1.5] },
+      colors: ['#0F766E', '#2563EB', '#059669', '#475569', '#7C3AED'],
+      stroke: { curve: 'smooth', width: [2.5, 2, 1.75, 1.5, 2] },
       fill: {
         type: 'gradient',
         gradient: { opacityFrom: 0.16, opacityTo: 0.02, stops: [0, 95, 100] },

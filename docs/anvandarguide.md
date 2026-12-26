@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.24)
+# Användarguide: Min Ekonomi (v1.25)
 
-> **Version:** v1.24 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.25 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -115,17 +115,24 @@
 - **Kategoriseringsregler (`/admin` → *Kategoriseringsregler* — endast `FAMILY_ADMIN`):**
   - Lista, sök, skapa, redigera, prioritera och radera regler inklusive kontextuella villkor (`account_id`, `min_amount`, `max_amount`, månadsmask och `always_review`).
 
-## 7. Investeringar & Portföljuppföljning (`/import` → *Avanza* & `/investments`)
-- **Importera Avanza CSV (`FAMILY_ADMIN`, `FAMILY_MEMBER` — Gate-beslut endast `FAMILY_ADMIN`):**
-  1. Gå till **Import & Avstämning** (`/import`) och välj fliken **Avanza (Investeringar)**.
-  2. Välj **Automatisk detektering** (eller *Transaktioner* / *Positioner* med snapshot-datum) och ladda upp `transaktioner.csv` eller `positioner.csv`.
-  3. **Pre-Import Account Gate (Pensionsfilter & Kontonamn-alias):** Om filen innehåller okända kontonummer (t.ex. `****8575`) eller textbaserade kontonamn utan siffror (t.ex. `Bilspar` eller `Mitt pensionsspar`) pausas importen innan någon data skrivs till databasen. `FAMILY_ADMIN` väljer för varje okänt konto/kontonamn:
-     - **Koppla till befintligt konto:** Länkar ett kontonamn/alias från CSV-filen (t.ex. `Bilspar`) till ett redan upplagt Avanza-konto i familjen utan att ändra det krypterade kontonumret. Framtida importer med samma kontonamn matchas därefter automatiskt.
-     - **Skapa nytt familjekonto:** Krypterar kontoidentifieraren (eller kontonamnet) och lägger till kontot i portföljen.
-     - **Ignorera permanent (t.ex. privat pension):** Kontot/kontonamnet hashas envägs (Blind Index) och alla rader från det kontot hoppas över helt i minnet — inga transaktioner, positioner eller `raw_row_json` lagras någonsin.
-  4. Preliminära utlandsaffärer där växelkurs saknas eller är `1,0` hamnar automatiskt i **Karantän** så att GAV i SEK aldrig förvrängs.
-  5. Under fliken *Avanza (Investeringar)* kan `FAMILY_ADMIN` även se och ta bort tidigare permanent ignorerade konton (visas enbart med maskat suffix som `****0001`).
-  6. **Rollback av Avanza-batch (`FAMILY_ADMIN`):** Under fliken *Batchhistorik* kan `FAMILY_ADMIN` rulla tillbaka även en slutförd Avanza-import (**Rulla tillbaka batch**), varvid dess investeringstransaktioner, positionssnapshots och ev. karantänrader raderas i en databastransaktion och kontovärdena räknas om.
+## 7. Investeringar, Pension & Fullmakter (`/investments`, `/pension` & `/import`)
+- **Importera Avanza CSV & Pensionsunderlag (konsoliderat i `/import` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  1. All Avanza-import (`transaktioner.csv` 10 eller 11 kolumner inkl. `Resultat`, samt `positioner.csv`) och pensionssaldoimport sker nu direkt i den **enhetliga uppladdningszonen** under **Import & Avstämning** (`/import`) — den tidigare separata Avanza-fliken är borttagen.
+  2. Globala verifierade formatprofiler känner igen Avanzas CSV-format deterministiskt med **0 AI-tokens**.
+  3. **Steg B — Konton & källa (Pensionsskydd & ägare):** Om filen innehåller okända kontonummer eller kontonamn (t.ex. `Tjänstepension 9988`) pausas importen innan något sparas:
+     - **Koppla till befintligt konto:** Matchar kontonamn/alias mot ett synligt befintligt konto.
+     - **Skapa nytt konto:** Välj kontoklass — kontonamn som antyder pension förväljs automatiskt som **Pensionssparande (`PENSION`)** och kräver val av **Ägare (familjemedlem)**.
+     - **Ignorera permanent:** För externa konton du inte vill följa alls (0 rader sparas; hanteras nu under fliken *Formatprofiler & Alias* → *Ignorerade externa konton*).
+  4. **Rollbehörighet (`FAMILY_MEMBER`):** Familjemedlemmar kan skapa och importera till sina **egna** `PENSION`-konton direkt via `/import`, men blockeras alltid från att importera till en annan familjemedlems pensionskonto (`403`).
+  5. **Rollback av Avanza-batch (`FAMILY_ADMIN`):** Under fliken *Batchhistorik* kan `FAMILY_ADMIN` rulla tillbaka även en universell Avanza-import (**Rulla tillbaka batch**), varvid portfölj- och kontovärden räknas om.
+- **Dedikerad Pensionsöversikt (`/pension` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - Öppna **Pension** i vänstermenyn (direkt efter *Investeringar*) för en helt isolerad **"Endast pension"-vy**.
+  - **Strikt privat som standard:** Ett `PENSION`-konto tillhör alltid en enskild familjemedlem (`owner_user_id`). **Inte ens `FAMILY_ADMIN` ser en annan familjemedlems pensionskonto** förrän ägaren själv ger läsfullmakt.
+  - **Flik 1 — Översikt & Innehav:** Ägarfilter-pills (*Alla synliga*, *Mina konton*, delade ägare), 4 KPI-kort (*Totalt pensionskapital*, *Värdepapperspension*, *Saldobaserad pension*, *Likvida medel*), klickbar kontomatris med **Uppdatera saldo** (endast för egna konton), 2 ApexCharts-grafer (fördelning per tillgångsslag + kapitalutveckling utan dubbelräkning), sorterbar innehavstabell med värderingsmätare, **+ Nytt pensionskonto** samt **Fråga AI om min pension**.
+  - **Flik 2 — Fullmakter & Delning:** Ge eller återkalla läsfullmakt (**`READ_ONLY`**) per konto eller för alla dina pensionskonton på en gång (**Dela alla / Återkalla alla**). En fullmakt ger aldrig rätt att ändra kontot, saldon eller transaktioner (`403`).
+  - **Integritet i övriga vyer:**
+    - **Översikt (`/`):** Kryssrutan **Inkl. pension** (av som standard) lägger till dina synliga pensionskonton som en 7:e kontoklass (*Pensionssparande*) och en violett `Pension`-serie i nettoförmögenhetsgrafen.
+    - **Investeringar (`/investments`):** 3-läges pensionsfilter (**Exkl. pension** | **Inkl. pension** | **Endast pension**). Aktier som *enbart* finns på en annan medlems privata pensionskonto döljs helt i listor, detaljvyer, AI-chatt och delade nyhetssvep/fredags-veckobrev.
 - **Investeringsöversikt (`/investments` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Toppkorten visar **Totalt portföljvärde** (innehav + likvid), **Orealiserat resultat (kr och %)**, **Realiserat + Utdelningar** samt **Kontant saldo**.
   - **Prioritetsregel mot dubbelräkning:** Om ett Avanza-konto först har ett manuellt saldosnapshot (t.ex. `100 000 kr` före import) och därefter får importerade transaktioner eller positioner, överskuggas det manuella snapshotet automatiskt av den importerade portföljdatan (likvid beräknas deterministiskt ur importerade transaktioner — aldrig ovanpå ett äldre totalsaldo). Saknar kontot importerad data visas det manuella saldosnapshotet som fallback.
@@ -228,3 +235,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.22 | 2026-12-26 | Utökade Avsnitt 7 för **Fas 2.1c (v1.3.0)**: nya SPA-vyn `/news` (*Alla nyheter & makro* och *Veckobrevsarkiv*), nyhetsremsan på `/investments`, kortet *Senaste analys* med `↻ Uppdatera analys` (`FAMILY_ADMIN` & `FAMILY_MEMBER`) och bolagsnyheter på `/investments/asset/{id}` samt fliken *Nyheter & Veckobrev* (`FAMILY_ADMIN`) i `/admin`. |
 | v1.23 | 2026-12-26 | Uppdaterade Avsnitt 7 & 8 för **Fas 2.1d (v2.0.0 — full Okalen-paritet)**: kompakt värderingsmätare i `/investments`-tabellen, *Fråga AI om detta bolag* på `/investments/asset/{id}`, GFM-tabeller/kopiering/`Shift+Enter`/bolagskontext-pill i chatten, redigerbar AI-baskontext (`FAMILY_ADMIN`, max 4 000 tecken) samt komplett 10-workflows AI-kostnadsöversikt inkl. `SYSTEM_CRON`. |
 | v1.24 | 2026-12-26 | Uppdaterade Avsnitt 7 (v2.1.0): `FAMILY_ADMIN` kan nu välja **Alla innehav (batchar om upp till 4 bolag)** eller ett specifikt aktivt/indirekt/bevakat bolag samt tidsperiod **48 timmar (standard)** eller **7 dagar** vid manuellt nyhetssvep både på `/news` och i `/admin` → *Nyheter & Veckobrev*. |
+| v1.25 | 2026-12-26 | Uppdaterade Avsnitt 7 (**Fas 2.2 — v2.2.0**): konsoliderad Avanza-import via den enhetliga uppladdningen i `/import` (borttagen separat Avanza-flik, 11-kol Avanza CSV-stöd, *Ignorerade externa konton* under *Formatprofiler & Alias*, `FAMILY_MEMBER`-stöd för egna `PENSION`-konton), ny dedikerad vy **`/pension`** (*Översikt & Innehav* samt *Fullmakter & Delning* med `READ_ONLY`-fullmakter per konto eller alla egna), `Inkl. pension`-switch i Översikt samt 3-läges pensionsfilter i `/investments`. |

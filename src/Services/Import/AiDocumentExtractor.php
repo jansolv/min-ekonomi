@@ -44,6 +44,7 @@ final class AiDocumentExtractor
         'LIQUID_BANK',
         'CREDIT_CARD',
         'INVESTMENT',
+        'PENSION',
         'RECEIVABLE',
         'LIABILITY',
         'MANUAL_ASSET',

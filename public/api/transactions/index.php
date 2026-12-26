@@ -19,12 +19,17 @@ if ($method === 'GET') {
     $familyId = $ctx->requireFamilyId();
 
     $service = new TransactionService();
-    $result = $service->listTransactions($familyId, $_GET);
+    try {
+        $result = $service->listTransactions($familyId, $_GET, $ctx->userId);
+    } catch (RuntimeException $e) {
+        $status = $e->getCode() === 403 ? 403 : 404;
+        Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'TRANSACTION_ERROR');
+    }
 
     if (($_GET['include_meta'] ?? '0') === '1') {
         $accService = new AccountService();
         $catService = new CategoryService();
-        $result['accounts'] = $accService->listAccounts($familyId, true);
+        $result['accounts'] = $accService->listAccounts($familyId, true, $ctx->userId);
         $result['category_tree'] = $catService->listTree($familyId, false);
     }
 

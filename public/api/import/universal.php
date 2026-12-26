@@ -70,7 +70,8 @@ try {
     if (is_file($tmpPath)) {
         @unlink($tmpPath);
     }
-    Response::error($e->getMessage(), 422, 'UNIVERSAL_IMPORT_ERROR');
+    $status = $e->getCode() === 403 ? 403 : 422;
+    Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'UNIVERSAL_IMPORT_ERROR');
 } catch (Throwable $e) {
     if (is_file($tmpPath)) {
         @unlink($tmpPath);

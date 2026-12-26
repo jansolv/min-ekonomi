@@ -1,6 +1,6 @@
-# Kravspecifikation: Min Ekonomi (v1.3)
+# Kravspecifikation: Min Ekonomi (v1.4)
 
-> **Version:** v1.3 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.4 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Projektöversikt & Mål
 * **Syfte:** En webbapplikation för att budgetera, följa upp kassaflöde, hantera skulder/fordringar samt spåra familjens sparande och investeringar.
@@ -65,12 +65,12 @@
   * **Skandiabanken:** Import av `.xlsx` och `.csv` för bankkonton och kreditkort samt förberedd modul för text-PDF (fungerar som verifierad global systemprofil).
   * **Generisk bankadapter:** Konfigurerbar kolumnmappning (`column_header_aliases`, som gradvis ersätts/kompletteras av `import_profiles`) så andra familjer/banker (SHB, SEB, Swedbank, Nordea m.fl.) kan importera CSV/Excel utan kodändring.
   * **Avanza:** Import av `transaktioner.csv` och `positioner.csv` med Okalens 20-beteendens corporate action-motor (splits med ISIN-byte, nyemissioner, inlösen, källskatt, utdelning, preliminär utlandsaffär-karantän vid `FX = 1.0`).
-* **FR-4.3 (Avanza Kontofiltrering — Familj vs. Privat Pension):**
-  * Varje Avanza-fil passerar en **Pre-Import Account Gate** innan data skrivs till databasen.
+* **FR-4.3 (Kontofiltrering & Konsoliderad Avanza-import — Familj vs. Privat Pension):**
+  * All Avanza-import (`transaktioner.csv` 10/11 kolumner och `positioner.csv`) sker nu via den enhetliga uppladdningen under `/import` (`UniversalImportGate`, 0 AI-tokens via globala verifierade formatprofiler).
   * Kontonummer hashas i minnet (Blind Index) och klassificeras som:
-    1. **Registrerat familjekonto (`accounts`):** Importeras normalt.
-    2. **Permanent ignorerat konto (`ignored_external_accounts`, t.ex. privata pensionskonton):** Hoppas över helt — ingen transaktion, position eller `raw_row_json` sparas i databasen.
-    3. **Okänt konto:** Importen pausar och låter `FAMILY_ADMIN` välja **[Lägg till som familjekonto]** eller **[Ignorera permanent]** (generaliseras till alla källor via **Universal Pre-Import Gate**, se `FR-4.8`).
+    1. **Registrerat familjekonto (`accounts`):** Importeras normalt (respekterar ägar-/fullmaktsskydd för `PENSION`).
+    2. **Permanent ignorerat konto (`ignored_external_accounts`, t.ex. externa konton man inte vill spåra):** Hoppas över helt — ingen transaktion, position eller `raw_row_json` sparas i databasen.
+    3. **Okänt konto:** Importen pausar i Steg B där användaren väljer **[Koppla till befintligt]**, **[Skapa nytt konto]** (inkl. kontoklassen `PENSION` med obligatorisk ägare `owner_user_id`) eller **[Ignorera permanent]**. `FAMILY_MEMBER` kan skapa och importera till sina **egna** `PENSION`-konton (aldrig annans `PENSION`-konto, HTTP `403`).
 * **FR-4.4 (Spår 2 — PDF-dokument & skärmdumpar via AI-dokumentextraktion & `bcmath`-saldokontroll):** Uppladdning av `.pdf`, `.png`, `.jpg`, `.jpeg` och `.webp` (≤ 10 MB, validerad via `finfo` / magic-bytes) routas direkt till MindStudio-workflowet `extract_document_rows` som returnerar normaliserad JSON till en redigerbar **Universal Pre-Import Gate**-granskningsvy (utan kolumnmappning och utan att spara någon `import_profiles`-rad). För `BANK_TRANSACTIONS` verifieras rullande saldon deterministiskt i PHP med `bcmath` (*Zero AI Math*, nyast/äldst först); avvikelser flaggar exakta radnummer. Originalfilen raderas alltid omedelbart (`unlink()`), och AI-extraherade dokument kräver **alltid** mänsklig granskning och bekräftelse innan data skrivs via `CanonicalImportDispatcher` till någon av de 4 kanoniska måldomänerna (`FR-4.6` och `FR-4.8`).
 * **FR-4.5 (Idempotens, Karantän, Rollback & Omedelbar filradering):** `Intra_Day_Sequence` + SHA-256 `Row_Hash` förhindrar dubbletter; okända format hamnar i karantän; hela batcher (inklusive `ACCOUNT_BALANCES`-batcher) kan rullas tillbaka med ett klick. **Uppladdade källfiler raderas omedelbart (`unlink()`)** efter slutförd, avbruten eller i **Universal Pre-Import Gate** pausad import — pausad staging-data hålls krypterad per tenant i en kortlivad staging-session med automatisk städning efter 24 h (nattlig städ-cron fungerar som extra skyddsnät).
 * **FR-4.6 (Enhetlig, källoberoende tvåspårsimport till 4 kanoniska måldomäner):**
@@ -109,6 +109,11 @@
 * **FR-6.1 (Fas 1 — Familjens Investeringsportfölj):** Deterministisk portföljuppföljning per `family_id` för familjens inkluderade Avanza-konton: kontomatris, innehavstabell med `Parent_Asset_ID`-hopslagning, exakt GAV, realiserat/orealiserat resultat, utdelningar, skatter/courtage, avkastningsgraf mot OMXSPI samt delad daglig kurssynk (Google Sheets / Yahoo / FT NAV via ISIN).
 * **FR-6.2 (Fas 1 — Interaktiv AI-Chatt):** Slide-over-drawer + helskärmsvy `/chat` matad med deterministisk familjekontext (budget vs. utfall, likviditet, skulder/fordringar, portföljläge), 3-läges modellväljare (*Auto / Enkel / Djupanalys*), 8-meddelandens kontextfönster, upp till 4 inline ApexCharts-diagram per svar samt loggning av AI-kostnad i `ai_usage_logs`.
 * **FR-6.3 (Fas 2 — Avancerad Investerings-AI):** 6-sektions kvartalsrapportanalys med pure-PHP PDF-export, dagligt nyhetssvep och fredags-veckobrev för familjens aktieinnehav.
+* **FR-6.4 (Fas 2.2 — Privata Pensionskonton, Fullmakter & `/pension`):**
+  * 7:e kontoklass **`PENSION`** i `accounts` med obligatorisk **`owner_user_id`** (aktiv medlem i samma `family_id`).
+  * **Strikt privat som standard:** Även `FAMILY_ADMIN` saknar insyn i en annan medlems `PENSION`-konto utan aktiv rad i **`account_access_grants`** (`READ_ONLY`). En fullmakt ger aldrig rätt att ändra kontot, transaktioner eller saldon (`403`).
+  * **Dedikerad vy `/pension` ("Endast pension"):** Visar synliga värdepappers- och saldobaserade pensionskonton (t.ex. Avanza, MinPension, Alecta, AMF), ägarfilter, 4 KPI-kort, 2 grafer, innehavstabell och fliken *Fullmakter & Delning* (`SINGLE` / `ALL_OWN_PENSION`).
+  * **Integrering & integritetsskydd:** Valfri `include_pension=0|1`-switch i Dashboard, 3-läges `pension_mode=exclude|include|only` i `/investments`, användarfiltrerad AI-chatt (`include_pension` / `pension_only`) samt exkludering av privat-pensions-unika aktier ur delade nyhetssvep och fredags-veckobrev.
 
 ### 3.7 PC-Dashboard, Drill-down & Mobilvy
 * **FR-7.1 (Landningssida PC — Ekonomiöversikt ≥ 1280px):** 100 % deterministisk (0 AI-tokens, < 500 ms laddtid) med:
@@ -140,3 +145,4 @@
 | v1.1 | 2026-12-15 | Införde standardiserad dokumentversionshantering (metadata-rad och ändringshistorik). |
 | v1.2 | 2026-12-25 | Lade till krav för Generell & Självlärande Importmotor (Fas 1.4.5): `FR-4.6` (4 kanoniska måldomäner), `FR-4.7` (SHA-256-formatprofiler + MindStudio `analyze_import_format`) och `FR-4.8` (Universal Pre-Import Gate inkl. RBAC) samt uppdaterade Avsnitt 2, `FR-4.2`, `FR-4.3`, `FR-4.4` och `FR-4.5` (`ACCOUNT_BALANCES`-rollback och omedelbar filradering vid paus). |
 | v1.3 | 2026-12-25 | Uppdaterade `FR-4.4` och `FR-4.6` till levererad tvåspårsmodell: Spår 1 (`.csv`/`.xlsx`/`.xlsm` med formatprofiler) och Spår 2 (`.pdf`/`.png`/`.jpg`/`.jpeg`/`.webp` via MindStudio `extract_document_rows`, deterministisk `bcmath`-saldokontroll och obligatorisk mänsklig granskning). |
+| v1.4 | 2026-12-26 | **Fas 2.2 (v2.2.0):** Lade till `FR-6.4` (kontoklass `PENSION`, obligatorisk `owner_user_id`, strikt privata konton som standard, `READ_ONLY`-fullmakter i `account_access_grants`, dedikerad `/pension`-vy, 3-läges pensionsfilter och integritetsskydd i nyhetssvep/veckobrev/AI-chatt) samt uppdaterade `FR-4.3` (konsoliderad Avanza-import via `/import` → `UniversalImportGate` med 11-kol Avanza CSV-mall och `FAMILY_MEMBER`-stöd för egna `PENSION`-konton). |

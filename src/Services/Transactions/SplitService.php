@@ -9,6 +9,7 @@ use MinEkonomi\Core\Auth;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use PDO;
 use RuntimeException;
 
@@ -46,7 +47,7 @@ final class SplitService
         }
 
         $txStmt = $this->pdo->prepare(
-            'SELECT id, amount_sek, is_internal_transfer
+            'SELECT id, account_id, amount_sek, is_internal_transfer
              FROM bank_transactions
              WHERE id = :id AND family_id = :fid
              LIMIT 1'
@@ -55,6 +56,12 @@ final class SplitService
         $txRow = $txStmt->fetch();
         if (!is_array($txRow)) {
             throw new RuntimeException('Transaktionen hittades inte i din familj.');
+        }
+        $visibility = new AccountVisibilityService($this->pdo);
+        $txAccId = (int) ($txRow['account_id'] ?? 0);
+        if (!$visibility->canViewAccount($familyId, $ctx->userId, $txAccId)
+            || !$visibility->canManageAccount($familyId, $ctx->userId, $ctx->actorRole(), $txAccId)) {
+            throw new RuntimeException('Åtkomst nekad till denna transaktion.', 403);
         }
         if ((int) $txRow['is_internal_transfer'] === 1) {
             throw new InvalidArgumentException('Interna överföringar kan inte splittas.');
@@ -175,11 +182,18 @@ final class SplitService
         $familyId = $ctx->requireFamilyId();
 
         $txStmt = $this->pdo->prepare(
-            'SELECT id FROM bank_transactions WHERE id = :id AND family_id = :fid LIMIT 1'
+            'SELECT id, account_id FROM bank_transactions WHERE id = :id AND family_id = :fid LIMIT 1'
         );
         $txStmt->execute([':id' => $transactionId, ':fid' => $familyId]);
-        if ($txStmt->fetch() === false) {
+        $txRow = $txStmt->fetch();
+        if (!is_array($txRow)) {
             throw new RuntimeException('Transaktionen hittades inte i din familj.');
+        }
+        $visibility = new AccountVisibilityService($this->pdo);
+        $txAccId = (int) ($txRow['account_id'] ?? 0);
+        if (!$visibility->canViewAccount($familyId, $ctx->userId, $txAccId)
+            || !$visibility->canManageAccount($familyId, $ctx->userId, $ctx->actorRole(), $txAccId)) {
+            throw new RuntimeException('Åtkomst nekad till denna transaktion.', 403);
         }
 
         if ($restoreCategoryId !== null) {

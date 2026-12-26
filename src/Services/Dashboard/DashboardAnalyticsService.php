@@ -30,6 +30,7 @@ final class DashboardAnalyticsService
         'LIQUID_BANK'  => 'Bankkonton & Likviditet',
         'CREDIT_CARD'  => 'Kreditkort',
         'INVESTMENT'   => 'Investeringar',
+        'PENSION'      => 'Pensionssparande',
         'RECEIVABLE'   => 'Fordringar & Utlägg',
         'LIABILITY'    => 'Bolån & Skulder',
         'MANUAL_ASSET' => 'Manuella tillgångar',
@@ -46,7 +47,7 @@ final class DashboardAnalyticsService
      * @param array<string, mixed> $params
      * @return array<string, mixed>
      */
-    public function getOverview(int $familyId, array $params = []): array
+    public function getOverview(int $familyId, array $params = [], ?int $userId = null): array
     {
         $currentYear = (int) date('Y');
         $currentMonth = (int) date('n');
@@ -69,6 +70,7 @@ final class DashboardAnalyticsService
         $includeRealEstate = array_key_exists('include_real_estate', $params)
             ? self::parseBool($params['include_real_estate'])
             : true;
+        $includePension = self::parseBool($params['include_pension'] ?? false);
 
         $budgetVersion = strtolower(trim((string) ($params['budget_version'] ?? 'current')));
         if (!in_array($budgetVersion, ['current', 'initial'], true)) {
@@ -231,10 +233,10 @@ final class DashboardAnalyticsService
             ];
         }
 
-        // 3. Konton & Balansräkning (respekterar prioritetsregeln mot dubbelräkning på INVESTMENT-konton)
+        // 3. Konton & Balansräkning (respekterar prioritetsregeln mot dubbelräkning & privat pensionssynlighet)
         $accountService = new AccountService($this->pdo);
-        $accounts = $accountService->listAccounts($familyId, false);
-        $balanceData = $this->buildAccountsSummary($accounts, $includeRealEstate);
+        $accounts = $accountService->listAccounts($familyId, false, $userId, $includePension ? 'include' : 'exclude');
+        $balanceData = $this->buildAccountsSummary($accounts, $includeRealEstate, $includePension);
 
         // 4. 5 KPI-kort (100 % bcmath)
         $incActual = $periodTotals['INCOME']['actual'];
@@ -301,15 +303,15 @@ final class DashboardAnalyticsService
         }
 
         // 6. Likviditets- & nettoförmögenhetskurva (12 månader)
-        $netWorthSeries = $this->buildNetWorthSeries($familyId, $year, $ytdMonth, $accounts, $balanceData['totals'], $includeRealEstate);
+        $netWorthSeries = $this->buildNetWorthSeries($familyId, $year, $ytdMonth, $accounts, $balanceData['totals'], $includeRealEstate, $includePension);
 
         // 7. Åtgärdskort
         $actionItems = $this->loadActionItems($familyId, $balanceData['unreconciled_count']);
 
-        // 8. Portföljsammanfattning (optional fallback)
+        // 8. Portföljsammanfattning (exkluderar alltid privata pensionskonton från delad KPI)
         $portfolioSummary = null;
         try {
-            $po = (new PortfolioOverviewService($this->pdo))->getOverview($familyId);
+            $po = (new PortfolioOverviewService($this->pdo))->getOverview($familyId, null, false, null, $userId, 'exclude');
             $portfolioSummary = $po['kpis'] ?? null;
         } catch (Throwable) {
             $portfolioSummary = null;
@@ -323,6 +325,7 @@ final class DashboardAnalyticsService
                 'ytd_month'             => $ytdMonth,
                 'include_extraordinary' => $includeExtraordinary,
                 'include_real_estate'   => $includeRealEstate,
+                'include_pension'       => $includePension,
                 'budget_version'        => $budgetVersion,
                 'available_years'       => $budgetData['available_years'] ?? [$year],
                 'has_budget'            => !empty($budgetData['has_budget']),
@@ -369,9 +372,11 @@ final class DashboardAnalyticsService
                     'net_worth_sek'            => $balanceData['totals']['net_worth_sek'],
                     'available_liquidity_sek'  => $balanceData['totals']['available_liquidity_sek'],
                     'investments_sek'          => $balanceData['totals']['investments_sek'],
+                    'pension_sek'              => $balanceData['totals']['pension_sek'],
                     'receivables_sek'          => $balanceData['totals']['receivables_sek'],
                     'real_estate_and_debt_sek' => $balanceData['totals']['real_estate_and_debt_sek'],
                     'include_real_estate'      => $includeRealEstate,
+                    'include_pension'          => $includePension,
                 ],
             ],
             'budget_groups'     => $budgetGroups,
@@ -394,10 +399,13 @@ final class DashboardAnalyticsService
      *   unreconciled_count: int
      * }
      */
-    private function buildAccountsSummary(array $accounts, bool $includeRealEstate): array
+    private function buildAccountsSummary(array $accounts, bool $includeRealEstate, bool $includePension = false): array
     {
         $buckets = [];
         foreach (self::ACCOUNT_CLASS_LABELS as $code => $label) {
+            if ($code === 'PENSION' && !$includePension) {
+                continue;
+            }
             $buckets[$code] = [
                 'class_code'   => $code,
                 'label'        => $label,
@@ -409,6 +417,7 @@ final class DashboardAnalyticsService
         $liquid = '0.00';
         $creditCard = '0.00';
         $investments = '0.00';
+        $pension = '0.00';
         $receivables = '0.00';
         $liabilities = '0.00';
         $manualAssets = '0.00';
@@ -442,6 +451,10 @@ final class DashboardAnalyticsService
                 'display_name'          => (string) $acc['display_name'],
                 'institution'           => (string) $acc['institution'],
                 'account_number_masked' => $acc['account_number_masked'] !== null ? (string) $acc['account_number_masked'] : null,
+                'owner_user_id'         => $acc['owner_user_id'] ?? null,
+                'owner_name'            => $acc['owner_name'] ?? null,
+                'is_owner'              => !empty($acc['is_owner']),
+                'is_shared_via_grant'   => !empty($acc['is_shared_via_grant']),
                 'current_balance_sek'   => $bal,
                 'balance_as_of_date'    => $asOf,
                 'balance_source'        => (string) ($acc['balance_source'] ?? 'OPENING'),
@@ -457,6 +470,7 @@ final class DashboardAnalyticsService
                 'LIQUID_BANK'  => $liquid = DecimalMath::add($liquid, $bal, 2),
                 'CREDIT_CARD'  => $creditCard = DecimalMath::add($creditCard, $bal, 2),
                 'INVESTMENT'   => $investments = DecimalMath::add($investments, $bal, 2),
+                'PENSION'      => $pension = DecimalMath::add($pension, $bal, 2),
                 'RECEIVABLE'   => $receivables = DecimalMath::add($receivables, $bal, 2),
                 'LIABILITY'    => $liabilities = DecimalMath::add($liabilities, $bal, 2),
                 'MANUAL_ASSET' => $manualAssets = DecimalMath::add($manualAssets, $bal, 2),
@@ -471,6 +485,9 @@ final class DashboardAnalyticsService
 
         $netWorth = DecimalMath::add($availableLiquidity, $investments, 2);
         $netWorth = DecimalMath::add($netWorth, $receivables, 2);
+        if ($includePension) {
+            $netWorth = DecimalMath::add($netWorth, $pension, 2);
+        }
         if ($includeRealEstate) {
             $netWorth = DecimalMath::add($netWorth, $realEstateAndDebt, 2);
         }
@@ -483,6 +500,7 @@ final class DashboardAnalyticsService
                 'credit_card_sek'          => $creditCard,
                 'available_liquidity_sek'  => $availableLiquidity,
                 'investments_sek'          => $investments,
+                'pension_sek'              => $includePension ? $pension : '0.00',
                 'receivables_sek'          => $receivables,
                 'liabilities_sek'          => $liabilities,
                 'manual_assets_sek'        => $manualAssets,
@@ -503,11 +521,13 @@ final class DashboardAnalyticsService
         int $ytdMonth,
         array $accounts,
         array $currentTotals,
-        bool $includeRealEstate
+        bool $includeRealEstate,
+        bool $includePension = false
     ): array {
         $labels = [];
         $liquidity = [];
         $investments = [];
+        $pensionSeries = [];
         $realEstateDebt = [];
         $netWorth = [];
 
@@ -538,8 +558,8 @@ final class DashboardAnalyticsService
                 if (!isset($accountMeta[$aid])) {
                     continue;
                 }
-                // Respektera prioritetsregeln mot dubbelräkning: ignorera manuella snapshots på INVESTMENT-konton med PORTFOLIO-data
-                if ($accountMeta[$aid]['category'] === 'INVESTMENT' && $accountMeta[$aid]['source'] === 'PORTFOLIO') {
+                // Respektera prioritetsregeln mot dubbelräkning: ignorera manuella snapshots på INVESTMENT-/PENSION-konton med PORTFOLIO-data
+                if (in_array($accountMeta[$aid]['category'], ['INVESTMENT', 'PENSION'], true) && $accountMeta[$aid]['source'] === 'PORTFOLIO') {
                     continue;
                 }
                 $snapsByAccount[$aid][] = [
@@ -580,12 +600,14 @@ final class DashboardAnalyticsService
             if ($m === $ytdMonth) {
                 $liq = $currentTotals['available_liquidity_sek'];
                 $inv = $currentTotals['investments_sek'];
+                $pen = $currentTotals['pension_sek'] ?? '0.00';
                 $rec = $currentTotals['receivables_sek'];
                 $re = $currentTotals['real_estate_and_debt_sek'];
                 $nw = $currentTotals['net_worth_sek'];
             } else {
                 $liq = '0.00';
                 $invFromSnaps = '0.00';
+                $pen = '0.00';
                 $rec = '0.00';
                 $re = '0.00';
 
@@ -602,6 +624,7 @@ final class DashboardAnalyticsService
                     match ($meta['category']) {
                         'LIQUID_BANK', 'CREDIT_CARD' => $liq = DecimalMath::add($liq, $balAtEnd, 2),
                         'INVESTMENT'                 => $invFromSnaps = DecimalMath::add($invFromSnaps, $balAtEnd, 2),
+                        'PENSION'                    => $pen = DecimalMath::add($pen, $balAtEnd, 2),
                         'RECEIVABLE'                 => $rec = DecimalMath::add($rec, $balAtEnd, 2),
                         'LIABILITY', 'MANUAL_ASSET'  => $re = DecimalMath::add($re, $balAtEnd, 2),
                         default                      => null,
@@ -618,6 +641,9 @@ final class DashboardAnalyticsService
                 }
 
                 $nw = DecimalMath::add(DecimalMath::add($liq, $inv, 2), $rec, 2);
+                if ($includePension) {
+                    $nw = DecimalMath::add($nw, $pen, 2);
+                }
                 if ($includeRealEstate) {
                     $nw = DecimalMath::add($nw, $re, 2);
                 }
@@ -625,6 +651,7 @@ final class DashboardAnalyticsService
 
             $liquidity[] = (float) $liq;
             $investments[] = (float) $inv;
+            $pensionSeries[] = (float) ($includePension ? $pen : '0.00');
             $realEstateDebt[] = (float) $re;
             $netWorth[] = (float) $nw;
         }
@@ -633,6 +660,7 @@ final class DashboardAnalyticsService
             'labels'           => $labels,
             'liquidity'        => $liquidity,
             'investments'      => $investments,
+            'pension'          => $pensionSeries,
             'real_estate_debt' => $realEstateDebt,
             'net_worth'        => $netWorth,
         ];

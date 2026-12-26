@@ -598,6 +598,15 @@ window.MinEkonomiChat = (() => {
                 </button>
               `).join('')}
             </div>
+            ${state.contextFilters?.pension_only ? `
+              <span class="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-1 text-[11px] font-semibold text-teal-800" title="AI-chatten inkluderar enbart dina synliga pensionskonton">
+                Fokus: Endast pension
+              </span>
+            ` : (state.contextFilters?.include_pension ? `
+              <span class="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-1 text-[11px] font-semibold text-teal-800" title="AI-chatten inkluderar dina synliga pensionskonton">
+                Inkl. pension
+              </span>
+            ` : '')}
             ${ca ? `
               <span class="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800" title="AI har tillgång till bolagets 6-sektionsrapport, värderingsspann och 5 senaste nyheter">
                 <span>Fokus: ${esc(ca.name)}${ca.ticker ? ` (${esc(ca.ticker)})` : ''}</span>
@@ -812,10 +821,10 @@ window.MinEkonomiChat = (() => {
     state.container = container;
     state.contextFilters = contextFilters;
 
-    if (contextAsset) {
-      // Fokusläge från "Fråga AI om detta bolag": rensa gammal tråd så AI fokuserar rent på valt bolag
-      state.contextAsset = contextAsset;
-      state.clearContextPending = false;
+    if (contextAsset || contextFilters?.pension_only) {
+      // Fokusläge från "Fråga AI om detta bolag" eller "Fråga AI om min pension"
+      state.contextAsset = contextAsset || null;
+      state.clearContextPending = !contextAsset;
       state.activeSession = null;
       state.messages = [];
       state.loading = false;

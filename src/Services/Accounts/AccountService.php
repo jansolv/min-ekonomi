@@ -25,6 +25,7 @@ final class AccountService
         'LIQUID_BANK',
         'CREDIT_CARD',
         'INVESTMENT',
+        'PENSION',
         'RECEIVABLE',
         'LIABILITY',
         'MANUAL_ASSET',
@@ -32,22 +33,40 @@ final class AccountService
 
     private PDO $pdo;
     private ?CryptoService $crypto;
+    private AccountVisibilityService $visibility;
 
     public function __construct(?PDO $pdo = null, ?CryptoService $crypto = null)
     {
         $this->pdo = $pdo ?? Database::connection();
         $this->crypto = $crypto;
+        $this->visibility = new AccountVisibilityService($this->pdo);
     }
 
     /**
-     * Listar familjens konton (aldrig dekrypterade kontonummer, enbart maskat suffix)
-     * inklusive senaste saldosnapshot, avstämningsstatus och beräknat aktuellt saldo.
+     * Listar familjens synliga konton (aldrig dekrypterade kontonummer, enbart maskat suffix)
+     * inklusive ägarskap/fullmaktsstatus för PENSION-konton, senaste snapshot och aktuellt saldo.
      *
      * @return list<array<string, mixed>>
      */
-    public function listAccounts(int $familyId, bool $includeArchived = true): array
-    {
-        $sql = 'SELECT a.id, a.family_id, a.account_category, a.institution, a.display_name,
+    public function listAccounts(
+        int $familyId,
+        bool $includeArchived = true,
+        ?int $userId = null,
+        string $pensionMode = 'include'
+    ): array {
+        $hasOwner = $this->visibility->hasOwnerColumn();
+        $visibleIds = $this->visibility->getVisibleAccountIds($familyId, $userId, $pensionMode, $includeArchived);
+        if ($visibleIds === []) {
+            return [];
+        }
+
+        $ownerSelect = $hasOwner
+            ? 'a.owner_user_id, u.display_name AS owner_display_name, u.email AS owner_email,'
+            : 'NULL AS owner_user_id, NULL AS owner_display_name, NULL AS owner_email,';
+        $ownerJoin = $hasOwner ? 'LEFT JOIN users u ON u.id = a.owner_user_id' : '';
+
+        $ph = implode(',', array_fill(0, count($visibleIds), '?'));
+        $sql = "SELECT a.id, a.family_id, a.account_category, {$ownerSelect} a.institution, a.display_name,
                        a.account_number_masked, (a.account_number_enc IS NOT NULL) AS has_account_number,
                        a.currency, a.opening_balance_sek, a.opening_balance_date,
                        a.credit_limit_sek, a.interest_rate_pct, a.include_in_net_worth,
@@ -71,32 +90,34 @@ final class AccountService
                         WHERE rc.family_id = a.family_id AND rc.account_id = a.id
                         ORDER BY rc.checkpoint_date DESC, rc.id DESC LIMIT 1) AS latest_checkpoint_diff_sek
                 FROM accounts a
-                WHERE a.family_id = :fid';
+                {$ownerJoin}
+                WHERE a.family_id = ? AND a.id IN ({$ph})";
 
         if (!$includeArchived) {
             $sql .= ' AND a.is_active = 1';
         }
 
-        $sql .= " ORDER BY a.is_active DESC, CASE a.account_category WHEN 'LIQUID_BANK' THEN 1 WHEN 'CREDIT_CARD' THEN 2 WHEN 'INVESTMENT' THEN 3 WHEN 'RECEIVABLE' THEN 4 WHEN 'LIABILITY' THEN 5 WHEN 'MANUAL_ASSET' THEN 6 ELSE 9 END, a.display_name ASC";
+        $sql .= " ORDER BY a.is_active DESC, CASE a.account_category WHEN 'LIQUID_BANK' THEN 1 WHEN 'CREDIT_CARD' THEN 2 WHEN 'INVESTMENT' THEN 3 WHEN 'PENSION' THEN 4 WHEN 'RECEIVABLE' THEN 5 WHEN 'LIABILITY' THEN 6 WHEN 'MANUAL_ASSET' THEN 7 ELSE 9 END, a.display_name ASC";
 
         $stmt = $this->pdo->prepare($sql);
-        $stmt->execute([':fid' => $familyId]);
+        $stmt->execute(array_merge([$familyId], $visibleIds));
         $rows = $stmt->fetchAll();
 
         $txSums = $this->loadTransactionSumsByAccount($familyId);
 
-        // För INVESTMENT-konton med importerade transaktioner/positioner överskuggas manuella saldosnapshots av portföljvärdet
+        // För INVESTMENT- och PENSION-konton med importerade transaktioner/positioner överskuggas manuella saldosnapshots av portföljvärdet
         $portfolioByAccount = [];
-        $hasInvestmentAccount = false;
+        $hasPortfolioAccount = false;
         foreach ($rows as $row) {
-            if ((string) $row['account_category'] === 'INVESTMENT') {
-                $hasInvestmentAccount = true;
+            $cat = (string) $row['account_category'];
+            if ($cat === 'INVESTMENT' || $cat === 'PENSION') {
+                $hasPortfolioAccount = true;
                 break;
             }
         }
-        if ($hasInvestmentAccount) {
+        if ($hasPortfolioAccount) {
             try {
-                $overview = (new PortfolioOverviewService($this->pdo))->getOverview($familyId);
+                $overview = (new PortfolioOverviewService($this->pdo))->getOverview($familyId, null, false, null, $userId, 'include');
                 foreach ($overview['accounts_matrix'] ?? [] as $mat) {
                     $portfolioByAccount[(int) $mat['id']] = $mat;
                 }
@@ -108,6 +129,14 @@ final class AccountService
         $result = [];
         foreach ($rows as $row) {
             $accountId = (int) $row['id'];
+            $cat = (string) $row['account_category'];
+            $ownerUserId = $row['owner_user_id'] !== null ? (int) $row['owner_user_id'] : null;
+            $ownerName = $row['owner_display_name'] !== null && trim((string) $row['owner_display_name']) !== ''
+                ? trim((string) $row['owner_display_name'])
+                : ($row['owner_email'] !== null ? (string) $row['owner_email'] : null);
+            $isPension = ($cat === 'PENSION');
+            $isOwner = $isPension && $userId !== null && $ownerUserId !== null && $ownerUserId === $userId;
+            $isSharedViaGrant = $isPension && $userId !== null && $ownerUserId !== null && $ownerUserId !== $userId;
             $openingSek = DecimalMath::normalize((string) $row['opening_balance_sek'], 2);
 
             if (isset($portfolioByAccount[$accountId]) && !empty($portfolioByAccount[$accountId]['has_imported_data'])) {
@@ -127,7 +156,11 @@ final class AccountService
 
             $result[] = [
                 'id'                         => $accountId,
-                'account_category'           => (string) $row['account_category'],
+                'account_category'           => $cat,
+                'owner_user_id'              => $ownerUserId,
+                'owner_name'                 => $ownerName,
+                'is_owner'                   => $isOwner,
+                'is_shared_via_grant'        => $isSharedViaGrant,
                 'institution'                => (string) $row['institution'],
                 'display_name'               => (string) $row['display_name'],
                 'account_number_masked'      => $row['account_number_masked'] !== null ? (string) $row['account_number_masked'] : null,
@@ -167,6 +200,34 @@ final class AccountService
             throw new InvalidArgumentException('Ogiltig kontoklass.');
         }
 
+        // RBAC & ägarskap: PENSION kan skapas av både FAMILY_MEMBER (enbart åt sig själv) och FAMILY_ADMIN
+        $ownerUserId = null;
+        if ($category === 'PENSION') {
+            if (!$this->visibility->hasOwnerColumn()) {
+                throw new RuntimeException('Databasschemat saknar stöd för pensionskonton (owner_user_id). Kör Fas 2.2-migreringen.', 500);
+            }
+            $requestedOwnerRaw = $input['owner_user_id'] ?? null;
+            $hasExplicitOwner = array_key_exists('owner_user_id', $input) && $requestedOwnerRaw !== null && $requestedOwnerRaw !== '';
+            if ($ctx->isFamilyAdmin()) {
+                if ($hasExplicitOwner) {
+                    if (!is_numeric($requestedOwnerRaw) || (int) $requestedOwnerRaw <= 0) {
+                        throw new InvalidArgumentException('Ett pensionskonto måste ha en giltig ägare (familjemedlem).');
+                    }
+                    $ownerUserId = (int) $requestedOwnerRaw;
+                } else {
+                    $ownerUserId = $ctx->userId;
+                }
+            } else {
+                if ($hasExplicitOwner && (int) $requestedOwnerRaw !== $ctx->userId) {
+                    throw new RuntimeException('Som familjemedlem kan du endast skapa pensionskonton åt dig själv.', 403);
+                }
+                $ownerUserId = $ctx->userId;
+            }
+            $this->visibility->assertActiveFamilyMember($familyId, $ownerUserId);
+        } elseif (!$ctx->isFamilyAdmin()) {
+            throw new RuntimeException('Endast Familjeadministratör kan skapa delade familjekonton.', 403);
+        }
+
         $institution = trim((string) ($input['institution'] ?? ''));
         $displayName = trim((string) ($input['display_name'] ?? ''));
         if (mb_strlen($institution) < 2 || mb_strlen($institution) > 80) {
@@ -198,34 +259,66 @@ final class AccountService
             [$enc, $bidx, $masked] = $this->encryptAccountFields($familyId, $institution, $rawAccountNumber);
         }
 
-        $stmt = $this->pdo->prepare(
-            'INSERT INTO accounts (
-                family_id, account_category, institution, display_name,
-                account_number_enc, account_number_bidx, account_number_masked,
-                currency, opening_balance_sek, opening_balance_date,
-                credit_limit_sek, interest_rate_pct, include_in_net_worth, is_active
-             ) VALUES (
-                :fid, :cat, :inst, :name,
-                :enc, :bidx, :masked,
-                :curr, :open_bal, :open_date,
-                :credit_limit, :interest_rate, :net_worth, 1
-             )'
-        );
-        $stmt->execute([
-            ':fid'           => $familyId,
-            ':cat'           => $category,
-            ':inst'          => $institution,
-            ':name'          => $displayName,
-            ':enc'           => $enc,
-            ':bidx'          => $bidx,
-            ':masked'        => $masked,
-            ':curr'          => $currency,
-            ':open_bal'      => $openingBalance,
-            ':open_date'     => $openingDate,
-            ':credit_limit'  => $creditLimit,
-            ':interest_rate' => $interestRate,
-            ':net_worth'     => $includeInNetWorth,
-        ]);
+        if ($this->visibility->hasOwnerColumn()) {
+            $stmt = $this->pdo->prepare(
+                'INSERT INTO accounts (
+                    family_id, account_category, owner_user_id, institution, display_name,
+                    account_number_enc, account_number_bidx, account_number_masked,
+                    currency, opening_balance_sek, opening_balance_date,
+                    credit_limit_sek, interest_rate_pct, include_in_net_worth, is_active
+                 ) VALUES (
+                    :fid, :cat, :owner_uid, :inst, :name,
+                    :enc, :bidx, :masked,
+                    :curr, :open_bal, :open_date,
+                    :credit_limit, :interest_rate, :net_worth, 1
+                 )'
+            );
+            $stmt->execute([
+                ':fid'           => $familyId,
+                ':cat'           => $category,
+                ':owner_uid'     => $ownerUserId,
+                ':inst'          => $institution,
+                ':name'          => $displayName,
+                ':enc'           => $enc,
+                ':bidx'          => $bidx,
+                ':masked'        => $masked,
+                ':curr'          => $currency,
+                ':open_bal'      => $openingBalance,
+                ':open_date'     => $openingDate,
+                ':credit_limit'  => $creditLimit,
+                ':interest_rate' => $interestRate,
+                ':net_worth'     => $includeInNetWorth,
+            ]);
+        } else {
+            $stmt = $this->pdo->prepare(
+                'INSERT INTO accounts (
+                    family_id, account_category, institution, display_name,
+                    account_number_enc, account_number_bidx, account_number_masked,
+                    currency, opening_balance_sek, opening_balance_date,
+                    credit_limit_sek, interest_rate_pct, include_in_net_worth, is_active
+                 ) VALUES (
+                    :fid, :cat, :inst, :name,
+                    :enc, :bidx, :masked,
+                    :curr, :open_bal, :open_date,
+                    :credit_limit, :interest_rate, :net_worth, 1
+                 )'
+            );
+            $stmt->execute([
+                ':fid'           => $familyId,
+                ':cat'           => $category,
+                ':inst'          => $institution,
+                ':name'          => $displayName,
+                ':enc'           => $enc,
+                ':bidx'          => $bidx,
+                ':masked'        => $masked,
+                ':curr'          => $currency,
+                ':open_bal'      => $openingBalance,
+                ':open_date'     => $openingDate,
+                ':credit_limit'  => $creditLimit,
+                ':interest_rate' => $interestRate,
+                ':net_worth'     => $includeInNetWorth,
+            ]);
+        }
 
         $accountId = (int) $this->pdo->lastInsertId();
 
@@ -238,13 +331,29 @@ final class AccountService
             (string) $accountId,
             [
                 'account_category'      => $category,
+                'owner_user_id'         => $ownerUserId,
                 'institution'           => $institution,
                 'display_name'          => $displayName,
                 'account_number_masked' => $masked,
             ]
         );
 
-        return $this->getAccountById($familyId, $accountId);
+        // Om FAMILY_ADMIN skapade ett pensionskonto åt en annan familjemedlem returneras minimal metadata (utan att exponera saldo framgent)
+        if ($category === 'PENSION' && $ownerUserId !== $ctx->userId) {
+            return [
+                'id'                    => $accountId,
+                'account_category'      => 'PENSION',
+                'owner_user_id'         => $ownerUserId,
+                'institution'           => $institution,
+                'display_name'          => $displayName,
+                'account_number_masked' => $masked,
+                'is_owner'              => false,
+                'is_shared_via_grant'   => false,
+                'private_to_owner'      => true,
+            ];
+        }
+
+        return $this->getAccountById($familyId, $accountId, $ctx->userId);
     }
 
     /**
@@ -258,11 +367,31 @@ final class AccountService
         $familyId = $ctx->requireFamilyId();
         $existing = $this->findRawAccount($familyId, $accountId);
 
+        if (!$this->visibility->canManageAccount($familyId, $ctx->userId, $ctx->actorRole(), $accountId)) {
+            throw new RuntimeException('Åtkomst nekad. Du har inte behörighet att ändra detta konto.', 403);
+        }
+
         $category = array_key_exists('account_category', $input)
             ? strtoupper(trim((string) $input['account_category']))
             : (string) $existing['account_category'];
         if (!in_array($category, self::VALID_CATEGORIES, true)) {
             throw new InvalidArgumentException('Ogiltig kontoklass.');
+        }
+        if ((string) $existing['account_category'] === 'PENSION' && $category !== 'PENSION') {
+            throw new InvalidArgumentException('Ett pensionskonto kan inte ändras till en annan kontoklass.');
+        }
+        if ((string) $existing['account_category'] !== 'PENSION' && $category === 'PENSION' && !$ctx->isFamilyAdmin()) {
+            throw new RuntimeException('Endast Familjeadministratör kan omklassificera ett befintligt familjekonto.', 403);
+        }
+
+        $ownerUserId = array_key_exists('owner_user_id', $existing) && $existing['owner_user_id'] !== null
+            ? (int) $existing['owner_user_id']
+            : null;
+        if ($category === 'PENSION') {
+            if ($ownerUserId === null || $ownerUserId <= 0) {
+                $ownerUserId = $ctx->userId;
+            }
+            $this->visibility->assertActiveFamilyMember($familyId, $ownerUserId);
         }
 
         $institution = array_key_exists('institution', $input)
@@ -324,40 +453,79 @@ final class AccountService
             $bidx = $crypto->computeBlindIndex($familyId, $institution, $plain);
         }
 
-        $stmt = $this->pdo->prepare(
-            'UPDATE accounts
-             SET account_category = :cat,
-                 institution = :inst,
-                 display_name = :name,
-                 account_number_enc = :enc,
-                 account_number_bidx = :bidx,
-                 account_number_masked = :masked,
-                 opening_balance_sek = :open_bal,
-                 opening_balance_date = :open_date,
-                 credit_limit_sek = :credit_limit,
-                 interest_rate_pct = :interest_rate,
-                 include_in_net_worth = :net_worth,
-                 is_active = :active,
-                 archived_at = :archived_at
-             WHERE id = :id AND family_id = :fid'
-        );
-        $stmt->execute([
-            ':cat'           => $category,
-            ':inst'          => $institution,
-            ':name'          => $displayName,
-            ':enc'           => $enc,
-            ':bidx'          => $bidx,
-            ':masked'        => $masked,
-            ':open_bal'      => $openingBalance,
-            ':open_date'     => $openingDate,
-            ':credit_limit'  => $creditLimit,
-            ':interest_rate' => $interestRate,
-            ':net_worth'     => $includeInNetWorth,
-            ':active'        => $isActive,
-            ':archived_at'   => $archivedAt,
-            ':id'            => $accountId,
-            ':fid'           => $familyId,
-        ]);
+        if ($this->visibility->hasOwnerColumn()) {
+            $stmt = $this->pdo->prepare(
+                'UPDATE accounts
+                 SET account_category = :cat,
+                     owner_user_id = :owner_uid,
+                     institution = :inst,
+                     display_name = :name,
+                     account_number_enc = :enc,
+                     account_number_bidx = :bidx,
+                     account_number_masked = :masked,
+                     opening_balance_sek = :open_bal,
+                     opening_balance_date = :open_date,
+                     credit_limit_sek = :credit_limit,
+                     interest_rate_pct = :interest_rate,
+                     include_in_net_worth = :net_worth,
+                     is_active = :active,
+                     archived_at = :archived_at
+                 WHERE id = :id AND family_id = :fid'
+            );
+            $stmt->execute([
+                ':cat'           => $category,
+                ':owner_uid'     => $category === 'PENSION' ? $ownerUserId : null,
+                ':inst'          => $institution,
+                ':name'          => $displayName,
+                ':enc'           => $enc,
+                ':bidx'          => $bidx,
+                ':masked'        => $masked,
+                ':open_bal'      => $openingBalance,
+                ':open_date'     => $openingDate,
+                ':credit_limit'  => $creditLimit,
+                ':interest_rate' => $interestRate,
+                ':net_worth'     => $includeInNetWorth,
+                ':active'        => $isActive,
+                ':archived_at'   => $archivedAt,
+                ':id'            => $accountId,
+                ':fid'           => $familyId,
+            ]);
+        } else {
+            $stmt = $this->pdo->prepare(
+                'UPDATE accounts
+                 SET account_category = :cat,
+                     institution = :inst,
+                     display_name = :name,
+                     account_number_enc = :enc,
+                     account_number_bidx = :bidx,
+                     account_number_masked = :masked,
+                     opening_balance_sek = :open_bal,
+                     opening_balance_date = :open_date,
+                     credit_limit_sek = :credit_limit,
+                     interest_rate_pct = :interest_rate,
+                     include_in_net_worth = :net_worth,
+                     is_active = :active,
+                     archived_at = :archived_at
+                 WHERE id = :id AND family_id = :fid'
+            );
+            $stmt->execute([
+                ':cat'           => $category,
+                ':inst'          => $institution,
+                ':name'          => $displayName,
+                ':enc'           => $enc,
+                ':bidx'          => $bidx,
+                ':masked'        => $masked,
+                ':open_bal'      => $openingBalance,
+                ':open_date'     => $openingDate,
+                ':credit_limit'  => $creditLimit,
+                ':interest_rate' => $interestRate,
+                ':net_worth'     => $includeInNetWorth,
+                ':active'        => $isActive,
+                ':archived_at'   => $archivedAt,
+                ':id'            => $accountId,
+                ':fid'           => $familyId,
+            ]);
+        }
 
         Auth::auditLog(
             $familyId,
@@ -373,7 +541,7 @@ final class AccountService
             ]
         );
 
-        return $this->getAccountById($familyId, $accountId);
+        return $this->getAccountById($familyId, $accountId, $ctx->userId);
     }
 
     /**
@@ -381,9 +549,12 @@ final class AccountService
      *
      * @return array{account: array<string, mixed>, snapshots: list<array<string, mixed>>, checkpoints: list<array<string, mixed>>}
      */
-    public function getSnapshotsAndCheckpoints(int $familyId, int $accountId): array
+    public function getSnapshotsAndCheckpoints(int $familyId, int $accountId, ?int $userId = null): array
     {
-        $account = $this->getAccountById($familyId, $accountId);
+        if (!$this->visibility->canViewAccount($familyId, $userId, $accountId)) {
+            throw new RuntimeException('Åtkomst nekad till detta konto.', 403);
+        }
+        $account = $this->getAccountById($familyId, $accountId, $userId);
 
         $sStmt = $this->pdo->prepare(
             'SELECT id, snapshot_date, balance_sek, source, note, created_at
@@ -443,6 +614,9 @@ final class AccountService
     ): array {
         $familyId = $ctx->requireFamilyId();
         $this->findRawAccount($familyId, $accountId);
+        if (!$this->visibility->canManageAccount($familyId, $ctx->userId, $ctx->actorRole(), $accountId)) {
+            throw new RuntimeException('Åtkomst nekad. Du har inte behörighet att uppdatera saldo för detta konto.', 403);
+        }
 
         $date = $this->parseRequiredDate($snapshotDate);
         $balance = DecimalMath::normalize($balanceSek, 2);
@@ -498,7 +672,10 @@ final class AccountService
         bool $alsoRecordSnapshot = true
     ): array {
         $familyId = $ctx->requireFamilyId();
-        $account = $this->getAccountById($familyId, $accountId);
+        if (!$this->visibility->canManageAccount($familyId, $ctx->userId, $ctx->actorRole(), $accountId)) {
+            throw new RuntimeException('Åtkomst nekad. Du har inte behörighet att stämma av detta konto.', 403);
+        }
+        $account = $this->getAccountById($familyId, $accountId, $ctx->userId);
 
         $date = $this->parseRequiredDate($checkpointDate);
         $actual = DecimalMath::normalize($actualBalanceSek, 2);
@@ -584,15 +761,15 @@ final class AccountService
     /**
      * @return array<string, mixed>
      */
-    private function getAccountById(int $familyId, int $accountId): array
+    private function getAccountById(int $familyId, int $accountId, ?int $userId = null): array
     {
-        $accounts = $this->listAccounts($familyId, true);
+        $accounts = $this->listAccounts($familyId, true, $userId, 'include');
         foreach ($accounts as $acc) {
             if ((int) $acc['id'] === $accountId) {
                 return $acc;
             }
         }
-        throw new RuntimeException('Kontot hittades inte i din familj.');
+        throw new RuntimeException('Kontot hittades inte i din familj.', 404);
     }
 
     /**

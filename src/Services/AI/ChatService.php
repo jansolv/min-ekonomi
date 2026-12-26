@@ -10,6 +10,7 @@ use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\PiiScrubber;
 use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use MinEkonomi\Services\Investments\CorporateActionEngine;
 use PDO;
 use Throwable;
@@ -97,12 +98,12 @@ final class ChatService
             ? (int) $rawContextAsset
             : null;
 
-        // Validera alltid att begärt bolag tillhör aktiv familj (404 annars)
+        // Validera alltid att begärt bolag tillhör aktiv familj och är synligt för användaren
         $requestedContextAsset = null;
         if ($requestedAssetId !== null) {
-            $requestedContextAsset = $this->resolveOwnedContextAsset($familyId, $requestedAssetId);
+            $requestedContextAsset = $this->resolveOwnedContextAsset($familyId, $requestedAssetId, $userId);
             if ($requestedContextAsset === null) {
-                throw new ChatException('CONTEXT_ASSET_NOT_FOUND', 'Valt värdepapper hittades inte i din familj.', 404);
+                throw new ChatException('CONTEXT_ASSET_NOT_FOUND', 'Valt värdepapper hittades inte i din familj eller kräver pensionsfullmakt.', 404);
             }
         }
 
@@ -131,9 +132,9 @@ final class ChatService
         // Ladda de senaste 8 meddelandena (dekrypterade och PII-tvättade)
         $history = $this->loadRecentHistoryForAi($familyId, $sessionId, self::HISTORY_WINDOW);
 
-        // Bygg deterministisk, PII-tvättad familjekontext (inkl. ai_base_context, investments & focused_asset)
+        // Bygg deterministisk, PII-tvättad familjekontext (inkl. ai_base_context, investments, pension & focused_asset)
         $contextFilters = is_array($input['context_filters'] ?? null) ? $input['context_filters'] : [];
-        $familyContext = $this->contextBuilder->build($familyId, $contextFilters, $effectiveContextAssetId);
+        $familyContext = $this->contextBuilder->build($familyId, $contextFilters, $effectiveContextAssetId, $userId);
 
         // Anropa MindStudio `finance_chat` (contextAlreadyScrubbed = true bevarar publika ISIN & rapporttabeller)
         $aiRes = $this->aiClient->financeChat(
@@ -258,7 +259,7 @@ final class ChatService
 
         $contextAssetObj = $requestedContextAsset ?? (
             $effectiveContextAssetId !== null
-                ? $this->resolveOwnedContextAsset($familyId, $effectiveContextAssetId)
+                ? $this->resolveOwnedContextAsset($familyId, $effectiveContextAssetId, $userId)
                 : null
         );
 
@@ -421,9 +422,9 @@ final class ChatService
         $contextAssetObj = null;
         $validAssetId = null;
         if ($contextAssetId !== null && $contextAssetId > 0) {
-            $contextAssetObj = $this->resolveOwnedContextAsset($familyId, $contextAssetId);
+            $contextAssetObj = $this->resolveOwnedContextAsset($familyId, $contextAssetId, $ctx->userId);
             if ($contextAssetObj === null) {
-                throw new ChatException('CONTEXT_ASSET_NOT_FOUND', 'Valt värdepapper hittades inte i din familj.', 404);
+                throw new ChatException('CONTEXT_ASSET_NOT_FOUND', 'Valt värdepapper hittades inte i din familj eller kräver pensionsfullmakt.', 404);
             }
             $validAssetId = $contextAssetId;
         }
@@ -671,7 +672,7 @@ final class ChatService
     /**
      * @return ?array{id: int, name: string, ticker: ?string, status: string}
      */
-    private function resolveOwnedContextAsset(int $familyId, int $assetId): ?array
+    private function resolveOwnedContextAsset(int $familyId, int $assetId, ?int $userId = null): ?array
     {
         $db = $this->db();
         if (!CorporateActionEngine::hasTable($db, 'family_assets')) {
@@ -686,6 +687,9 @@ final class ChatService
         $stmt->execute([':aid' => $assetId, ':fid' => $familyId]);
         $row = $stmt->fetch();
         if (!is_array($row)) {
+            return null;
+        }
+        if (!(new AccountVisibilityService($db))->canViewAsset($familyId, $userId, (int) $row['id'])) {
             return null;
         }
         return [

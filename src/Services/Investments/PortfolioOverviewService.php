@@ -6,6 +6,7 @@ namespace MinEkonomi\Services\Investments;
 
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use PDO;
 use RuntimeException;
 
@@ -25,18 +26,66 @@ final class PortfolioOverviewService
     /**
      * Returnerar kontomatris, KPI:er, innehavstabell (med Parent_Asset_ID-hopslagning) och avkastningsserie mot OMXSPI.
      *
+     * @param ?list<int> $explicitAccountIds
      * @return array<string, mixed>
      */
-    public function getOverview(int $familyId, ?int $accountId = null, bool $includeExited = false, ?string $statusFilter = null): array
-    {
+    public function getOverview(
+        int $familyId,
+        ?int $accountId = null,
+        bool $includeExited = false,
+        ?string $statusFilter = null,
+        ?int $userId = null,
+        string $pensionMode = 'exclude',
+        ?array $explicitAccountIds = null
+    ): array {
+        $visibility = new AccountVisibilityService($this->pdo);
+        $normalizedPensionMode = AccountVisibilityService::normalizePensionMode($pensionMode);
+
+        // Om ett specifikt konto begärts: verifiera att det inte är ett dolt privat pensionskonto
+        if ($accountId !== null && $accountId > 0 && $visibility->isAccountHiddenPrivatePension($familyId, $userId, $accountId)) {
+            throw new RuntimeException('Åtkomst nekad till detta privata pensionskonto.', 403);
+        }
+
         $engine = new CorporateActionEngine($this->pdo);
         $calc = $engine->recalculateForFamily($familyId, false);
 
-        $accounts = $this->loadInvestmentAccounts($familyId);
+        $accounts = $this->loadInvestmentAccounts($familyId, $userId, $normalizedPensionMode, $explicitAccountIds);
+        $allowedAccSet = [];
+        foreach ($accounts as $acc) {
+            $allowedAccSet[(int) $acc['id']] = true;
+        }
+
         $assets = $this->loadFamilyAssets($familyId);
         $rootMap = $this->buildRootMap($assets);
         $childrenByRoot = $this->buildChildrenMap($assets, $rootMap);
         $linkedCertsByUnderlying = $this->buildLinkedCertsMap($assets);
+
+        // Filtrera bort dolda privata pensionstillgångar (och i exclude/only-läge beroende på aktivitet)
+        $hiddenAssetIds = array_flip($visibility->getHiddenPrivatePensionAssetIds($familyId, $userId));
+        $visibleModeAssetRoots = null;
+        if ($normalizedPensionMode === 'only') {
+            $onlyIds = $visibility->getAssetIdsWithActivityInAccounts($familyId, array_keys($allowedAccSet));
+            $visibleModeAssetRoots = [];
+            foreach ($onlyIds as $oid) {
+                $visibleModeAssetRoots[$rootMap[$oid] ?? $oid] = true;
+            }
+        } elseif ($normalizedPensionMode === 'exclude' && $visibility->hasOwnerColumn()) {
+            $allPensionIds = $this->loadAllPensionAccountIds($familyId);
+            if ($allPensionIds !== []) {
+                $pensionOnlyRoots = array_flip($visibility->getAssetIdsWithActivityInAccounts($familyId, $allPensionIds));
+                $nonPensionRoots = array_flip($visibility->getAssetIdsWithActivityInAccounts($familyId, array_keys($allowedAccSet)));
+                foreach (array_keys($pensionOnlyRoots) as $pidAsset) {
+                    $pRoot = $rootMap[$pidAsset] ?? $pidAsset;
+                    if (!isset($nonPensionRoots[$pidAsset]) && !isset($nonPensionRoots[$pRoot])) {
+                        $status = strtoupper((string) ($assets[$pRoot]['status'] ?? ''));
+                        if ($status !== 'WATCHLIST') {
+                            $hiddenAssetIds[$pidAsset] = true;
+                            $hiddenAssetIds[$pRoot] = true;
+                        }
+                    }
+                }
+            }
+        }
 
         $latestPrices = $this->loadLatestGlobalPrices();
         $latestFx = $this->loadLatestFxRates();
@@ -45,10 +94,15 @@ final class PortfolioOverviewService
         $lastTxDates = $this->loadLastActivityDates($familyId);
 
         // Slå samman (account_id, root_asset_id) från transaktionsmotorn med eventuella rena snapshot-innehav
+        // Strikt begränsat till tillåtna/synliga konton enligt $pensionMode & fullmakt
         $combinedByAccRoot = [];
         foreach ($calc['positions_by_account_asset'] as $key => $st) {
+            $stAid = (int) $st['account_id'];
+            if (!isset($allowedAccSet[$stAid])) {
+                continue;
+            }
             $combinedByAccRoot[$key] = [
-                'account_id'       => (int) $st['account_id'],
+                'account_id'       => $stAid,
                 'root_asset_id'    => (int) $st['root_asset_id'],
                 'quantity'         => (string) $st['quantity'],
                 'cost_basis_sek'   => DecimalMath::round((string) $st['cost_basis_sek'], 2),
@@ -65,6 +119,9 @@ final class PortfolioOverviewService
         $snapByAccRoot = [];
         foreach ($snapRows as $sr) {
             $aid = (int) $sr['account_id'];
+            if (!isset($allowedAccSet[$aid])) {
+                continue;
+            }
             $snapAccountIds[$aid] = true;
             $fidAsset = (int) $sr['family_asset_id'];
             $rid = $rootMap[$fidAsset] ?? $fidAsset;
@@ -115,8 +172,20 @@ final class PortfolioOverviewService
                 $lastActivity = $lastTxDates[$aid] ?? ($acc['opening_balance_date'] !== null ? (string) $acc['opening_balance_date'] : null);
             }
 
+            $cat = strtoupper((string) ($acc['account_category'] ?? 'INVESTMENT'));
+            $ownerUid = isset($acc['owner_user_id']) && $acc['owner_user_id'] !== null ? (int) $acc['owner_user_id'] : null;
+            $ownerName = isset($acc['owner_display_name']) && $acc['owner_display_name'] !== null && trim((string) $acc['owner_display_name']) !== ''
+                ? trim((string) $acc['owner_display_name'])
+                : ($acc['owner_email'] ?? null);
+
             $accStats[$aid] = [
                 'id'                    => $aid,
+                'account_category'      => $cat,
+                'owner_user_id'         => $ownerUid,
+                'owner_name'            => $ownerName !== null ? (string) $ownerName : null,
+                'is_owner'              => $cat === 'PENSION' && $userId !== null && $ownerUid !== null && $ownerUid === $userId,
+                'is_shared_via_grant'   => $cat === 'PENSION' && $userId !== null && $ownerUid !== null && $ownerUid !== $userId,
+                'institution'           => (string) ($acc['institution'] ?? ''),
                 'display_name'          => (string) $acc['display_name'],
                 'account_number_masked' => (string) ($acc['account_number_masked'] ?? ''),
                 'market_value_sek'      => '0.00',
@@ -189,8 +258,12 @@ final class PortfolioOverviewService
         }
 
         // Lägg till rotposter utan transaktioner (WATCHLIST, INDIRECT_HOLDING, DELISTED_FROZEN, EXITED)
+        // Exkludera privata pensionstillgångar och respektera pensionMode='only'
         foreach ($assets as $rid => $asset) {
-            if (isset($rootAgg[$rid])) {
+            if (isset($rootAgg[$rid]) || isset($hiddenAssetIds[$rid])) {
+                continue;
+            }
+            if ($visibleModeAssetRoots !== null && !isset($visibleModeAssetRoots[$rid])) {
                 continue;
             }
             if ($asset['parent_asset_id'] !== null || strtoupper((string) $asset['asset_type']) === 'CORPORATE_ACTION_SUB') {
@@ -387,11 +460,14 @@ final class PortfolioOverviewService
                 'cash_balance_sek'            => $totalCash,
                 'active_holdings_count'       => $statusCounts['ACTIVE'],
             ],
+            'pension_mode'       => $normalizedPensionMode,
             'status_counts'      => $statusCounts,
             'accounts_matrix'    => $accountsMatrix,
             'holdings'           => $holdings,
-            'performance_series' => $this->loadPerformanceSeries($familyId, $accountId),
-            'recent_news'        => $this->loadRecentNews($familyId, 6),
+            'performance_series' => $normalizedPensionMode === 'only'
+                ? ['labels' => [], 'portfolio_index' => [], 'omxspi_index' => []]
+                : $this->loadPerformanceSeries($familyId, $accountId),
+            'recent_news'        => $this->loadRecentNews($familyId, 6, array_keys($hiddenAssetIds)),
         ];
     }
 
@@ -516,10 +592,12 @@ final class PortfolioOverviewService
 
     /**
      * Hämtar de senaste 6 bolags- och makronyheterna för nyhetsremsan i /investments.
+     * Exkluderar nyheter kopplade uteslutande till dolda privata pensionsinnehav.
      *
+     * @param list<int> $hiddenAssetIds
      * @return list<array<string, mixed>>
      */
-    private function loadRecentNews(int $familyId, int $limit = 6): array
+    private function loadRecentNews(int $familyId, int $limit = 6, array $hiddenAssetIds = []): array
     {
         if (
             !CorporateActionEngine::hasTable($this->pdo, 'asset_news')
@@ -529,12 +607,13 @@ final class PortfolioOverviewService
         }
 
         $safeLimit = max(1, min(20, $limit));
+        $hiddenSet = array_flip($hiddenAssetIds);
         $stmt = $this->pdo->prepare(
             "SELECT id, source_url, headline, news_summary, overall_sentiment, published_at
              FROM asset_news
              WHERE family_id = :fid
              ORDER BY published_at DESC, id DESC
-             LIMIT {$safeLimit}"
+             LIMIT " . ($safeLimit * 3)
         );
         $stmt->execute([':fid' => $familyId]);
         $rows = $stmt->fetchAll() ?: [];
@@ -553,9 +632,19 @@ final class PortfolioOverviewService
         );
         $lStmt->execute(array_merge([$familyId], $nIds));
         $linksByNews = [];
+        $hasHiddenOnly = [];
         foreach ($lStmt->fetchAll() ?: [] as $lr) {
-            $linksByNews[(int) $lr['news_id']][] = [
-                'family_asset_id'        => $lr['family_asset_id'] !== null ? (int) $lr['family_asset_id'] : null,
+            $nid = (int) $lr['news_id'];
+            $faid = $lr['family_asset_id'] !== null ? (int) $lr['family_asset_id'] : null;
+            if ($faid !== null && isset($hiddenSet[$faid])) {
+                if (!isset($hasHiddenOnly[$nid])) {
+                    $hasHiddenOnly[$nid] = true;
+                }
+                continue;
+            }
+            $hasHiddenOnly[$nid] = false;
+            $linksByNews[$nid][] = [
+                'family_asset_id'        => $faid,
                 'asset_name'             => $lr['asset_name'] !== null ? (string) $lr['asset_name'] : null,
                 'asset_ticker'           => $lr['asset_ticker'] !== null ? (string) $lr['asset_ticker'] : null,
                 'matched_entity_or_term' => $lr['matched_entity_or_term'] !== null ? (string) $lr['matched_entity_or_term'] : null,
@@ -565,6 +654,9 @@ final class PortfolioOverviewService
         $out = [];
         foreach ($rows as $r) {
             $nid = (int) $r['id'];
+            if (!empty($hasHiddenOnly[$nid]) && empty($linksByNews[$nid])) {
+                continue;
+            }
             $out[] = [
                 'id'                => $nid,
                 'source_url'        => (string) $r['source_url'],
@@ -574,6 +666,9 @@ final class PortfolioOverviewService
                 'published_at'      => (string) $r['published_at'],
                 'links'             => $linksByNews[$nid] ?? [],
             ];
+            if (count($out) >= $safeLimit) {
+                break;
+            }
         }
         return $out;
     }
@@ -583,9 +678,9 @@ final class PortfolioOverviewService
      *
      * @return array<string, mixed>
      */
-    public function getAssetDetail(int $familyId, int $assetId): array
+    public function getAssetDetail(int $familyId, int $assetId, ?int $userId = null): array
     {
-        return (new AssetDetailService($this->pdo))->getAssetDetail($familyId, $assetId);
+        return (new AssetDetailService($this->pdo))->getAssetDetail($familyId, $assetId, $userId);
     }
 
     /**
@@ -817,18 +912,55 @@ final class PortfolioOverviewService
     }
 
     /**
+     * @param ?list<int> $explicitAccountIds
      * @return list<array<string, mixed>>
      */
-    private function loadInvestmentAccounts(int $familyId): array
+    private function loadInvestmentAccounts(
+        int $familyId,
+        ?int $userId = null,
+        string $pensionMode = 'exclude',
+        ?array $explicitAccountIds = null
+    ): array {
+        $visibility = new AccountVisibilityService($this->pdo);
+        $visibleIds = $visibility->getVisibleAccountIds($familyId, $userId, $pensionMode, false);
+        if ($explicitAccountIds !== null) {
+            $explicitSet = array_flip(array_map('intval', $explicitAccountIds));
+            $visibleIds = array_values(array_filter($visibleIds, static fn (int $id): bool => isset($explicitSet[$id])));
+        }
+        if ($visibleIds === []) {
+            return [];
+        }
+
+        $hasOwner = $visibility->hasOwnerColumn();
+        $ownerSelect = $hasOwner
+            ? ', a.owner_user_id, u.display_name AS owner_display_name, u.email AS owner_email'
+            : ', NULL AS owner_user_id, NULL AS owner_display_name, NULL AS owner_email';
+        $ownerJoin = $hasOwner ? 'LEFT JOIN users u ON u.id = a.owner_user_id' : '';
+        $ph = implode(',', array_fill(0, count($visibleIds), '?'));
+
+        $stmt = $this->pdo->prepare(
+            "SELECT a.id, a.account_category, a.display_name, a.account_number_masked,
+                    a.institution, a.opening_balance_sek, a.opening_balance_date{$ownerSelect}
+             FROM accounts a
+             {$ownerJoin}
+             WHERE a.family_id = ? AND a.account_category IN ('INVESTMENT', 'PENSION') AND a.is_active = 1
+               AND a.id IN ({$ph})
+             ORDER BY a.display_name ASC"
+        );
+        $stmt->execute(array_merge([$familyId], $visibleIds));
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * @return list<int>
+     */
+    private function loadAllPensionAccountIds(int $familyId): array
     {
         $stmt = $this->pdo->prepare(
-            "SELECT id, display_name, account_number_masked, institution, opening_balance_sek, opening_balance_date
-             FROM accounts
-             WHERE family_id = :fid AND account_category = 'INVESTMENT' AND is_active = 1
-             ORDER BY display_name ASC"
+            "SELECT id FROM accounts WHERE family_id = :fid AND account_category = 'PENSION'"
         );
         $stmt->execute([':fid' => $familyId]);
-        return $stmt->fetchAll();
+        return array_map(static fn (array $r): int => (int) $r['id'], $stmt->fetchAll() ?: []);
     }
 
     /**

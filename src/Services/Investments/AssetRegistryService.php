@@ -11,6 +11,7 @@ use MinEkonomi\Core\Auth;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use PDO;
 use RuntimeException;
 
@@ -105,8 +106,13 @@ final class AssetRegistryService
         $stmt->execute($params);
         $rows = $stmt->fetchAll();
 
+        $hiddenAssetIds = array_flip((new AccountVisibilityService($this->pdo))->getHiddenPrivatePensionAssetIds($familyId, $ctx->userId));
+
         $out = [];
         foreach ($rows as $r) {
+            if (isset($hiddenAssetIds[(int) $r['id']])) {
+                continue;
+            }
             $sp = null;
             if (!empty($r['search_profile_json']) && is_string($r['search_profile_json'])) {
                 $decoded = json_decode($r['search_profile_json'], true);

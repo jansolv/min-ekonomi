@@ -21,6 +21,7 @@ window.MinEkonomiInvestments = (() => {
     syncing: false,
     refreshingAnalysis: false,
     accountId: '',
+    pensionMode: 'exclude', // exclude | include | only
     statusFilter: 'ACTIVE', // ACTIVE | WATCHLIST | INDIRECT_HOLDING | EXITED | DELISTED_FROZEN | ALL
     search: '',
     sortKey: 'market_value_sek',
@@ -183,6 +184,7 @@ window.MinEkonomiInvestments = (() => {
         const qs = new URLSearchParams();
         if (state.accountId) qs.set('account_id', state.accountId);
         qs.set('status', state.statusFilter);
+        qs.set('pension_mode', state.pensionMode || 'exclude');
         if (state.statusFilter === 'ALL' || state.statusFilter === 'EXITED') {
           qs.set('include_exited', '1');
         }
@@ -335,14 +337,30 @@ window.MinEkonomiInvestments = (() => {
       <div class="space-y-5">
         <!-- Toppverktyg -->
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <p class="text-xs text-slate-500">Endast familjens inkluderade investeringskonton — privata pensionskonton filtreras bort via Avanza Account Gate.</p>
+          <div class="flex flex-wrap items-center gap-2.5">
+            <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs" role="group" aria-label="Pensionsfilter">
+              ${[['exclude', 'Exkl. pension'], ['include', 'Inkl. pension'], ['only', 'Endast pension']].map(([mode, lbl]) => `
+                <button type="button" data-inv-pension-mode="${mode}"
+                  class="rounded-md px-2.5 py-1 font-semibold transition-colors ${state.pensionMode === mode ? 'bg-teal-700 text-white' : 'text-slate-600 hover:text-slate-900'}">
+                  ${lbl}
+                </button>
+              `).join('')}
+            </div>
+            <p class="text-xs text-slate-500">
+              ${state.pensionMode === 'exclude'
+                ? 'Visar endast familjens ordinarie investeringskonton.'
+                : state.pensionMode === 'include'
+                  ? 'Inkluderar dina privata pensionskonton och konton med läsfullmakt.'
+                  : 'Visar enbart synliga pensionskonton (se även <a href="/pension" data-spa-link class="font-semibold text-teal-700 underline">Pensionsöversikt</a>).'}
+            </p>
+          </div>
           <div class="flex items-center gap-2">
             <button type="button" id="new-watchlist-btn"
               class="rounded-lg border border-teal-200 bg-teal-50 px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100">
               + Ny köpkandidat
             </button>
             <a href="/import" data-spa-link class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-              Importera Avanza CSV
+              Importera fil (CSV / PDF)
             </a>
             ${canSync ? `
               <button type="button" id="sync-prices-btn" ${state.syncing ? 'disabled' : ''}
@@ -403,6 +421,7 @@ window.MinEkonomiInvestments = (() => {
                         <div>
                           <span class="text-sm font-semibold text-slate-900">${esc(a.display_name)}</span>
                           ${a.account_number_masked ? `<span class="ml-1.5 text-xs text-slate-400 tabular-nums">(${esc(a.account_number_masked)})</span>` : ''}
+                          ${a.account_category === 'PENSION' ? `<span class="ml-1.5 inline-flex rounded-full border px-1.5 py-0.5 text-[9px] font-semibold ${a.is_owner ? 'border-teal-200 bg-teal-50 text-teal-800' : 'border-indigo-200 bg-indigo-50 text-indigo-800'}">${a.is_owner ? 'Pension · Mitt' : `Pension · ${esc(a.owner_name || 'Delat')}`}</span>` : ''}
                         </div>
                         <span class="text-sm font-bold tabular-nums text-slate-900">${formatKr(a.total_value_sek, 0)}</span>
                       </div>
@@ -845,7 +864,10 @@ window.MinEkonomiInvestments = (() => {
                 ${perAcc.map((pa) => `
                   <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs">
                     <div class="flex items-center justify-between font-semibold text-slate-900">
-                      <span>${esc(pa.display_name)} (${esc(pa.account_number_masked)})</span>
+                      <span>
+                        ${esc(pa.display_name)} (${esc(pa.account_number_masked)})
+                        ${pa.account_category === 'PENSION' ? `<span class="ml-1 inline-flex rounded-full border px-1.5 py-0.5 text-[9px] font-semibold ${pa.is_owner ? 'border-teal-200 bg-teal-50 text-teal-800' : 'border-indigo-200 bg-indigo-50 text-indigo-800'}">${pa.is_owner ? 'Pension' : `Delat: ${esc(pa.owner_name || '')}`}</span>` : ''}
+                      </span>
                       <span class="tabular-nums">${formatKr(pa.market_value_sek, 0)}</span>
                     </div>
                     <div class="mt-1 flex justify-between text-slate-500 tabular-nums">
@@ -1185,6 +1207,16 @@ window.MinEkonomiInvestments = (() => {
       btn.addEventListener('click', () => {
         const aid = btn.getAttribute('data-select-account') || '';
         state.accountId = state.accountId === aid ? '' : aid;
+        loadView();
+      });
+    });
+
+    c.querySelectorAll('[data-inv-pension-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.getAttribute('data-inv-pension-mode') || 'exclude';
+        if (state.pensionMode === nextMode) return;
+        state.pensionMode = nextMode;
+        state.accountId = '';
         loadView();
       });
     });

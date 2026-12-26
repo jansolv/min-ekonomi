@@ -11,6 +11,7 @@ use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\Mailer;
 use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use MinEkonomi\Services\AI\MindStudioClient;
 use MinEkonomi\Services\Investments\CorporateActionEngine;
 use MinEkonomi\Services\Investments\PortfolioOverviewService;
@@ -608,6 +609,9 @@ final class WeeklyNewsletterService
         if ($assetId <= 0) {
             throw new NewsSweepException('INVALID_ASSET_ID', 'Ange ett giltigt family_asset_id.', 422);
         }
+        if (!(new AccountVisibilityService($this->db()))->canViewAsset($familyId, $ctx->userId, $assetId)) {
+            throw new NewsSweepException('FORBIDDEN', 'Åtkomst nekad till detta värdepapper.', 403);
+        }
 
         $assetPayload = $this->buildSingleAssetPayload($familyId, $assetId);
         if ($assetPayload === null) {
@@ -692,7 +696,7 @@ final class WeeklyNewsletterService
         $date = $asOfDate ?? date('Y-m-d');
         $totalValueSek = '0.00';
         try {
-            $overview = (new PortfolioOverviewService($db))->getOverview($familyId, null, false, 'ACTIVE');
+            $overview = (new PortfolioOverviewService($db))->getOverview($familyId, null, false, 'ACTIVE', null, 'exclude');
             $totalValueSek = (string) ($overview['kpis']['total_portfolio_value_sek'] ?? '0.00');
         } catch (Throwable) {
             $totalValueSek = '0.00';
@@ -781,6 +785,15 @@ final class WeeklyNewsletterService
         $stmt = $db->prepare($sql);
         $stmt->execute($params);
         $assets = $stmt->fetchAll() ?: [];
+        if ($onlyAssetId === null && $assets !== []) {
+            $hiddenPrivate = array_flip((new AccountVisibilityService($db))->getHiddenPrivatePensionAssetIds($familyId, null));
+            if ($hiddenPrivate !== []) {
+                $assets = array_values(array_filter(
+                    $assets,
+                    static fn (array $row): bool => !isset($hiddenPrivate[(int) $row['id']])
+                ));
+            }
+        }
         if ($assets === []) {
             return [];
         }

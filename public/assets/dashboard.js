@@ -24,6 +24,7 @@ window.MinEkonomiDashboard = (() => {
       budget_version: 'current', // current | initial
       include_extraordinary: false,
       include_real_estate: true,
+      include_pension: false,
     },
   };
 
@@ -64,6 +65,7 @@ window.MinEkonomiDashboard = (() => {
         budget_version: state.filters.budget_version,
         include_extraordinary: state.filters.include_extraordinary ? '1' : '0',
         include_real_estate: state.filters.include_real_estate ? '1' : '0',
+        include_pension: state.filters.include_pension ? '1' : '0',
       });
       const res = await window.MinEkonomiApp.apiFetch(`/api/dashboard/overview.php?${qs.toString()}`);
       state.data = res.data || null;
@@ -124,6 +126,11 @@ window.MinEkonomiDashboard = (() => {
           <label class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-medium text-slate-700 cursor-pointer">
             <input type="checkbox" id="dash-real-estate" ${f.include_real_estate ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
             <span>Inkl. fastigheter &amp; bolån</span>
+          </label>
+
+          <label class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-medium text-slate-700 cursor-pointer" title="Inkludera dina privata pensionskonton och konton med beviljad läsfullmakt">
+            <input type="checkbox" id="dash-pension" ${f.include_pension ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
+            <span>Inkl. pension</span>
           </label>
         </div>
 
@@ -349,6 +356,7 @@ window.MinEkonomiDashboard = (() => {
                           <span class="h-2 w-2 shrink-0 rounded-full ${dot}" title="${esc(a.reconciliation_status)}"></span>
                           <span class="truncate text-slate-700">${esc(a.display_name)}</span>
                           ${a.account_number_masked ? `<span class="text-[11px] tabular-nums text-slate-400">(${esc(a.account_number_masked)})</span>` : ''}
+                          ${cls.class_code === 'PENSION' ? (a.is_owner ? '<span class="shrink-0 rounded-full border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[9px] font-semibold text-teal-800">Mitt</span>' : `<span class="shrink-0 rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-800">Delat: ${esc(a.owner_name || '')}</span>`) : ''}
                         </div>
                         <div class="flex items-center gap-3 shrink-0">
                           <span class="text-[10px] tabular-nums text-slate-400">${esc(a.balance_as_of_date || '—')}</span>
@@ -427,7 +435,8 @@ window.MinEkonomiDashboard = (() => {
       window.MinEkonomiCharts.renderNetWorthChart(
         document.getElementById('dash-networth-chart'),
         d.charts?.net_worth_series || null,
-        Boolean(state.filters.include_real_estate)
+        Boolean(state.filters.include_real_estate),
+        Boolean(state.filters.include_pension)
       );
     }
   }
@@ -460,6 +469,10 @@ window.MinEkonomiDashboard = (() => {
     });
     document.getElementById('dash-real-estate')?.addEventListener('change', (e) => {
       state.filters.include_real_estate = e.target.checked;
+      loadOverview();
+    });
+    document.getElementById('dash-pension')?.addEventListener('change', (e) => {
+      state.filters.include_pension = e.target.checked;
       loadOverview();
     });
     document.getElementById('dash-ask-ai-btn')?.addEventListener('click', () => {

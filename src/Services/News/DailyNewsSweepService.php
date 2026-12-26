@@ -6,6 +6,7 @@ namespace MinEkonomi\Services\News;
 
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use MinEkonomi\Services\AI\MindStudioClient;
 use PDO;
 use PDOException;
@@ -730,6 +731,8 @@ final class DailyNewsSweepService
         }
 
         // Filteralternativ: familjens aktier & sektorer + svepbara aktier (ACTIVE/INDIRECT_HOLDING/WATCHLIST)
+        // Exkludera tillgångar som uteslutande ligger i privata pensionskonton
+        $hiddenPrivate = array_flip((new AccountVisibilityService($db))->getHiddenPrivatePensionAssetIds($familyId, null));
         $aStmt = $db->prepare(
             "SELECT id, name, ticker, sector_id, status
              FROM family_assets
@@ -737,7 +740,10 @@ final class DailyNewsSweepService
              ORDER BY name ASC"
         );
         $aStmt->execute([':fid' => $familyId]);
-        $assetOptions = $aStmt->fetchAll() ?: [];
+        $assetOptions = array_values(array_filter(
+            $aStmt->fetchAll() ?: [],
+            static fn (array $opt): bool => !isset($hiddenPrivate[(int) $opt['id']])
+        ));
 
         $sweepAssets = [];
         foreach ($assetOptions as $opt) {
@@ -992,6 +998,9 @@ final class DailyNewsSweepService
         if (!is_array($row)) {
             throw new NewsSweepException('ASSET_NOT_FOUND', 'Vald tillgång hittades inte i din familj.', 404);
         }
+        if (!(new AccountVisibilityService($this->db()))->canViewAsset($familyId, null, (int) $row['id'])) {
+            throw new NewsSweepException('ASSET_NOT_SWEEPABLE', 'Privata pensionsinnehav ingår inte i delat nyhetssvep.', 403);
+        }
 
         $assetType = strtoupper(trim((string) ($row['asset_type'] ?? '')));
         $status = strtoupper(trim((string) ($row['status'] ?? '')));
@@ -1030,7 +1039,12 @@ final class DailyNewsSweepService
                       fa.name ASC"
         );
         $stmt->execute([':fid' => $familyId]);
-        return array_map(fn (array $r): array => $this->formatHoldingForPrompt($r), $stmt->fetchAll() ?: []);
+        $hiddenPrivate = array_flip((new AccountVisibilityService($db))->getHiddenPrivatePensionAssetIds($familyId, null));
+        $rows = array_values(array_filter(
+            $stmt->fetchAll() ?: [],
+            static fn (array $r): bool => !isset($hiddenPrivate[(int) $r['id']])
+        ));
+        return array_map(fn (array $r): array => $this->formatHoldingForPrompt($r), $rows);
     }
 
     /**

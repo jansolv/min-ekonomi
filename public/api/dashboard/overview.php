@@ -13,7 +13,7 @@ $ctx = TenantGuard::requireFamilyContext(false);
 
 try {
     $service = new DashboardAnalyticsService();
-    $overview = $service->getOverview($ctx->requireFamilyId(), $_GET);
+    $overview = $service->getOverview($ctx->requireFamilyId(), $_GET, $ctx->userId);
     Response::ok($overview);
 } catch (\Throwable $e) {
     Response::handleException($e);

@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.10)
+# UI Design Guidelines: Min Ekonomi (v1.11)
 
-> **Version:** v1.10 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.11 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -87,7 +87,7 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
    * **Höger:**
      * **Åtgärdskort:** antal okategoriserade, granskningsflaggade (`always_review`), karantänrader, väntande `import_staging_sessions` samt saknade avstämningar med direktlänkar.
      * **Kassaflöde & Ackumulerad prognos** (ApexCharts via `js/charts.js`).
-3. **Bottenrad:** **Balans- & Kontostatus** grupperad i de 6 kontoklasserna med maskade suffix och grön/gul avstämningsprick samt **Likviditets- & Nettoförmögenhetskurva** (ApexCharts).
+3. **Bottenrad:** **Balans- & Kontostatus** grupperad i de 7 kontoklasserna (inkl. valbar `Pensionssparande` med ägar-/fullmaktsbadge när `Inkl. pension` är aktiv) med maskade suffix och grön/gul avstämningsprick samt **Likviditets- & Nettoförmögenhetskurva** (ApexCharts, violett `Pension`-serie `#7C3AED` när aktiv).
 
 ### 5.2 3-nivåers Drill-down
 * **Nivå 1 (Dashboard):** Klick på en huvudkategori (t.ex. *Hus kostnader*) fäller ut Nivå 2 inline i samma tabell.
@@ -128,7 +128,8 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 
 ### 5.6 Investeringsportfölj (`/investments` & `/investments/asset/{id}` via `investments.js`)
 * **4 KPI-kort:** *Totalt portföljvärde*, *Orealiserat resultat (kr/%)*, *Realiserat + Utdelningar* och *Kontant saldo* samt knappen **Synka kurser nu**.
-* **Kontomatris & OMXSPI-graf:** Klickbara kontokort (filtrerar innehavstabell) bredvid en ApexCharts-linjegraf (*Familjens portfölj* vs. *OMXSPI*, Index = 100).
+* **Kontomatris & OMXSPI-graf:** Klickbara kontokort (filtrerar innehavstabell) med ägar-/fullmaktsbadges för `PENSION`-konton, 3-läges pensionsfilter (`Exkl. pension | Inkl. pension | Endast pension`) bredvid en ApexCharts-linjegraf (*Familjens portfölj* vs. *OMXSPI*, Index = 100).
+* **Dedikerad Pensionsöversikt (`/pension` via `pension.js`):** Sidomenyval direkt efter *Investeringar*. 2 flikar (*Översikt & Innehav* och *Fullmakter & Delning*), ägarfilter-pills, 4 KPI-kort, klickbar kontomatris med **Uppdatera saldo** (endast ägare), 2 ApexCharts (donut för tillgångsslag + area för kapitalutveckling), innehavstabell med `MinEkonomiValuationGauge`, **+ Nytt pensionskonto**, **Fråga AI om min pension** samt fullmaktsmatris med **Dela alla / Återkalla alla**.
 * **Innehavstabell & Detaljvy:** Visar sammanslagna `Parent_Asset_ID`-poster (`+N historisk ISIN`), switch **Visa avslutade innehav (`EXITED`)**, `tabular-nums`, högerjusterade belopp samt radklick till `/investments/asset/{id}` med kurshistorik och komplett transaktions-/corporate action-tabell.
 
 ### 5.7 AI-Chatt (Slide-Over Drawer & `/chat` via `chat.js`)
@@ -181,3 +182,4 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 | v1.8 | 2026-12-25 | Uppdaterade avsnitt 5.5 med tvåspårs-drag-and-drop-zon, **Saldokontroll-badge** (`bcmath`), redigerbar radtabell och gröna matchade kontokort för Spår 2 (`AI_DOCUMENT` / PDF & skärmdumpar). |
 | v1.9 | 2026-12-25 | Synkade designriktlinjerna för **Fas 1.5 (v1.0.0)**: PC-Dashboard med global kontrollrad och 5 KPI-kort (`dashboard.js`), inline 3-nivåers drill-down med brödsmulebanner i `/transactions`, AI-chatt (`/chat` + `max-w-[520px]` drawer, `Snabb`/`Standard`/`Djupanalys`, XSS-säker Markdown & upp till 4 inline ApexCharts via `js/charts.js`) samt fliken **AI-användning & Kostnad** / **Min AI-användning** i `/admin`. |
 | v1.10 | 2026-12-26 | Dokumenterade **Fas 2.1d (v2.0.0)** UI-mönster: XSS-säker GFM Markdown-tabellrendering (`tabular-nums`, auto-högerjustering), inline `[[CHART:i]]`-placering med `stacked`/`horizontal`/`sort`-badges, kopieringsknappar (*Kopiera svar* & *Kopiera chatt (Markdown)*), auto-växande `Shift+Enter`-textarea, bolagskontext-pill (*Fokus: Bolag (TICKER)*) samt kompakt 3-zons/52V-värderingsmätare (`valuation-gauge.js`) i `/investments`-tabellen. |
+| v1.11 | 2026-12-26 | Dokumenterade **Fas 2.2 (v2.2.0)**: nya SPA-vyn `/pension` (`pension.js`), sidomenyvalet *Pension*, 7:e kontoklassen **Pensionssparande** med ägar-/fullmaktsbadges (`Mitt` / `Delat av ...`), Dashboard-togglen **Inkl. pension** + violett `Pension`-serie i nettoförmögenhetsgrafen, 3-läges pensionsfilter i `/investments` samt konsoliderad Avanza-/pensionsimport i `/import` (borttagen separat Avanza-flik, *Ignorerade externa konton* under *Formatprofiler & Alias*, obligatorisk ägarväljare vid `PENSION` i Steg B). |

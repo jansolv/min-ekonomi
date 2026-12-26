@@ -251,14 +251,16 @@ final class CorporateActionEngine
             $rootMap[$aid] = $this->resolveRootAssetId($aid, $assets);
         }
 
-        // Ladda investeringskonton i familjen (kontantsaldo beräknas deterministiskt från 0.00 utifrån transaktioner — aldrig från opening_balance_sek)
+        // Ladda investerings- och pensionskonton i familjen (kontantsaldo beräknas deterministiskt från 0.00 utifrån transaktioner — aldrig från opening_balance_sek)
         $accStmt = $this->pdo->prepare(
-            "SELECT id FROM accounts WHERE family_id = :fid AND account_category = 'INVESTMENT'"
+            "SELECT id, account_category FROM accounts WHERE family_id = :fid AND account_category IN ('INVESTMENT', 'PENSION')"
         );
         $accStmt->execute([':fid' => $familyId]);
         $accountSummaries = [];
+        $accountCategories = [];
         foreach ($accStmt->fetchAll() as $acc) {
             $aid = (int) $acc['id'];
+            $accountCategories[$aid] = strtoupper((string) ($acc['account_category'] ?? 'INVESTMENT'));
             $accountSummaries[$aid] = [
                 'account_id'       => $aid,
                 'tx_count'         => 0,
@@ -783,7 +785,7 @@ final class CorporateActionEngine
         $this->syncAssetActiveFlags($familyId, $assets, $positionsByRoot, $snapActiveRoots);
 
         if ($writeSnapshots) {
-            $this->writePerformanceSnapshots($familyId, $assets, $accAssetState, $accountSummaries);
+            $this->writePerformanceSnapshots($familyId, $assets, $accAssetState, $accountSummaries, $accountCategories);
         }
 
         return [
@@ -1120,12 +1122,14 @@ final class CorporateActionEngine
      * @param array<int, array<string, mixed>> $assets
      * @param array<string, array<string, string|int>> $accAssetState
      * @param array<int, array<string, mixed>> $accountSummaries
+     * @param array<int, string> $accountCategories
      */
     private function writePerformanceSnapshots(
         int $familyId,
         array $assets,
         array $accAssetState,
-        array $accountSummaries
+        array $accountSummaries,
+        array $accountCategories = []
     ): void {
         $today = date('Y-m-d');
         $latestPrices = $this->loadLatestGlobalPrices();
@@ -1211,13 +1215,16 @@ final class CorporateActionEngine
                 'twr_index'              => $twr,
             ]);
 
-            $totalMarket = DecimalMath::add($totalMarket, $mkt, 2);
-            $totalCost = DecimalMath::add($totalCost, $cst, 2);
-            $totalDeposits = DecimalMath::add($totalDeposits, (string) $sum['net_deposits_sek'], 2);
-            $totalRealized = DecimalMath::add($totalRealized, (string) $sum['realized_pnl_sek'], 2);
-            $totalDividends = DecimalMath::add($totalDividends, (string) $sum['dividends_sek'], 2);
-            $totalFees = DecimalMath::add($totalFees, (string) $sum['fees_sek'], 2);
-            $totalTaxes = DecimalMath::add($totalTaxes, (string) $sum['taxes_sek'], 2);
+            // Familjeövergripande snapshot (account_id IS NULL) exkluderar privata PENSION-konton
+            if (($accountCategories[$aid] ?? 'INVESTMENT') !== 'PENSION') {
+                $totalMarket = DecimalMath::add($totalMarket, $mkt, 2);
+                $totalCost = DecimalMath::add($totalCost, $cst, 2);
+                $totalDeposits = DecimalMath::add($totalDeposits, (string) $sum['net_deposits_sek'], 2);
+                $totalRealized = DecimalMath::add($totalRealized, (string) $sum['realized_pnl_sek'], 2);
+                $totalDividends = DecimalMath::add($totalDividends, (string) $sum['dividends_sek'], 2);
+                $totalFees = DecimalMath::add($totalFees, (string) $sum['fees_sek'], 2);
+                $totalTaxes = DecimalMath::add($totalTaxes, (string) $sum['taxes_sek'], 2);
+            }
         }
 
         $totalUnrealized = DecimalMath::sub($totalMarket, $totalCost, 2);

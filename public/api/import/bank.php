@@ -22,9 +22,9 @@ if ($method === 'GET') {
     $genericImporter = new GenericBankCsvImporter();
     $accountService = new AccountService();
 
-    $batches = $importService->listBatches($familyId, 30);
+    $batches = $importService->listBatches($familyId, 30, $ctx->userId);
     $quarantine = $importService->listQuarantineRows($familyId);
-    $accounts = $accountService->listAccounts($familyId, false);
+    $accounts = $accountService->listAccounts($familyId, false, $ctx->userId);
     $aliases = $genericImporter->listAliases($familyId);
 
     Response::ok([

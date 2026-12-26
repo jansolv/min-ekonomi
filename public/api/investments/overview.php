@@ -6,6 +6,7 @@ require_once dirname(__DIR__, 3) . '/src/bootstrap.php';
 
 use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantGuard;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use MinEkonomi\Services\Investments\PortfolioOverviewService;
 
 Response::requireMethod('GET');
@@ -21,7 +22,16 @@ $statusFilter = isset($_GET['status']) && trim((string) $_GET['status']) !== ''
     ? strtoupper(trim((string) $_GET['status']))
     : null;
 
-$service = new PortfolioOverviewService();
-$overview = $service->getOverview($familyId, $accountId, $includeExited, $statusFilter);
+$rawPensionMode = isset($_GET['pension_mode']) && trim((string) $_GET['pension_mode']) !== ''
+    ? (string) $_GET['pension_mode']
+    : ((($_GET['include_pension'] ?? '0') === '1') ? 'include' : 'exclude');
+$pensionMode = AccountVisibilityService::normalizePensionMode($rawPensionMode);
 
-Response::ok($overview);
+$service = new PortfolioOverviewService();
+try {
+    $overview = $service->getOverview($familyId, $accountId, $includeExited, $statusFilter, $ctx->userId, $pensionMode);
+    Response::ok($overview);
+} catch (RuntimeException $e) {
+    $status = $e->getCode() === 403 ? 403 : 404;
+    Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'INVESTMENTS_ERROR');
+}

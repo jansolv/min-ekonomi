@@ -22,14 +22,16 @@ if ($method === 'GET') {
     }
 
     try {
-        $data = $service->getSnapshotsAndCheckpoints($ctx->requireFamilyId(), $accountId);
+        $data = $service->getSnapshotsAndCheckpoints($ctx->requireFamilyId(), $accountId, $ctx->userId);
         Response::ok($data);
     } catch (RuntimeException $e) {
-        Response::error($e->getMessage(), 404, 'ACCOUNT_NOT_FOUND');
+        $status = $e->getCode() === 403 ? 403 : 404;
+        Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'ACCOUNT_NOT_FOUND');
     }
 }
 
-$ctx = TenantGuard::requireFamilyAdmin(true);
+// POST: både FAMILY_ADMIN (familjekonton) och ägare av eget PENSION-konto tillåts
+$ctx = TenantGuard::requireFamilyContext(true);
 $body = Response::readJsonBody();
 
 $accountId = (int) ($body['account_id'] ?? 0);
@@ -69,5 +71,6 @@ try {
 } catch (InvalidArgumentException $e) {
     Response::error($e->getMessage(), 400, 'VALIDATION_ERROR');
 } catch (RuntimeException $e) {
-    Response::error($e->getMessage(), 404, 'ACCOUNT_NOT_FOUND');
+    $status = $e->getCode() === 403 ? 403 : 404;
+    Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'ACCOUNT_NOT_FOUND');
 }

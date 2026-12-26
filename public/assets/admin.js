@@ -17,6 +17,7 @@ window.MinEkonomiAdmin = (() => {
     { code: 'RECEIVABLE', label: 'Fordringar & Utlägg', hint: 'Tjänstekort mot arbetsgivare, privata utlägg' },
     { code: 'LIABILITY', label: 'Bolån & Skulder', hint: 'Huslån, fritidshuslån, CSN och övriga lån' },
     { code: 'MANUAL_ASSET', label: 'Manuella tillgångar', hint: 'Uppskattade fastigheter / realtillgångar' },
+    { code: 'PENSION', label: 'Pensionssparande', hint: 'Privata pensionskonton (synliga endast för ägare och beviljad fullmakt)' },
   ];
 
   const FLOW_META = {
@@ -32,6 +33,8 @@ window.MinEkonomiAdmin = (() => {
     activeTab: 'accounts',
     loading: false,
     accounts: [],
+    canCreatePension: false,
+    accountFamilyMembers: [],
     categoriesTree: [],
     membersData: null,
     seedBatches: [],
@@ -124,6 +127,8 @@ window.MinEkonomiAdmin = (() => {
       if (state.activeTab === 'accounts') {
         const res = await window.MinEkonomiApp.apiFetch('/api/accounts/index.php?include_archived=1');
         state.accounts = res.data.accounts || [];
+        state.canCreatePension = Boolean(res.data.can_create_pension);
+        state.accountFamilyMembers = res.data.family_members || [];
       } else if (state.activeTab === 'categories') {
         const res = await window.MinEkonomiApp.apiFetch('/api/categories/index.php?include_inactive=1');
         state.categoriesTree = res.data.groups || [];
@@ -611,6 +616,13 @@ window.MinEkonomiAdmin = (() => {
                             ? `<span class="text-xs text-slate-400 tabular-nums">(${esc(acc.account_number_masked)})</span>`
                             : ''
                         }
+                        ${
+                          acc.account_category === 'PENSION'
+                            ? (acc.is_owner
+                              ? '<span class="rounded-full border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800">Mitt · Privat</span>'
+                              : `<span class="rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800">Delat av ${esc(acc.owner_name || 'medlem')}</span>`)
+                            : ''
+                        }
                       </div>
                       <div class="text-xs text-slate-500 pl-4">${esc(acc.institution)}${!acc.include_in_net_worth ? ' · Exkl. nettoförmögenhet' : ''}</div>
                     </td>
@@ -635,7 +647,7 @@ window.MinEkonomiAdmin = (() => {
                         Saldo / Avstämning
                       </button>
                       ${
-                        admin
+                        (acc.account_category === 'PENSION' ? Boolean(acc.is_owner) : admin)
                           ? `
                         <button type="button" data-edit-account="${acc.id}" class="rounded-md border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-100">
                           Redigera
@@ -680,14 +692,17 @@ window.MinEkonomiAdmin = (() => {
       <div class="space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 class="text-base font-semibold text-slate-900">Kontoregister (6 kontoklasser)</h2>
-            <p class="text-xs text-slate-500">Kontonummer, clearingnummer, kortnummer och lånenummer krypteras med AES-256-GCM och visas enbart som maskat suffix.</p>
+            <h2 class="text-base font-semibold text-slate-900">Kontoregister (7 kontoklasser)</h2>
+            <p class="text-xs text-slate-500">Kontonummer, clearingnummer, kortnummer och lånenummer krypteras med AES-256-GCM och visas enbart som maskat suffix. Pensionskonton är privata tills fullmakt ges.</p>
           </div>
-          ${
-            admin
-              ? `<button type="button" id="new-account-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">+ Lägg till konto</button>`
-              : ''
-          }
+          <div class="flex items-center gap-2">
+            <a href="/pension" data-spa-link class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Pensionsvy &amp; Fullmakter →</a>
+            ${
+              admin || state.canCreatePension
+                ? `<button type="button" id="new-account-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">+ Lägg till konto</button>`
+                : ''
+            }
+          </div>
         </div>
         <div class="space-y-4">${groupedHtml}</div>
       </div>
@@ -1207,6 +1222,14 @@ window.MinEkonomiAdmin = (() => {
     if (!state.accountModal) return '';
     const isEdit = state.accountModal.mode === 'edit';
     const acc = state.accountModal.account || {};
+    const admin = isFamilyAdmin();
+    const selfId = Number(currentUser()?.id || 0);
+    const catMeta = admin ? ACCOUNT_CLASS_META : ACCOUNT_CLASS_META.filter((c) => c.code === 'PENSION');
+    const selectedCat = acc.account_category || (admin ? 'LIQUID_BANK' : 'PENSION');
+    const familyMembers = state.accountFamilyMembers.length > 0
+      ? state.accountFamilyMembers
+      : [{ user_id: selfId, display_name: currentUser()?.display_name || currentUser()?.email || 'Jag' }];
+    const selectedOwner = Number(acc.owner_user_id || selfId);
 
     return `
       <div id="account-modal-overlay" class="fixed inset-0 z-40 flex items-center justify-center drawer-backdrop p-4">
@@ -1220,9 +1243,9 @@ window.MinEkonomiAdmin = (() => {
             <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label class="block text-xs font-medium text-slate-600">Kontoklass</label>
-                <select name="account_category" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
-                  ${ACCOUNT_CLASS_META.map(
-                    (c) => `<option value="${c.code}" ${acc.account_category === c.code ? 'selected' : ''}>${esc(c.label)}</option>`
+                <select name="account_category" id="account-form-category" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm">
+                  ${catMeta.map(
+                    (c) => `<option value="${c.code}" ${selectedCat === c.code ? 'selected' : ''}>${esc(c.label)}</option>`
                   ).join('')}
                 </select>
               </div>
@@ -1230,6 +1253,22 @@ window.MinEkonomiAdmin = (() => {
                 <label class="block text-xs font-medium text-slate-600">Bank / Institut</label>
                 <input type="text" name="institution" required value="${esc(acc.institution || '')}" placeholder="t.ex. Skandiabanken, Avanza" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm">
               </div>
+            </div>
+
+            <div id="account-form-owner-wrap" class="${selectedCat === 'PENSION' ? '' : 'hidden'} rounded-lg border border-amber-200 bg-amber-50/70 p-3 space-y-1.5">
+              <label class="block text-xs font-semibold text-amber-950">Ägare av pensionskonto (obligatoriskt) *</label>
+              ${admin && !isEdit ? `
+                <select name="owner_user_id" class="w-full rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-sm">
+                  ${familyMembers.map((m) => {
+                    const uid = Number(m.user_id || m.id);
+                    return `<option value="${uid}" ${selectedOwner === uid ? 'selected' : ''}>${esc(m.display_name || m.email)}${uid === selfId ? ' (jag)' : ''}</option>`;
+                  }).join('')}
+                </select>
+                <p class="text-[11px] text-amber-900">Varning: Pensionskonton är strikt privata för vald ägare tills ägaren själv ger läsfullmakt under <em>/pension</em>.</p>
+              ` : `
+                <input type="hidden" name="owner_user_id" value="${selectedOwner}">
+                <p class="text-xs text-amber-900">Ägare: <strong>${esc(acc.owner_name || currentUser()?.display_name || 'Jag')}</strong> (strikt privat tills fullmakt ges).</p>
+              `}
             </div>
 
             <div>
@@ -1587,12 +1626,18 @@ window.MinEkonomiAdmin = (() => {
       });
     });
 
+    container.querySelector('#account-form-category')?.addEventListener('change', (e) => {
+      const wrap = container.querySelector('#account-form-owner-wrap');
+      if (wrap) wrap.classList.toggle('hidden', e.target.value !== 'PENSION');
+    });
+
     container.querySelector('#account-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
       const isEdit = state.accountModal?.mode === 'edit';
+      const cat = String(fd.get('account_category') || '');
       const payload = {
-        account_category: String(fd.get('account_category') || ''),
+        account_category: cat,
         institution: String(fd.get('institution') || '').trim(),
         display_name: String(fd.get('display_name') || '').trim(),
         account_number: String(fd.get('account_number') || '').trim(),
@@ -1601,18 +1646,22 @@ window.MinEkonomiAdmin = (() => {
         interest_rate_pct: String(fd.get('interest_rate_pct') || '').trim() || null,
         include_in_net_worth: e.target.querySelector('input[name="include_in_net_worth"]').checked,
       };
+      if (cat === 'PENSION' && fd.get('owner_user_id')) {
+        payload.owner_user_id = Number.parseInt(String(fd.get('owner_user_id')), 10);
+      }
       if (isEdit) {
         payload.id = Number.parseInt(String(fd.get('id') || '0'), 10);
         payload.is_active = e.target.querySelector('input[name="is_active"]').checked;
       }
 
       try {
-        await window.MinEkonomiApp.apiFetch('/api/accounts/index.php', {
+        const res = await window.MinEkonomiApp.apiFetch('/api/accounts/index.php', {
           method: isEdit ? 'PATCH' : 'POST',
           body: payload,
         });
         state.accountModal = null;
-        window.MinEkonomiApp.toast(isEdit ? 'Kontot uppdaterades.' : 'Kontot skapades.', 'success');
+        const privNote = res?.data?.private_to_owner ? ' Kontot är privat för vald ägare tills fullmakt ges.' : '';
+        window.MinEkonomiApp.toast((isEdit ? 'Kontot uppdaterades.' : 'Kontot skapades.') + privNote, 'success');
         await loadTabData(container);
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Kunde inte spara konto.', 'error');
