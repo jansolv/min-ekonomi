@@ -89,14 +89,12 @@ return [
         'news_app_id'           => '',
         'entity_app_id'         => '',
         'newsletter_app_id'     => '',
+        // Single Source of Truth för samtliga MindStudio-workflows
         'workflows'             => [
             'categorize_batch'      => 'categorize_batch',            // Verifierat MindStudio-workflow
             'analyze_import_format' => 'analyze_import_format',       // Självlärande importformatanalys (Fas 1.4.5)
             'extract_document_rows' => 'extract_document_rows',       // Tvåspårsimport: PDF & skärmdumpar (Spår 2)
             'finance_chat'          => 'finance_chat',                // Ekonomi- & portföljchatt (Fas 1.5)
-            'vision_ocr'            => 'extract_screenshot_pdf.flow', // Multimodal Vision/OCR
-            'chat_simple'           => 'finance_chat_fast.flow',      // Enkel fråga (Tier 1)
-            'chat_deep'             => 'finance_chat_deep.flow',      // Djupanalys (Tier 2)
             // Fas 2.1 — Investerings-AI (Okalen-paritet)
             'quarterly_report'      => 'Main.flow',
             'report_rewrite'        => 'rewrite_reports.flow',
@@ -105,15 +103,6 @@ return [
             'weekly_newsletter'     => 'WeeklyNewsletter.flow',
             'single_asset_analysis' => 'single_asset_analysis.flow',
         ],
-        'analyze_import_workflow'   => 'analyze_import_format',
-        'extract_document_workflow' => 'extract_document_rows',
-        'chat_workflow'             => 'finance_chat',
-        'report_workflow'           => 'Main.flow',
-        'report_rewrite_workflow'   => 'rewrite_reports.flow',
-        'entity_workflow'           => 'EntityDiscovery.flow',
-        'news_workflow'             => 'Main.flow',
-        'newsletter_workflow'       => 'WeeklyNewsletter.flow',
-        'single_asset_workflow'     => 'single_asset_analysis.flow',
         'extract_max_file_bytes'    => 10 * 1024 * 1024, // Max filstorlek (10 MB) för Spår 2 (PDF/skärmdump)
         'import_auto_confidence'    => 90,    // Lägsta AI-konfidens (%) för importprofil utan extra paus
         'categorize_batch_size'   => 30,    // Max antal transaktioner per AI-anrop

@@ -557,6 +557,19 @@ foreach ($usage['by_user'] as $uRow) {
 }
 $assert($hasCronRow && $usage['kpis']['ytd_calls'] >= 3, 'AiUsageLogger/AiUsageService stödjer nya workflows och user_id=NULL (SYSTEM_CRON)');
 
+// Testa kanonisk mindstudio.workflows.* prioritet & tyst fallback till legacy-toppnycklar
+Config::loadArray([
+    'mindstudio' => [
+        'workflows' => [
+            'quarterly_report' => 'canonical_report.flow',
+        ],
+        'report_workflow' => 'legacy_report.flow',
+        'chat_workflow'   => 'legacy_finance_chat.flow',
+    ],
+]);
+$assert(MindStudioClient::resolveWorkflowName('quarterly_report', 'fallback.flow') === 'canonical_report.flow', 'resolveWorkflowName prioriterar mindstudio.workflows.* före legacy-toppnyckel');
+$assert(MindStudioClient::resolveWorkflowName('finance_chat', 'fallback.flow') === 'legacy_finance_chat.flow', 'resolveWorkflowName faller tyst tillbaka på legacy-toppnyckel chat_workflow');
+
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "====================================\n";

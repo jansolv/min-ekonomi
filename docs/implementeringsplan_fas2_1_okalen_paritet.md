@@ -1,6 +1,6 @@
-# Implementeringsplan Fas 2.1: Avancerad Investerings-AI & Okalen-paritet (v1.1)
+# Implementeringsplan Fas 2.1: Avancerad Investerings-AI & Okalen-paritet (v1.2)
 
-> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.2 | **Senast uppdaterad:** 2026-12-26
 
 Denna plan beskriver hur **Min Ekonomi** uppnår full funktionell paritet med referensprojektet **Okalen** (`C:\Users\jan\Projects\okalen-app`) inom investeringskärna, kurssynk, kvartalsrapportanalys, PDF-export, nyhetsbevakning, fredags-veckobrev, on-demand bolagsanalys, AI-chattkontext och UX — korrekt anpassat till Min Ekonomis multi-tenant-arkitektur (`family_id` / `TenantGuard`), delade/privata tillgångsmodell (`global_assets` + `family_assets`), 3-nivåers RBAC (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`), `CryptoService` och `PiiScrubber`.
 
@@ -281,15 +281,22 @@ Följande manuella engångssteg utförs successivt när respektive delsteg imple
        // ... befintliga v1.0-nycklar behålls orörda ...
        'app_id'                  => 'BEFINTLIGT_APP_ID',
        'report_app_id'           => '', // valfri; fallback -> app_id
-       'report_workflow'         => 'Main.flow',
-       'report_rewrite_workflow' => 'rewrite_reports.flow',
-       'entity_app_id'           => '', // valfri; fallback -> news_app_id -> app_id
-       'entity_workflow'         => 'EntityDiscovery.flow',
        'news_app_id'             => '', // valfri; fallback -> app_id
-       'news_workflow'           => 'Main.flow',
+       'entity_app_id'           => '', // valfri; fallback -> news_app_id -> app_id
        'newsletter_app_id'       => '', // valfri; fallback -> news_app_id -> app_id
-       'newsletter_workflow'     => 'WeeklyNewsletter.flow',
-       'single_asset_workflow'   => 'single_asset_analysis.flow',
+       // Single Source of Truth för samtliga MindStudio-workflows:
+       'workflows' => [
+           'categorize_batch'      => 'categorize_batch',
+           'analyze_import_format' => 'analyze_import_format',
+           'extract_document_rows' => 'extract_document_rows',
+           'finance_chat'          => 'finance_chat',
+           'quarterly_report'      => 'Main.flow',
+           'report_rewrite'        => 'rewrite_reports.flow',
+           'entity_discovery'      => 'EntityDiscovery.flow',
+           'daily_news_sweep'      => 'Main.flow',
+           'weekly_newsletter'     => 'WeeklyNewsletter.flow',
+           'single_asset_analysis' => 'single_asset_analysis.flow',
+       ],
    ],
    ```
 3. **SQL-migreringar i phpMyAdmin (exakt körordning):**
@@ -316,3 +323,4 @@ Följande manuella engångssteg utförs successivt när respektive delsteg imple
 | :--- | :--- | :--- |
 | v1.0 | 2026-12-26 | Ursprunglig detaljerad implementeringsplan för Fas 2.1 (Okalen-paritet, Delsteg 2.1a–2.1d) baserad på fullständig kodinventering och gap-analys. |
 | v1.1 | 2026-12-26 | Markerade **Delsteg 2.1a** som levererad (`v1.1.0`, `tests/verify_phase2_1a.php` 37/37 OK). |
+| v1.2 | 2026-12-26 | Konsoliderade `.env.php`-exemplet i avsnitt 7 så att samtliga MindStudio-workflows ligger under `mindstudio['workflows']` (Single Source of Truth) utan dubblerade toppnycklar. |

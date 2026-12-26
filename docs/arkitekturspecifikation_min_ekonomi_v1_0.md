@@ -1,6 +1,6 @@
-# Arkitekturspecifikation: Min Ekonomi (v1.25)
+# Arkitekturspecifikation: Min Ekonomi (v1.26)
 
-> **Version:** v1.25 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.26 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Arkitekturöversikt & Teknikstack
 Applikationen bygger vidare på Okalens produktionsverifierade arkitektur för **Miss Hosting**, utökad med **multi-tenant-isolering**, **applikationskryptering (AES-256-GCM)** samt en komplett **budget-, transaktions- och balansräkningsmotor**.
@@ -171,7 +171,7 @@ Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar sam
 * **39-tabellers schema (`database/migrations/2026_12_26_phase2_1a_investment_core.sql`):**
   * Nya tabeller: `sectors` (globala + familjespecifika via `family_id NULL`), `kpi_definitions` (kopplade till `sectors` med `extraction_hint`). Seedade med 10 globala sektorer och 30 KPI-definitioner (`8` universella + `22` sektor-KPI:er).
   * Utökade kolumner: `family_assets` (`status ENUM('ACTIVE','INDIRECT_HOLDING','WATCHLIST','EXITED','DELISTED_FROZEN')`, `underlying_asset_id`, `exposure_direction ENUM('LONG','INVERSE')`, `sector_id`, `search_profile_json`, `search_profile_updated_at`, `market_mic`, `country`, `price_symbol`), `daily_prices` (`rsi_14`, `change_1v_pct`, `change_1m_pct`) samt `ai_usage_logs` (6 nya `workflow_type`-värden och `user_id NULL` för `SYSTEM_CRON`).
-* **Drift- & AI-infrastruktur:** `Database::reset()`/`reconnect()` kring långa MindStudio-anrop (`long_timeout_seconds = 180`), `MindStudioClient::resolveAppId()` fallback-kedja (`report`/`news`/`entity`/`newsletter` → `app_id`), `runWorkflow()`, multi-step `_debugInfo`-token-/modellutläsning, `PiiScrubber`-skyddad `storage/logs/mindstudio_last_run.json` samt CSRF auto-heal i `public/assets/app.js`.
+* **Drift- & AI-infrastruktur:** `Database::reset()`/`reconnect()` kring långa MindStudio-anrop (`long_timeout_seconds = 180`), `MindStudioClient::resolveAppId()` fallback-kedja (`report`/`news`/`entity`/`newsletter` → `app_id`), kanonisk `MindStudioClient::resolveWorkflowName()` (läser `mindstudio.workflows.<key>` som Single Source of Truth med tyst bakåtkompatibel fallback till äldre platta toppnycklar), `runWorkflow()`, multi-step `_debugInfo`-token-/modellutläsning, `PiiScrubber`-skyddad `storage/logs/mindstudio_last_run.json` samt CSRF auto-heal i `public/assets/app.js`.
 * **Investerings- och kurssynktjänster:**
   * `CorporateActionEngine`: isolerade `CORPORATE_ACTION_SUB`-buckets, `SUBSCRIPTION_PAYMENT_CASH`-spärr, intradagsordning `quantity > 0` före `< 0`, dust-tröskel `0.000001`, auto-uppgradering `WATCHLIST → ACTIVE` vid `BUY` samt skydd av `INDIRECT_HOLDING` mot auto-`EXITED`.
   * `AssetDetailService`: levererar `1D`/`1V`/`1M`/`YTD`/`RSI(14)`/`52V`-spann, `MA50`/`MA200`-serier, `trade_markers`, `switcher_assets`, certifikatlänkar (`LONG`/`INVERSE`) utan dubbelräkning av NAV samt `DELISTED_FROZEN = 0.00 SEK`.
@@ -184,7 +184,7 @@ Den enhetliga importmotorn ersätter behovet av separata manuella bankflikar sam
 /VERSION                      # Applikationens SemVer-version (Single Source of Truth, följer med FTPS-deploy)
 /config/
   .env.php                    # DB, MindStudio, SMTP, APP_ENC_ACTIVE_KEY_ID, APP_ENC_KEYS, APP_BIDX_KEY (chmod 600)
-  .env.example.php            # Inkl. analyze_import_workflow, extract_document_workflow, chat_workflow = 'finance_chat', extract_max_file_bytes (10 MB) & import_auto_confidence = 90
+  .env.example.php            # Inkl. mindstudio.workflows (Single Source of Truth för 10 aktiva workflows), extract_max_file_bytes (10 MB) & import_auto_confidence = 90
 /cron/
   .htaccess                   # Require all denied
   bootstrap_sysadmin.php      # Engångsskript (CLI/Cron) för att skapa första SYSTEM_ADMIN
@@ -290,3 +290,4 @@ Eftersom `/usr/local/bin/php -q` kan köra under `PHP_SAPI = 'cgi-fcgi'` och med
 | v1.23 | 2026-12-25 | Dokumenterade **Fas 1.5 (v1.0.0)**: `DashboardAnalyticsService`, `ChatContextBuilder`, `ChatService`, `AiUsageService`, `MindStudioClient::financeChat()`, `CryptoService::encryptString()/decryptString()`, `finance_chat`-kontraktet, `ai_usage_logs` (`FINANCE_CHAT`, `model_mode`), `chat_sessions`/`chat_messages` (`follow_up_json`, `model_mode`), endpoints `/api/dashboard/overview.php`, `/api/transactions/list.php`, `/api/chat/{send,history}.php` & `/api/admin/ai-usage.php`, frontend-modulerna `js/charts.js`, `dashboard.js` & `chat.js`, SQL-portabilitet (`SUBSTR`/`CASE`), migreringen `2026_12_25_phase1_5_dashboard_chat_usage.sql` samt `tests/verify_phase1_5.php`. |
 | v1.24 | 2026-12-25 | Åtgärdade MySQL-fel `#1291` genom att ta bort skiftlägesdubbletten `'DEEP'` ur `chat_sessions.model_mode` (`ENUM('fast','standard','deep','AUTO','SIMPLE')`) i `database/schema.sql` och `database/migrations/2026_12_25_phase1_5_dashboard_chat_usage.sql`. |
 | v1.25 | 2026-12-26 | Dokumenterade **Fas 2.1a (v1.1.0)**: 39-tabellers schema (`sectors`, `kpi_definitions`), nya kolumner på `family_assets`/`daily_prices`/`ai_usage_logs`, `Database::reset()/reconnect()`, MindStudio App-ID-fallback & multi-step `_debugInfo`, `AssetDetailService`, `AssetRegistryService`, `PriceSyncService`-indikatorer (`RSI_14`, `1V`/`1M`, `AVANZA:<id>`, 90d backfill, dynamisk FX), nya API-endpoints (`/api/investments/{assets,hierarchy,market-status}.php`, `/api/admin/sectors.php`), migrering `2026_12_26_phase2_1a_investment_core.sql` samt `tests/verify_phase2_1a.php`. |
+| v1.26 | 2026-12-26 | Konsoliderade samtliga MindStudio-workflows under `mindstudio.workflows` (Single Source of Truth) i `config/.env.example.php`, tog bort oanvända platshållare (`vision_ocr`, `chat_simple`, `chat_deep`) samt lade till bakåtkompatibel legacy-alias-fallback i `MindStudioClient::resolveWorkflowName()`. |

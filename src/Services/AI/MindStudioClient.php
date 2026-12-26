@@ -67,17 +67,44 @@ final class MindStudioClient
         return '';
     }
 
+    /**
+     * Löser workflow-namn från mindstudio.workflows.<key> (Single Source of Truth)
+     * med tyst bakåtkompatibel fallback till äldre platta toppnycklar i befintliga .env.php.
+     */
     public static function resolveWorkflowName(string $key, string $default): string
     {
         if (!Config::isLoaded()) {
             return $default;
         }
-        $direct = trim((string) Config::get('mindstudio.' . $key, ''));
-        if ($direct !== '') {
-            return $direct;
-        }
+
+        // 1. Kanonisk plats: mindstudio.workflows.<key>
         $nested = trim((string) Config::get('mindstudio.workflows.' . $key, ''));
-        return $nested !== '' ? $nested : $default;
+        if ($nested !== '') {
+            return $nested;
+        }
+
+        // 2. Bakåtkompatibel fallback till äldre platta toppnycklar
+        $legacyAliases = [
+            'analyze_import_format' => 'analyze_import_workflow',
+            'extract_document_rows' => 'extract_document_workflow',
+            'finance_chat'          => 'chat_workflow',
+            'quarterly_report'      => 'report_workflow',
+            'report_rewrite'        => 'report_rewrite_workflow',
+            'entity_discovery'      => 'entity_workflow',
+            'daily_news_sweep'      => 'news_workflow',
+            'weekly_newsletter'     => 'newsletter_workflow',
+            'single_asset_analysis' => 'single_asset_workflow',
+        ];
+        if (isset($legacyAliases[$key])) {
+            $legacy = trim((string) Config::get('mindstudio.' . $legacyAliases[$key], ''));
+            if ($legacy !== '') {
+                return $legacy;
+            }
+        }
+
+        // 3. Fallback till mindstudio.<key> eller default
+        $direct = trim((string) Config::get('mindstudio.' . $key, ''));
+        return $direct !== '' ? $direct : $default;
     }
 
     public static function resolveTimeoutSeconds(bool $longRunning = false): int
@@ -461,9 +488,7 @@ final class MindStudioClient
             throw new RuntimeException('Kunde inte JSON-koda indata till MindStudio categorize_batch.');
         }
 
-        $workflow = Config::isLoaded()
-            ? (string) Config::get('mindstudio.workflows.categorize_batch', 'categorize_batch')
-            : 'categorize_batch';
+        $workflow = self::resolveWorkflowName('categorize_batch', 'categorize_batch');
         $appId = Config::isLoaded() ? (string) Config::get('mindstudio.app_id', '') : '';
 
         $payload = [
@@ -603,12 +628,7 @@ final class MindStudioClient
             throw new RuntimeException('Kunde inte JSON-koda indata till MindStudio analyze_import_format.');
         }
 
-        $workflow = Config::isLoaded()
-            ? (string) Config::get(
-                'mindstudio.analyze_import_workflow',
-                Config::get('mindstudio.workflows.analyze_import_format', 'analyze_import_format')
-            )
-            : 'analyze_import_format';
+        $workflow = self::resolveWorkflowName('analyze_import_format', 'analyze_import_format');
         $appId = Config::isLoaded() ? (string) Config::get('mindstudio.app_id', '') : '';
 
         $payload = [
@@ -712,12 +732,7 @@ final class MindStudioClient
             throw new RuntimeException('Kunde inte JSON-koda schemakontext till MindStudio extract_document_rows.');
         }
 
-        $workflow = Config::isLoaded()
-            ? (string) Config::get(
-                'mindstudio.extract_document_workflow',
-                Config::get('mindstudio.workflows.extract_document_rows', 'extract_document_rows')
-            )
-            : 'extract_document_rows';
+        $workflow = self::resolveWorkflowName('extract_document_rows', 'extract_document_rows');
         $appId = Config::isLoaded() ? (string) Config::get('mindstudio.app_id', '') : '';
 
         $payload = [
@@ -847,12 +862,7 @@ final class MindStudioClient
             throw new RuntimeException('Kunde inte JSON-koda chattkontext till MindStudio finance_chat.');
         }
 
-        $workflow = Config::isLoaded()
-            ? (string) Config::get(
-                'mindstudio.chat_workflow',
-                Config::get('mindstudio.workflows.finance_chat', 'finance_chat')
-            )
-            : 'finance_chat';
+        $workflow = self::resolveWorkflowName('finance_chat', 'finance_chat');
         $appId = Config::isLoaded() ? (string) Config::get('mindstudio.app_id', '') : '';
 
         $payload = [
