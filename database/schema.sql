@@ -1,5 +1,5 @@
 -- =============================================================================
--- Min Ekonomi — Komplett Multi-Tenant Databasschema (Fas 1 + Fas 2.1a–2.1b, 41 tabeller)
+-- Min Ekonomi — Komplett Multi-Tenant Databasschema (Fas 1 + Fas 2.1a–2.1c, 47 tabeller)
 -- Kompatibel med MySQL 8.0+ och MariaDB 10.6+ (InnoDB, utf8mb4_unicode_ci)
 --
 -- Kör denna fil i phpMyAdmin på Miss Hosting följt av database/seed.sql.
@@ -808,6 +808,111 @@ CREATE TABLE IF NOT EXISTS `report_files` (
     CONSTRAINT `fk_report_files_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_report_files_report` FOREIGN KEY (`report_id`) REFERENCES `reports` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_report_files_uploaded_by` FOREIGN KEY (`uploaded_by_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- -----------------------------------------------------------------------------
+-- DOMÄN 7 (del 1b): Nyheter, Veckobrev & Bolagsanalyser (Fas 2.1c — 6 tabeller)
+-- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `news_search_sources` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `family_asset_id` INT UNSIGNED NULL,
+    `source_type` ENUM('MANDATORY_URL', 'MACRO_TOPIC') NOT NULL,
+    `label` VARCHAR(160) NOT NULL,
+    `value_url_or_topic` VARCHAR(500) NOT NULL,
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_news_sources_family_type_active` (`family_id`, `source_type`, `is_active`),
+    KEY `idx_news_sources_family_asset` (`family_id`, `family_asset_id`),
+    CONSTRAINT `fk_news_sources_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_news_sources_asset` FOREIGN KEY (`family_asset_id`) REFERENCES `family_assets` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `asset_news` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `url_hash` CHAR(64) NOT NULL,
+    `source_url` VARCHAR(1000) NOT NULL,
+    `headline` VARCHAR(300) NOT NULL,
+    `news_summary` TEXT NOT NULL,
+    `impact_analysis` TEXT NULL,
+    `overall_sentiment` ENUM('NEGATIVE', 'NEUTRAL', 'POSITIVE') NOT NULL DEFAULT 'NEUTRAL',
+    `published_at` DATETIME NOT NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_asset_news_family_url_hash` (`family_id`, `url_hash`),
+    KEY `idx_asset_news_family_published` (`family_id`, `published_at`),
+    KEY `idx_asset_news_family_sentiment` (`family_id`, `overall_sentiment`, `published_at`),
+    CONSTRAINT `fk_asset_news_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `asset_news_links` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `news_id` INT UNSIGNED NOT NULL,
+    `family_asset_id` INT UNSIGNED NULL,
+    `matched_entity_or_term` VARCHAR(160) NULL,
+    `asset_impact_sentiment` ENUM('NEGATIVE', 'NEUTRAL', 'POSITIVE') NOT NULL DEFAULT 'NEUTRAL',
+    `asset_impact_note` TEXT NULL,
+    PRIMARY KEY (`id`),
+    KEY `idx_asset_news_links_family_asset_news` (`family_id`, `family_asset_id`, `news_id`),
+    KEY `idx_asset_news_links_family_news` (`family_id`, `news_id`),
+    CONSTRAINT `fk_asset_news_links_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_asset_news_links_news` FOREIGN KEY (`news_id`) REFERENCES `asset_news` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_asset_news_links_asset` FOREIGN KEY (`family_asset_id`) REFERENCES `family_assets` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `weekly_newsletters` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `year_week` VARCHAR(16) NOT NULL,
+    `newsletter_date` DATE NOT NULL,
+    `macro_summary` TEXT NULL,
+    `macro_sentiment` ENUM('NEGATIVE', 'NEUTRAL', 'POSITIVE') NOT NULL DEFAULT 'NEUTRAL',
+    `asset_cards_json` LONGTEXT NULL,
+    `html_body` LONGTEXT NULL,
+    `sent_at` DATETIME NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_weekly_newsletters_family_week` (`family_id`, `year_week`),
+    KEY `idx_weekly_newsletters_family_date` (`family_id`, `newsletter_date`),
+    CONSTRAINT `fk_weekly_newsletters_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `asset_analyses` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `family_asset_id` INT UNSIGNED NOT NULL,
+    `analysis_date` DATETIME NOT NULL,
+    `source` ENUM('ON_DEMAND', 'WEEKLY_NEWSLETTER') NOT NULL DEFAULT 'ON_DEMAND',
+    `card_json` LONGTEXT NOT NULL,
+    `created_by_user_id` INT UNSIGNED NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_asset_analyses_family_asset_date` (`family_id`, `family_asset_id`, `analysis_date`),
+    CONSTRAINT `fk_asset_analyses_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_asset_analyses_asset` FOREIGN KEY (`family_asset_id`) REFERENCES `family_assets` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_asset_analyses_user` FOREIGN KEY (`created_by_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `family_newsletter_settings` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `news_sweep_enabled` TINYINT(1) NOT NULL DEFAULT 0,
+    `newsletter_enabled` TINYINT(1) NOT NULL DEFAULT 0,
+    `recipient_mode` ENUM('ALL_ACTIVE', 'SELECTED') NOT NULL DEFAULT 'ALL_ACTIVE',
+    `recipient_user_ids_json` LONGTEXT NULL,
+    `ai_base_context` TEXT NULL,
+    `updated_by_user_id` INT UNSIGNED NULL,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_family_newsletter_settings_family` (`family_id`),
+    CONSTRAINT `fk_family_newsletter_settings_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_family_newsletter_settings_user` FOREIGN KEY (`updated_by_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------

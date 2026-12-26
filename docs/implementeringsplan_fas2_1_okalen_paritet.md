@@ -1,6 +1,6 @@
-# Implementeringsplan Fas 2.1: Avancerad Investerings-AI & Okalen-paritet (v1.3)
+# Implementeringsplan Fas 2.1: Avancerad Investerings-AI & Okalen-paritet (v1.4)
 
-> **Version:** v1.3 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.4 | **Senast uppdaterad:** 2026-12-26
 
 Denna plan beskriver hur **Min Ekonomi** uppnår full funktionell paritet med referensprojektet **Okalen** (`C:\Users\jan\Projects\okalen-app`) inom investeringskärna, kurssynk, kvartalsrapportanalys, PDF-export, nyhetsbevakning, fredags-veckobrev, on-demand bolagsanalys, AI-chattkontext och UX — korrekt anpassat till Min Ekonomis multi-tenant-arkitektur (`family_id` / `TenantGuard`), delade/privata tillgångsmodell (`global_assets` + `family_assets`), 3-nivåers RBAC (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`), `CryptoService` och `PiiScrubber`.
 
@@ -243,7 +243,8 @@ Gäller `cron/daily_news.php` och `cron/weekly_newsletter.php`:
 - **Acceptanskriterier:** Uppladdad PDF/HTML/MD sparas tenant-isolerat och kan laddas ned igen; path traversal och cross-tenant nedladdning blockeras (403/404); legacy `bear_bedomning`/`bull_bedomning` normaliseras till `Negativ`/`Positiv`; lättläst omskrivning skapar backup och nekar ändrade `neg_min..pos_max`; PDF startar med `%PDF-1.4` och hanterar ÅÄÖ via WinAnsi.
 - **CLI-verifiering:** `tests/verify_phase2_1b.php`.
 
-### Delsteg 2.1c — Entitetsupptäckt, Dagligt Nyhetssvep, Fredags-veckobrev & On-Demand Analys
+### Delsteg 2.1c — Entitetsupptäckt, Dagligt Nyhetssvep, Fredags-veckobrev & On-Demand Analys `[x] Levererad (v1.3.0)`
+- **Status:** `[x]` Levererad 2026-12-26 (`tests/verify_phase2_1c.php`: 34/34 OK).
 - **Mål:** Automatisk bolags-/makrobevakning, fredags-veckobrev via e-post/arkiv och on-demand uppdatering av enskilda bolag.
 - **Databas & migrering:** `database/migrations/2026_12_26_phase2_1c_news_newsletter.sql` (`news_search_sources`, `asset_news`, `asset_news_links`, `weekly_newsletters`, `asset_analyses`, `family_newsletter_settings`).
 - **Filkarta (Okalen → Min Ekonomi):**
@@ -326,3 +327,4 @@ Följande manuella engångssteg utförs successivt när respektive delsteg imple
 | v1.1 | 2026-12-26 | Markerade **Delsteg 2.1a** som levererad (`v1.1.0`, `tests/verify_phase2_1a.php` 37/37 OK). |
 | v1.2 | 2026-12-26 | Konsoliderade `.env.php`-exemplet i avsnitt 7 så att samtliga MindStudio-workflows ligger under `mindstudio['workflows']` (Single Source of Truth) utan dubblerade toppnycklar. |
 | v1.3 | 2026-12-26 | Markerade **Delsteg 2.1b** som levererad (`v1.2.0`, `tests/verify_phase2_1b.php` 31/31 OK). |
+| v1.4 | 2026-12-26 | Markerade **Delsteg 2.1c** som levererad (`v1.3.0`, `tests/verify_phase2_1c.php` 34/34 OK). |

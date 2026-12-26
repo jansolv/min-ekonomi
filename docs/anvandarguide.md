@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.21)
+# Användarguide: Min Ekonomi (v1.22)
 
-> **Version:** v1.21 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.22 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -150,6 +150,15 @@
   - **3-zons värderingsmätare & värderingsband:** När en aktie har minst en analyserad kvartalsrapport visas en tydlig Negativ/Neutral/Positiv-mätare (eller 52V-spann för ETF/fond/certifikat) överst på detaljsidan. I kursgrafen kan du växla **Band** mellan *Av*, *Senaste* och *Stegvis*.
   - **Ladda upp & analysera (`FAMILY_ADMIN`, `FAMILY_MEMBER`):** Klicka på **+ Ladda upp kvartalsrapport** (stöder flerfils-PDF, DOCX, XLSX, PPTX, HTML, MD och TXT; publika bolagsrapporter sparas tenant-isolerat för familjen). Klicka på **Kör AI-analys** (kan ta upp till 180 s) eller använd **Importera analys-JSON (0 tokens)** för att läsa in en färdig 6-sektions analys utan MindStudio-anrop. Endast `FAMILY_ADMIN` får skriva över eller köra om en redan analyserad rapport.
   - **6-sektions rapportläsare, ordlista & PDF-export:** Välj period i kvartalsväljaren för att läsa samtliga 6 sektioner inkl. nyckeltalstabell (`t`, `t−1`, `YoY`), för muspekaren över markerade begrepp (21 termer i **Finansiell ordlista**), ladda ned bifogade originalfiler eller klicka på **↓ Ladda ned analys-PDF** för en svensk PDF-rapport.
+- **Nyheter, Veckobrev & On-demand bolagsanalys (`/news`, `/investments`, `/investments/asset/{id}` & `/admin`):**
+  - **Nyhetsremsa & Bolagsnyheter (`FAMILY_ADMIN`, `FAMILY_MEMBER`):** På `/investments` visas de senaste bolags- och makronyheterna med direktlänk till `/news`. På varje värdepapperssida (`/investments/asset/{id}`) finns kortet **Senaste analys** (prioriterar automatiskt en färsk *On-demand*-analys framför veckobrevets bedömning) med knappen **↻ Uppdatera analys** (åtkomlig för både `FAMILY_ADMIN` och `FAMILY_MEMBER`) samt sektionen **Senaste nyheter**.
+  - **Nyheter & Veckobrev (`/news` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+    - *Alla nyheter & makro:* Filtrera på bolag, omfattning (*Alla / Bolag / Makro*), sektor, sentiment (*Positiv / Neutral / Negativ*), tidsintervall och fritext. Klicka på matchade bolags-pills för att hoppa direkt till värdepappersdetaljen.
+    - *Veckobrevsarkiv:* Bläddra mellan familjens veckoutgåvor med makroöversikt, portföljutveckling (1V/1M mot OMXSPI) och bolagskort med 3-zons värderingsmätare.
+  - **Administration av nyheter & veckobrev (`/admin` → *Nyheter & Veckobrev* — endast `FAMILY_ADMIN`):**
+    1. *Nyhetskällor & Makroämnen:* Lägg till/pausa/ta bort obligatoriska URL:er och makroteman eller ladda 5 svenska standard-makroämnen.
+    2. *Entitetsupptäckt & Dagligt Nyhetssvep:* Uppdatera bolagens sökprofiler (VD, styrelse, dotterbolag, makro) och kör manuellt nyhetssvep (`24–168 h`, bolag/makro).
+    3. *Fredags-veckobrev & Automatik:* Slå på/av familjens opt-in för automatiskt dagligt nyhetssvep (`cron/daily_news.php`) och fredags-veckobrev kl. 08:00 CET/CEST (`cron/weekly_newsletter.php`), välj mottagare (*Alla aktiva familjemedlemmar* eller *Utvalda medlemmar*), förhandsgranska e-postHTML, skicka testmail till dig själv eller skicka veckobrevet direkt.
 
 ## 8. AI-Chatt & Live AI-kostnadsvy
 - **AI-Chatt (`/chat` & global slide-over-drawer — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
@@ -214,3 +223,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.19 | 2026-12-25 | Fyllde i Avsnitt 2 (*Ekonomiöversikt & 3-nivåers drill-down*) och Avsnitt 8 (*AI-Chatt `/chat` + slide-over drawer med 3 modelllägen & Live AI-kostnadsvy i `/admin`*) för **Min Ekonomi v1.0.0 (Fas 1.5)**. |
 | v1.20 | 2026-12-26 | Uppdaterade Avsnitt 7 för **Fas 2.1a (v1.1.0)**: 5-stegs statusfilter, kolumnsortering, `1V`/`1M`/`RSI(14)`, `+ Ny köpkandidat` (`WATCHLIST`), certifikatlänkar (`LONG`/`INVERSE`), asset-switcher, `52V`-spann, kursgraf med GAV/MA50/MA200/Köp&Sälj-markörer samt nya fliken `/admin` → *Investeringsregister & Sektorer*. |
 | v1.21 | 2026-12-26 | Utökade Avsnitt 7 för **Fas 2.1b (v1.2.0)**: kvartalsrapportuppladdning (flerfil + 0-token JSON-import), 6-sektions rapportläsare, 21-begrepps ordlista med tooltips, 3-zons värderingsmätare & värderingsband i kursgrafen, svensk PDF-export samt underfliken *Rapportverktyg & PDF* (`FAMILY_ADMIN`) i `/admin`. |
+| v1.22 | 2026-12-26 | Utökade Avsnitt 7 för **Fas 2.1c (v1.3.0)**: nya SPA-vyn `/news` (*Alla nyheter & makro* och *Veckobrevsarkiv*), nyhetsremsan på `/investments`, kortet *Senaste analys* med `↻ Uppdatera analys` (`FAMILY_ADMIN` & `FAMILY_MEMBER`) och bolagsnyheter på `/investments/asset/{id}` samt fliken *Nyheter & Veckobrev* (`FAMILY_ADMIN`) i `/admin`. |

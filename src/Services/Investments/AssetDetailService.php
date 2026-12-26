@@ -417,11 +417,143 @@ final class AssetDetailService
             'trade_markers'   => $tradeMarkers,
             'switcher_assets'    => $switcherAssets,
             'transactions'       => $transactions,
-            'reports'            => $reportBundle['reports'],
-            'latest_valuation'   => $reportBundle['latest_valuation'],
-            'valuation_bands'    => $reportBundle['valuation_bands'],
-            'financial_glossary' => FinancialGlossaryLoader::load(),
+            'reports'              => $reportBundle['reports'],
+            'latest_valuation'     => $reportBundle['latest_valuation'],
+            'valuation_bands'      => $reportBundle['valuation_bands'],
+            'financial_glossary'   => FinancialGlossaryLoader::load(),
+            'news'                 => $this->loadAssetNews($familyId, $rootId),
+            'latest_analysis_card' => $this->loadLatestAnalysisCard($familyId, $rootId),
         ];
+    }
+
+    /**
+     * Hämtar de senaste 15 nyheterna kopplade till denna tillgång (strikt tenant-isolerat).
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function loadAssetNews(int $familyId, int $rootAssetId): array
+    {
+        if (
+            !CorporateActionEngine::hasTable($this->pdo, 'asset_news')
+            || !CorporateActionEngine::hasTable($this->pdo, 'asset_news_links')
+        ) {
+            return [];
+        }
+
+        $stmt = $this->pdo->prepare(
+            'SELECT n.id, n.source_url, n.headline, n.news_summary, n.impact_analysis,
+                    n.overall_sentiment, n.published_at,
+                    l.matched_entity_or_term, l.asset_impact_sentiment, l.asset_impact_note
+             FROM asset_news n
+             INNER JOIN asset_news_links l ON l.news_id = n.id AND l.family_id = n.family_id
+             WHERE n.family_id = :fid AND l.family_asset_id = :aid
+             ORDER BY n.published_at DESC, n.id DESC
+             LIMIT 15'
+        );
+        $stmt->execute([':fid' => $familyId, ':aid' => $rootAssetId]);
+        $out = [];
+        foreach ($stmt->fetchAll() ?: [] as $r) {
+            $out[] = [
+                'id'                     => (int) $r['id'],
+                'source_url'             => (string) $r['source_url'],
+                'headline'               => (string) $r['headline'],
+                'news_summary'           => (string) $r['news_summary'],
+                'impact_analysis'        => $r['impact_analysis'] !== null ? (string) $r['impact_analysis'] : null,
+                'overall_sentiment'      => (string) ($r['overall_sentiment'] ?? 'NEUTRAL'),
+                'asset_impact_sentiment' => (string) ($r['asset_impact_sentiment'] ?? $r['overall_sentiment'] ?? 'NEUTRAL'),
+                'asset_impact_note'      => $r['asset_impact_note'] !== null ? (string) $r['asset_impact_note'] : null,
+                'matched_entity_or_term' => $r['matched_entity_or_term'] !== null ? (string) $r['matched_entity_or_term'] : null,
+                'published_at'           => (string) $r['published_at'],
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * Returnerar det nyaste analyskortet för bolaget — prioriterar automatiskt
+     * nyare ON_DEMAND-analys framför äldre WEEKLY_NEWSLETTER-utgåva.
+     *
+     * @return ?array<string, mixed>
+     */
+    private function loadLatestAnalysisCard(int $familyId, int $rootAssetId): ?array
+    {
+        $bestCard = null;
+        $bestTs = '';
+
+        if (CorporateActionEngine::hasTable($this->pdo, 'asset_analyses')) {
+            $stmt = $this->pdo->prepare(
+                'SELECT id, analysis_date, source, card_json, created_at
+                 FROM asset_analyses
+                 WHERE family_id = :fid AND family_asset_id = :aid
+                 ORDER BY analysis_date DESC, id DESC
+                 LIMIT 5'
+            );
+            $stmt->execute([':fid' => $familyId, ':aid' => $rootAssetId]);
+            foreach ($stmt->fetchAll() ?: [] as $row) {
+                $decoded = is_string($row['card_json'] ?? null) ? json_decode($row['card_json'], true) : null;
+                if (!is_array($decoded)) {
+                    continue;
+                }
+                $ts = (string) ($row['analysis_date'] ?: $row['created_at']);
+                if ($bestCard === null || strcmp($ts, $bestTs) > 0 || (strcmp($ts, $bestTs) === 0 && strtoupper((string) $row['source']) === 'ON_DEMAND')) {
+                    $bestTs = $ts;
+                    $bestCard = [
+                        'id'               => (int) $row['id'],
+                        'analysis_date'    => $ts,
+                        'source'           => strtoupper((string) $row['source']),
+                        'year_week'        => (string) ($decoded['year_week'] ?? ''),
+                        'sentiment'        => (string) ($decoded['sentiment'] ?? 'NEUTRAL'),
+                        'signal_strength'  => $decoded['signal_strength'] ?? null,
+                        'signal_direction' => $decoded['signal_direction'] ?? null,
+                        'signal_label'     => (string) ($decoded['signal_label'] ?? 'Neutral'),
+                        'signal_arrow'     => (string) ($decoded['signal_arrow'] ?? '→'),
+                        'summary'          => (string) ($decoded['conclusion'] ?? $decoded['summary'] ?? ''),
+                        'quiet_week'       => !empty($decoded['quiet_week_carry_forward']),
+                        'raw_card'         => $decoded,
+                    ];
+                }
+            }
+        }
+
+        if (CorporateActionEngine::hasTable($this->pdo, 'weekly_newsletters')) {
+            $nStmt = $this->pdo->prepare(
+                'SELECT id, year_week, newsletter_date, asset_cards_json, created_at
+                 FROM weekly_newsletters
+                 WHERE family_id = :fid AND asset_cards_json IS NOT NULL
+                 ORDER BY newsletter_date DESC, id DESC
+                 LIMIT 5'
+            );
+            $nStmt->execute([':fid' => $familyId]);
+            foreach ($nStmt->fetchAll() ?: [] as $nr) {
+                $decoded = json_decode((string) $nr['asset_cards_json'], true);
+                $cards = is_array($decoded) && isset($decoded['cards']) && is_array($decoded['cards']) ? $decoded['cards'] : [];
+                foreach ($cards as $c) {
+                    if (!is_array($c) || (int) ($c['asset_id'] ?? 0) !== $rootAssetId) {
+                        continue;
+                    }
+                    $ts = (string) ($nr['newsletter_date'] . ' 08:00:00');
+                    if ($bestCard === null || strcmp($ts, $bestTs) > 0) {
+                        $bestTs = $ts;
+                        $bestCard = [
+                            'id'               => (int) $nr['id'],
+                            'analysis_date'    => $ts,
+                            'source'           => 'WEEKLY_NEWSLETTER',
+                            'year_week'        => (string) $nr['year_week'],
+                            'sentiment'        => (string) ($c['sentiment'] ?? 'NEUTRAL'),
+                            'signal_strength'  => $c['signal_strength'] ?? null,
+                            'signal_direction' => $c['signal_direction'] ?? null,
+                            'signal_label'     => (string) ($c['signal_label'] ?? 'Neutral'),
+                            'signal_arrow'     => (string) ($c['signal_arrow'] ?? '→'),
+                            'summary'          => (string) ($c['conclusion'] ?? $c['summary'] ?? ''),
+                            'quiet_week'       => !empty($c['quiet_week_carry_forward']),
+                            'raw_card'         => $c,
+                        ];
+                    }
+                }
+            }
+        }
+
+        return $bestCard;
     }
 
     /**

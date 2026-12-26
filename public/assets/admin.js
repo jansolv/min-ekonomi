@@ -64,6 +64,16 @@ window.MinEkonomiAdmin = (() => {
     invSectorModal: null,
     invKpiModal: null,
     invBusy: false,
+    newsSources: [],
+    newsSettings: null,
+    newsFamilyMembers: [],
+    newsLatestNewsletter: null,
+    newsErrors: { sources: null, settings: null, members: null, newsletters: null },
+    newsBusy: null,
+    newsLastResult: null,
+    newsPreviewHtml: null,
+    newsSweepLookback: 48,
+    newsSweepMode: 'ALL',
   };
 
   function esc(val) {
@@ -174,6 +184,41 @@ window.MinEkonomiAdmin = (() => {
         } else {
           state.invErrors.reports = extractErr(repRes.reason, 'Kunde inte ladda rapportverktygen.');
         }
+      } else if (state.activeTab === 'news-newsletter') {
+        const [srcRes, setRes, memRes, nlRes] = await Promise.allSettled([
+          window.MinEkonomiApp.apiFetch('/api/admin/news-sources.php'),
+          window.MinEkonomiApp.apiFetch('/api/news/newsletter-settings.php'),
+          window.MinEkonomiApp.apiFetch('/api/family/members.php'),
+          window.MinEkonomiApp.apiFetch('/api/news/newsletters.php'),
+        ]);
+        const extractErr = (reason, fallback) => ({
+          message: reason?.message || fallback,
+          errorId: reason?.errorId || null,
+        });
+        if (srcRes.status === 'fulfilled') {
+          state.newsSources = srcRes.value?.data?.sources || [];
+          state.newsErrors.sources = null;
+        } else {
+          state.newsErrors.sources = extractErr(srcRes.reason, 'Kunde inte ladda nyhetskällor.');
+        }
+        if (setRes.status === 'fulfilled') {
+          state.newsSettings = setRes.value?.data || null;
+          state.newsErrors.settings = null;
+        } else {
+          state.newsErrors.settings = extractErr(setRes.reason, 'Kunde inte ladda nyhets- och veckobrevsinställningar.');
+        }
+        if (memRes.status === 'fulfilled') {
+          state.newsFamilyMembers = (memRes.value?.data?.members || []).filter((m) => Number(m.is_active) === 1 || m.is_active === true);
+          state.newsErrors.members = null;
+        } else {
+          state.newsErrors.members = extractErr(memRes.reason, 'Kunde inte ladda familjemedlemmar.');
+        }
+        if (nlRes.status === 'fulfilled') {
+          state.newsLatestNewsletter = nlRes.value?.data?.selected || null;
+          state.newsErrors.newsletters = null;
+        } else {
+          state.newsErrors.newsletters = extractErr(nlRes.reason, 'Kunde inte ladda senaste veckobrev.');
+        }
       }
     } catch (err) {
       window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda inställningsdata.', 'error');
@@ -193,6 +238,7 @@ window.MinEkonomiAdmin = (() => {
       { id: 'categories', label: 'Kategorier', show: hasFam },
       { id: 'rules', label: 'Kategoriseringsregler', show: hasFam && admin },
       { id: 'investments-registry', label: 'Investeringsregister & Sektorer', show: hasFam && admin },
+      { id: 'news-newsletter', label: 'Nyheter & Veckobrev', show: hasFam && admin },
       { id: 'excel-seed', label: 'Excel Seed-import', show: hasFam && admin },
       { id: 'members', label: 'Familjemedlemmar', show: hasFam },
       { id: 'ai-usage', label: admin ? 'AI-användning & Kostnad' : 'Min AI-användning', show: hasFam },
@@ -229,6 +275,8 @@ window.MinEkonomiAdmin = (() => {
       bodyHtml = renderRulesTab();
     } else if (state.activeTab === 'investments-registry') {
       bodyHtml = renderInvestmentsRegistryTab();
+    } else if (state.activeTab === 'news-newsletter') {
+      bodyHtml = renderNewsNewsletterTab();
     } else if (state.activeTab === 'excel-seed') {
       bodyHtml = renderExcelSeedTab();
     } else if (state.activeTab === 'members') {
@@ -2809,6 +2857,442 @@ window.MinEkonomiAdmin = (() => {
       state.invEasyReadCancelRequested = false;
       await loadTabData(container);
     });
+
+    // Nyheter & Veckobrev (Fas 2.1c)
+    container.querySelector('#news-seed-defaults-btn')?.addEventListener('click', async () => {
+      state.newsBusy = 'seed';
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/admin/news-sources.php', {
+          method: 'POST',
+          body: { action: 'seed_defaults' },
+        });
+        const d = res?.data || {};
+        window.MinEkonomiApp.toast(d.inserted !== undefined ? `Standard-makroämnen laddade (${d.inserted} nya, ${d.skipped ?? 0} fanns redan).` : (d.message || 'Standard-makroämnen laddades.'), 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda standard-makroämnen.', 'error');
+      } finally {
+        state.newsBusy = null;
+        render(container);
+      }
+    });
+
+    container.querySelector('#news-source-add-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const sourceType = String(fd.get('source_type') || 'MACRO_TOPIC');
+      const label = String(fd.get('label') || '').trim();
+      const value = String(fd.get('value_url_or_topic') || '').trim();
+      if (!label || !value) {
+        window.MinEkonomiApp.toast('Ange både etikett och URL/ämne.', 'warning');
+        return;
+      }
+      state.newsBusy = 'add-source';
+      render(container);
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/admin/news-sources.php', {
+          method: 'POST',
+          body: { source_type: sourceType, label, value_url_or_topic: value, is_active: true },
+        });
+        window.MinEkonomiApp.toast('Nyhetskälla sparad.', 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara källa.', 'error');
+      } finally {
+        state.newsBusy = null;
+        render(container);
+      }
+    });
+
+    container.querySelectorAll('[data-toggle-news-source]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.getAttribute('data-toggle-news-source'));
+        const nextActive = btn.getAttribute('data-next-active') === '1';
+        try {
+          await window.MinEkonomiApp.apiFetch('/api/admin/news-sources.php', {
+            method: 'PATCH',
+            body: { id, is_active: nextActive },
+          });
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte uppdatera källa.', 'error');
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-delete-news-source]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.getAttribute('data-delete-news-source'));
+        if (!window.confirm('Ta bort denna nyhetskälla?')) return;
+        try {
+          await window.MinEkonomiApp.apiFetch(`/api/admin/news-sources.php?id=${id}`, { method: 'DELETE' });
+          window.MinEkonomiApp.toast('Nyhetskälla borttagen.', 'success');
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte ta bort källa.', 'error');
+        }
+      });
+    });
+
+    container.querySelector('#news-sweep-lookback')?.addEventListener('change', (e) => {
+      state.newsSweepLookback = Number(e.target.value) || 48;
+    });
+    container.querySelector('#news-sweep-mode')?.addEventListener('change', (e) => {
+      state.newsSweepMode = e.target.value || 'ALL';
+    });
+
+    container.querySelector('#news-refresh-entities-btn')?.addEventListener('click', async () => {
+      state.newsBusy = 'entities';
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/news/refresh-entities.php', {
+          method: 'POST',
+          body: { force: true },
+        });
+        const d = res?.data || {};
+        state.newsLastResult = {
+          ok: (d.failed ?? 0) === 0,
+          text: d.message || `Bolagsprofiler kontrollerade: ${d.checked ?? 0} (${d.updated ?? 0} uppdaterade, ${d.skipped ?? 0} överhoppade, ${d.failed ?? 0} fel).`,
+        };
+        window.MinEkonomiApp.toast(state.newsLastResult.text, state.newsLastResult.ok ? 'success' : 'warning');
+      } catch (err) {
+        state.newsLastResult = { ok: false, text: err.message || 'Entitetsupptäckt misslyckades.' };
+        window.MinEkonomiApp.toast(state.newsLastResult.text, 'error');
+      } finally {
+        state.newsBusy = null;
+        render(container);
+      }
+    });
+
+    container.querySelector('#news-run-sweep-btn')?.addEventListener('click', async () => {
+      state.newsBusy = 'sweep';
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/news/run-sweep.php', {
+          method: 'POST',
+          body: { lookback_hours: state.newsSweepLookback || 48, mode: state.newsSweepMode || 'ALL' },
+        });
+        const d = res?.data || {};
+        state.newsLastResult = {
+          ok: true,
+          text: d.message || `Nyhetssvep klart: ${d.articles_inserted ?? 0} nya artiklar (${d.articles_skipped_duplicates ?? 0} dubbletter).`,
+        };
+        window.MinEkonomiApp.toast(state.newsLastResult.text, 'success');
+      } catch (err) {
+        state.newsLastResult = { ok: false, text: err.message || 'Nyhetssvepet misslyckades.' };
+        window.MinEkonomiApp.toast(state.newsLastResult.text, 'error');
+      } finally {
+        state.newsBusy = null;
+        render(container);
+      }
+    });
+
+    container.querySelectorAll('input[name="news_recipient_mode"]').forEach((r) => {
+      r.addEventListener('change', () => {
+        const box = container.querySelector('#news-selected-members-box');
+        if (box) box.classList.toggle('hidden', r.value !== 'SELECTED' || !r.checked);
+      });
+    });
+
+    container.querySelector('#news-settings-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const selectedIds = Array.from(e.target.querySelectorAll('input[name="recipient_user_ids"]:checked')).map((el) => Number(el.value));
+      const payload = {
+        news_sweep_enabled: fd.get('news_sweep_enabled') === 'on',
+        newsletter_enabled: fd.get('newsletter_enabled') === 'on',
+        recipient_mode: String(fd.get('news_recipient_mode') || 'ALL_ACTIVE'),
+        recipient_user_ids: selectedIds,
+      };
+      state.newsBusy = 'settings';
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/news/newsletter-settings.php', {
+          method: 'POST',
+          body: payload,
+        });
+        state.newsSettings = res?.data || payload;
+        window.MinEkonomiApp.toast('Nyhets- och veckobrevsinställningar sparade.', 'success');
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara inställningar.', 'error');
+      } finally {
+        state.newsBusy = null;
+        render(container);
+      }
+    });
+
+    const runNewsletterAction = async (busyKey, body) => {
+      state.newsBusy = busyKey;
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/news/run-newsletter.php', {
+          method: 'POST',
+          body,
+        });
+        const d = res?.data || {};
+        const gen = d.generated || null;
+        const sent = d.sent || null;
+        let msg = d.message || 'Veckobrev klart.';
+        if (gen && sent) {
+          msg = `Veckobrev ${gen.year_week || ''} genererat och skickat till ${sent.sent_count ?? 0} mottagare (${sent.failed_count ?? 0} fel).`;
+        } else if (gen) {
+          msg = `Veckobrev ${gen.year_week || ''} genererat som förhandsvisning.`;
+        } else if (sent) {
+          msg = `Skickat till ${sent.sent_count ?? 0} mottagare (${sent.failed_count ?? 0} fel).`;
+        }
+        state.newsLastResult = { ok: true, text: msg };
+        if ((gen?.html_preview || gen?.html_body) && busyKey === 'nl-preview') {
+          state.newsPreviewHtml = gen.html_preview || gen.html_body;
+        }
+        if (gen) {
+          state.newsLatestNewsletter = {
+            ...(state.newsLatestNewsletter || {}),
+            id: d.newsletter_id || gen.newsletter_id,
+            year_week: gen.year_week || state.newsLatestNewsletter?.year_week || '',
+            sent_at: sent?.sent_count > 0 && busyKey === 'nl-send' ? new Date().toISOString() : (state.newsLatestNewsletter?.sent_at || null),
+          };
+        } else if (sent?.sent_count > 0 && busyKey === 'nl-send' && state.newsLatestNewsletter) {
+          state.newsLatestNewsletter.sent_at = new Date().toISOString();
+        }
+        window.MinEkonomiApp.toast(state.newsLastResult.text, 'success');
+      } catch (err) {
+        state.newsLastResult = { ok: false, text: err.message || 'Veckobrev misslyckades.' };
+        window.MinEkonomiApp.toast(state.newsLastResult.text, 'error');
+      } finally {
+        state.newsBusy = null;
+        render(container);
+      }
+    };
+
+    container.querySelector('#news-nl-preview-btn')?.addEventListener('click', () => {
+      runNewsletterAction('nl-preview', { preview_only: true, send_email: false, force_extra: true });
+    });
+    container.querySelector('#news-nl-test-btn')?.addEventListener('click', () => {
+      runNewsletterAction('nl-test', { send_test_to_self: true, newsletter_id: state.newsLatestNewsletter?.id || undefined });
+    });
+    container.querySelector('#news-nl-send-btn')?.addEventListener('click', () => {
+      if (!window.confirm('Skicka veckobrevet via e-post till familjens valda mottagare?')) return;
+      runNewsletterAction('nl-send', { send_email: true, force_extra: true });
+    });
+    container.querySelector('#news-preview-close-btn')?.addEventListener('click', () => {
+      state.newsPreviewHtml = null;
+      render(container);
+    });
+  }
+
+  function renderNewsPanelError(key) {
+    const err = state.newsErrors?.[key];
+    if (!err) return '';
+    return `
+      <div class="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+        <strong>Delpanel kunde inte laddas:</strong> ${esc(err.message)}
+        ${err.errorId ? `<span class="ml-1 font-mono text-[11px] text-amber-700">(${esc(err.errorId)})</span>` : ''}
+      </div>
+    `;
+  }
+
+  function renderNewsNewsletterTab() {
+    const sources = Array.isArray(state.newsSources) ? state.newsSources : [];
+    const settings = state.newsSettings || {
+      news_sweep_enabled: false,
+      newsletter_enabled: false,
+      recipient_mode: 'ALL_ACTIVE',
+      recipient_user_ids: [],
+    };
+    const members = Array.isArray(state.newsFamilyMembers) ? state.newsFamilyMembers : [];
+    const selIds = Array.isArray(settings.recipient_user_ids) ? settings.recipient_user_ids.map(Number) : [];
+    const latest = state.newsLatestNewsletter;
+    const busy = state.newsBusy;
+
+    return `
+      <div class="space-y-5">
+        ${state.newsLastResult ? `
+          <div class="rounded-lg border ${state.newsLastResult.ok ? 'border-emerald-200 bg-emerald-50 text-emerald-900' : 'border-rose-200 bg-rose-50 text-rose-900'} px-4 py-2.5 text-xs font-medium">
+            ${esc(state.newsLastResult.text)}
+          </div>
+        ` : ''}
+
+        <!-- Panel 1: Nyhetskällor & Makroämnen -->
+        <div class="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+          ${renderNewsPanelError('sources')}
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 class="text-sm font-semibold text-slate-900">1. Nyhetskällor &amp; Makroämnen</h3>
+              <p class="mt-0.5 text-xs text-slate-500">Obligatoriska käll-URL:er och makroteman som ingår i familjens dagliga nyhetssvep.</p>
+            </div>
+            <button type="button" id="news-seed-defaults-btn" ${busy ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+              ${busy === 'seed' ? 'Laddar…' : 'Ladda standard-makroämnen'}
+            </button>
+          </div>
+
+          <form id="news-source-add-form" class="grid grid-cols-12 gap-2.5 items-end rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+            <div class="col-span-3">
+              <label class="block text-[11px] font-medium text-slate-600">Typ</label>
+              <select name="source_type" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                <option value="MACRO_TOPIC">Makroämne</option>
+                <option value="MANDATORY_URL">Obligatorisk URL</option>
+              </select>
+            </div>
+            <div class="col-span-3">
+              <label class="block text-[11px] font-medium text-slate-600">Etikett</label>
+              <input type="text" name="label" required placeholder="T.ex. Riksbanken & räntor" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+            </div>
+            <div class="col-span-4">
+              <label class="block text-[11px] font-medium text-slate-600">URL eller makroämne</label>
+              <input type="text" name="value_url_or_topic" required placeholder="https://... eller sökämne" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+            </div>
+            <div class="col-span-2">
+              <button type="submit" ${busy ? 'disabled' : ''} class="w-full rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">Lägg till</button>
+            </div>
+          </form>
+
+          <div class="overflow-x-auto rounded-lg border border-slate-200">
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+              <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th class="px-3.5 py-2 text-left">Typ</th>
+                  <th class="px-3.5 py-2 text-left">Etikett</th>
+                  <th class="px-3.5 py-2 text-left">Värde</th>
+                  <th class="px-3.5 py-2 text-center">Status</th>
+                  <th class="px-3.5 py-2 text-right">Åtgärd</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100 bg-white">
+                ${sources.length === 0 ? '<tr><td colspan="5" class="px-4 py-5 text-center text-slate-400">Inga källor tillagda ännu. Klicka på "Ladda standard-makroämnen" för en snabbstart.</td></tr>' : sources.map((src) => {
+                  const active = Number(src.is_active) === 1 || src.is_active === true;
+                  return `
+                    <tr>
+                      <td class="px-3.5 py-2"><span class="rounded border px-1.5 py-0.5 text-[10px] font-semibold ${src.source_type === 'MANDATORY_URL' ? 'border-blue-200 bg-blue-50 text-blue-700' : 'border-violet-200 bg-violet-50 text-violet-700'}">${src.source_type === 'MANDATORY_URL' ? 'URL' : 'Makro'}</span></td>
+                      <td class="px-3.5 py-2 font-medium text-slate-900">${esc(src.label)}</td>
+                      <td class="px-3.5 py-2 text-slate-600 max-w-xs truncate">${esc(src.value_url_or_topic)}</td>
+                      <td class="px-3.5 py-2 text-center">
+                        <button type="button" data-toggle-news-source="${src.id}" data-next-active="${active ? '0' : '1'}" class="rounded-full px-2 py-0.5 text-[10px] font-semibold ${active ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-slate-100 text-slate-500 border border-slate-200'}">
+                          ${active ? 'Aktiv' : 'Pausad'}
+                        </button>
+                      </td>
+                      <td class="px-3.5 py-2 text-right">
+                        <button type="button" data-delete-news-source="${src.id}" class="text-rose-600 hover:underline font-medium">Ta bort</button>
+                      </td>
+                    </tr>
+                  `;
+                }).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Panel 2: Entitetsupptäckt & Nyhetssvep -->
+        <div class="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+          ${renderNewsPanelError('settings')}
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 class="text-sm font-semibold text-slate-900">2. Entitetsupptäckt &amp; Dagligt Nyhetssvep</h3>
+              <p class="mt-0.5 text-xs text-slate-500">Bygger sökprofiler (VD, styrelse, dotterbolag, makro) för aktiva/bevakade aktier och kör manuellt nyhetssvep.</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <select id="news-sweep-lookback" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                ${[24, 48, 72, 168].map((h) => `<option value="${h}" ${Number(state.newsSweepLookback) === h ? 'selected' : ''}>${h} timmar</option>`).join('')}
+              </select>
+              <select id="news-sweep-mode" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                <option value="ALL" ${state.newsSweepMode === 'ALL' ? 'selected' : ''}>Bolag + Makro</option>
+                <option value="ASSETS" ${state.newsSweepMode === 'ASSETS' ? 'selected' : ''}>Endast bolag</option>
+                <option value="MACRO" ${state.newsSweepMode === 'MACRO' ? 'selected' : ''}>Endast makro</option>
+              </select>
+              <button type="button" id="news-refresh-entities-btn" ${busy ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+                ${busy === 'entities' ? 'Uppdaterar…' : 'Uppdatera bolagsprofiler'}
+              </button>
+              <button type="button" id="news-run-sweep-btn" ${busy ? 'disabled' : ''} class="rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+                ${busy === 'sweep' ? 'Söker nyheter…' : 'Kör nyhetssvep nu'}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Panel 3: Fredags-veckobrev & Mottagare -->
+        <div class="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+          ${renderNewsPanelError('members')}
+          ${renderNewsPanelError('newsletters')}
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 class="text-sm font-semibold text-slate-900">3. Fredags-veckobrev &amp; Automatik</h3>
+              <p class="mt-0.5 text-xs text-slate-500">Styr opt-in för cron-skript (dagligt nyhetssvep och fredags-veckobrev kl. 08:00 CET/CEST) samt mottagare.</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" id="news-nl-preview-btn" ${busy ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+                ${busy === 'nl-preview' ? 'Genererar…' : 'Generera / Förhandsgranska'}
+              </button>
+              <button type="button" id="news-nl-test-btn" ${busy ? 'disabled' : ''} class="rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50">
+                ${busy === 'nl-test' ? 'Skickar…' : 'Skicka test till mig'}
+              </button>
+              <button type="button" id="news-nl-send-btn" ${busy ? 'disabled' : ''} class="rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50">
+                ${busy === 'nl-send' ? 'Skickar…' : 'Skicka veckobrev'}
+              </button>
+            </div>
+          </div>
+
+          <form id="news-settings-form" class="space-y-4 rounded-lg border border-slate-200 bg-slate-50/70 p-4 text-xs">
+            <div class="grid grid-cols-2 gap-4">
+              <label class="flex items-start gap-2.5 cursor-pointer">
+                <input type="checkbox" name="news_sweep_enabled" ${settings.news_sweep_enabled ? 'checked' : ''} class="mt-0.5 rounded border-slate-300 text-teal-700">
+                <span>
+                  <strong class="block text-slate-900">Aktivera dagligt automatiskt nyhetssvep</strong>
+                  <span class="text-slate-500">Körs av <code>cron/daily_news.php</code> för denna familj.</span>
+                </span>
+              </label>
+              <label class="flex items-start gap-2.5 cursor-pointer">
+                <input type="checkbox" name="newsletter_enabled" ${settings.newsletter_enabled ? 'checked' : ''} class="mt-0.5 rounded border-slate-300 text-teal-700">
+                <span>
+                  <strong class="block text-slate-900">Aktivera automatiskt fredags-veckobrev</strong>
+                  <span class="text-slate-500">Körs av <code>cron/weekly_newsletter.php</code> fredagar kl. 08:00.</span>
+                </span>
+              </label>
+            </div>
+
+            <div class="border-t border-slate-200 pt-3 space-y-2">
+              <div class="font-semibold text-slate-800">Mottagare av veckobrev</div>
+              <div class="flex flex-wrap gap-5">
+                <label class="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="radio" name="news_recipient_mode" value="ALL_ACTIVE" ${settings.recipient_mode !== 'SELECTED' ? 'checked' : ''} class="border-slate-300 text-teal-700">
+                  Alla aktiva familjemedlemmar
+                </label>
+                <label class="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="radio" name="news_recipient_mode" value="SELECTED" ${settings.recipient_mode === 'SELECTED' ? 'checked' : ''} class="border-slate-300 text-teal-700">
+                  Utvalda familjemedlemmar
+                </label>
+              </div>
+              <div id="news-selected-members-box" class="mt-2 flex flex-wrap gap-3 ${settings.recipient_mode === 'SELECTED' ? '' : 'hidden'}">
+                ${members.length === 0 ? '<span class="text-slate-400">Inga aktiva medlemmar hittades.</span>' : members.map((m) => `
+                  <label class="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-2.5 py-1">
+                    <input type="checkbox" name="recipient_user_ids" value="${m.user_id || m.id}" ${selIds.includes(Number(m.user_id || m.id)) ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
+                    <span>${esc(m.display_name || m.full_name || m.email)} <span class="text-slate-400">(${esc(m.email)})</span></span>
+                  </label>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="flex items-center justify-between pt-2">
+              <span class="text-[11px] text-slate-500">
+                ${latest ? `Senaste sparade veckobrev: <strong>${esc(latest.year_week)}</strong> (${latest.sent_at ? 'Skickat ' + esc(String(latest.sent_at).slice(0, 16)) : 'Ej utskickat'})` : 'Inget veckobrev genererat ännu.'}
+              </span>
+              <button type="submit" ${busy ? 'disabled' : ''} class="rounded-lg bg-teal-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+                ${busy === 'settings' ? 'Sparar…' : 'Spara inställningar'}
+              </button>
+            </div>
+          </form>
+
+          ${state.newsPreviewHtml ? `
+            <div class="rounded-lg border border-slate-200 overflow-hidden">
+              <div class="flex items-center justify-between bg-slate-100 px-3.5 py-2 text-xs font-semibold text-slate-800">
+                <span>Förhandsvisning av e-postHTML</span>
+                <button type="button" id="news-preview-close-btn" class="text-slate-500 hover:text-slate-900">Stäng ✕</button>
+              </div>
+              <iframe title="Förhandsvisning veckobrev" sandbox="" class="h-96 w-full bg-white" srcdoc="${esc(state.newsPreviewHtml)}"></iframe>
+            </div>
+          ` : ''}
+        </div>
+      </div>
+    `;
   }
 
   function renderRulesTab() {

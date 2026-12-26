@@ -343,7 +343,72 @@ final class PortfolioOverviewService
             'accounts_matrix'    => $accountsMatrix,
             'holdings'           => $holdings,
             'performance_series' => $this->loadPerformanceSeries($familyId, $accountId),
+            'recent_news'        => $this->loadRecentNews($familyId, 6),
         ];
+    }
+
+    /**
+     * Hämtar de senaste 6 bolags- och makronyheterna för nyhetsremsan i /investments.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function loadRecentNews(int $familyId, int $limit = 6): array
+    {
+        if (
+            !CorporateActionEngine::hasTable($this->pdo, 'asset_news')
+            || !CorporateActionEngine::hasTable($this->pdo, 'asset_news_links')
+        ) {
+            return [];
+        }
+
+        $safeLimit = max(1, min(20, $limit));
+        $stmt = $this->pdo->prepare(
+            "SELECT id, source_url, headline, news_summary, overall_sentiment, published_at
+             FROM asset_news
+             WHERE family_id = :fid
+             ORDER BY published_at DESC, id DESC
+             LIMIT {$safeLimit}"
+        );
+        $stmt->execute([':fid' => $familyId]);
+        $rows = $stmt->fetchAll() ?: [];
+        if ($rows === []) {
+            return [];
+        }
+
+        $nIds = array_map(static fn (array $r): int => (int) $r['id'], $rows);
+        $ph = implode(',', array_fill(0, count($nIds), '?'));
+        $lStmt = $this->pdo->prepare(
+            "SELECT l.news_id, l.family_asset_id, fa.name AS asset_name, fa.ticker AS asset_ticker, l.matched_entity_or_term
+             FROM asset_news_links l
+             LEFT JOIN family_assets fa ON fa.id = l.family_asset_id AND fa.family_id = l.family_id
+             WHERE l.family_id = ? AND l.news_id IN ({$ph})
+             ORDER BY l.id ASC"
+        );
+        $lStmt->execute(array_merge([$familyId], $nIds));
+        $linksByNews = [];
+        foreach ($lStmt->fetchAll() ?: [] as $lr) {
+            $linksByNews[(int) $lr['news_id']][] = [
+                'family_asset_id'        => $lr['family_asset_id'] !== null ? (int) $lr['family_asset_id'] : null,
+                'asset_name'             => $lr['asset_name'] !== null ? (string) $lr['asset_name'] : null,
+                'asset_ticker'           => $lr['asset_ticker'] !== null ? (string) $lr['asset_ticker'] : null,
+                'matched_entity_or_term' => $lr['matched_entity_or_term'] !== null ? (string) $lr['matched_entity_or_term'] : null,
+            ];
+        }
+
+        $out = [];
+        foreach ($rows as $r) {
+            $nid = (int) $r['id'];
+            $out[] = [
+                'id'                => $nid,
+                'source_url'        => (string) $r['source_url'],
+                'headline'          => (string) $r['headline'],
+                'news_summary'      => (string) $r['news_summary'],
+                'overall_sentiment' => (string) ($r['overall_sentiment'] ?? 'NEUTRAL'),
+                'published_at'      => (string) $r['published_at'],
+                'links'             => $linksByNews[$nid] ?? [],
+            ];
+        }
+        return $out;
     }
 
     /**

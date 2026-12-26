@@ -48,6 +48,14 @@ window.MinEkonomiApp = (() => {
       icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M13 7h8m0 0v8m0-8l-8 8-4-4-6 6" />',
     },
     {
+      path: '/news',
+      label: 'Nyheter & Veckobrev',
+      phase: 'Fas 2.1c',
+      title: 'Nyheter & Veckobrev',
+      desc: 'Dagligt AI-nyhetssvep för familjens aktier och makroämnen samt fredags-veckobrev med värderingsmätare och signalöversikt.',
+      icon: '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M19 20H5a2 2 0 01-2-2V6a2 2 0 012-2h10a2 2 0 012 2v1m2 13a2 2 0 01-2-2V7m2 13a2 2 0 002-2V9a2 2 0 00-2-2h-2m-4-3H9M7 16h6M7 8h6v4H7V8z" />',
+    },
+    {
       path: '/import',
       label: 'Import & Avstämning',
       phase: 'v1.0',
@@ -897,6 +905,12 @@ window.MinEkonomiApp = (() => {
       } else {
         window.MinEkonomiInvestments.mount(pageContent, assetDetailMatch ? Number(assetDetailMatch[1]) : null);
       }
+    } else if (activePath === '/news') {
+      if (!user.active_family_id) {
+        renderPlaceholderView(pageContent, currentNav);
+      } else {
+        window.MinEkonomiNews.mount(pageContent);
+      }
     } else if (activePath === '/chat') {
       if (!user.active_family_id) {
         renderPlaceholderView(pageContent, currentNav);
@@ -1002,7 +1016,7 @@ window.MinEkonomiApp = (() => {
       return;
     }
 
-    const allowedPaths = ['/', '/transactions', '/budget', '/investments', '/import', '/chat', '/admin', '/sysadmin'];
+    const allowedPaths = ['/', '/transactions', '/budget', '/investments', '/news', '/import', '/chat', '/admin', '/sysadmin'];
     const isAssetDetail = /^\/investments\/asset\/\d+$/.test(path);
     const normalized = (allowedPaths.includes(path) || isAssetDetail) ? path : '/';
     renderShell(normalized);

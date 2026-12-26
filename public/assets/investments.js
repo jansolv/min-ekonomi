@@ -19,6 +19,7 @@ window.MinEkonomiInvestments = (() => {
     loading: false,
     loadError: null,
     syncing: false,
+    refreshingAnalysis: false,
     accountId: '',
     statusFilter: 'ACTIVE', // ACTIVE | WATCHLIST | INDIRECT_HOLDING | EXITED | DELISTED_FROZEN | ALL
     search: '',
@@ -531,6 +532,47 @@ window.MinEkonomiInvestments = (() => {
             </div>
           `}
         </div>
+
+        <!-- Kompakt Nyhetsremsa (Fas 2.1c) -->
+        ${(() => {
+          const recentNews = Array.isArray(data.recent_news) ? data.recent_news : [];
+          if (recentNews.length === 0) return '';
+          const sentBadge = (s) => {
+            const up = String(s || 'NEUTRAL').toUpperCase();
+            if (up === 'POSITIVE') return '<span class="inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold badge-positive">Positiv</span>';
+            if (up === 'NEGATIVE') return '<span class="inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold badge-negative">Negativ</span>';
+            return '<span class="inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold badge-neutral">Neutral</span>';
+          };
+          return `
+            <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
+              <div class="flex items-center justify-between border-b border-slate-200 bg-slate-50/70 px-4 py-2.5">
+                <div class="flex items-center gap-2">
+                  <h3 class="text-sm font-semibold text-slate-900">Senaste nyheter &amp; makro</h3>
+                  <span class="rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] font-semibold text-slate-600">${recentNews.length}</span>
+                </div>
+                <a href="/news" data-spa-link class="text-xs font-semibold text-teal-700 hover:text-teal-800 hover:underline">Visa alla nyheter →</a>
+              </div>
+              <div class="divide-y divide-slate-100">
+                ${recentNews.slice(0, 6).map((item) => {
+                  const links = Array.isArray(item.linked_assets) ? item.linked_assets : [];
+                  return `
+                    <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 hover:bg-slate-50/70">
+                      <div class="min-w-0 flex-1">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          ${sentBadge(item.overall_sentiment)}
+                          <a href="${esc(item.source_url || '#')}" target="_blank" rel="noopener noreferrer" class="truncate text-xs font-semibold text-slate-900 hover:text-teal-700 hover:underline">${esc(item.headline)}</a>
+                          ${links.slice(0, 3).map((la) => `<button type="button" data-jump-asset="${la.family_asset_id}" class="rounded border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[10px] font-medium text-teal-800 hover:bg-teal-100">${esc(la.asset_ticker || la.asset_name)}</button>`).join('')}
+                        </div>
+                        ${item.news_summary ? `<p class="mt-0.5 truncate text-[11px] text-slate-500">${esc(item.news_summary)}</p>` : ''}
+                      </div>
+                      <span class="whitespace-nowrap text-[11px] tabular-nums text-slate-400">${esc(String(item.published_at || '').slice(0, 10))}</span>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          `;
+        })()}
       </div>
     `;
   }
@@ -784,6 +826,100 @@ window.MinEkonomiInvestments = (() => {
             </div>
           </div>
         </div>
+
+        <!-- Senaste analys & Senaste nyheter (Fas 2.1c) -->
+        ${(() => {
+          const card = detail.latest_analysis_card || null;
+          const cardData = card;
+          const assetNews = Array.isArray(detail.news) ? detail.news : [];
+          const sentBadge = (s) => {
+            const up = String(s || 'NEUTRAL').toUpperCase();
+            if (up === 'POSITIVE') return '<span class="inline-flex rounded-md px-2 py-0.5 text-[11px] font-semibold badge-positive">Positiv</span>';
+            if (up === 'NEGATIVE') return '<span class="inline-flex rounded-md px-2 py-0.5 text-[11px] font-semibold badge-negative">Negativ</span>';
+            return '<span class="inline-flex rounded-md px-2 py-0.5 text-[11px] font-semibold badge-neutral">Neutral</span>';
+          };
+          const signalArrow = (sig) => {
+            const u = String(sig || '').toUpperCase();
+            if (u.includes('POSITIV') || u.includes('BULL') || u.includes('UP')) return '↗';
+            if (u.includes('NEGATIV') || u.includes('BEAR') || u.includes('DOWN')) return '↘';
+            return '→';
+          };
+          const sourceBadge = card
+            ? (card.source === 'ON_DEMAND'
+              ? '<span class="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[10px] font-semibold text-teal-800">On-demand</span>'
+              : `<span class="rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-800">Veckobrev ${esc(card.year_week || '')}</span>`)
+            : '';
+          const rawCard = card?.raw_card || {};
+          const bullets = Array.isArray(rawCard.key_points || rawCard.bullets)
+            ? (rawCard.key_points || rawCard.bullets)
+            : [];
+          return `
+            <div class="grid grid-cols-12 gap-5">
+              <div class="col-span-6 rounded-xl border border-slate-200 bg-white p-5 flex flex-col">
+                <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <h3 class="text-sm font-semibold text-slate-900">Senaste analys</h3>
+                    ${sourceBadge}
+                    ${cardData?.sentiment ? sentBadge(cardData.sentiment) : ''}
+                  </div>
+                  <button type="button" id="detail-refresh-analysis-btn" ${state.refreshingAnalysis ? 'disabled' : ''} class="rounded-lg border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50">
+                    ${state.refreshingAnalysis ? 'Analyserar…' : '↻ Uppdatera analys'}
+                  </button>
+                </div>
+                ${card && cardData ? `
+                  <div class="space-y-2.5 text-xs text-slate-700 flex-1">
+                    ${cardData.signal_label || cardData.signal ? `
+                      <div class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-semibold text-slate-800">
+                        <span>${esc(cardData.signal_arrow || signalArrow(cardData.signal_label || cardData.signal || cardData.sentiment))}</span>
+                        <span>${esc(cardData.signal_label || cardData.signal)}</span>
+                      </div>
+                    ` : ''}
+                    <p class="leading-relaxed text-slate-700">${esc(cardData.summary || cardData.comment || cardData.conclusion || 'Ingen sammanfattning tillgänglig.')}</p>
+                    ${bullets.length > 0 ? `
+                      <ul class="list-disc pl-4 space-y-1 text-slate-600">
+                        ${bullets.slice(0, 5).map((b) => `<li>${esc(b)}</li>`).join('')}
+                      </ul>
+                    ` : ''}
+                    <div class="pt-2 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-400">
+                      <span>Uppdaterad: <span class="tabular-nums">${esc(String(card.analysis_date || '').slice(0, 16))}</span></span>
+                      <a href="/news" data-spa-link class="font-medium text-teal-700 hover:underline">Öppna veckobrev →</a>
+                    </div>
+                  </div>
+                ` : `
+                  <div class="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-6 text-center text-xs text-slate-500">
+                    Ingen on-demand- eller veckobrevsanalys sparad ännu. Klicka på <strong>↻ Uppdatera analys</strong> för att skapa en första AI-bedömning.
+                  </div>
+                `}
+              </div>
+
+              <div class="col-span-6 rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col">
+                <div class="flex items-center justify-between border-b border-slate-200 bg-slate-50/70 px-4 py-3">
+                  <h3 class="text-sm font-semibold text-slate-900">Senaste nyheter (${assetNews.length})</h3>
+                  <a href="/news" data-spa-link class="text-xs font-semibold text-teal-700 hover:underline">Visa alla i /news →</a>
+                </div>
+                ${assetNews.length === 0 ? `
+                  <div class="p-6 text-center text-xs text-slate-400">Inga kopplade bolagsnyheter ännu.</div>
+                ` : `
+                  <div class="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+                    ${assetNews.slice(0, 8).map((n) => `
+                      <div class="p-3.5 hover:bg-slate-50/70">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                          <div class="flex items-center gap-1.5 min-w-0">
+                            ${sentBadge(n.asset_impact_sentiment || n.overall_sentiment)}
+                            <a href="${esc(n.source_url || '#')}" target="_blank" rel="noopener noreferrer" class="truncate text-xs font-semibold text-slate-900 hover:text-teal-700 hover:underline">${esc(n.headline)}</a>
+                          </div>
+                          <span class="text-[10px] tabular-nums text-slate-400 whitespace-nowrap">${esc(String(n.published_at || '').slice(0, 10))}</span>
+                        </div>
+                        ${n.news_summary ? `<p class="mt-1 text-[11px] leading-relaxed text-slate-600">${esc(n.news_summary)}</p>` : ''}
+                        ${n.asset_impact_note ? `<p class="mt-1 text-[11px] text-teal-800 bg-teal-50/70 rounded px-2 py-1">${esc(n.asset_impact_note)}</p>` : ''}
+                      </div>
+                    `).join('')}
+                  </div>
+                `}
+              </div>
+            </div>
+          `;
+        })()}
 
         <!-- Kvartalsrapporter & 6-sektions analys (Fas 2.1b) -->
         <div id="asset-report-viewer-mount"></div>
@@ -1102,6 +1238,26 @@ window.MinEkonomiInvestments = (() => {
     if (rvMount && window.MinEkonomiReportViewer?.mount) {
       window.MinEkonomiReportViewer.mount(rvMount, state.detail, () => loadView());
     }
+
+    document.getElementById('detail-refresh-analysis-btn')?.addEventListener('click', async () => {
+      const assetId = state.detail?.asset?.id;
+      if (!assetId || state.refreshingAnalysis) return;
+      state.refreshingAnalysis = true;
+      render();
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/investments/refresh-analysis.php', {
+          method: 'POST',
+          body: { family_asset_id: assetId },
+        });
+        window.MinEkonomiApp.toast('Bolagsanalysen uppdaterades.', 'success');
+        await loadView();
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte uppdatera bolagsanalysen.', 'error');
+      } finally {
+        state.refreshingAnalysis = false;
+        render();
+      }
+    });
 
     c.querySelectorAll('[data-jump-asset]').forEach((btn) => {
       btn.addEventListener('click', () => {
