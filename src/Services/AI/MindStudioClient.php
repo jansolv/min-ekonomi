@@ -839,7 +839,8 @@ final class MindStudioClient
         string $modelMode,
         array $familyContext,
         array $history,
-        string $userMessage
+        string $userMessage,
+        bool $contextAlreadyScrubbed = false
     ): array {
         $familyId = $ctx->requireFamilyId();
 
@@ -849,7 +850,11 @@ final class MindStudioClient
             $safeMode = 'standard';
         }
 
-        $scrubbedContext = PiiScrubber::scrubArray($familyContext);
+        // När ChatContextBuilder redan kört PiiScrubber::scrubArray() på privata delar
+        // och scrubPublicFinanceArray() på publika finansdelar bevaras ISIN & rapporttabeller.
+        $scrubbedContext = $contextAlreadyScrubbed
+            ? PiiScrubber::scrubPublicFinanceArray($familyContext)
+            : PiiScrubber::scrubArray($familyContext);
         $scrubbedHistory = [];
         foreach (array_slice($history, -8) as $h) {
             if (!is_array($h)) {
@@ -883,9 +888,11 @@ final class MindStudioClient
             ],
         ];
 
+        $isLong = ($safeMode === 'deep');
+        $timeout = self::resolveTimeoutSeconds($isLong);
         $startedAt = microtime(true);
         try {
-            $response = $this->postJson('/apps/run', $payload);
+            $response = $this->postJson('/apps/run', $payload, $timeout, true, !$contextAlreadyScrubbed);
             $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
 
             if (($response['success'] ?? null) !== true) {

@@ -1,6 +1,6 @@
-# Implementeringsplan Fas 2.1: Avancerad Investerings-AI & Okalen-paritet (v1.4)
+# Implementeringsplan Fas 2.1: Avancerad Investerings-AI & Okalen-paritet (v1.5)
 
-> **Version:** v1.4 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.5 | **Senast uppdaterad:** 2026-12-26
 
 Denna plan beskriver hur **Min Ekonomi** uppnår full funktionell paritet med referensprojektet **Okalen** (`C:\Users\jan\Projects\okalen-app`) inom investeringskärna, kurssynk, kvartalsrapportanalys, PDF-export, nyhetsbevakning, fredags-veckobrev, on-demand bolagsanalys, AI-chattkontext och UX — korrekt anpassat till Min Ekonomis multi-tenant-arkitektur (`family_id` / `TenantGuard`), delade/privata tillgångsmodell (`global_assets` + `family_assets`), 3-nivåers RBAC (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`), `CryptoService` och `PiiScrubber`.
 
@@ -255,7 +255,8 @@ Gäller `cron/daily_news.php` och `cron/weekly_newsletter.php`:
 - **Acceptanskriterier:** Brus-/platshållarfilter och datumgrind (`lookback_hours + 24h`) rensar ogiltiga artiklar; URL-dedup sker per familj; cron-fel i Familj A stoppar inte Familj B; veckobrevets HTML saknar `position:absolute`; nyare `ON_DEMAND`-analys prioriteras framför veckobrevet på bolagssidan.
 - **CLI-verifiering:** `tests/verify_phase2_1c.php`.
 
-### Delsteg 2.1d — AI-Chatt Djupkoppling, Familjens Baskontext & Slutlig UX-paritet
+### Delsteg 2.1d — AI-Chatt Djupkoppling, Familjens Baskontext & Slutlig UX-paritet `[x] Levererad (v2.0.0)`
+- **Status:** `[x]` Levererad 2026-12-26 (`tests/verify_phase2_1d.php`: 18/18 OK). **Hela Fas 2.1 (Okalen-paritet) är nu komplett och markerar release Min Ekonomi v2.0.0.**
 - **Mål:** Ge AI-chatten fullt djup i portföljfrågor (rapporter, värdering, nyheter, certifikat och familjepolicy) samt slutföra UX-pariteten.
 - **Databas & migrering:** `database/migrations/2026_12_26_phase2_1d_chat_context.sql` (`chat_sessions.context_family_asset_id`).
 - **Filkarta (Okalen → Min Ekonomi):**
@@ -328,3 +329,4 @@ Följande manuella engångssteg utförs successivt när respektive delsteg imple
 | v1.2 | 2026-12-26 | Konsoliderade `.env.php`-exemplet i avsnitt 7 så att samtliga MindStudio-workflows ligger under `mindstudio['workflows']` (Single Source of Truth) utan dubblerade toppnycklar. |
 | v1.3 | 2026-12-26 | Markerade **Delsteg 2.1b** som levererad (`v1.2.0`, `tests/verify_phase2_1b.php` 31/31 OK). |
 | v1.4 | 2026-12-26 | Markerade **Delsteg 2.1c** som levererad (`v1.3.0`, `tests/verify_phase2_1c.php` 34/34 OK). |
+| v1.5 | 2026-12-26 | Markerade **Delsteg 2.1d** och hela **Fas 2.1 (Okalen-paritet)** som levererad (**Min Ekonomi v2.0.0**). |

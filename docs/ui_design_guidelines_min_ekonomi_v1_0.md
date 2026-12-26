@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.9)
+# UI Design Guidelines: Min Ekonomi (v1.10)
 
-> **Version:** v1.9 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.10 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -180,3 +180,4 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 | v1.7 | 2026-12-25 | Dokumenterade badgen **Global mall** och snabbknappen **Publicera globalt** i avsnitt 5.5 (`/import`) samt lade till avsnitt 5.8 för fliken **Globala importmallar** i `/sysadmin` (`sysadmin.js`). |
 | v1.8 | 2026-12-25 | Uppdaterade avsnitt 5.5 med tvåspårs-drag-and-drop-zon, **Saldokontroll-badge** (`bcmath`), redigerbar radtabell och gröna matchade kontokort för Spår 2 (`AI_DOCUMENT` / PDF & skärmdumpar). |
 | v1.9 | 2026-12-25 | Synkade designriktlinjerna för **Fas 1.5 (v1.0.0)**: PC-Dashboard med global kontrollrad och 5 KPI-kort (`dashboard.js`), inline 3-nivåers drill-down med brödsmulebanner i `/transactions`, AI-chatt (`/chat` + `max-w-[520px]` drawer, `Snabb`/`Standard`/`Djupanalys`, XSS-säker Markdown & upp till 4 inline ApexCharts via `js/charts.js`) samt fliken **AI-användning & Kostnad** / **Min AI-användning** i `/admin`. |
+| v1.10 | 2026-12-26 | Dokumenterade **Fas 2.1d (v2.0.0)** UI-mönster: XSS-säker GFM Markdown-tabellrendering (`tabular-nums`, auto-högerjustering), inline `[[CHART:i]]`-placering med `stacked`/`horizontal`/`sort`-badges, kopieringsknappar (*Kopiera svar* & *Kopiera chatt (Markdown)*), auto-växande `Shift+Enter`-textarea, bolagskontext-pill (*Fokus: Bolag (TICKER)*) samt kompakt 3-zons/52V-värderingsmätare (`valuation-gauge.js`) i `/investments`-tabellen. |

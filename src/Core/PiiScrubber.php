@@ -29,10 +29,16 @@ final class PiiScrubber
 
         $result = $input;
 
-        // 1. IBAN (t.ex. SE45 5000 0000 0583 9825 7466)
-        $result = preg_replace(
+        // 1. IBAN (15–34 tecken; hoppa över exakta 12-teckens ISIN som t.ex. SE0012673267)
+        $result = preg_replace_callback(
             '/\b[A-Z]{2}\d{2}(?:[\s\-]?[A-Z0-9]{4}){2,7}(?:[\s\-]?[A-Z0-9]{1,4})?\b/i',
-            '[IBAN-MASKERAT]',
+            static function (array $m): string {
+                $compact = preg_replace('/[\s\-]+/', '', $m[0]) ?? $m[0];
+                if (strlen($compact) === 12 && preg_match('/^[A-Z]{2}[A-Z0-9]{9}\d$/i', $compact) === 1) {
+                    return $m[0];
+                }
+                return '[IBAN-MASKERAT]';
+            },
             $result
         ) ?? $result;
 
@@ -57,14 +63,108 @@ final class PiiScrubber
             $result
         ) ?? $result;
 
-        // 4. Sammanhängande kontonummer / kundnummer med 7+ siffror (undviker ISO-datum 2026-12-04 och belopp)
+        // 3c. E-postadresser
         $result = preg_replace(
-            '/(?<!\d)\d{7,19}(?!\d)/',
-            '[KONTONR-MASKERAT]',
+            '/\b[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}\b/i',
+            '[EPOST-MASKERAT]',
+            $result
+        ) ?? $result;
+
+        // 4. Sammanhängande kontonummer / kundnummer med 7+ siffror (undviker ISO-datum 2026-12-04, belopp och 12-teckens ISIN)
+        $result = preg_replace_callback(
+            '/\b[A-Z]{2}[A-Z0-9]{9}\d\b|(?<!\d)\d{7,19}(?!\d)/i',
+            static function (array $m): string {
+                $token = $m[0];
+                if (preg_match('/^[A-Z]{2}[A-Z0-9]{9}\d$/i', $token) === 1) {
+                    return $token;
+                }
+                return '[KONTONR-MASKERAT]';
+            },
             $result
         ) ?? $result;
 
         return $result;
+    }
+
+    /**
+     * Tvättar publika bolags- och investeringstexter (kvartalsrapporter, nyheter, portföljposter)
+     * utan att förstöra ISIN-koder, ISO-datum eller finansiella siffertabeller.
+     * Maskerar e-postadresser, svenska personnummer, IBAN och kortnummer.
+     */
+    public static function scrubPublicFinanceText(string $input): string
+    {
+        if ($input === '') {
+            return '';
+        }
+
+        $result = $input;
+
+        // 1. IBAN (15–34 tecken; hoppa över exakta 12-teckens ISIN som t.ex. SE0012673267)
+        $result = preg_replace_callback(
+            '/\b[A-Z]{2}\d{2}(?:[\s\-]?[A-Z0-9]{4}){2,7}(?:[\s\-]?[A-Z0-9]{1,4})?\b/i',
+            static function (array $m): string {
+                $compact = preg_replace('/[\s\-]+/', '', $m[0]) ?? $m[0];
+                if (strlen($compact) === 12 && preg_match('/^[A-Z]{2}[A-Z0-9]{9}\d$/i', $compact) === 1) {
+                    return $m[0];
+                }
+                return '[IBAN-MASKERAT]';
+            },
+            $result
+        ) ?? $result;
+
+        // 2. Betal-/kreditkort (13–19 siffror med bindestreck/mellanslag)
+        $result = preg_replace(
+            '/(?<!\d)(?:\d{4}[\s\-]?){3}\d{1,7}(?!\d)/',
+            '[KORTNR-MASKERAT]',
+            $result
+        ) ?? $result;
+
+        // 3. Svenska personnummer (YYYYMMDD-XXXX / YYMMDD-XXXX / YYMMDD+XXXX; bevarar YYYY-MM-DD)
+        $result = preg_replace(
+            '/(?<!\d)(?:19|20)?\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[\-\+]\d{4}(?!\d)/',
+            '[PERSONNR-MASKERAT]',
+            $result
+        ) ?? $result;
+
+        // 4. E-postadresser
+        $result = preg_replace(
+            '/\b[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}\b/i',
+            '[EPOST-MASKERAT]',
+            $result
+        ) ?? $result;
+
+        return $result;
+    }
+
+    /**
+     * Rekursiv tvätt för publika finansstrukturer (bevarar ISIN, datum och siffertabeller).
+     * Maskerar alltid känsliga nyckelnamn (kontonr, kortnr, IBAN, SSN, token m.m.).
+     *
+     * @param array<mixed> $data
+     * @return array<mixed>
+     */
+    public static function scrubPublicFinanceArray(array $data): array
+    {
+        $cleaned = [];
+
+        foreach ($data as $key => $value) {
+            $keyStr = is_string($key) ? $key : '';
+            $isSensitiveKey = $keyStr !== ''
+                && preg_match(self::SENSITIVE_KEY_PATTERN, $keyStr) === 1
+                && preg_match(self::SAFE_KEY_PATTERN, $keyStr) !== 1;
+
+            if (is_array($value)) {
+                $cleaned[$key] = self::scrubPublicFinanceArray($value);
+            } elseif ($isSensitiveKey && ($value !== null && $value !== '')) {
+                $cleaned[$key] = self::MASK;
+            } elseif (is_string($value)) {
+                $cleaned[$key] = self::scrubPublicFinanceText($value);
+            } else {
+                $cleaned[$key] = $value;
+            }
+        }
+
+        return $cleaned;
     }
 
     /**

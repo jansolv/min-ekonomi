@@ -326,6 +326,54 @@ final class PortfolioOverviewService
         $totalPortfolioValue = DecimalMath::add($totalMarket, $totalCash, 2);
         $realizedPlusDividends = DecimalMath::add($totalRealized, $totalDividends, 2);
 
+        // Berika varje post med senaste värderingsintervall (reports) & 52V-spann (daily_prices)
+        if ($holdings !== []) {
+            $assetIds = array_map(static fn (array $h): int => (int) $h['id'], $holdings);
+            $globalIds = [];
+            foreach ($holdings as $hItem) {
+                if (!empty($hItem['global_asset_id'])) {
+                    $globalIds[] = (int) $hItem['global_asset_id'];
+                }
+            }
+            $globalIds = array_values(array_unique($globalIds));
+
+            $latestValMap = $this->loadLatestValuationsByAsset($familyId, $assetIds);
+            $range52wMap = $this->loadRange52wByGlobalAsset($globalIds);
+
+            foreach ($holdings as &$hEnrich) {
+                $aid = (int) $hEnrich['id'];
+                $gid = !empty($hEnrich['global_asset_id']) ? (int) $hEnrich['global_asset_id'] : null;
+                $rawVal = $latestValMap[$aid] ?? null;
+                if ($rawVal !== null) {
+                    $rawVal['zone'] = self::deriveValuationZone(
+                        $hEnrich['current_price_native'] !== null ? (string) $hEnrich['current_price_native'] : null,
+                        (string) $rawVal['neg_min'],
+                        (string) $rawVal['neg_max'],
+                        (string) $rawVal['neutral_max'],
+                        (string) $rawVal['pos_max']
+                    );
+                }
+                $hEnrich['latest_valuation'] = $rawVal;
+
+                $r52 = ($gid !== null && isset($range52wMap[$gid])) ? $range52wMap[$gid] : null;
+                if ($r52 !== null) {
+                    $curPrice = $hEnrich['current_price_native'] !== null ? (string) $hEnrich['current_price_native'] : null;
+                    $posPct = null;
+                    if ($curPrice !== null) {
+                        $span = DecimalMath::sub((string) $r52['high'], (string) $r52['low'], 6);
+                        if (DecimalMath::compare($span, '0', 6) > 0) {
+                            $diff = DecimalMath::sub($curPrice, (string) $r52['low'], 6);
+                            $rawPct = (float) DecimalMath::mul(DecimalMath::div($diff, $span, 6), '100', 2);
+                            $posPct = round(max(0.0, min(100.0, $rawPct)), 1);
+                        }
+                    }
+                    $r52['position_pct'] = $posPct;
+                }
+                $hEnrich['range_52w'] = $r52;
+            }
+            unset($hEnrich);
+        }
+
         return [
             'kpis' => [
                 'total_market_value_sek'      => $totalMarket,
@@ -345,6 +393,125 @@ final class PortfolioOverviewService
             'performance_series' => $this->loadPerformanceSeries($familyId, $accountId),
             'recent_news'        => $this->loadRecentNews($familyId, 6),
         ];
+    }
+
+    /**
+     * Hämtar senaste analyserade värderingsintervall per familjetillgång (SQLite- & MySQL-portabel).
+     *
+     * @param list<int> $assetIds
+     * @return array<int, array<string, mixed>>
+     */
+    private function loadLatestValuationsByAsset(int $familyId, array $assetIds): array
+    {
+        if ($assetIds === [] || !CorporateActionEngine::hasTable($this->pdo, 'reports')) {
+            return [];
+        }
+        $ph = implode(',', array_fill(0, count($assetIds), '?'));
+        $sql = "SELECT family_asset_id, report_year, report_quarter, valuation_currency,
+                       neg_min, neg_max, neutral_min, neutral_max, pos_min, pos_max
+                FROM reports
+                WHERE family_id = ?
+                  AND family_asset_id IN ({$ph})
+                  AND neg_min IS NOT NULL
+                  AND pos_max IS NOT NULL
+                ORDER BY report_year DESC,
+                         CASE report_quarter WHEN 'Q4' THEN 4 WHEN 'Q3' THEN 3 WHEN 'Q2' THEN 2 ELSE 1 END DESC,
+                         id DESC";
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute(array_merge([$familyId], array_values($assetIds)));
+        $map = [];
+        foreach ($stmt->fetchAll() ?: [] as $r) {
+            $aid = (int) $r['family_asset_id'];
+            if (isset($map[$aid])) {
+                continue;
+            }
+            $negMin = DecimalMath::normalize((string) $r['neg_min'], 4);
+            $posMax = DecimalMath::normalize((string) $r['pos_max'], 4);
+            if (DecimalMath::compare($posMax, $negMin, 4) <= 0) {
+                continue;
+            }
+            $negMax = $r['neg_max'] !== null ? DecimalMath::normalize((string) $r['neg_max'], 4) : $negMin;
+            $neuMin = $r['neutral_min'] !== null ? DecimalMath::normalize((string) $r['neutral_min'], 4) : $negMax;
+            $neuMax = $r['neutral_max'] !== null ? DecimalMath::normalize((string) $r['neutral_max'], 4) : $neuMin;
+            $posMin = $r['pos_min'] !== null ? DecimalMath::normalize((string) $r['pos_min'], 4) : $neuMax;
+
+            $map[$aid] = [
+                'period_label'       => trim(((string) $r['report_quarter']) . ' ' . ((int) $r['report_year'])),
+                'report_year'        => (int) $r['report_year'],
+                'report_quarter'     => (string) $r['report_quarter'],
+                'valuation_currency' => strtoupper(trim((string) ($r['valuation_currency'] ?: 'SEK'))),
+                'neg_min'            => $negMin,
+                'neg_max'            => $negMax,
+                'neutral_min'        => $neuMin,
+                'neutral_max'        => $neuMax,
+                'pos_min'            => $posMin,
+                'pos_max'            => $posMax,
+                'zone'               => null,
+            ];
+        }
+        return $map;
+    }
+
+    /**
+     * Beräknar 52-veckorsspann (365 dagar) i batch för globala tillgångar (SQLite- & MySQL-portabel).
+     *
+     * @param list<int> $globalIds
+     * @return array<int, array{low: string, high: string, position_pct: ?float}>
+     */
+    private function loadRange52wByGlobalAsset(array $globalIds): array
+    {
+        if ($globalIds === [] || !CorporateActionEngine::hasTable($this->pdo, 'daily_prices')) {
+            return [];
+        }
+        $cutoff = date('Y-m-d', strtotime('-365 days'));
+        $ph = implode(',', array_fill(0, count($globalIds), '?'));
+        $sql = "SELECT global_asset_id, MIN(close_price) AS low_price, MAX(close_price) AS high_price
+                FROM daily_prices
+                WHERE global_asset_id IN ({$ph})
+                  AND price_date >= ?
+                  AND (close_price + 0) > 0
+                GROUP BY global_asset_id";
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute(array_merge(array_values($globalIds), [$cutoff]));
+        $map = [];
+        foreach ($stmt->fetchAll() ?: [] as $r) {
+            $gid = (int) $r['global_asset_id'];
+            $low = DecimalMath::normalize((string) $r['low_price'], 4);
+            $high = DecimalMath::normalize((string) $r['high_price'], 4);
+            if (DecimalMath::compare($low, '0', 4) > 0 && DecimalMath::compare($high, '0', 4) > 0) {
+                $map[$gid] = [
+                    'low'          => $low,
+                    'high'         => $high,
+                    'position_pct' => null,
+                ];
+            }
+        }
+        return $map;
+    }
+
+    public static function deriveValuationZone(
+        ?string $currentPrice,
+        string $negMin,
+        string $negMax,
+        string $neuMax,
+        string $posMax
+    ): ?string {
+        if ($currentPrice === null || trim($currentPrice) === '' || DecimalMath::compare($currentPrice, '0', 4) <= 0) {
+            return null;
+        }
+        if (DecimalMath::compare($currentPrice, $negMin, 4) < 0) {
+            return 'Negativ (under spann)';
+        }
+        if (DecimalMath::compare($currentPrice, $negMax, 4) < 0) {
+            return 'Negativ';
+        }
+        if (DecimalMath::compare($currentPrice, $neuMax, 4) < 0) {
+            return 'Neutral';
+        }
+        if (DecimalMath::compare($currentPrice, $posMax, 4) <= 0) {
+            return 'Positiv';
+        }
+        return 'Positiv (över spann)';
     }
 
     /**

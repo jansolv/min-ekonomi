@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.13)
+# Implementeringsplan: Min Ekonomi (v1.14)
 
-> **Version:** v1.13 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.14 | **Senast uppdaterad:** 2026-12-26
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation** och **Arkitekturspecifikation**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -18,7 +18,7 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | **FR-4.6 – FR-4.8** | Generell självlärande importmotor (4 kanoniska måldomäner, `import_profiles`, MindStudio `analyze_import_format`, Universal Pre-Import Gate & `ACCOUNT_BALANCES`-rollback) | **Fas 1.4.5** | 
 | **FR-4.4** | Tvåspårsimport Spår 2: MindStudio `extract_document_rows` för PDF & skärmdumpar med `bcmath`-saldokontroll och redigerbar Universal Pre-Import Gate | **Levererad (v0.8.0)** | 
 | **FR-6.2 & FR-7.1–7.2** | PC-dashboard (KPI:er, Budget vs. Utfall, Balans), 3-nivåers drill-down & AI-chatt | **Levererad (Fas 1.5 / v1.0.0)** | 
-| **FR-6.3** | Avancerad investerings-AI (6-sektions rapportanalys, PDF-export, nyhetssvep, veckobrev) | **Fas 2.1** | 
+| **FR-6.3** | Avancerad investerings-AI (6-sektions rapportanalys, PDF-export, nyhetssvep, veckobrev, djupkopplad chatt) | **Levererad (Fas 2.1 / v2.0.0)** | 
 | **FR-7.3** | Komprimerad mobilversion (4-fliks PWA-vy) | **Fas 2.2** | 
 | **NFR-1 – NFR-6** | Kryptering, TenantGuard, Zero AI Math, 0 `vendor/`, kostnadslogg & ren PHP-backup | **Alla faser** | 
 
@@ -132,7 +132,7 @@ Detaljerad specifikation, gap-analys, databasmigrering (37 → 47 tabeller), Min
 
 * [x] **Fas 2.1c — Entitetsupptäckt, Dagligt nyhetssvep, Fredags-veckobrev & On-demand bolagsanalys (`v1.3.0`, `tests/verify_phase2_1c.php` 34/34 OK):** `EntityDiscoveryService`, `DailyNewsSweepService`, `WeeklyNewsletterService` (Outlook-säker HTML & `Mailer::send`), `/api/news/*`, `/api/admin/news-sources.php`, `/api/investments/refresh-analysis.php`, `cgi-fcgi`-säkra `cron/daily_news.php` & `cron/weekly_newsletter.php` med opt-in familjeloop, ny SPA-vy `/news`, nyhetsremsa på `/investments`, *Senaste analys*-kort på `/investments/asset/{id}` samt fliken *Nyheter & Veckobrev* i `/admin`.
 
-* **Fas 2.1d — AI-Chatt Djupkoppling, Familjens baskontext & UX-paritet:** Berikad `ChatContextBuilder` (värderingsband, RSI, statusar, fokuserat bolags 6-sektionsrapport + 5 nyheter, redigerbar `ai_base_context` per familj), GFM Markdown-tabeller, kopieringsknappar, `Shift+Enter`, `[[CHART:i]]` inline, *"Fråga AI om detta bolag"* och uppdaterad AI-kostnadsgraf.
+* [x] **Fas 2.1d — AI-Chatt Djupkoppling, Familjens baskontext & UX-paritet (`v2.0.0`, `tests/verify_phase2_1d.php` 18/18 OK):** Berikad `ChatContextBuilder` (värderingsband, RSI, 1V/1M/52V, statusar, `focused_asset` med 6-sektionsrapport + 5 nyheter + kopplade certifikat, redigerbar `ai_base_context` per familj via `/api/admin/ai-context.php`, `PiiScrubber::scrubPublicFinanceArray()`), `ChatException`, `chat_sessions.context_family_asset_id`, GFM Markdown-tabeller, kopieringsknappar, `Shift+Enter`, `[[CHART:i]]` inline, `stacked`/`sort` i `charts.js`, *"Fråga AI om detta bolag"*, kompakt värderingsmätare i innehavstabellen och uppdaterad AI-kostnadsgraf med färger för alla 10 workflows + `SYSTEM_CRON`. **Hela Fas 2.1 komplett (v2.0.0).**
 
 ### Fas 2.2: Mobilversion (v2.0 — PWA-anpassad)
 
@@ -158,3 +158,4 @@ Detaljerad specifikation, gap-analys, databasmigrering (37 → 47 tabeller), Min
 | v1.11 | 2026-12-26 | Markerade **Fas 2.1a** som levererad (`v1.1.0`, migrering `2026_12_26_phase2_1a_investment_core.sql`, `tests/verify_phase2_1a.php` 37/37 OK). |
 | v1.12 | 2026-12-26 | Markerade **Fas 2.1b** som levererad (`v1.2.0`, migrering `2026_12_26_phase2_1b_reports.sql`, `tests/verify_phase2_1b.php` 31/31 OK). |
 | v1.13 | 2026-12-26 | Markerade **Fas 2.1c** som levererad (`v1.3.0`, migrering `2026_12_26_phase2_1c_news_newsletter.sql`, `tests/verify_phase2_1c.php` 34/34 OK). |
+| v1.14 | 2026-12-26 | Markerade **Fas 2.1d** och hela **Fas 2.1 (v2.0.0)** som levererad i RTM och fasplan (migrering `2026_12_26_phase2_1d_chat_context.sql`, `tests/verify_phase2_1d.php`). |

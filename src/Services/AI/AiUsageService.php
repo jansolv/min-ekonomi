@@ -37,6 +37,24 @@ final class AiUsageService
         'SINGLE_ASSET_ANALYSIS' => 'Bolagsanalys (On-demand)',
     ];
 
+    public const WORKFLOW_COLORS = [
+        'CATEGORIZE_BATCH'      => '#0F766E', // teal-700
+        'ANALYZE_IMPORT_FORMAT' => '#0284C7', // sky-600
+        'EXTRACT_DOCUMENT_ROWS' => '#2563EB', // blue-600
+        'FINANCE_CHAT'          => '#4F46E5', // indigo-600
+        'QUARTERLY_REPORT'      => '#7C3AED', // violet-600
+        'REPORT_REWRITE'        => '#9333EA', // purple-600
+        'ENTITY_DISCOVERY'      => '#D97706', // amber-600
+        'DAILY_NEWS_SWEEP'      => '#059669', // emerald-600
+        'WEEKLY_NEWSLETTER'     => '#E11D48', // rose-600
+        'SINGLE_ASSET_ANALYSIS' => '#0891B2', // cyan-600
+        'VISION_OCR'            => '#94A3B8',
+        'CHAT_SIMPLE'           => '#818CF8',
+        'CHAT_DEEP'             => '#4338CA',
+        'REPORT_ANALYSIS'       => '#6D28D9',
+        'NEWS_SWEEP'            => '#10B981',
+    ];
+
     private PDO $pdo;
 
     public function __construct(?PDO $pdo = null)
@@ -172,6 +190,7 @@ final class AiUsageService
                 $byWorkflow[$wf] = [
                     'workflow_type' => $wf,
                     'label'         => self::WORKFLOW_LABELS[$wf] ?? $wf,
+                    'color'         => self::WORKFLOW_COLORS[$wf] ?? '#64748B',
                     'calls'         => 0,
                     'tokens_in'     => 0,
                     'tokens_out'    => 0,
@@ -214,6 +233,7 @@ final class AiUsageService
             $monthlySeries[] = [
                 'workflow_type' => $wk,
                 'name'          => self::WORKFLOW_LABELS[$wk] ?? $wk,
+                'color'         => self::WORKFLOW_COLORS[$wk] ?? '#64748B',
                 'data'          => $data,
             ];
         }

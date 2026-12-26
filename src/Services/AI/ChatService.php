@@ -10,26 +10,27 @@ use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\PiiScrubber;
 use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Investments\CorporateActionEngine;
 use PDO;
-use RuntimeException;
 use Throwable;
 
 /**
  * Hanterar krypterade AI-chattkonversationer (AES-256-GCM per familj),
- * 8-meddelandens historikfönster, MindStudio `finance_chat`-anrop och
- * defensiv sanitisering av inline-diagram.
+ * 8-meddelandens historikfönster, bolagskontext (`context_family_asset_id`),
+ * MindStudio `finance_chat`-anrop och defensiv sanitisering av inline-diagram.
  */
 final class ChatService
 {
     public const ALLOWED_MODEL_MODES = ['fast', 'standard', 'deep'];
     public const ALLOWED_CHART_TYPES = ['bar', 'horizontal_bar', 'line', 'area', 'donut'];
     public const ALLOWED_CHART_UNITS = ['SEK', '%', 'antal'];
+    public const ALLOWED_CHART_SORTS = ['asc', 'desc', 'none'];
     public const HISTORY_WINDOW = 8;
     public const MAX_CHARTS = 4;
     public const MAX_FOLLOW_UPS = 4;
     public const MAX_MESSAGE_CHARS = 4000;
 
-    private PDO $pdo;
+    private ?PDO $injectedPdo;
     private CryptoService $crypto;
     private MindStudioClient $aiClient;
     private ChatContextBuilder $contextBuilder;
@@ -39,15 +40,33 @@ final class ChatService
         ?CryptoService $crypto = null,
         ?MindStudioClient $aiClient = null
     ) {
-        $this->pdo = $pdo ?? Database::connection();
+        $this->injectedPdo = $pdo;
         $this->crypto = $crypto ?? new CryptoService();
-        $this->aiClient = $aiClient ?? new MindStudioClient($this->pdo);
-        $this->contextBuilder = new ChatContextBuilder($this->pdo);
+        $this->aiClient = $aiClient ?? new MindStudioClient($pdo);
+        $this->contextBuilder = new ChatContextBuilder($pdo);
+    }
+
+    private function db(): PDO
+    {
+        if ($this->injectedPdo === null) {
+            return Database::ensureAlive();
+        }
+        try {
+            $driver = strtolower((string) $this->injectedPdo->getAttribute(PDO::ATTR_DRIVER_NAME));
+            if ($driver === 'mysql') {
+                $this->injectedPdo->query('SELECT 1');
+            }
+        } catch (Throwable $e) {
+            if (Database::isConnectionLostException($e)) {
+                $this->injectedPdo = Database::reconnect();
+            }
+        }
+        return $this->injectedPdo;
     }
 
     /**
      * Skickar en fråga till `finance_chat`, sparar både fråga och svar krypterat i DB
-     * och returnerar det sanitiserade svaret inkl. uppmätt AI-kostnad.
+     * och returnerar det sanitiserade svaret inkl. uppmätt AI-kostnad och `context_asset`.
      *
      * @param array<string, mixed> $input
      * @return array<string, mixed>
@@ -70,36 +89,64 @@ final class ChatService
             $modelMode = 'standard';
         }
 
+        // Parse valfritt context_asset_id / context_family_asset_id / clear_context_asset
+        $hasContextParam = array_key_exists('context_asset_id', $input) || array_key_exists('context_family_asset_id', $input);
+        $rawContextAsset = $input['context_asset_id'] ?? $input['context_family_asset_id'] ?? null;
+        $clearContext = !empty($input['clear_context_asset']) || ($hasContextParam && ($rawContextAsset === null || $rawContextAsset === '' || (is_numeric($rawContextAsset) && (int) $rawContextAsset <= 0)));
+        $requestedAssetId = (!$clearContext && is_numeric($rawContextAsset) && (int) $rawContextAsset > 0)
+            ? (int) $rawContextAsset
+            : null;
+
+        // Validera alltid att begärt bolag tillhör aktiv familj (404 annars)
+        $requestedContextAsset = null;
+        if ($requestedAssetId !== null) {
+            $requestedContextAsset = $this->resolveOwnedContextAsset($familyId, $requestedAssetId);
+            if ($requestedContextAsset === null) {
+                throw new ChatException('CONTEXT_ASSET_NOT_FOUND', 'Valt värdepapper hittades inte i din familj.', 404);
+            }
+        }
+
         $sessionId = isset($input['session_id']) && is_numeric($input['session_id']) && (int) $input['session_id'] > 0
             ? (int) $input['session_id']
             : null;
 
+        $effectiveContextAssetId = $requestedAssetId;
         if ($sessionId !== null) {
             $session = $this->findOwnedSession($familyId, $userId, $sessionId);
             if ($session === null) {
-                throw new RuntimeException('Chattkonversationen hittades inte eller tillhör inte dig.');
+                throw new ChatException('CHAT_SESSION_NOT_FOUND', 'Chattkonversationen hittades inte eller tillhör inte dig.', 404);
+            }
+            if (!$clearContext && !$hasContextParam) {
+                $existingAssetId = isset($session['context_family_asset_id']) && $session['context_family_asset_id'] !== null
+                    ? (int) $session['context_family_asset_id']
+                    : null;
+                $effectiveContextAssetId = ($existingAssetId !== null && $existingAssetId > 0) ? $existingAssetId : null;
             }
         } else {
             $title = self::deriveSessionTitle($userMessageRaw);
-            $session = $this->createSessionRow($familyId, $userId, $title, $modelMode);
+            $session = $this->createSessionRow($familyId, $userId, $title, $modelMode, $effectiveContextAssetId);
             $sessionId = (int) $session['id'];
         }
 
         // Ladda de senaste 8 meddelandena (dekrypterade och PII-tvättade)
         $history = $this->loadRecentHistoryForAi($familyId, $sessionId, self::HISTORY_WINDOW);
 
-        // Bygg deterministisk, PII-tvättad familjekontext utifrån aktuella filter
+        // Bygg deterministisk, PII-tvättad familjekontext (inkl. ai_base_context, investments & focused_asset)
         $contextFilters = is_array($input['context_filters'] ?? null) ? $input['context_filters'] : [];
-        $familyContext = $this->contextBuilder->build($familyId, $contextFilters);
+        $familyContext = $this->contextBuilder->build($familyId, $contextFilters, $effectiveContextAssetId);
 
-        // Anropa MindStudio `finance_chat`
+        // Anropa MindStudio `finance_chat` (contextAlreadyScrubbed = true bevarar publika ISIN & rapporttabeller)
         $aiRes = $this->aiClient->financeChat(
             $ctx,
             $modelMode,
             $familyContext,
             $history,
-            $userMessageRaw
+            $userMessageRaw,
+            true
         );
+
+        // Hämta alltid frisk PDO efter MindStudio-anrop (skyddar mot MySQL server has gone away)
+        $db = $this->db();
 
         $sanitized = self::sanitizeChatResult($aiRes['chat_result'] ?? []);
         $usage = is_array($aiRes['usage'] ?? null) ? $aiRes['usage'] : [];
@@ -115,7 +162,7 @@ final class ChatService
         $chartsJson = json_encode($sanitized['charts'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]';
         $followUpJson = json_encode($sanitized['follow_up_suggestions'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]';
 
-        $this->pdo->prepare(
+        $db->prepare(
             "INSERT INTO chat_messages (
                 family_id, chat_session_id, role, content, charts_json, follow_up_json,
                 model_used, model_mode, tokens_in, tokens_out, cost_usd, cost_sek
@@ -129,9 +176,9 @@ final class ChatService
             ':content' => $userContentEnc,
             ':mmode'   => $modelMode,
         ]);
-        $userMsgId = (int) $this->pdo->lastInsertId();
+        $userMsgId = (int) $db->lastInsertId();
 
-        $this->pdo->prepare(
+        $db->prepare(
             "INSERT INTO chat_messages (
                 family_id, chat_session_id, role, content, charts_json, follow_up_json,
                 model_used, model_mode, tokens_in, tokens_out, cost_usd, cost_sek
@@ -152,9 +199,9 @@ final class ChatService
             ':cusd'      => $costUsd,
             ':csek'      => $costSek,
         ]);
-        $assistantMsgId = (int) $this->pdo->lastInsertId();
+        $assistantMsgId = (int) $db->lastInsertId();
 
-        // Uppdatera sessionssummeringar & titel
+        // Uppdatera sessionssummeringar, titel & ev. ändrad context_family_asset_id
         $newTotalUsd = DecimalMath::add((string) ($session['total_cost_usd'] ?? '0.000000'), $costUsd, 6);
         $newTotalSek = DecimalMath::add((string) ($session['total_cost_sek'] ?? '0.00'), $costSek, 2);
         $newTitle = ((string) ($session['title'] ?? 'Ny chatt') === 'Ny chatt')
@@ -162,35 +209,69 @@ final class ChatService
             : (string) $session['title'];
         $now = date('Y-m-d H:i:s');
 
-        $this->pdo->prepare(
-            'UPDATE chat_sessions
-             SET title = :title,
-                 model_mode = :mmode,
-                 total_cost_usd = :tusd,
-                 total_cost_sek = :tsek,
-                 last_message_at = :lmsg,
-                 updated_at = :upd
-             WHERE id = :sid AND family_id = :fid AND user_id = :uid'
-        )->execute([
-            ':title' => $newTitle,
-            ':mmode' => $modelMode,
-            ':tusd'  => $newTotalUsd,
-            ':tsek'  => $newTotalSek,
-            ':lmsg'  => $now,
-            ':upd'   => $now,
-            ':sid'   => $sessionId,
-            ':fid'   => $familyId,
-            ':uid'   => $userId,
-        ]);
+        $hasCtxCol = CorporateActionEngine::hasColumn($db, 'chat_sessions', 'context_family_asset_id');
+        if ($hasCtxCol) {
+            $db->prepare(
+                'UPDATE chat_sessions
+                 SET title = :title,
+                     model_mode = :mmode,
+                     context_family_asset_id = :caid,
+                     total_cost_usd = :tusd,
+                     total_cost_sek = :tsek,
+                     last_message_at = :lmsg,
+                     updated_at = :upd
+                 WHERE id = :sid AND family_id = :fid AND user_id = :uid'
+            )->execute([
+                ':title' => $newTitle,
+                ':mmode' => $modelMode,
+                ':caid'  => $effectiveContextAssetId,
+                ':tusd'  => $newTotalUsd,
+                ':tsek'  => $newTotalSek,
+                ':lmsg'  => $now,
+                ':upd'   => $now,
+                ':sid'   => $sessionId,
+                ':fid'   => $familyId,
+                ':uid'   => $userId,
+            ]);
+        } else {
+            $db->prepare(
+                'UPDATE chat_sessions
+                 SET title = :title,
+                     model_mode = :mmode,
+                     total_cost_usd = :tusd,
+                     total_cost_sek = :tsek,
+                     last_message_at = :lmsg,
+                     updated_at = :upd
+                 WHERE id = :sid AND family_id = :fid AND user_id = :uid'
+            )->execute([
+                ':title' => $newTitle,
+                ':mmode' => $modelMode,
+                ':tusd'  => $newTotalUsd,
+                ':tsek'  => $newTotalSek,
+                ':lmsg'  => $now,
+                ':upd'   => $now,
+                ':sid'   => $sessionId,
+                ':fid'   => $familyId,
+                ':uid'   => $userId,
+            ]);
+        }
+
+        $contextAssetObj = $requestedContextAsset ?? (
+            $effectiveContextAssetId !== null
+                ? $this->resolveOwnedContextAsset($familyId, $effectiveContextAssetId)
+                : null
+        );
 
         return [
             'session' => [
-                'id'              => $sessionId,
-                'title'           => $newTitle,
-                'model_mode'      => $modelMode,
-                'total_cost_usd'  => $newTotalUsd,
-                'total_cost_sek'  => $newTotalSek,
-                'last_message_at' => $now,
+                'id'                      => $sessionId,
+                'title'                   => $newTitle,
+                'model_mode'              => $modelMode,
+                'context_family_asset_id' => $effectiveContextAssetId,
+                'context_asset'           => $contextAssetObj,
+                'total_cost_usd'          => $newTotalUsd,
+                'total_cost_sek'          => $newTotalSek,
+                'last_message_at'         => $now,
             ],
             'user_message' => [
                 'id'         => $userMsgId,
@@ -226,24 +307,54 @@ final class ChatService
     {
         $familyId = $ctx->requireFamilyId();
         $userId = $ctx->userId;
+        $db = $this->db();
 
-        $stmt = $this->pdo->prepare(
-            'SELECT id, title, model_mode, total_cost_usd, total_cost_sek, last_message_at, created_at
-             FROM chat_sessions
-             WHERE family_id = :fid AND user_id = :uid
-             ORDER BY COALESCE(last_message_at, created_at) DESC, id DESC
-             LIMIT 50'
-        );
+        $hasCtxCol = CorporateActionEngine::hasColumn($db, 'chat_sessions', 'context_family_asset_id');
+        if ($hasCtxCol && CorporateActionEngine::hasTable($db, 'family_assets')) {
+            $stmt = $db->prepare(
+                'SELECT cs.id, cs.title, cs.model_mode, cs.context_family_asset_id,
+                        cs.total_cost_usd, cs.total_cost_sek, cs.last_message_at, cs.created_at,
+                        fa.name AS ctx_asset_name, fa.ticker AS ctx_asset_ticker, fa.status AS ctx_asset_status
+                 FROM chat_sessions cs
+                 LEFT JOIN family_assets fa ON fa.id = cs.context_family_asset_id AND fa.family_id = cs.family_id
+                 WHERE cs.family_id = :fid AND cs.user_id = :uid
+                 ORDER BY COALESCE(cs.last_message_at, cs.created_at) DESC, cs.id DESC
+                 LIMIT 50'
+            );
+        } else {
+            $stmt = $db->prepare(
+                'SELECT id, title, model_mode, NULL AS context_family_asset_id,
+                        total_cost_usd, total_cost_sek, last_message_at, created_at,
+                        NULL AS ctx_asset_name, NULL AS ctx_asset_ticker, NULL AS ctx_asset_status
+                 FROM chat_sessions
+                 WHERE family_id = :fid AND user_id = :uid
+                 ORDER BY COALESCE(last_message_at, created_at) DESC, id DESC
+                 LIMIT 50'
+            );
+        }
         $stmt->execute([':fid' => $familyId, ':uid' => $userId]);
-        $sessions = array_map(static fn (array $r): array => [
-            'id'              => (int) $r['id'],
-            'title'           => (string) $r['title'],
-            'model_mode'      => (string) $r['model_mode'],
-            'total_cost_usd'  => DecimalMath::normalize((string) $r['total_cost_usd'], 6),
-            'total_cost_sek'  => DecimalMath::normalize((string) $r['total_cost_sek'], 2),
-            'last_message_at' => $r['last_message_at'] !== null ? (string) $r['last_message_at'] : null,
-            'created_at'      => (string) $r['created_at'],
-        ], $stmt->fetchAll());
+
+        $sessions = array_map(static function (array $r): array {
+            $caid = $r['context_family_asset_id'] !== null ? (int) $r['context_family_asset_id'] : null;
+            $ctxAsset = ($caid !== null && $caid > 0 && $r['ctx_asset_name'] !== null) ? [
+                'id'     => $caid,
+                'name'   => (string) $r['ctx_asset_name'],
+                'ticker' => $r['ctx_asset_ticker'] !== null ? (string) $r['ctx_asset_ticker'] : null,
+                'status' => (string) ($r['ctx_asset_status'] ?? 'ACTIVE'),
+            ] : null;
+
+            return [
+                'id'                      => (int) $r['id'],
+                'title'                   => (string) $r['title'],
+                'model_mode'              => (string) $r['model_mode'],
+                'context_family_asset_id' => $ctxAsset !== null ? $caid : null,
+                'context_asset'           => $ctxAsset,
+                'total_cost_usd'          => DecimalMath::normalize((string) $r['total_cost_usd'], 6),
+                'total_cost_sek'          => DecimalMath::normalize((string) $r['total_cost_sek'], 2),
+                'last_message_at'         => $r['last_message_at'] !== null ? (string) $r['last_message_at'] : null,
+                'created_at'              => (string) $r['created_at'],
+            ];
+        }, $stmt->fetchAll());
 
         $activeSession = null;
         if ($sessionId !== null && $sessionId > 0) {
@@ -254,7 +365,7 @@ final class ChatService
                 }
             }
             if ($activeSession === null) {
-                throw new RuntimeException('Chattkonversationen hittades inte eller tillhör inte dig.');
+                throw new ChatException('CHAT_SESSION_NOT_FOUND', 'Chattkonversationen hittades inte eller tillhör inte dig.', 404);
             }
         } elseif ($sessions !== []) {
             $activeSession = $sessions[0];
@@ -262,7 +373,7 @@ final class ChatService
 
         $messages = [];
         if ($activeSession !== null) {
-            $mStmt = $this->pdo->prepare(
+            $mStmt = $db->prepare(
                 'SELECT id, role, content, charts_json, follow_up_json, model_used, model_mode,
                         tokens_in, tokens_out, cost_usd, cost_sek, created_at
                  FROM chat_messages
@@ -300,12 +411,26 @@ final class ChatService
     /**
      * @return array<string, mixed>
      */
-    public function createSession(TenantContext $ctx, string $modelMode = 'standard'): array
+    public function createSession(TenantContext $ctx, string $modelMode = 'standard', ?int $contextAssetId = null): array
     {
+        $familyId = $ctx->requireFamilyId();
         $safeMode = in_array(strtolower(trim($modelMode)), self::ALLOWED_MODEL_MODES, true)
             ? strtolower(trim($modelMode))
             : 'standard';
-        return $this->createSessionRow($ctx->requireFamilyId(), $ctx->userId, 'Ny chatt', $safeMode);
+
+        $contextAssetObj = null;
+        $validAssetId = null;
+        if ($contextAssetId !== null && $contextAssetId > 0) {
+            $contextAssetObj = $this->resolveOwnedContextAsset($familyId, $contextAssetId);
+            if ($contextAssetObj === null) {
+                throw new ChatException('CONTEXT_ASSET_NOT_FOUND', 'Valt värdepapper hittades inte i din familj.', 404);
+            }
+            $validAssetId = $contextAssetId;
+        }
+
+        $row = $this->createSessionRow($familyId, $ctx->userId, 'Ny chatt', $safeMode, $validAssetId);
+        $row['context_asset'] = $contextAssetObj;
+        return $row;
     }
 
     /**
@@ -315,9 +440,10 @@ final class ChatService
     {
         $familyId = $ctx->requireFamilyId();
         $userId = $ctx->userId;
+        $db = $this->db();
 
         if ($deleteAll) {
-            $delMsg = $this->pdo->prepare(
+            $delMsg = $db->prepare(
                 'DELETE FROM chat_messages
                  WHERE family_id = :fid AND chat_session_id IN (
                      SELECT id FROM chat_sessions WHERE family_id = :fid2 AND user_id = :uid
@@ -325,7 +451,7 @@ final class ChatService
             );
             $delMsg->execute([':fid' => $familyId, ':fid2' => $familyId, ':uid' => $userId]);
 
-            $delSess = $this->pdo->prepare('DELETE FROM chat_sessions WHERE family_id = :fid AND user_id = :uid');
+            $delSess = $db->prepare('DELETE FROM chat_sessions WHERE family_id = :fid AND user_id = :uid');
             $delSess->execute([':fid' => $familyId, ':uid' => $userId]);
 
             return ['deleted_sessions' => $delSess->rowCount()];
@@ -337,12 +463,12 @@ final class ChatService
 
         $owned = $this->findOwnedSession($familyId, $userId, $sessionId);
         if ($owned === null) {
-            throw new RuntimeException('Chattkonversationen hittades inte eller tillhör inte dig.');
+            throw new ChatException('CHAT_SESSION_NOT_FOUND', 'Chattkonversationen hittades inte eller tillhör inte dig.', 404);
         }
 
-        $this->pdo->prepare('DELETE FROM chat_messages WHERE family_id = :fid AND chat_session_id = :sid')
+        $db->prepare('DELETE FROM chat_messages WHERE family_id = :fid AND chat_session_id = :sid')
             ->execute([':fid' => $familyId, ':sid' => $sessionId]);
-        $this->pdo->prepare('DELETE FROM chat_sessions WHERE id = :sid AND family_id = :fid AND user_id = :uid')
+        $db->prepare('DELETE FROM chat_sessions WHERE id = :sid AND family_id = :fid AND user_id = :uid')
             ->execute([':sid' => $sessionId, ':fid' => $familyId, ':uid' => $userId]);
 
         return ['deleted_sessions' => 1, 'session_id' => $sessionId];
@@ -350,7 +476,7 @@ final class ChatService
 
     /**
      * Defensiv sanitisering av MindStudio `result.chat_result`.
-     * Filtrerar tyst bort diagram som bryter mot kontraktet i stället för att krascha UI.
+     * Filtrerar tyst bort diagram som bryter mot kontraktet och rensar ogiltiga `[[CHART:i]]`-markörer.
      *
      * @param array<string, mixed> $raw
      * @return array{
@@ -397,6 +523,18 @@ final class ChatService
                 }
             }
         }
+
+        // Bevara giltiga [[CHART:i]]-markörer och rensa ogiltiga index
+        $chartCount = count($charts);
+        $answer = preg_replace_callback(
+            '/\[\[CHART:(\d+)\]\]/',
+            static function (array $m) use ($chartCount): string {
+                $idx = (int) $m[1];
+                return ($idx >= 0 && $idx < $chartCount) ? $m[0] : '';
+            },
+            $answer
+        ) ?? $answer;
+        $answer = trim(preg_replace("/\n{3,}/", "\n\n", $answer) ?? $answer);
 
         return [
             'answer_markdown'       => $answer,
@@ -479,10 +617,16 @@ final class ChatService
             return null;
         }
 
+        $stacked = !empty($chart['stacked']) && $type !== 'donut';
+        $rawSort = strtolower(trim((string) ($chart['sort'] ?? 'none')));
+        $sort = in_array($rawSort, self::ALLOWED_CHART_SORTS, true) ? $rawSort : 'none';
+
         return [
             'type'       => $type,
             'title'      => $title,
             'unit'       => $unit,
+            'stacked'    => $stacked,
+            'sort'       => $sort,
             'categories' => $categories,
             'series'     => $seriesOut,
         ];
@@ -494,7 +638,7 @@ final class ChatService
     private function loadRecentHistoryForAi(int $familyId, int $sessionId, int $limit): array
     {
         $limit = max(1, min(20, $limit));
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT role, content
              FROM chat_messages
              WHERE family_id = :fid AND chat_session_id = :sid
@@ -525,15 +669,46 @@ final class ChatService
     }
 
     /**
+     * @return ?array{id: int, name: string, ticker: ?string, status: string}
+     */
+    private function resolveOwnedContextAsset(int $familyId, int $assetId): ?array
+    {
+        $db = $this->db();
+        if (!CorporateActionEngine::hasTable($db, 'family_assets')) {
+            return null;
+        }
+        $stmt = $db->prepare(
+            'SELECT id, name, ticker, status
+             FROM family_assets
+             WHERE id = :aid AND family_id = :fid
+             LIMIT 1'
+        );
+        $stmt->execute([':aid' => $assetId, ':fid' => $familyId]);
+        $row = $stmt->fetch();
+        if (!is_array($row)) {
+            return null;
+        }
+        return [
+            'id'     => (int) $row['id'],
+            'name'   => (string) $row['name'],
+            'ticker' => $row['ticker'] !== null ? (string) $row['ticker'] : null,
+            'status' => (string) ($row['status'] ?? 'ACTIVE'),
+        ];
+    }
+
+    /**
      * @return array<string, mixed>|null
      */
     private function findOwnedSession(int $familyId, int $userId, int $sessionId): ?array
     {
-        $stmt = $this->pdo->prepare(
-            'SELECT id, title, model_mode, total_cost_usd, total_cost_sek, last_message_at, created_at
+        $db = $this->db();
+        $hasCtxCol = CorporateActionEngine::hasColumn($db, 'chat_sessions', 'context_family_asset_id');
+        $ctxSelect = $hasCtxCol ? 'context_family_asset_id' : 'NULL AS context_family_asset_id';
+        $stmt = $db->prepare(
+            "SELECT id, title, model_mode, {$ctxSelect}, total_cost_usd, total_cost_sek, last_message_at, created_at
              FROM chat_sessions
              WHERE id = :sid AND family_id = :fid AND user_id = :uid
-             LIMIT 1'
+             LIMIT 1"
         );
         $stmt->execute([':sid' => $sessionId, ':fid' => $familyId, ':uid' => $userId]);
         $row = $stmt->fetch();
@@ -543,33 +718,63 @@ final class ChatService
     /**
      * @return array<string, mixed>
      */
-    private function createSessionRow(int $familyId, int $userId, string $title, string $modelMode): array
-    {
+    private function createSessionRow(
+        int $familyId,
+        int $userId,
+        string $title,
+        string $modelMode,
+        ?int $contextAssetId = null
+    ): array {
+        $db = $this->db();
         $now = date('Y-m-d H:i:s');
-        $this->pdo->prepare(
-            'INSERT INTO chat_sessions (
-                family_id, user_id, title, model_mode, total_cost_usd, total_cost_sek, last_message_at, created_at, updated_at
-             ) VALUES (
-                :fid, :uid, :title, :mmode, 0.000000, 0.00, :lmsg, :cat, :uat
-             )'
-        )->execute([
-            ':fid'   => $familyId,
-            ':uid'   => $userId,
-            ':title' => $title,
-            ':mmode' => $modelMode,
-            ':lmsg'  => $now,
-            ':cat'   => $now,
-            ':uat'   => $now,
-        ]);
+        $hasCtxCol = CorporateActionEngine::hasColumn($db, 'chat_sessions', 'context_family_asset_id');
+
+        if ($hasCtxCol) {
+            $db->prepare(
+                'INSERT INTO chat_sessions (
+                    family_id, user_id, context_family_asset_id, title, model_mode,
+                    total_cost_usd, total_cost_sek, last_message_at, created_at, updated_at
+                 ) VALUES (
+                    :fid, :uid, :caid, :title, :mmode,
+                    0.000000, 0.00, :lmsg, :cat, :uat
+                 )'
+            )->execute([
+                ':fid'   => $familyId,
+                ':uid'   => $userId,
+                ':caid'  => $contextAssetId,
+                ':title' => $title,
+                ':mmode' => $modelMode,
+                ':lmsg'  => $now,
+                ':cat'   => $now,
+                ':uat'   => $now,
+            ]);
+        } else {
+            $db->prepare(
+                'INSERT INTO chat_sessions (
+                    family_id, user_id, title, model_mode, total_cost_usd, total_cost_sek, last_message_at, created_at, updated_at
+                 ) VALUES (
+                    :fid, :uid, :title, :mmode, 0.000000, 0.00, :lmsg, :cat, :uat
+                 )'
+            )->execute([
+                ':fid'   => $familyId,
+                ':uid'   => $userId,
+                ':title' => $title,
+                ':mmode' => $modelMode,
+                ':lmsg'  => $now,
+                ':cat'   => $now,
+                ':uat'   => $now,
+            ]);
+        }
 
         return [
-            'id'              => (int) $this->pdo->lastInsertId(),
-            'title'           => $title,
-            'model_mode'      => $modelMode,
-            'total_cost_usd'  => '0.000000',
-            'total_cost_sek'  => '0.00',
-            'last_message_at' => $now,
-            'created_at'      => $now,
+            'id'                      => (int) $db->lastInsertId(),
+            'title'                   => $title,
+            'model_mode'              => $modelMode,
+            'context_family_asset_id' => $contextAssetId,
+            'total_cost_usd'          => '0.000000',
+            'total_cost_sek'          => '0.00',
+            'last_message_at'         => $now,
+            'created_at'              => $now,
         ];
     }
 

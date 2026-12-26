@@ -6,6 +6,7 @@ require_once dirname(__DIR__, 3) . '/src/bootstrap.php';
 
 use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantGuard;
+use MinEkonomi\Services\AI\ChatException;
 use MinEkonomi\Services\AI\ChatService;
 
 $method = Response::requireMethod(['GET', 'POST', 'DELETE']);
@@ -25,7 +26,9 @@ try {
         $action = strtolower(trim((string) ($body['action'] ?? 'new')));
         if ($action === 'new') {
             $mode = (string) ($body['model_mode'] ?? 'standard');
-            Response::ok(['session' => $service->createSession($ctx, $mode)], [], 201);
+            $rawCtxAsset = $body['context_asset_id'] ?? $body['context_family_asset_id'] ?? null;
+            $contextAssetId = is_numeric($rawCtxAsset) && (int) $rawCtxAsset > 0 ? (int) $rawCtxAsset : null;
+            Response::ok(['session' => $service->createSession($ctx, $mode, $contextAssetId)], [], 201);
         }
         if ($action === 'delete') {
             $sid = isset($body['session_id']) && is_numeric($body['session_id']) ? (int) $body['session_id'] : null;
@@ -42,6 +45,8 @@ try {
         : (isset($body['session_id']) && is_numeric($body['session_id']) ? (int) $body['session_id'] : null);
     $all = (($_GET['delete_all'] ?? '') === '1') || !empty($body['delete_all']);
     Response::ok($service->deleteSession($ctx, $sid, $all));
+} catch (ChatException $e) {
+    Response::error($e->getMessage(), $e->getHttpStatus(), $e->getErrorCode());
 } catch (InvalidArgumentException $e) {
     Response::error($e->getMessage(), 400, 'INVALID_REQUEST');
 } catch (RuntimeException $e) {

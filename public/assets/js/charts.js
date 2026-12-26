@@ -177,7 +177,7 @@ window.MinEkonomiCharts = (() => {
         toolbar: { show: false },
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
       },
-      colors: PALETTE,
+      colors: monthly.series.map((s, idx) => s.color || PALETTE[idx % PALETTE.length]),
       plotOptions: { bar: { columnWidth: '48%', borderRadius: 3 } },
       dataLabels: { enabled: false },
       series: monthly.series.map((s) => ({
@@ -216,10 +216,21 @@ window.MinEkonomiCharts = (() => {
     const rawSeries = Array.isArray(spec.series) ? spec.series : [];
     if (categories.length === 0 || rawSeries.length === 0) return null;
 
+    // Deterministisk sortering (asc | desc) synkroniserad på första seriens numeriska värde
+    const sortMode = ['asc', 'desc'].includes(String(spec.sort || '').toLowerCase())
+      ? String(spec.sort).toLowerCase()
+      : 'none';
+    const orderIdx = categories.map((_, i) => i);
+    if (sortMode !== 'none' && Array.isArray(rawSeries[0]?.data) && rawSeries[0].data.length === categories.length) {
+      const refVals = rawSeries[0].data.map((v) => (Number.isFinite(Number(v)) ? Number(v) : 0));
+      orderIdx.sort((a, b) => (sortMode === 'asc' ? refVals[a] - refVals[b] : refVals[b] - refVals[a]));
+    }
+    const sortedCategories = orderIdx.map((i) => categories[i]);
+
     if (type === 'donut') {
       const first = rawSeries[0];
       if (!first || !Array.isArray(first.data) || first.data.length !== categories.length) return null;
-      const values = first.data.map(Number);
+      const values = orderIdx.map((i) => Number(first.data[i]));
       if (values.some((v) => !Number.isFinite(v) || v < 0)) return null;
 
       return mount(key, el, {
@@ -230,7 +241,7 @@ window.MinEkonomiCharts = (() => {
           fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
         },
         colors: PALETTE,
-        labels: categories,
+        labels: sortedCategories,
         series: values,
         legend: { position: 'bottom', fontSize: '11px' },
         dataLabels: { enabled: false },
@@ -238,13 +249,17 @@ window.MinEkonomiCharts = (() => {
       });
     }
 
-    const isHorizontal = type === 'horizontal_bar';
+    const isHorizontal = type === 'horizontal_bar' || Boolean(spec.horizontal);
+    const isStacked = Boolean(spec.stacked) && type !== 'donut';
     const apexType = isHorizontal ? 'bar' : type;
     const validSeries = rawSeries
       .filter((s) => s && Array.isArray(s.data) && s.data.length === categories.length)
       .map((s) => ({
         name: String(s.name || 'Värde'),
-        data: s.data.map((v) => (Number.isFinite(Number(v)) ? Number(v) : 0)),
+        data: orderIdx.map((i) => {
+          const n = Number(s.data[i]);
+          return Number.isFinite(n) ? n : 0;
+        }),
       }));
     if (validSeries.length === 0) return null;
 
@@ -252,6 +267,7 @@ window.MinEkonomiCharts = (() => {
       chart: {
         height: 230,
         type: apexType,
+        stacked: isStacked,
         toolbar: { show: false },
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
       },
@@ -259,7 +275,7 @@ window.MinEkonomiCharts = (() => {
       plotOptions: {
         bar: {
           horizontal: isHorizontal,
-          borderRadius: 3,
+          borderRadius: isStacked ? 1 : 3,
           columnWidth: '52%',
           barHeight: '62%',
         },
@@ -268,7 +284,7 @@ window.MinEkonomiCharts = (() => {
       dataLabels: { enabled: false },
       series: validSeries,
       xaxis: {
-        categories,
+        categories: sortedCategories,
         axisBorder: { show: false },
         axisTicks: { show: false },
         labels: {

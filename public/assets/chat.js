@@ -1,9 +1,11 @@
 'use strict';
 
 /**
- * Min Ekonomi — AI-Chatt (/chat & global slide-over drawer, Fas 1.5, v1.0.0)
- * XSS-säker Markdown-rendering, upp till 4 inline ApexCharts per svar,
- * klickbara uppföljningsfrågor och 3-läges modellväljare (Snabb / Standard / Djupanalys).
+ * Min Ekonomi — AI-Chatt (/chat & global slide-over drawer, Fas 2.1d, v2.0.0)
+ * XSS-säker GFM Markdown-rendering (tabeller, rubriker, listor),
+ * inline `[[CHART:i]]`-placering (ApexCharts med stacked/horizontal/sort),
+ * kopiera svar / kopiera hela chatten (Markdown), auto-växande Shift+Enter-textarea,
+ * bolagskontext-pill (`context_asset_id`) och 3-läges modellväljare.
  */
 window.MinEkonomiChat = (() => {
   const MODE_OPTIONS = [
@@ -20,6 +22,8 @@ window.MinEkonomiChat = (() => {
     messages: [],
     modelMode: 'standard',
     contextFilters: {},
+    contextAsset: null, // null | { id, name, ticker }
+    clearContextPending: false,
     loading: false,
     sending: false,
     draft: '',
@@ -37,20 +41,107 @@ window.MinEkonomiChat = (() => {
   }
 
   /**
-   * Strikt XSS-säker Markdown-renderare.
-   * Escape:ar ALL HTML först och tillåter enbart säkra konstruktioner:
-   * p, ul, ol, li, strong, em, code, br.
+   * Strikt XSS-säker inline-formatering: escapar ALL HTML först.
+   */
+  function formatInlineMarkdown(rawText) {
+    const escaped = esc(String(rawText || ''));
+    return escaped
+      .replace(/`([^`]+)`/g, '<code class="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-800">$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong class="font-semibold text-slate-900">$1</strong>')
+      .replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+  }
+
+  function splitMarkdownTableCells(line) {
+    let trimmed = String(line || '').trim();
+    if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+    return trimmed.split('|').map((c) => c.trim());
+  }
+
+  function isMarkdownTableSeparator(line) {
+    const trimmed = String(line || '').trim();
+    if (!trimmed.includes('|') || !trimmed.includes('-')) return false;
+    const cells = splitMarkdownTableCells(trimmed);
+    if (cells.length === 0) return false;
+    return cells.every((c) => /^:?-{2,}:?$/.test(c));
+  }
+
+  function parseTableAlignments(separatorLine) {
+    return splitMarkdownTableCells(separatorLine).map((cell) => {
+      const startsColon = cell.startsWith(':');
+      const endsColon = cell.endsWith(':');
+      if (startsColon && endsColon) return 'center';
+      if (endsColon) return 'right';
+      return 'left';
+    });
+  }
+
+  function looksNumericCell(rawCell) {
+    const c = String(rawCell || '').trim();
+    if (c === '' || c === '—' || c === '-' || c === '–') return false;
+    return /^[−+\-]?\d[\d\s\u00A0.,]*\s*(%|kr|SEK|USD|EUR|DKK|NOK|MSEK|pp|st)?$/i.test(c);
+  }
+
+  function renderMarkdownTableHTML(headerLine, separatorLine, bodyLines) {
+    const headers = splitMarkdownTableCells(headerLine);
+    const alignments = parseTableAlignments(separatorLine);
+    const colCount = Math.max(headers.length, alignments.length);
+
+    // Auto-högerjustera kolumner där majoriteten av cellerna är numeriska om ingen explicit alignment angetts
+    const colIsNumeric = Array.from({ length: colCount }, (_, idx) => {
+      if (bodyLines.length === 0) return false;
+      let numCount = 0;
+      bodyLines.forEach((rowLine) => {
+        const cells = splitMarkdownTableCells(rowLine);
+        if (looksNumericCell(cells[idx])) numCount++;
+      });
+      return numCount > 0 && numCount >= Math.ceil(bodyLines.length / 2);
+    });
+
+    const alignClass = (idx) => {
+      const a = alignments[idx] || 'left';
+      if (a === 'right' || (a === 'left' && colIsNumeric[idx])) return 'text-right tabular-nums';
+      if (a === 'center') return 'text-center';
+      return 'text-left';
+    };
+
+    const headCells = Array.from({ length: colCount }, (_, idx) => {
+      const cellText = headers[idx] ?? '';
+      return `<th scope="col" class="px-2.5 py-2 text-[11px] font-semibold uppercase tracking-wide text-slate-600 whitespace-nowrap ${alignClass(idx)}">${formatInlineMarkdown(cellText)}</th>`;
+    }).join('');
+
+    const bodyRows = bodyLines
+      .map((rowLine) => {
+        const cells = splitMarkdownTableCells(rowLine);
+        const tds = Array.from({ length: colCount }, (_, idx) => {
+          const cellText = cells[idx] ?? '';
+          return `<td class="px-2.5 py-1.5 text-xs text-slate-700 align-top ${alignClass(idx)}">${formatInlineMarkdown(cellText)}</td>`;
+        }).join('');
+        return `<tr class="even:bg-slate-50/60 hover:bg-teal-50/30 transition-colors">${tds}</tr>`;
+      })
+      .join('');
+
+    return `
+      <div class="my-2.5 max-w-full overflow-x-auto rounded-lg border border-slate-200">
+        <table class="min-w-full border-collapse text-left">
+          <thead class="border-b border-slate-200 bg-slate-50">
+            <tr>${headCells}</tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 bg-white">${bodyRows}</tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  /**
+   * Strikt XSS-säker Markdown-renderare med stöd för GFM-tabeller, rubriker, listor och inline-kod.
+   * All text HTML-escapas i `formatInlineMarkdown` / `esc` före HTML-taggar skapas.
    */
   function renderSafeMarkdown(rawText) {
-    const escaped = esc(rawText || '');
-    const formatInline = (line) => line
-      .replace(/`([^`]+)`/g, '<code class="rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] text-slate-800">$1</code>')
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
-
-    const lines = escaped.replace(/\r\n/g, '\n').split('\n');
+    const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
     const html = [];
     let listType = null;
+    let i = 0;
 
     const closeList = () => {
       if (listType) {
@@ -59,12 +150,44 @@ window.MinEkonomiChat = (() => {
       }
     };
 
-    for (const line of lines) {
+    while (i < lines.length) {
+      const line = lines[i];
       const trimmed = line.trim();
-      if (trimmed === '') {
+
+      // GFM-tabell: rubrikrad med | följt av separatorrad | --- |
+      if (trimmed.includes('|') && i + 1 < lines.length && isMarkdownTableSeparator(lines[i + 1])) {
         closeList();
+        const headerLine = line;
+        const sepLine = lines[i + 1];
+        const bodyLines = [];
+        let j = i + 2;
+        while (j < lines.length) {
+          const nextTrim = lines[j].trim();
+          if (nextTrim === '' || !nextTrim.includes('|') || isMarkdownTableSeparator(lines[j])) {
+            break;
+          }
+          bodyLines.push(lines[j]);
+          j++;
+        }
+        html.push(renderMarkdownTableHTML(headerLine, sepLine, bodyLines));
+        i = j;
         continue;
       }
+
+      if (trimmed === '') {
+        closeList();
+        i++;
+        continue;
+      }
+
+      const hMatch = trimmed.match(/^#{1,4}\s+(.*)$/);
+      if (hMatch) {
+        closeList();
+        html.push(`<p class="pt-1 font-semibold text-slate-900 break-words">${formatInlineMarkdown(hMatch[1])}</p>`);
+        i++;
+        continue;
+      }
+
       const ulMatch = trimmed.match(/^[-•*]\s+(.*)$/);
       const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
       if (ulMatch) {
@@ -73,24 +196,179 @@ window.MinEkonomiChat = (() => {
           html.push('<ul class="list-disc pl-5 space-y-1 text-slate-800">');
           listType = 'ul';
         }
-        html.push(`<li>${formatInline(ulMatch[1])}</li>`);
+        html.push(`<li>${formatInlineMarkdown(ulMatch[1])}</li>`);
       } else if (olMatch) {
         if (listType !== 'ol') {
           closeList();
           html.push('<ol class="list-decimal pl-5 space-y-1 text-slate-800">');
           listType = 'ol';
         }
-        html.push(`<li>${formatInline(olMatch[1])}</li>`);
+        html.push(`<li>${formatInlineMarkdown(olMatch[1])}</li>`);
       } else {
         closeList();
-        html.push(`<p class="leading-relaxed">${formatInline(trimmed)}</p>`);
+        html.push(`<p class="leading-relaxed break-words">${formatInlineMarkdown(trimmed)}</p>`);
       }
+      i++;
     }
+
     closeList();
     return html.join('');
   }
 
-  async function loadHistory(sessionId = null) {
+  function renderChartCardHTML(chartSpec, chartDomId) {
+    const badges = [];
+    if (chartSpec.stacked) badges.push('Staplad');
+    if (chartSpec.type === 'horizontal_bar' || chartSpec.horizontal) badges.push('Liggande');
+    if (chartSpec.sort === 'desc') badges.push('Sorterad ↓');
+    else if (chartSpec.sort === 'asc') badges.push('Sorterad ↑');
+    const badgeText = badges.length > 0 ? badges.join(' · ') : 'ApexCharts';
+
+    return `
+      <div class="my-2 rounded-lg border border-slate-200 bg-slate-50/50 p-3 min-w-0 max-w-full overflow-hidden">
+        <div class="mb-1 flex items-start justify-between gap-2">
+          <div class="text-[11px] font-semibold text-slate-700 break-words">${esc(chartSpec.title || 'Diagram')}</div>
+          <span class="shrink-0 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-500">${esc(badgeText)}</span>
+        </div>
+        <div id="${chartDomId}" class="min-h-[220px] w-full max-w-full overflow-hidden"></div>
+      </div>
+    `;
+  }
+
+  function renderAssistantBodyWithInlineCharts(message, mIdx) {
+    const raw = String(message.content || '');
+    const charts = Array.isArray(message.charts) ? message.charts.slice(0, 4) : [];
+    const renderedIdx = new Set();
+
+    const parts = raw.split(/(\[\[CHART:\d+\]\])/g);
+    const fragments = [];
+
+    for (const part of parts) {
+      const match = part.match(/^\[\[CHART:(\d+)\]\]$/);
+      if (match) {
+        const idx = Number(match[1]);
+        if (charts[idx]) {
+          renderedIdx.add(idx);
+          fragments.push(renderChartCardHTML(charts[idx], `chat-chart-${mIdx}-${idx}`));
+        }
+      } else if (part.trim() !== '') {
+        fragments.push(`<div class="space-y-1.5 min-w-0">${renderSafeMarkdown(part)}</div>`);
+      }
+    }
+
+    // Bakåtkompatibilitet: visa orefererade diagram under texten
+    charts.forEach((ch, idx) => {
+      if (!renderedIdx.has(idx)) {
+        fragments.push(renderChartCardHTML(ch, `chat-chart-${mIdx}-${idx}`));
+      }
+    });
+
+    return fragments.join('');
+  }
+
+  function formatMessageForClipboard(message) {
+    const raw = String(message.content || '');
+    const charts = Array.isArray(message.charts) ? message.charts.slice(0, 4) : [];
+    const used = new Set();
+
+    let out = raw.replace(/\[\[CHART:(\d+)\]\]/g, (_, idxStr) => {
+      const idx = Number(idxStr);
+      if (!charts[idx]) return '';
+      used.add(idx);
+      return `[Diagram: ${charts[idx].title || 'Diagram'}]`;
+    });
+
+    const trailing = [];
+    charts.forEach((ch, idx) => {
+      if (!used.has(idx)) {
+        trailing.push(`[Diagram: ${ch.title || 'Diagram'}]`);
+      }
+    });
+    if (trailing.length > 0) {
+      out = `${out.trim()}\n\n${trailing.join('\n')}`;
+    }
+
+    return out.replace(/\n{3,}/g, '\n\n').trim();
+  }
+
+  function formatFullChatAsMarkdown() {
+    const title = state.activeSession?.title || 'AI-konversation';
+    const focusLine = state.contextAsset
+      ? `Fokusbolag: ${state.contextAsset.name}${state.contextAsset.ticker ? ` (${state.contextAsset.ticker})` : ''}`
+      : null;
+    const lines = [`# ${title}`];
+    if (focusLine) lines.push(focusLine);
+    lines.push(`Exporterad: ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`, '');
+
+    state.messages.forEach((m) => {
+      const time = m.created_at ? String(m.created_at).slice(11, 16) : '';
+      if (String(m.role).toUpperCase() === 'USER') {
+        lines.push(`**Du**${time ? ` (${time})` : ''}:`);
+        lines.push(String(m.content || '').trim());
+        lines.push('');
+      } else {
+        const meta = [time, m.model_mode || 'standard'].filter(Boolean).join(' · ');
+        lines.push(`**Min Ekonomi AI**${meta ? ` (${meta})` : ''}:`);
+        lines.push(formatMessageForClipboard(m));
+        lines.push('');
+      }
+    });
+
+    return lines.join('\n').trim();
+  }
+
+  async function copyToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fallback nedan
+      }
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', 'readonly');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
+
+  function flashCopied(btn, label = '✓ Kopierad') {
+    if (!btn) return;
+    const orig = btn.getAttribute('data-orig-text') || btn.textContent;
+    if (!btn.getAttribute('data-orig-text')) {
+      btn.setAttribute('data-orig-text', orig);
+    }
+    const prev = Number(btn.getAttribute('data-copy-timer') || 0);
+    if (prev) window.clearTimeout(prev);
+    btn.textContent = label;
+    btn.classList.add('text-emerald-700', 'border-emerald-200', 'bg-emerald-50');
+    const tid = window.setTimeout(() => {
+      btn.textContent = orig;
+      btn.classList.remove('text-emerald-700', 'border-emerald-200', 'bg-emerald-50');
+      btn.removeAttribute('data-copy-timer');
+    }, 2000);
+    btn.setAttribute('data-copy-timer', String(tid));
+  }
+
+  function autoResizeTextarea(el) {
+    if (!el) return;
+    el.style.height = 'auto';
+    const next = Math.min(el.scrollHeight, 160);
+    el.style.height = `${Math.max(40, next)}px`;
+    el.style.overflowY = el.scrollHeight > 160 ? 'auto' : 'hidden';
+  }
+
+  async function loadHistory(sessionId = null, preserveContextAsset = false) {
     state.loading = true;
     render();
     try {
@@ -100,6 +378,10 @@ window.MinEkonomiChat = (() => {
       state.sessions = d.sessions || [];
       state.activeSession = d.active_session || null;
       state.messages = d.messages || [];
+      if (!preserveContextAsset) {
+        state.contextAsset = d.active_session?.context_asset || null;
+        state.clearContextPending = false;
+      }
       if (state.activeSession?.model_mode && ['fast', 'standard', 'deep'].includes(state.activeSession.model_mode)) {
         state.modelMode = state.activeSession.model_mode;
       }
@@ -122,17 +404,28 @@ window.MinEkonomiChat = (() => {
     render();
 
     try {
+      const payload = {
+        session_id: state.activeSession?.id || null,
+        model_mode: state.modelMode,
+        user_message: text,
+        context_filters: state.contextFilters || {},
+      };
+      if (state.clearContextPending) {
+        payload.clear_context_asset = true;
+        payload.context_asset_id = null;
+      } else if (state.contextAsset?.id) {
+        payload.context_asset_id = Number(state.contextAsset.id);
+      }
+
       const res = await window.MinEkonomiApp.apiFetch('/api/chat/send.php', {
         method: 'POST',
-        body: {
-          session_id: state.activeSession?.id || null,
-          model_mode: state.modelMode,
-          user_message: text,
-          context_filters: state.contextFilters || {},
-        },
+        body: payload,
       });
       const d = res.data || {};
       state.activeSession = d.session || state.activeSession;
+      state.contextAsset = d.session?.context_asset || (state.clearContextPending ? null : state.contextAsset);
+      state.clearContextPending = false;
+
       if (d.user_message) state.messages.push(d.user_message);
       if (d.assistant_message) state.messages.push(d.assistant_message);
       if (d.session) {
@@ -153,17 +446,24 @@ window.MinEkonomiChat = (() => {
     }
   }
 
-  async function startNewChat() {
+  async function startNewChat(contextAssetOverride = undefined) {
+    const nextAsset = contextAssetOverride !== undefined ? contextAssetOverride : state.contextAsset;
     try {
+      const body = { action: 'new', model_mode: state.modelMode };
+      if (nextAsset?.id) {
+        body.context_asset_id = Number(nextAsset.id);
+      }
       const res = await window.MinEkonomiApp.apiFetch('/api/chat/history.php', {
         method: 'POST',
-        body: { action: 'new', model_mode: state.modelMode },
+        body,
       });
       const sess = res.data?.session;
       if (sess) {
         state.sessions.unshift(sess);
         state.activeSession = sess;
         state.messages = [];
+        state.contextAsset = sess.context_asset || nextAsset || null;
+        state.clearContextPending = false;
       }
       render();
     } catch (err) {
@@ -196,12 +496,20 @@ window.MinEkonomiChat = (() => {
     }
 
     if (state.messages.length === 0) {
-      const starters = [
-        'Hur ligger vi till mot årets budget hittills?',
-        'Vilka utgiftskategorier avviker mest från budget?',
-        'Hur ser vår sparkvot och likviditet ut just nu?',
-        'Sammanfatta våra största innehav i portföljen.',
-      ];
+      const ca = state.contextAsset;
+      const starters = ca
+        ? [
+            `Sammanfatta senaste kvartalsrapporten och värderingsbanden för ${ca.name}.`,
+            `Vilka är de största riskerna och möjligheterna i ${ca.name} just nu?`,
+            `Hur påverkar de senaste nyheterna vår syn på ${ca.name}?`,
+            `Jämför ${ca.name} mot övriga innehav i familjens portfölj.`,
+          ]
+        : [
+            'Hur ligger vi till mot årets budget hittills?',
+            'Vilka utgiftskategorier avviker mest från budget?',
+            'Vilka aktier handlas i Negativ eller Positiv värderingszon just nu?',
+            'Sammanfatta våra största innehav i portföljen med 1M-utveckling och RSI.',
+          ];
       return `
         <div class="flex flex-1 flex-col items-center justify-center p-6 text-center">
           <div class="flex h-11 w-11 items-center justify-center rounded-xl border border-indigo-100 bg-indigo-50 text-indigo-600">
@@ -209,9 +517,13 @@ window.MinEkonomiChat = (() => {
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
             </svg>
           </div>
-          <h3 class="mt-3 text-sm font-semibold text-slate-900">Fråga om familjens ekonomi</h3>
+          <h3 class="mt-3 text-sm font-semibold text-slate-900">
+            ${ca ? `Fråga om ${esc(ca.name)}` : 'Fråga om familjens ekonomi & portfölj'}
+          </h3>
           <p class="mt-1 max-w-sm text-xs text-slate-500">
-            Svar baseras enbart på deterministiskt beräknade nyckeltal (Zero AI Math). Kontonummer och personnummer skickas aldrig till AI.
+            ${ca
+              ? 'AI har direkt tillgång till bolagets senaste 6-sektionsrapport, värderingsspann, 5 senaste nyheter och kopplade certifikat.'
+              : 'Svar baseras enbart på deterministiskt beräknade nyckeltal (Zero AI Math), familjens AI-baskontext och portföljens värderingsband.'}
           </p>
           <div class="mt-4 flex flex-wrap justify-center gap-2 max-w-md">
             ${starters.map((q) => `
@@ -230,34 +542,27 @@ window.MinEkonomiChat = (() => {
       if (isUser) {
         return `
           <div class="flex justify-end">
-            <div class="max-w-[85%] rounded-2xl rounded-br-sm bg-teal-700 px-4 py-2.5 text-xs leading-relaxed text-white">
-              ${esc(m.content)}
-            </div>
+            <div class="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm bg-teal-700 px-4 py-2.5 text-xs leading-relaxed text-white">${esc(m.content)}</div>
           </div>
         `;
       }
-      const charts = Array.isArray(m.charts) ? m.charts.slice(0, 4) : [];
       const followUps = Array.isArray(m.follow_up_suggestions) ? m.follow_up_suggestions.slice(0, 4) : [];
       const costText = formatCostBadge(m.cost_usd, m.cost_sek);
       const isLast = mIdx === state.messages.length - 1;
 
       return `
         <div class="space-y-2.5">
-          <div class="rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-4 py-3 text-xs text-slate-800 space-y-2">
-            ${renderSafeMarkdown(m.content)}
-            ${charts.length > 0 ? `
-              <div class="pt-2 space-y-3">
-                ${charts.map((ch, cIdx) => `
-                  <div class="rounded-lg border border-slate-200 bg-slate-50/50 p-3">
-                    <div class="mb-1 text-[11px] font-semibold text-slate-700">${esc(ch.title || 'Diagram')}</div>
-                    <div id="chat-chart-${mIdx}-${cIdx}" class="min-h-[220px]"></div>
-                  </div>
-                `).join('')}
-              </div>
-            ` : ''}
-            <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px] text-slate-400">
+          <div class="rounded-2xl rounded-bl-sm border border-slate-200 bg-white px-4 py-3 text-xs text-slate-800 space-y-2 min-w-0">
+            ${renderAssistantBodyWithInlineCharts(m, mIdx)}
+            <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[10px] text-slate-400">
               <span>${esc(m.model_mode || 'standard')} · krypterad historik</span>
-              ${costText ? `<span class="tabular-nums">${esc(costText)}</span>` : ''}
+              <div class="flex items-center gap-2">
+                ${costText ? `<span class="tabular-nums">${esc(costText)}</span>` : ''}
+                <button type="button" data-copy-msg="${mIdx}"
+                  class="rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900">
+                  Kopiera svar
+                </button>
+              </div>
             </div>
           </div>
 
@@ -273,26 +578,40 @@ window.MinEkonomiChat = (() => {
           ` : ''}
         </div>
       `;
-    }).join('') + (state.sending ? '<div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-500 animate-pulse">Analyserar ekonomidata…</div>' : '');
+    }).join('') + (state.sending ? '<div class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-500 animate-pulse">Analyserar ekonomi- &amp; portföljdata…</div>' : '');
   }
 
   function renderMainChatPane() {
     const sessCost = state.activeSession ? formatCostBadge(state.activeSession.total_cost_usd, state.activeSession.total_cost_sek) : '';
+    const ca = state.contextAsset;
 
     return `
       <div class="flex flex-col h-full min-h-0">
         <!-- Kontrollrad -->
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-2.5 shrink-0">
-          <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
-            ${MODE_OPTIONS.map(([val, lbl]) => `
-              <button type="button" data-chat-mode="${val}"
-                class="rounded-md px-2.5 py-1 font-semibold transition-colors ${state.modelMode === val ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:text-slate-900'}">
-                ${lbl}
-              </button>
-            `).join('')}
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
+              ${MODE_OPTIONS.map(([val, lbl]) => `
+                <button type="button" data-chat-mode="${val}"
+                  class="rounded-md px-2.5 py-1 font-semibold transition-colors ${state.modelMode === val ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:text-slate-900'}">
+                  ${lbl}
+                </button>
+              `).join('')}
+            </div>
+            ${ca ? `
+              <span class="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-800" title="AI har tillgång till bolagets 6-sektionsrapport, värderingsspann och 5 senaste nyheter">
+                <span>Fokus: ${esc(ca.name)}${ca.ticker ? ` (${esc(ca.ticker)})` : ''}</span>
+                <button type="button" data-clear-context-asset aria-label="Ta bort bolagsfokus" class="rounded-full px-1 text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900">✕</button>
+              </span>
+            ` : ''}
           </div>
           <div class="flex items-center gap-2">
             ${sessCost ? `<span class="text-[10px] tabular-nums text-slate-400" title="Total AI-kostnad för denna chatt">${esc(sessCost)}</span>` : ''}
+            ${state.messages.length > 0 ? `
+              <button type="button" data-copy-chat title="Kopiera hela konversationen som Markdown" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50">
+                Kopiera chatt (Markdown)
+              </button>
+            ` : ''}
             <button type="button" data-chat-new class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50">
               + Ny chatt
             </button>
@@ -304,11 +623,11 @@ window.MinEkonomiChat = (() => {
           ${renderMessages()}
         </div>
 
-        <!-- Inmatningsfält -->
+        <!-- Inmatningsfält (auto-växande Shift+Enter) -->
         <form data-chat-form class="border-t border-slate-200 bg-white p-3 shrink-0">
           <div class="flex gap-2">
-            <textarea data-chat-input rows="2" placeholder="Ställ en fråga om budget, kassaflöde, konton eller portfölj…"
-              class="flex-1 resize-none rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20">${esc(state.draft)}</textarea>
+            <textarea data-chat-input rows="1" placeholder="${ca ? `Fråga om ${esc(ca.name)} (Shift+Enter för ny rad)…` : 'Ställ en fråga om budget, kassaflöde, aktier eller rapporter (Shift+Enter för ny rad)…'}"
+              class="flex-1 min-h-[40px] max-h-[160px] resize-none rounded-lg border border-slate-300 px-3 py-2 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20">${esc(state.draft)}</textarea>
             <button type="submit" ${state.sending ? 'disabled' : ''}
               class="self-end rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50">
               ${state.sending ? 'Skickar…' : 'Skicka'}
@@ -340,11 +659,15 @@ window.MinEkonomiChat = (() => {
             <div class="flex-1 overflow-y-auto divide-y divide-slate-100">
               ${state.sessions.length === 0 ? '<div class="p-4 text-xs text-slate-400">Inga sparade chattar ännu.</div>' : state.sessions.map((s) => {
                 const active = Number(state.activeSession?.id) === Number(s.id);
+                const sAsset = s.context_asset || null;
                 return `
                   <div class="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs cursor-pointer ${active ? 'bg-indigo-50/70' : 'hover:bg-slate-50'}" data-chat-session="${s.id}">
                     <div class="min-w-0 flex-1">
                       <div class="truncate font-medium ${active ? 'text-indigo-900' : 'text-slate-800'}">${esc(s.title)}</div>
-                      <div class="text-[10px] tabular-nums text-slate-400">${esc(formatCostBadge(s.total_cost_usd, s.total_cost_sek) || '0,00 kr')}</div>
+                      <div class="flex items-center gap-1.5 text-[10px] text-slate-400">
+                        <span class="tabular-nums">${esc(formatCostBadge(s.total_cost_usd, s.total_cost_sek) || '0,00 kr')}</span>
+                        ${sAsset ? `<span class="truncate rounded bg-indigo-50 px-1 text-indigo-700">${esc(sAsset.ticker || sAsset.name)}</span>` : ''}
+                      </div>
                     </div>
                     <button type="button" data-chat-del="${s.id}" title="Radera chatt" class="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600">✕</button>
                   </div>
@@ -387,7 +710,26 @@ window.MinEkonomiChat = (() => {
       });
     });
     c.querySelectorAll('[data-chat-new]').forEach((btn) => {
-      btn.addEventListener('click', () => startNewChat());
+      btn.addEventListener('click', () => startNewChat(null));
+    });
+    c.querySelector('[data-clear-context-asset]')?.addEventListener('click', () => {
+      state.contextAsset = null;
+      state.clearContextPending = true;
+      render();
+      window.MinEkonomiApp.toast('Bolagsfokus borttaget — chatten använder nu bred familjekontext.', 'info');
+    });
+    c.querySelectorAll('[data-copy-msg]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const idx = Number(btn.getAttribute('data-copy-msg'));
+        const msg = state.messages[idx];
+        if (!msg) return;
+        const ok = await copyToClipboard(formatMessageForClipboard(msg));
+        if (ok) flashCopied(btn, '✓ Kopierad');
+      });
+    });
+    c.querySelector('[data-copy-chat]')?.addEventListener('click', async (e) => {
+      const ok = await copyToClipboard(formatFullChatAsMarkdown());
+      if (ok) flashCopied(e.currentTarget, '✓ Kopierad');
     });
     c.querySelectorAll('[data-chat-suggestion]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -399,7 +741,7 @@ window.MinEkonomiChat = (() => {
       row.addEventListener('click', (e) => {
         if (e.target.closest('[data-chat-del]')) return;
         const sid = Number(row.getAttribute('data-chat-session'));
-        if (sid > 0) loadHistory(sid);
+        if (sid > 0) loadHistory(sid, false);
       });
     });
     c.querySelectorAll('[data-chat-del]').forEach((btn) => {
@@ -410,34 +752,85 @@ window.MinEkonomiChat = (() => {
       });
     });
     const input = c.querySelector('[data-chat-input]');
-    input?.addEventListener('input', (e) => {
-      state.draft = e.target.value;
-    });
-    input?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        sendQuestion();
-      }
-    });
+    if (input) {
+      autoResizeTextarea(input);
+      input.addEventListener('input', (e) => {
+        state.draft = e.target.value;
+        autoResizeTextarea(e.target);
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          sendQuestion();
+        }
+      });
+    }
     c.querySelector('[data-chat-form]')?.addEventListener('submit', (e) => {
       e.preventDefault();
       sendQuestion();
     });
   }
 
-  function mountFullPage(container, contextFilters = {}) {
+  function parseMountOptions(rawOpts = {}) {
+    if (!rawOpts || typeof rawOpts !== 'object') {
+      return { contextFilters: {}, contextAsset: null };
+    }
+    const assetId = rawOpts.contextAssetId ?? rawOpts.context_asset_id ?? null;
+    if (assetId && Number(assetId) > 0) {
+      return {
+        contextFilters: rawOpts.contextFilters && typeof rawOpts.contextFilters === 'object' ? rawOpts.contextFilters : {},
+        contextAsset: {
+          id: Number(assetId),
+          name: String(rawOpts.contextAssetName || rawOpts.context_asset_name || `Bolag #${assetId}`),
+          ticker: rawOpts.contextAssetTicker || rawOpts.context_asset_ticker || null,
+        },
+      };
+    }
+    return {
+      contextFilters: rawOpts.contextFilters && typeof rawOpts.contextFilters === 'object' ? rawOpts.contextFilters : rawOpts,
+      contextAsset: null,
+    };
+  }
+
+  function mountFullPage(container, rawOpts = {}) {
+    const { contextFilters, contextAsset } = parseMountOptions(rawOpts);
     state.mode = 'full';
     state.container = container;
-    state.contextFilters = contextFilters || {};
-    loadHistory(state.activeSession?.id || null);
+    state.contextFilters = contextFilters;
+    if (contextAsset) {
+      state.contextAsset = contextAsset;
+      state.clearContextPending = false;
+      loadHistory(null, true);
+      return;
+    }
+    loadHistory(state.activeSession?.id || null, false);
   }
 
-  function mountDrawer(container, contextFilters = {}) {
+  function mountDrawer(container, rawOpts = {}) {
+    const { contextFilters, contextAsset } = parseMountOptions(rawOpts);
     state.mode = 'drawer';
     state.container = container;
-    state.contextFilters = contextFilters || {};
-    loadHistory(state.activeSession?.id || null);
+    state.contextFilters = contextFilters;
+
+    if (contextAsset) {
+      // Fokusläge från "Fråga AI om detta bolag": rensa gammal tråd så AI fokuserar rent på valt bolag
+      state.contextAsset = contextAsset;
+      state.clearContextPending = false;
+      state.activeSession = null;
+      state.messages = [];
+      state.loading = false;
+      render();
+      return;
+    }
+
+    loadHistory(state.activeSession?.id || null, false);
   }
 
-  return { mountFullPage, mountDrawer };
+  function openDrawer(options = {}) {
+    if (window.MinEkonomiApp?.openChatDrawer) {
+      window.MinEkonomiApp.openChatDrawer(options);
+    }
+  }
+
+  return { mountFullPage, mountDrawer, openDrawer };
 })();

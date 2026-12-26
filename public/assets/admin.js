@@ -48,6 +48,11 @@ window.MinEkonomiAdmin = (() => {
     lastRecategorizeResult: null,
     aiUsageData: null,
     aiUsageMonths: 6,
+    aiUsageError: null,
+    aiContextData: null,
+    aiContextDraft: null,
+    aiContextError: null,
+    aiContextSaving: false,
     invSubTab: 'assets', // assets | hierarchy | sectors | market | reports
     invAssets: [],
     invHierarchy: { unlinked_candidates: [], linked_children: [], parent_options: [] },
@@ -137,8 +142,38 @@ window.MinEkonomiAdmin = (() => {
         const res = await window.MinEkonomiApp.apiFetch('/api/family/members.php');
         state.membersData = res.data;
       } else if (state.activeTab === 'ai-usage') {
-        const res = await window.MinEkonomiApp.apiFetch(`/api/admin/ai-usage.php?months=${encodeURIComponent(String(state.aiUsageMonths || 6))}`);
-        state.aiUsageData = res.data;
+        const requests = [
+          window.MinEkonomiApp.apiFetch(`/api/admin/ai-usage.php?months=${encodeURIComponent(String(state.aiUsageMonths || 6))}`),
+        ];
+        if (isFamilyAdmin()) {
+          requests.push(window.MinEkonomiApp.apiFetch('/api/admin/ai-context.php'));
+        }
+        const results = await Promise.allSettled(requests);
+        const usageRes = results[0];
+        if (usageRes.status === 'fulfilled') {
+          state.aiUsageData = usageRes.value?.data || null;
+          state.aiUsageError = null;
+        } else {
+          state.aiUsageError = {
+            message: usageRes.reason?.message || 'Kunde inte ladda AI-användningsdata.',
+            errorId: usageRes.reason?.errorId || null,
+          };
+        }
+        if (isFamilyAdmin() && results[1]) {
+          const ctxRes = results[1];
+          if (ctxRes.status === 'fulfilled') {
+            state.aiContextData = ctxRes.value?.data || null;
+            if (state.aiContextDraft === null) {
+              state.aiContextDraft = state.aiContextData?.ai_base_context || '';
+            }
+            state.aiContextError = null;
+          } else {
+            state.aiContextError = {
+              message: ctxRes.reason?.message || 'Kunde inte ladda familjens AI-baskontext.',
+              errorId: ctxRes.reason?.errorId || null,
+            };
+          }
+        }
       } else if (state.activeTab === 'investments-registry') {
         const erParams = new URLSearchParams();
         if (state.invEasyReadFilter?.year) erParams.set('year', String(state.invEasyReadFilter.year));
@@ -314,6 +349,56 @@ window.MinEkonomiAdmin = (() => {
       state.aiUsageMonths = Number(e.target.value) || 6;
       loadTabData(container);
     });
+    const aiCtxInput = document.getElementById('admin-ai-context-input');
+    if (aiCtxInput) {
+      const updateCtxCounter = () => {
+        const val = aiCtxInput.value || '';
+        state.aiContextDraft = val;
+        const maxLen = Number(state.aiContextData?.max_length || 4000);
+        const len = Array.from(val).length;
+        const counter = document.getElementById('admin-ai-context-counter');
+        const warn = document.getElementById('admin-ai-context-warning');
+        const saveBtn = document.getElementById('admin-ai-context-save-btn');
+        if (counter) {
+          counter.textContent = `${len.toLocaleString('sv-SE').replace(/ /g, '\u00A0')} / ${maxLen.toLocaleString('sv-SE').replace(/ /g, '\u00A0')} tecken`;
+          counter.className = `text-[11px] tabular-nums font-medium ${len > maxLen ? 'text-rose-600' : (len > maxLen * 0.9 ? 'text-amber-600' : 'text-slate-500')}`;
+        }
+        if (warn) {
+          warn.classList.toggle('hidden', len <= maxLen);
+        }
+        if (saveBtn) {
+          saveBtn.disabled = state.aiContextSaving || len > maxLen;
+        }
+      };
+      aiCtxInput.addEventListener('input', updateCtxCounter);
+    }
+    document.getElementById('admin-ai-context-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (state.aiContextSaving) return;
+      const maxLen = Number(state.aiContextData?.max_length || 4000);
+      const val = String(state.aiContextDraft ?? document.getElementById('admin-ai-context-input')?.value ?? '');
+      if (Array.from(val).length > maxLen) {
+        window.MinEkonomiApp.toast(`AI-baskontexten får vara högst ${maxLen} tecken.`, 'error');
+        return;
+      }
+      state.aiContextSaving = true;
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/admin/ai-context.php', {
+          method: 'POST',
+          body: { ai_base_context: val },
+        });
+        state.aiContextData = res?.data || state.aiContextData;
+        state.aiContextDraft = state.aiContextData?.ai_base_context || '';
+        state.aiContextError = null;
+        window.MinEkonomiApp.toast(res?.data?.message || 'Familjens AI-baskontext sparades.', 'success');
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara AI-baskontext.', 'error');
+      } finally {
+        state.aiContextSaving = false;
+        render(container);
+      }
+    });
   }
 
   function renderAiUsageTab(admin) {
@@ -323,9 +408,63 @@ window.MinEkonomiAdmin = (() => {
     const byWf = d.by_workflow || [];
     const byUser = d.by_user || [];
     const fmtUsd = (v) => `$${Number(v || 0).toFixed(5)}`;
+    const maxLen = Number(state.aiContextData?.max_length || 4000);
+    const ctxText = state.aiContextDraft !== null ? state.aiContextDraft : (state.aiContextData?.ai_base_context || '');
+    const ctxLen = Array.from(ctxText).length;
+    const ctxOver = ctxLen > maxLen;
+    const ctxUpdated = state.aiContextData?.updated_at ? String(state.aiContextData.updated_at).slice(0, 16) : null;
+
+    const usageErrBanner = state.aiUsageError ? `
+      <div class="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+        <strong>AI-kostnadsdata kunde inte laddas:</strong> ${esc(state.aiUsageError.message)}
+        ${state.aiUsageError.errorId ? `<span class="ml-1 font-mono text-[11px] text-amber-700">(${esc(state.aiUsageError.errorId)})</span>` : ''}
+      </div>
+    ` : '';
+
+    const ctxErrBanner = state.aiContextError ? `
+      <div class="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+        <strong>AI-baskontext kunde inte laddas:</strong> ${esc(state.aiContextError.message)}
+        ${state.aiContextError.errorId ? `<span class="ml-1 font-mono text-[11px] text-amber-700">(${esc(state.aiContextError.errorId)})</span>` : ''}
+      </div>
+    ` : '';
+
+    const aiContextPanel = admin ? `
+      <div class="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+        ${ctxErrBanner}
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-semibold text-slate-900">AI-baskontext (Familjepolicy &amp; Investeringsprofil)</h3>
+            <p class="mt-0.5 text-xs text-slate-500">
+              Inkluderas automatiskt i varje AI-chattanrop (tvättad via <code>PiiScrubber</code>). Beskriv t.ex. investeringshorisont, risknivå, skuldmål, sparregler och hur familjen vill tolka 3-zonsmodellen (Negativ/Neutral/Positiv).
+            </p>
+          </div>
+          <span id="admin-ai-context-counter" class="text-[11px] tabular-nums font-medium ${ctxOver ? 'text-rose-600' : (ctxLen > maxLen * 0.9 ? 'text-amber-600' : 'text-slate-500')}">
+            ${ctxLen.toLocaleString('sv-SE').replace(/ /g, '\u00A0')} / ${maxLen.toLocaleString('sv-SE').replace(/ /g, '\u00A0')} tecken
+          </span>
+        </div>
+        <form id="admin-ai-context-form" class="space-y-2.5">
+          <textarea id="admin-ai-context-input" rows="5"
+            placeholder="Exempel: Vi har en 10-årig investeringshorisont, medelhög risknivå och prioriterar starkt kassaflöde och låg skuldsättning. Vi vill spara minst 15 % av nettoinkomsten varje månad och undvika förhoppningsbolag utan vinst."
+            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/20">${esc(ctxText)}</textarea>
+          <div id="admin-ai-context-warning" class="${ctxOver ? '' : 'hidden'} rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-800">
+            Texten överskrider maxgränsen på ${maxLen.toLocaleString('sv-SE').replace(/ /g, '\u00A0')} tecken. Korta ned texten innan du sparar.
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-[11px] text-slate-400">
+              ${ctxUpdated ? `Senast uppdaterad: <span class="tabular-nums">${esc(ctxUpdated)}</span>` : 'Ingen anpassad baskontext sparad ännu.'} · Skriv aldrig in kontonummer eller personnummer.
+            </span>
+            <button type="submit" id="admin-ai-context-save-btn" ${state.aiContextSaving || ctxOver ? 'disabled' : ''}
+              class="rounded-lg bg-teal-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+              ${state.aiContextSaving ? 'Sparar…' : 'Spara baskontext'}
+            </button>
+          </div>
+        </form>
+      </div>
+    ` : '';
 
     return `
       <div class="space-y-5">
+        ${usageErrBanner}
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-base font-semibold text-slate-900">${admin ? 'Familjens AI-användning & kostnad' : 'Min AI-användning & kostnad'}</h2>
@@ -380,7 +519,12 @@ window.MinEkonomiAdmin = (() => {
               <tbody class="divide-y divide-slate-100">
                 ${byWf.length === 0 ? '<tr><td colspan="4" class="px-4 py-6 text-center text-slate-400">Ingen AI-användning i vald period.</td></tr>' : byWf.map((w) => `
                   <tr>
-                    <td class="px-4 py-2 font-medium text-slate-800">${esc(w.label)}</td>
+                    <td class="px-4 py-2 font-medium text-slate-800">
+                      <span class="inline-flex items-center gap-2">
+                        <span class="inline-block h-2.5 w-2.5 rounded-full shrink-0" style="background-color: ${esc(w.color || '#64748B')}"></span>
+                        <span>${esc(w.label)}</span>
+                      </span>
+                    </td>
                     <td class="px-3 py-2 text-right tabular-nums text-slate-600">${w.calls}</td>
                     <td class="px-3 py-2 text-right tabular-nums text-slate-700">${fmtUsd(w.cost_usd)}</td>
                     <td class="px-4 py-2 text-right font-semibold tabular-nums text-slate-900">${formatKr(w.cost_sek, 2)}</td>
@@ -393,7 +537,7 @@ window.MinEkonomiAdmin = (() => {
           ${admin ? `
             <div class="col-span-12 xl:col-span-5 overflow-hidden rounded-xl border border-slate-200 bg-white">
               <div class="border-b border-slate-200 px-5 py-3">
-                <h3 class="text-sm font-semibold text-slate-900">Per användare</h3>
+                <h3 class="text-sm font-semibold text-slate-900">Per användare &amp; automatik</h3>
               </div>
               <table class="min-w-full divide-y divide-slate-200 text-xs">
                 <thead class="bg-slate-50 text-slate-500">
@@ -406,7 +550,12 @@ window.MinEkonomiAdmin = (() => {
                 <tbody class="divide-y divide-slate-100">
                   ${byUser.length === 0 ? '<tr><td colspan="3" class="px-4 py-6 text-center text-slate-400">Ingen data ännu.</td></tr>' : byUser.map((u) => `
                     <tr>
-                      <td class="px-4 py-2 font-medium text-slate-800">${esc(u.display_name)}</td>
+                      <td class="px-4 py-2 font-medium text-slate-800">
+                        <span class="inline-flex items-center gap-1.5">
+                          <span>${esc(u.display_name)}</span>
+                          ${u.is_cron ? '<span class="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">Cron</span>' : ''}
+                        </span>
+                      </td>
                       <td class="px-3 py-2 text-right tabular-nums text-slate-600">${u.calls}</td>
                       <td class="px-4 py-2 text-right font-semibold tabular-nums text-slate-900">${formatKr(u.cost_sek, 2)}</td>
                     </tr>
@@ -416,6 +565,8 @@ window.MinEkonomiAdmin = (() => {
             </div>
           ` : ''}
         </div>
+
+        ${aiContextPanel}
       </div>
     `;
   }

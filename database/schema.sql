@@ -947,6 +947,7 @@ CREATE TABLE IF NOT EXISTS `chat_sessions` (
     `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     `family_id` INT UNSIGNED NOT NULL,
     `user_id` INT UNSIGNED NOT NULL,
+    `context_family_asset_id` INT UNSIGNED NULL,
     `title` VARCHAR(160) NOT NULL DEFAULT 'Ny chatt',
     `model_mode` ENUM('fast', 'standard', 'deep', 'AUTO', 'SIMPLE') NOT NULL DEFAULT 'standard',
     `total_cost_usd` DECIMAL(12,6) NOT NULL DEFAULT 0.000000,
@@ -956,8 +957,10 @@ CREATE TABLE IF NOT EXISTS `chat_sessions` (
     `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (`id`),
     KEY `idx_chat_sessions_family_user` (`family_id`, `user_id`, `last_message_at`),
+    KEY `idx_chat_sessions_family_asset` (`family_id`, `context_family_asset_id`),
     CONSTRAINT `fk_chat_sessions_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
-    CONSTRAINT `fk_chat_sessions_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+    CONSTRAINT `fk_chat_sessions_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_chat_sessions_context_asset` FOREIGN KEY (`context_family_asset_id`) REFERENCES `family_assets` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `chat_messages` (

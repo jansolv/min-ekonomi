@@ -1069,7 +1069,7 @@ window.MinEkonomiApp = (() => {
     renderRoute();
   }
 
-  function openChatDrawer(contextFilters = {}) {
+  function openChatDrawer(options = {}) {
     if (!state.user?.active_family_id) {
       toast('Välj en aktiv familj för att använda AI-chatten.', 'info');
       return;
@@ -1079,7 +1079,7 @@ window.MinEkonomiApp = (() => {
     if (!overlay || !body || !window.MinEkonomiChat) return;
     state.chatDrawerOpen = true;
     overlay.classList.remove('hidden');
-    window.MinEkonomiChat.mountDrawer(body, contextFilters || {});
+    window.MinEkonomiChat.mountDrawer(body, options || {});
   }
 
   document.addEventListener('DOMContentLoaded', init);

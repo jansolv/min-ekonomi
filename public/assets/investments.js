@@ -482,6 +482,7 @@ window.MinEkonomiInvestments = (() => {
                     ${sortTh('1V', 'change_1v_pct')}
                     ${sortTh('1M', 'change_1m_pct')}
                     ${sortTh('RSI(14)', 'rsi_14')}
+                    <th class="px-3 py-2.5 text-left font-medium">Värdering</th>
                     ${sortTh('Marknadsvärde', 'market_value_sek')}
                     ${sortTh('Orealiserat', 'unrealized_pnl_sek')}
                     ${sortTh('Andel', 'weight_pct')}
@@ -519,6 +520,33 @@ window.MinEkonomiInvestments = (() => {
                         <td class="px-3 py-3 text-right text-xs font-medium tabular-nums ${pctClass(h.change_1v_pct)}">${formatPct(h.change_1v_pct, 1)}</td>
                         <td class="px-3 py-3 text-right text-xs font-medium tabular-nums ${pctClass(h.change_1m_pct)}">${formatPct(h.change_1m_pct, 1)}</td>
                         <td class="px-3 py-3 text-right">${rsiBadge(h.rsi_14)}</td>
+                        <td class="px-3 py-2.5">
+                          ${(() => {
+                            if (!window.MinEkonomiValuationGauge?.renderValuationGauge) return '<span class="text-xs text-slate-400">—</span>';
+                            const lv = h.latest_valuation || null;
+                            const valObj = lv ? {
+                              negMin: Number(lv.neg_min),
+                              negMax: Number(lv.neg_max),
+                              neuMax: Number(lv.neutral_max),
+                              posMax: Number(lv.pos_max),
+                              currency: lv.valuation_currency || h.currency || 'SEK',
+                              basis: lv.period_label || 'Senaste rapport',
+                            } : null;
+                            const r52 = h.range_52w ? { low: Number(h.range_52w.low), high: Number(h.range_52w.high) } : null;
+                            if (!valObj && !r52) return '<span class="text-xs text-slate-400">—</span>';
+                            return window.MinEkonomiValuationGauge.renderValuationGauge(
+                              {
+                                assetType: h.asset_type,
+                                currentPrice: h.current_price_native,
+                                currency: h.currency || 'SEK',
+                                valuation: valObj,
+                                range52W: r52,
+                                valuationBasis: lv?.period_label || '',
+                              },
+                              { compact: true }
+                            );
+                          })()}
+                        </td>
                         <td class="px-3 py-3 text-right font-semibold tabular-nums text-slate-900">${isFrozen ? '0 kr' : (isActive ? formatKr(h.market_value_sek, 0) : '—')}</td>
                         <td class="px-3 py-3 text-right text-xs font-semibold tabular-nums ${!isActive ? 'text-slate-400' : uCls}">
                           ${!isActive ? '—' : `${formatSignedKr(h.unrealized_pnl_sek, 0)}<div class="text-[11px]">${formatPct(h.unrealized_pnl_pct)}</div>`}
@@ -628,6 +656,10 @@ window.MinEkonomiInvestments = (() => {
             </p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
+            <button type="button" id="detail-ask-ai-btn"
+              class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500">
+              <span>Fråga AI om detta bolag</span>
+            </button>
             ${switcher.length > 1 ? `
               <select id="asset-switcher-select" class="max-w-[260px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 focus:border-teal-600 focus:outline-none">
                 ${switcherHtml}
@@ -1212,6 +1244,18 @@ window.MinEkonomiInvestments = (() => {
   function bindDetailEvents() {
     const c = state.container;
     if (!c) return;
+
+    document.getElementById('detail-ask-ai-btn')?.addEventListener('click', () => {
+      const a = state.detail?.asset;
+      if (!a?.id) return;
+      if (window.MinEkonomiChat?.openDrawer) {
+        window.MinEkonomiChat.openDrawer({
+          contextAssetId: Number(a.id),
+          contextAssetName: String(a.name || ''),
+          contextAssetTicker: String(a.ticker || ''),
+        });
+      }
+    });
 
     document.getElementById('asset-switcher-select')?.addEventListener('change', (e) => {
       const nextId = e.target.value;
