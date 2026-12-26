@@ -623,6 +623,42 @@ foreach (glob(dirname(__DIR__) . '/public/api/reports/*.php') ?: [] as $apiFile)
 }
 $assert($badOkCalls === [], '7i. Inga API-filer i public/api/reports/ skickar int som 2:a arg i Response::ok()');
 
+// 7j. UPLOAD_ERR_INI_SIZE fångas med HTTP 413 & FILE_TOO_LARGE
+$iniErrStatus = 0;
+$iniErrCode = '';
+$iniErrMsg = '';
+try {
+    $ingestion->ingestUploadedFiles($ctxFam1Member, 100, 2026, 'Q4', [
+        ['name' => 'stor_rapport.pdf', 'tmp_name' => '', 'size' => 0, 'error' => UPLOAD_ERR_INI_SIZE],
+    ], false);
+} catch (ReportIngestionException $e) {
+    $iniErrStatus = $e->getHttpStatus();
+    $iniErrCode = $e->getErrorCode();
+    $iniErrMsg = $e->getMessage();
+}
+$assert(
+    $iniErrStatus === 413 && $iniErrCode === 'FILE_TOO_LARGE' && str_contains($iniErrMsg, 'upload_max_filesize'),
+    '7j. UPLOAD_ERR_INI_SIZE returnerar HTTP 413 / FILE_TOO_LARGE med upload_max_filesize'
+);
+
+// 7k. Statisk kontroll av upload.php (family_asset_id/asset_id + PAYLOAD_TOO_LARGE + UPLOAD_ERR_INI_SIZE)
+$uploadPhp = (string) file_get_contents(dirname(__DIR__) . '/public/api/reports/upload.php');
+$assert(
+    str_contains($uploadPhp, "family_asset_id")
+    && str_contains($uploadPhp, "asset_id")
+    && str_contains($uploadPhp, "PAYLOAD_TOO_LARGE")
+    && str_contains($uploadPhp, "UPLOAD_ERR_INI_SIZE"),
+    '7k. upload.php stödjer family_asset_id/asset_id samt fångar PAYLOAD_TOO_LARGE & UPLOAD_ERR_INI_SIZE'
+);
+
+// 7l. Statisk kontroll av report-viewer.js (anropar apiUpload istället för apiFetch)
+$rvJs = (string) file_get_contents(dirname(__DIR__) . '/public/assets/report-viewer.js');
+$assert(
+    str_contains($rvJs, "apiUpload('/api/reports/upload.php', fd)")
+    && !str_contains($rvJs, "apiFetch('/api/reports/upload.php'"),
+    '7l. report-viewer.js använder apiUpload för rapportuppladdning (aldrig apiFetch)'
+);
+
 // Städa bort ev. mindstudio_last_run.json skapad av testet
 @unlink($tmpStorage . '/logs/mindstudio_last_run.json');
 @unlink(MindStudioClient::lastRunLogPath());

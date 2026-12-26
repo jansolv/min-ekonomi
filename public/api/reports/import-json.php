@@ -18,7 +18,18 @@ $contentType = strtolower((string) ($_SERVER['CONTENT_TYPE'] ?? ''));
 $isMultipart = str_contains($contentType, 'multipart/form-data');
 
 if ($isMultipart) {
-    $assetIdRaw = $_POST['asset_id'] ?? $_POST['family_asset_id'] ?? 0;
+    $contentLength = (int) ($_SERVER['CONTENT_LENGTH'] ?? 0);
+    if ($_POST === [] && $_FILES === [] && $contentLength > 0) {
+        $postMax = (string) (ini_get('post_max_size') ?: 'okänd');
+        $uploadMax = (string) (ini_get('upload_max_filesize') ?: 'okänd');
+        Response::error(
+            "Uppladdningen överskrider serverns storleksgräns (post_max_size={$postMax}, upload_max_filesize={$uploadMax}). Höj gränserna i cPanel (Select PHP Version → Options) eller komprimera filen.",
+            413,
+            'PAYLOAD_TOO_LARGE'
+        );
+    }
+
+    $assetIdRaw = $_POST['family_asset_id'] ?? $_POST['asset_id'] ?? 0;
     $assetId = is_numeric($assetIdRaw) ? (int) $assetIdRaw : 0;
     $yearRaw = $_POST['year'] ?? $_POST['report_year'] ?? 0;
     $year = is_numeric($yearRaw) ? (int) $yearRaw : 0;
@@ -42,7 +53,7 @@ if ($isMultipart) {
     }
 } else {
     $body = Response::readJsonBody();
-    $assetIdRaw = $body['asset_id'] ?? $body['family_asset_id'] ?? 0;
+    $assetIdRaw = $body['family_asset_id'] ?? $body['asset_id'] ?? 0;
     $assetId = is_numeric($assetIdRaw) ? (int) $assetIdRaw : 0;
     $yearRaw = $body['year'] ?? $body['report_year'] ?? 0;
     $year = is_numeric($yearRaw) ? (int) $yearRaw : 0;

@@ -90,6 +90,14 @@ final class ReportIngestionService
             $tmpName = (string) ($file['tmp_name'] ?? '');
             $size = (int) ($file['size'] ?? 0);
 
+            if ($err === UPLOAD_ERR_INI_SIZE || $err === UPLOAD_ERR_FORM_SIZE) {
+                $uploadMaxLabel = (string) (ini_get('upload_max_filesize') ?: 'okänd');
+                throw new ReportIngestionException(
+                    'FILE_TOO_LARGE',
+                    "Filen \"{$origName}\" överskrider serverns storleksgräns (upload_max_filesize={$uploadMaxLabel}). Höj gränsen i cPanel eller komprimera PDF-filen.",
+                    413
+                );
+            }
             if ($err !== UPLOAD_ERR_OK || $tmpName === '' || !is_file($tmpName)) {
                 throw new ReportIngestionException(
                     'UPLOAD_ERROR',

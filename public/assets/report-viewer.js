@@ -561,15 +561,25 @@ window.MinEkonomiReportViewer = (() => {
 
     el.querySelector('#rv-upload-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const assetId = Number(asset?.id || 0);
+      if (!Number.isInteger(assetId) || assetId <= 0) {
+        window.MinEkonomiApp.toast('Ogiltigt värdepappers-ID. Ladda om sidan och försök igen.', 'error');
+        return;
+      }
+      const fileInput = e.target.querySelector('input[type="file"]');
+      if (!fileInput || !fileInput.files || fileInput.files.length === 0) {
+        window.MinEkonomiApp.toast('Välj minst en rapportfil att ladda upp.', 'error');
+        return;
+      }
       const fd = new FormData(e.target);
-      fd.set('asset_id', String(asset.id));
+      fd.set('asset_id', String(assetId));
+      fd.set('family_asset_id', String(assetId));
+      fd.set('report_year', String(fd.get('year') || ''));
+      fd.set('report_quarter', String(fd.get('quarter') || ''));
       state.busyAction = 'upload';
       rerender();
       try {
-        const res = await window.MinEkonomiApp.apiFetch('/api/reports/upload.php', {
-          method: 'POST',
-          body: fd,
-        });
+        const res = await window.MinEkonomiApp.apiUpload('/api/reports/upload.php', fd);
         const d = res?.data || {};
         state.uploadModalOpen = false;
         state.busyAction = null;

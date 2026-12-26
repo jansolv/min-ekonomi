@@ -134,11 +134,12 @@ window.MinEkonomiApp = (() => {
     const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
 
     const sendOnce = async (token) => {
+      const isFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
       const headers = {
         Accept: 'application/json',
         ...(options.headers || {}),
       };
-      if (options.body !== undefined) {
+      if (options.body !== undefined && !isFormData) {
         headers['Content-Type'] = 'application/json';
       }
       if (token && isMutating) {
@@ -148,7 +149,7 @@ window.MinEkonomiApp = (() => {
         method,
         headers,
         credentials: 'same-origin',
-        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        body: options.body !== undefined ? (isFormData ? options.body : JSON.stringify(options.body)) : undefined,
       });
       let payload = null;
       try {
@@ -219,6 +220,12 @@ window.MinEkonomiApp = (() => {
     }
 
     if (!res.ok || !payload || payload.ok === false) {
+      if (res.status === 401 && state.authenticated) {
+        state.authenticated = false;
+        state.user = null;
+        state.csrfToken = null;
+        navigate('/login', true);
+      }
       const baseMsg = payload?.error?.message || `Filuppladdning misslyckades (HTTP ${res.status}).`;
       const msg = payload?.error?.error_id ? `${baseMsg} (Fel-ID: ${payload.error.error_id})` : baseMsg;
       const error = new Error(msg);
