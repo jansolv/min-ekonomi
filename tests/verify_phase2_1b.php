@@ -659,6 +659,100 @@ $assert(
     '7l. report-viewer.js använder apiUpload för rapportuppladdning (aldrig apiFetch)'
 );
 
+// --- 8. Regression: Bevara siffertabeller/datum, result.Output (stort O) & PDO-reconnect efter AI ---
+$denseMd = "# Finansiell rapport\n\nPeriod: 2026-07-01 2026-09-30\nPeriodens resultat 8 537 8 160 24 201 23 074\n";
+$denseFile = $tmpUploads . '/evo_q1_dense.md';
+file_put_contents($denseFile, $denseMd);
+
+$denseUpload = $ingestion->ingestUploadedFiles($ctxFam1Admin, 100, 2026, 'Q1', [
+    ['name' => 'evo_q1_dense.md', 'tmp_name' => $denseFile, 'size' => (int) filesize($denseFile), 'error' => UPLOAD_ERR_OK],
+], false);
+$q1ReportId = (int) $denseUpload['report_id'];
+
+$freshPdoHolder = ['pdo' => null];
+$capturedQ1 = [];
+$dbSwapped = false;
+$q1Transport = static function (string $endpoint, array $payload) use (&$capturedQ1, &$dbSwapped, &$freshPdoHolder, $mockSixSection, $pdo): array {
+    $capturedQ1 = $payload;
+    // Simulera att MySQL stängde anslutningen och en ny PDO öppnas av Database::reconnect()
+    $dbSwapped = true;
+    Database::reset();
+    Database::setConnection($pdo);
+    $freshPdoHolder['pdo'] = $pdo;
+
+    $outputObj = $mockSixSection;
+    $outputObj['6_teoretiska_varderingsscenarier'] = [
+        'valuta' => 'SEK',
+        'negativ_bedomning' => ['motiverad_aktiekurs_spann' => '750 - 900 SEK', 'motivering' => 'Lägre tillväxt.'],
+        'neutral_bedomning' => ['motiverad_aktiekurs_spann' => '900 - 1200 SEK', 'motivering' => 'Basfall.'],
+        'positiv_bedomning' => ['motiverad_aktiekurs_spann' => '1200 - 1450 SEK', 'motivering' => 'Stark expansion.'],
+    ];
+
+    return [
+        'success'     => true,
+        'billingCost' => '$0.340036',
+        'result'      => ['Output' => $outputObj], // stort O, redan avkodat JSON-objekt
+        'thread'      => [
+            'posts' => [[
+                'chatMessage' => [
+                    '_debugInfo' => [
+                        'tokensSent'      => 6000,
+                        'tokensReceived'  => 2400,
+                        'resolvedModelId' => 'claude-3-7-sonnet',
+                    ],
+                ],
+            ]],
+        ],
+    ];
+};
+
+// Instansiera utan cachad PDO (precis som analyze.php / rewrite-easyread.php gör)
+$q1Client = new MindStudioClient(null, $q1Transport);
+$q1Analysis = new ReportAnalysisService(null, $q1Client);
+$q1Res = $q1Analysis->analyzeReport($ctxFam1Admin, $q1ReportId);
+
+$sentReportText = (string) ($capturedQ1['variables']['report_text'] ?? '');
+$assert(
+    str_contains($sentReportText, '2026-07-01 2026-09-30')
+    && str_contains($sentReportText, 'Periodens resultat 8 537 8 160 24 201 23 074')
+    && !str_contains($sentReportText, 'MASKERAT'),
+    '8a. Tabellrader och ISO-datum i publik rapport skickas 100 % intakta till MindStudio'
+);
+$assert(
+    $dbSwapped && (float) $q1Res['bands']['neg_min'] === 750.0 && $q1Res['cost_usd'] === '0.340036',
+    '8b. result.Output (stort O, avkodat objekt) packas upp rent och sparas via ny PDO efter reset'
+);
+$q1SavedJson = (string) $pdo->query("SELECT ai_analysis_json FROM reports WHERE id = {$q1ReportId}")->fetchColumn();
+$q1AiCost = (string) $pdo->query("SELECT cost_usd FROM ai_usage_logs WHERE workflow_type = 'QUARTERLY_REPORT' ORDER BY id DESC LIMIT 1")->fetchColumn();
+$assert(
+    str_contains($q1SavedJson, '1_sektor_och_bolagstyp') && $q1AiCost === '0.340036',
+    '8c. Både reports och ai_usage_logs (cost_usd=0.340036) sparas efter simulerad PDO-reconnect'
+);
+
+// Kontrollera även result.Output som JSON-sträng
+$decodedFromStr = $q1Analysis->decodeMindStudioAnalysisPayload([
+    'Output' => json_encode($mockSixSection, JSON_UNESCAPED_UNICODE),
+]);
+$assert(
+    isset($decodedFromStr['analysis']['1_sektor_och_bolagstyp']) && is_array($decodedFromStr['search_profile']),
+    '8d. decodeMindStudioAnalysisPayload klarar result.Output som JSON-sträng inkl. search_profile'
+);
+
+// Kontrollera att privata flöden (default scrubPii = true) fortfarande maskerar person-/kontonummer
+$privateCaptured = [];
+$privMs = new MindStudioClient(null, static function (string $endpoint, array $payload) use (&$privateCaptured): array {
+    $privateCaptured = $payload;
+    return ['success' => true, 'result' => ['ok' => true], 'billingCost' => '$0.001'];
+});
+$privMs->runWorkflow(1, 1, 'default', 'categorize_batch', 'CATEGORIZE_BATCH', [
+    'note' => 'Konto 9159-123.456-4 och 19850101-1234',
+]);
+$privNote = (string) ($privateCaptured['variables']['note'] ?? '');
+$assert(
+    !str_contains($privNote, '9159-123.456-4') && !str_contains($privNote, '19850101-1234'),
+    '8e. Privata AI-flöden (default scrubPii=true) maskerar fortfarande konto- och personnummer'
+);
+
 // Städa bort ev. mindstudio_last_run.json skapad av testet
 @unlink($tmpStorage . '/logs/mindstudio_last_run.json');
 @unlink(MindStudioClient::lastRunLogPath());

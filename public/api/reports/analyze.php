@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__, 3) . '/src/bootstrap.php';
 
-use MinEkonomi\Core\Database;
 use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantGuard;
 use MinEkonomi\Services\Reports\ReportAnalysisService;
@@ -39,7 +38,7 @@ if ($reportId === null && ($assetId === null || $year === null || $quarter === n
     Response::error('Ange antingen report_id eller kombinationen asset_id, year och quarter.', 422, 'MISSING_PARAMETERS');
 }
 
-$service = new ReportAnalysisService(Database::connection());
+$service = new ReportAnalysisService();
 
 try {
     $result = $service->analyzeReport($ctx, $reportId, $assetId, $year, $quarter, $forceRerun);

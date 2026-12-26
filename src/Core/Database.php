@@ -75,6 +75,41 @@ final class Database
     }
 
     /**
+     * Returnerar true om felet indikerar en tappad MySQL-anslutning (felkod 2006 / 2013).
+     */
+    public static function isConnectionLostException(\Throwable $e): bool
+    {
+        if ($e instanceof \PDOException) {
+            $driverCode = (int) ($e->errorInfo[1] ?? 0);
+            if ($driverCode === 2006 || $driverCode === 2013) {
+                return true;
+            }
+        }
+        $msg = strtolower($e->getMessage());
+        return str_contains($msg, 'server has gone away')
+            || str_contains($msg, 'lost connection')
+            || str_contains($msg, 'error: 2006')
+            || str_contains($msg, 'error: 2013');
+    }
+
+    /**
+     * Verifierar att nuvarande PDO-anslutning lever (SELECT 1) och återansluter vid 2006/2013.
+     */
+    public static function ensureAlive(): PDO
+    {
+        $pdo = self::connection();
+        try {
+            $pdo->query('SELECT 1');
+            return $pdo;
+        } catch (\Throwable $e) {
+            if (self::isConnectionLostException($e)) {
+                return self::reconnect();
+            }
+            throw $e;
+        }
+    }
+
+    /**
      * Kör en callback inuti en databastransaktion med automatisk commit/rollback.
      *
      * @template T

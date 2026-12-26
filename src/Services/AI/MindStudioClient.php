@@ -242,21 +242,22 @@ final class MindStudioClient
         string $workflow,
         string $usageWorkflowType,
         array $variables,
-        bool $longRunning = true
+        bool $longRunning = true,
+        bool $scrubPii = true
     ): array {
         $appId = self::resolveAppId($purpose);
-        $scrubbedVars = PiiScrubber::scrubArray($variables);
+        $varsToSend = $scrubPii ? PiiScrubber::scrubArray($variables) : $variables;
         $payload = [
             'appId'              => $appId,
             'workflow'           => $workflow,
             'includeBillingCost' => true,
-            'variables'          => $scrubbedVars,
+            'variables'          => $varsToSend,
         ];
 
         $timeout = self::resolveTimeoutSeconds($longRunning);
         $startedAt = microtime(true);
         try {
-            $response = $this->postJson('/apps/run', $payload, $timeout, $longRunning);
+            $response = $this->postJson('/apps/run', $payload, $timeout, $longRunning, $scrubPii);
             $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
 
             if (($response['success'] ?? null) !== true) {
@@ -341,7 +342,8 @@ final class MindStudioClient
         int $curlErrno,
         string $curlError,
         ?string $rawResponseBody,
-        string $apiKey = ''
+        string $apiKey = '',
+        bool $scrubPii = true
     ): void {
         try {
             $logPath = self::lastRunLogPath();
@@ -353,10 +355,12 @@ final class MindStudioClient
                 return;
             }
 
-            $scrubbedVars = $this->redactRecursive(PiiScrubber::scrubArray($variables), $apiKey);
+            $varsInput = $scrubPii ? PiiScrubber::scrubArray($variables) : $variables;
+            $scrubbedVars = $this->redactRecursive($varsInput, $apiKey, $scrubPii);
             $scrubbedBody = null;
             if ($rawResponseBody !== null) {
-                $scrubbedBody = $this->redactSecret(PiiScrubber::scrubString($rawResponseBody), $apiKey);
+                $bodyInput = $scrubPii ? PiiScrubber::scrubString($rawResponseBody) : $rawResponseBody;
+                $scrubbedBody = $this->redactSecret($bodyInput, $apiKey);
             }
 
             $entry = [
@@ -364,6 +368,7 @@ final class MindStudioClient
                 'endpoint'          => '/apps/run',
                 'appId'             => $this->redactSecret($appId, $apiKey),
                 'workflow'          => $workflow,
+                'pii_scrubbed'      => $scrubPii,
                 'request_variables' => $scrubbedVars,
                 'http_status'       => $httpStatus,
                 'duration_ms'       => max(0, $durationMs),
@@ -384,10 +389,11 @@ final class MindStudioClient
     /**
      * @param mixed $value
      */
-    private function redactRecursive(mixed $value, string $secret): mixed
+    private function redactRecursive(mixed $value, string $secret, bool $scrubPii = true): mixed
     {
         if (is_string($value)) {
-            return $this->redactSecret(PiiScrubber::scrubString($value), $secret);
+            $cleaned = $scrubPii ? PiiScrubber::scrubString($value) : $value;
+            return $this->redactSecret($cleaned, $secret);
         }
         if (is_array($value)) {
             $out = [];
@@ -1065,7 +1071,8 @@ final class MindStudioClient
         string $path,
         array $payload,
         ?int $timeoutSeconds = null,
-        bool $reconnectDb = false
+        bool $reconnectDb = false,
+        bool $scrubPii = true
     ): array {
         if ($this->transport !== null) {
             $res = ($this->transport)($path, $payload);
@@ -1144,7 +1151,13 @@ final class MindStudioClient
             curl_close($ch);
             if ($shouldReconnect) {
                 try {
-                    Database::reconnect();
+                    $fresh = Database::reconnect();
+                    if ($this->pdo !== null) {
+                        $driver = strtolower((string) $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME));
+                        if ($driver === 'mysql') {
+                            $this->pdo = $fresh;
+                        }
+                    }
                 } catch (Throwable) {
                     // Ignorera om anslutning hanteras externt
                 }
@@ -1161,7 +1174,8 @@ final class MindStudioClient
             $curlErrno,
             $curlErr,
             is_string($raw) ? $raw : null,
-            $apiKey
+            $apiKey,
+            $scrubPii
         );
 
         if ($raw === false) {

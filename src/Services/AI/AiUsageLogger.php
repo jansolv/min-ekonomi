@@ -16,11 +16,32 @@ use Throwable;
  */
 final class AiUsageLogger
 {
-    private PDO $pdo;
+    private ?PDO $injectedPdo;
 
     public function __construct(?PDO $pdo = null)
     {
-        $this->pdo = $pdo ?? Database::connection();
+        $this->injectedPdo = $pdo;
+    }
+
+    /**
+     * Hämtar alltid en levande PDO-anslutning (återansluter automatiskt vid MySQL 2006/2013).
+     */
+    private function db(): PDO
+    {
+        if ($this->injectedPdo === null) {
+            return Database::ensureAlive();
+        }
+        try {
+            $driver = strtolower((string) $this->injectedPdo->getAttribute(PDO::ATTR_DRIVER_NAME));
+            if ($driver === 'mysql') {
+                $this->injectedPdo->query('SELECT 1');
+            }
+        } catch (Throwable $e) {
+            if (Database::isConnectionLostException($e)) {
+                $this->injectedPdo = Database::reconnect();
+            }
+        }
+        return $this->injectedPdo;
     }
 
     /**
@@ -29,7 +50,7 @@ final class AiUsageLogger
     public function resolveUsdToSekRate(): string
     {
         try {
-            $stmt = $this->pdo->prepare(
+            $stmt = $this->db()->prepare(
                 "SELECT rate FROM fx_rates
                  WHERE base_currency = 'USD' AND quote_currency = 'SEK'
                  ORDER BY rate_date DESC
@@ -148,8 +169,9 @@ final class AiUsageLogger
             ? mb_substr(strtolower(trim($modelMode)), 0, 20)
             : null;
 
-        try {
-            $stmt = $this->pdo->prepare(
+        $db = $this->db();
+        $runInsertWithMode = static function (PDO $conn) use ($familyId, $userId, $wf, $modelName, $safeMode, $tokensIn, $tokensOut, $normUsd, $costSek, $fxRate, $latencyMs, $status, $errorCode): int {
+            $stmt = $conn->prepare(
                 'INSERT INTO ai_usage_logs (
                     family_id, user_id, workflow_type, model_name, model_mode,
                     tokens_in, tokens_out, cost_usd, cost_sek, fx_usd_sek,
@@ -175,37 +197,52 @@ final class AiUsageLogger
                 ':status' => strtoupper($status) === 'ERROR' ? 'ERROR' : 'SUCCESS',
                 ':err'    => $errorCode !== null ? mb_substr($errorCode, 0, 64) : null,
             ]);
-        } catch (Throwable) {
-            // Fallback om kolumnen model_mode ännu inte migrerats i ett äldre schema
-            $stmt = $this->pdo->prepare(
-                'INSERT INTO ai_usage_logs (
-                    family_id, user_id, workflow_type, model_name,
-                    tokens_in, tokens_out, cost_usd, cost_sek, fx_usd_sek,
-                    latency_ms, status, error_code
-                 ) VALUES (
-                    :fid, :uid, :wf, :model,
-                    :tin, :tout, :cusd, :csek, :fx,
-                    :lat, :status, :err
-                 )'
-            );
-            $stmt->execute([
-                ':fid'    => $familyId,
-                ':uid'    => $userId,
-                ':wf'     => $wf,
-                ':model'  => $modelName !== null ? mb_substr($modelName, 0, 80) : null,
-                ':tin'    => max(0, $tokensIn),
-                ':tout'   => max(0, $tokensOut),
-                ':cusd'   => $normUsd,
-                ':csek'   => $costSek,
-                ':fx'     => $fxRate,
-                ':lat'    => $latencyMs,
-                ':status' => strtoupper($status) === 'ERROR' ? 'ERROR' : 'SUCCESS',
-                ':err'    => $errorCode !== null ? mb_substr($errorCode, 0, 64) : null,
-            ]);
+            return (int) $conn->lastInsertId();
+        };
+
+        $insertId = 0;
+        try {
+            $insertId = $runInsertWithMode($db);
+        } catch (Throwable $firstErr) {
+            if (Database::isConnectionLostException($firstErr)) {
+                $db = Database::reconnect();
+                if ($this->injectedPdo !== null) {
+                    $this->injectedPdo = $db;
+                }
+                $insertId = $runInsertWithMode($db);
+            } else {
+                // Fallback om kolumnen model_mode ännu inte migrerats i ett äldre schema
+                $stmt = $db->prepare(
+                    'INSERT INTO ai_usage_logs (
+                        family_id, user_id, workflow_type, model_name,
+                        tokens_in, tokens_out, cost_usd, cost_sek, fx_usd_sek,
+                        latency_ms, status, error_code
+                     ) VALUES (
+                        :fid, :uid, :wf, :model,
+                        :tin, :tout, :cusd, :csek, :fx,
+                        :lat, :status, :err
+                     )'
+                );
+                $stmt->execute([
+                    ':fid'    => $familyId,
+                    ':uid'    => $userId,
+                    ':wf'     => $wf,
+                    ':model'  => $modelName !== null ? mb_substr($modelName, 0, 80) : null,
+                    ':tin'    => max(0, $tokensIn),
+                    ':tout'   => max(0, $tokensOut),
+                    ':cusd'   => $normUsd,
+                    ':csek'   => $costSek,
+                    ':fx'     => $fxRate,
+                    ':lat'    => $latencyMs,
+                    ':status' => strtoupper($status) === 'ERROR' ? 'ERROR' : 'SUCCESS',
+                    ':err'    => $errorCode !== null ? mb_substr($errorCode, 0, 64) : null,
+                ]);
+                $insertId = (int) $db->lastInsertId();
+            }
         }
 
         return [
-            'id'            => (int) $this->pdo->lastInsertId(),
+            'id'            => $insertId,
             'workflow_type' => $wf,
             'model_mode'    => $safeMode,
             'cost_usd'      => $normUsd,

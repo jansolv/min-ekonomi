@@ -4,8 +4,8 @@ declare(strict_types=1);
 
 namespace MinEkonomi\Services\Reports;
 
+use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
-use MinEkonomi\Core\PiiScrubber;
 use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\AI\MindStudioClient;
 use PDO;
@@ -13,8 +13,9 @@ use RuntimeException;
 
 /**
  * Multi-tenant MindStudio 6-sektions kvartalsrapportanalys & lättläst omskrivning.
- * - Kör alltid PiiScrubber före externt AI-anrop.
+ * - Publik kvartalsrapporttext skickas utan siffermaskering så tabeller och datum förblir 100 % intakta.
  * - Använder MindStudioClient::runWorkflow() (Database::reset/reconnect, App-ID-fallback & ai_usage_logs).
+ * - Hämtar alltid en levande PDO-anslutning via Database::ensureAlive() efter långa AI-anrop.
  * - Validerar oförändrade värderingsband (DecimalMath) vid lättläst omskrivning och skapar atomär JSON-backup.
  */
 final class ReportAnalysisService
@@ -39,13 +40,41 @@ final class ReportAnalysisService
         'macro_and_commodity_sensitivities',
     ];
 
+    private ?PDO $injectedPdo;
     private MindStudioClient $mindStudio;
 
     public function __construct(
-        private readonly PDO $pdo,
+        ?PDO $pdo = null,
         ?MindStudioClient $mindStudio = null
     ) {
+        $this->injectedPdo = $pdo;
         $this->mindStudio = $mindStudio ?? new MindStudioClient($pdo);
+    }
+
+    /**
+     * Hämtar alltid en levande PDO-anslutning (undviker MySQL 2006 efter långa AI-anrop).
+     */
+    private function db(): PDO
+    {
+        if ($this->injectedPdo === null) {
+            return Database::ensureAlive();
+        }
+        try {
+            $driver = strtolower((string) $this->injectedPdo->getAttribute(PDO::ATTR_DRIVER_NAME));
+            if ($driver === 'mysql') {
+                $this->injectedPdo->query('SELECT 1');
+            }
+        } catch (\Throwable $e) {
+            if (Database::isConnectionLostException($e)) {
+                $this->injectedPdo = Database::reconnect();
+            }
+        }
+        return $this->injectedPdo;
+    }
+
+    private function ensureFreshConnectionAfterAi(): PDO
+    {
+        return $this->db();
     }
 
     /**
@@ -104,7 +133,8 @@ final class ReportAnalysisService
 
         $assembled = $this->assembleLaunchVariables($familyId, $record);
         $priorReportId = $assembled['prior_report_id'];
-        $variables = PiiScrubber::scrubArray($assembled['variables']);
+        // Publika bolagsrapporter ska INTE siffer-/kontonummermaskeras (bevarar nyckeltalstabeller och datum)
+        $variables = $assembled['variables'];
 
         $workflow = MindStudioClient::resolveWorkflowName('quarterly_report', 'Main.flow');
         $msResp = $this->mindStudio->runWorkflow(
@@ -114,8 +144,11 @@ final class ReportAnalysisService
             $workflow,
             'QUARTERLY_REPORT',
             $variables,
-            true
+            true,
+            false
         );
+
+        $db = $this->ensureFreshConnectionAfterAi();
 
         $extracted = $this->decodeMindStudioAnalysisPayload($msResp['result']);
         $analysisPayload = $extracted['analysis'];
@@ -165,9 +198,9 @@ final class ReportAnalysisService
         $searchProfileUpdated = false;
         $sanitizedProfile = $assetType === 'STOCK' ? self::sanitizeSearchProfile($rawSearchProfile) : null;
 
-        $this->pdo->beginTransaction();
+        $db->beginTransaction();
         try {
-            $this->pdo->prepare(
+            $db->prepare(
                 'UPDATE reports
                  SET ai_analysis_json = :json, valuation_currency = :ccy,
                      neg_min = :nmin, neg_max = :nmax, neutral_min = :neumin, neutral_max = :neumax,
@@ -191,7 +224,7 @@ final class ReportAnalysisService
             if ($sanitizedProfile !== null) {
                 $spJson = json_encode($sanitizedProfile, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
                 if ($spJson !== false) {
-                    $this->pdo->prepare(
+                    $db->prepare(
                         'UPDATE family_assets
                          SET search_profile_json = :sp, search_profile_updated_at = :uat
                          WHERE id = :aid AND family_id = :fid AND asset_type = :atype'
@@ -206,17 +239,17 @@ final class ReportAnalysisService
                 }
             }
 
-            $this->pdo->commit();
+            $db->commit();
         } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
+            if ($db->inTransaction()) {
+                $db->rollBack();
             }
             throw $e;
         }
 
         $generatedPdfPath = null;
         try {
-            $absPdf = (new ReportPdfGenerator($this->pdo))->generateForReport($familyId, $resolvedReportId, true);
+            $absPdf = (new ReportPdfGenerator($db))->generateForReport($familyId, $resolvedReportId, true);
             $generatedPdfPath = "reports/pdf_analyses/{$familyId}/" . basename($absPdf);
         } catch (\Throwable) {
             $generatedPdfPath = null;
@@ -282,12 +315,12 @@ final class ReportAnalysisService
         $familyId = $ctx->requireFamilyId();
         $record = $this->resolveReportAndAsset($familyId, $reportId, $assetId, $year, $quarter);
         $assembled = $this->assembleLaunchVariables($familyId, $record);
-        $scrubbedVars = PiiScrubber::scrubArray($assembled['variables']);
-        $reportText = (string) ($scrubbedVars['report_text'] ?? '');
+        $debugVars = $assembled['variables'];
+        $reportText = (string) ($debugVars['report_text'] ?? '');
 
         return [
             'mode'               => 'report_payload_preview',
-            'note'               => 'PII-tvättad MindStudio-payload för felsökning (0 AI-tokens — inget API-anrop gjordes).',
+            'note'               => 'MindStudio-payload för publik bolagsrapport (0 AI-tokens — inget API-anrop gjordes; siffertabeller och datum bevaras intakta).',
             'report_id'          => (int) $record['report_id'],
             'prior_report_id'    => $assembled['prior_report_id'],
             'family_asset_id'    => (int) $record['family_asset_id'],
@@ -300,7 +333,7 @@ final class ReportAnalysisService
             'workflow'           => MindStudioClient::resolveWorkflowName('quarterly_report', 'Main.flow'),
             'includeBillingCost' => true,
             'report_text_length' => function_exists('mb_strlen') ? mb_strlen($reportText, 'UTF-8') : strlen($reportText),
-            'variables'          => $scrubbedVars,
+            'variables'          => $debugVars,
         ];
     }
 
@@ -315,7 +348,7 @@ final class ReportAnalysisService
             $qNorm = 'ALL';
         }
 
-        $yearsStmt = $this->pdo->prepare(
+        $yearsStmt = $this->db()->prepare(
             'SELECT DISTINCT report_year FROM reports WHERE family_id = :fid AND ai_analysis_json IS NOT NULL ORDER BY report_year DESC'
         );
         $yearsStmt->execute([':fid' => $familyId]);
@@ -340,7 +373,7 @@ final class ReportAnalysisService
                   CASE r.report_quarter WHEN 'Q4' THEN 4 WHEN 'Q3' THEN 3 WHEN 'Q2' THEN 2 ELSE 1 END DESC,
                   fa.name ASC, r.id DESC";
 
-        $stmt = $this->pdo->prepare($sql);
+        $stmt = $this->db()->prepare($sql);
         $stmt->execute($params);
 
         $items = [];
@@ -394,7 +427,7 @@ final class ReportAnalysisService
             throw new ReportIngestionException('INVALID_REPORT_ID', 'Ange ett giltigt report_id.', 422);
         }
 
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'SELECT r.id, r.family_id, r.family_asset_id, r.report_year, r.report_quarter,
                     r.ai_analysis_json, r.valuation_currency,
                     r.neg_min, r.neg_max, r.neutral_min, r.neutral_max, r.pos_min, r.pos_max,
@@ -467,10 +500,9 @@ final class ReportAnalysisService
             @unlink($tmpBackup);
         }
 
-        // 2. Exkludera _meta och search_profile, skrubba PII och anropa MindStudio
+        // 2. Exkludera _meta och search_profile och anropa MindStudio utan siffermaskering
         $inputForAi = $existingDecoded;
         unset($inputForAi['_meta'], $inputForAi['search_profile']);
-        $inputForAi = PiiScrubber::scrubArray($inputForAi);
         $existingJsonStr = json_encode($inputForAi, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         if ($existingJsonStr === false) {
             throw new RuntimeException('Kunde inte serialisera rapport-JSON inför omskrivning.');
@@ -484,8 +516,11 @@ final class ReportAnalysisService
             $workflow,
             'REPORT_REWRITE',
             ['existing_analysis_json' => $existingJsonStr],
-            true
+            true,
+            false
         );
+
+        $db = $this->ensureFreshConnectionAfterAi();
 
         $extracted = $this->decodeMindStudioAnalysisPayload($msResp['result']);
         $rewritten = $extracted['analysis'];
@@ -546,7 +581,7 @@ final class ReportAnalysisService
             throw new RuntimeException('Kunde inte serialisera omskriven analys-JSON.');
         }
 
-        $this->pdo->prepare(
+        $db->prepare(
             'UPDATE reports SET ai_analysis_json = :json, updated_at = :uat WHERE id = :rid AND family_id = :fid'
         )->execute([
             ':json' => $encodedUpdated,
@@ -558,7 +593,7 @@ final class ReportAnalysisService
         $pdfRegenerated = false;
         $generatedPdfPath = null;
         try {
-            $absPdf = (new ReportPdfGenerator($this->pdo))->generateForReport($familyId, $reportId, true);
+            $absPdf = (new ReportPdfGenerator($db))->generateForReport($familyId, $reportId, true);
             $generatedPdfPath = "reports/pdf_analyses/{$familyId}/" . basename($absPdf);
             $pdfRegenerated = true;
         } catch (\Throwable) {
@@ -738,7 +773,7 @@ final class ReportAnalysisService
     private function resolveReportAndAsset(int $familyId, ?int $reportId, ?int $assetId, ?int $year, ?string $quarter): array
     {
         if ($reportId !== null && $reportId > 0) {
-            $stmt = $this->pdo->prepare(
+            $stmt = $this->db()->prepare(
                 'SELECT r.id AS report_id, r.family_asset_id, r.report_year, r.report_quarter,
                         r.ai_analysis_json, r.pos_max,
                         fa.global_asset_id, fa.name AS asset_name, fa.ticker AS asset_ticker,
@@ -766,7 +801,7 @@ final class ReportAnalysisService
         }
 
         $rootAssetId = $this->resolveRootAssetId($familyId, $assetId);
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'SELECT r.id AS report_id, r.family_asset_id, r.report_year, r.report_quarter,
                     r.ai_analysis_json, r.pos_max,
                     fa.global_asset_id, fa.name AS asset_name, fa.ticker AS asset_ticker,
@@ -786,7 +821,7 @@ final class ReportAnalysisService
 
     private function resolveRootAssetId(int $familyId, int $assetId): int
     {
-        $stmt = $this->pdo->prepare('SELECT id, parent_asset_id FROM family_assets WHERE id = :aid AND family_id = :fid LIMIT 1');
+        $stmt = $this->db()->prepare('SELECT id, parent_asset_id FROM family_assets WHERE id = :aid AND family_id = :fid LIMIT 1');
         $curr = $assetId;
         $visited = [];
         while ($curr > 0 && !isset($visited[$curr])) {
@@ -807,7 +842,7 @@ final class ReportAnalysisService
     private function loadTargetKpisJson(int $familyId, ?int $sectorId): string
     {
         if ($sectorId !== null && $sectorId > 0) {
-            $stmt = $this->pdo->prepare(
+            $stmt = $this->db()->prepare(
                 'SELECT name, unit, extraction_hint
                  FROM kpi_definitions
                  WHERE (family_id IS NULL OR family_id = :fid)
@@ -816,7 +851,7 @@ final class ReportAnalysisService
             );
             $stmt->execute([':fid' => $familyId, ':sid' => $sectorId]);
         } else {
-            $stmt = $this->pdo->prepare(
+            $stmt = $this->db()->prepare(
                 'SELECT name, unit, extraction_hint
                  FROM kpi_definitions
                  WHERE (family_id IS NULL OR family_id = :fid)
@@ -843,7 +878,7 @@ final class ReportAnalysisService
     private function loadPreviousAnalyzedReport(int $familyId, int $assetId, int $year, string $quarter): array
     {
         $qNum = (int) substr($quarter, 1);
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT id, report_year, report_quarter, ai_analysis_json
              FROM reports
              WHERE family_id = :fid AND family_asset_id = :aid AND report_year <= :yr AND ai_analysis_json IS NOT NULL
@@ -877,7 +912,7 @@ final class ReportAnalysisService
 
     private function loadConcatenatedReportText(int $familyId, int $reportId): string
     {
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'SELECT original_file_name, extracted_markdown_text
              FROM report_files
              WHERE family_id = :fid AND report_id = :rid
@@ -907,7 +942,7 @@ final class ReportAnalysisService
         if ($globalAssetId === null || $globalAssetId <= 0) {
             return null;
         }
-        $stmt = $this->pdo->prepare('SELECT close_price FROM daily_prices WHERE global_asset_id = :gid ORDER BY price_date DESC LIMIT 1');
+        $stmt = $this->db()->prepare('SELECT close_price FROM daily_prices WHERE global_asset_id = :gid ORDER BY price_date DESC LIMIT 1');
         $stmt->execute([':gid' => $globalAssetId]);
         $val = $stmt->fetchColumn();
         if ($val === false || $val === null) {

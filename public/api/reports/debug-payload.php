@@ -5,7 +5,6 @@ declare(strict_types=1);
 require_once dirname(__DIR__, 3) . '/src/bootstrap.php';
 
 use MinEkonomi\Core\Config;
-use MinEkonomi\Core\Database;
 use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantGuard;
 use MinEkonomi\Services\AI\MindStudioClient;
@@ -60,7 +59,7 @@ if ($reportId === null && ($assetId === null || $year === null || $quarter === n
     Response::error('Ange report_id (eller asset_id, year, quarter) eller last_run=1.', 422, 'MISSING_PARAMETERS');
 }
 
-$service = new ReportAnalysisService(Database::connection());
+$service = new ReportAnalysisService();
 
 try {
     $payload = $service->buildDebugPayload($ctx, $reportId, $assetId, $year, $quarter);
