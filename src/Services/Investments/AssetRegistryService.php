@@ -553,24 +553,33 @@ final class AssetRegistryService
         $activeParentsByName = [];
 
         foreach ($assets as $a) {
-            if ($a['parent_asset_id'] !== null || strtoupper((string) $a['asset_type']) === 'CORPORATE_ACTION_SUB') {
+            $name = (string) ($a['name'] ?? '');
+            $isin = $a['isin'] !== null ? (string) $a['isin'] : null;
+            $ticker = $a['ticker'] !== null ? (string) $a['ticker'] : null;
+            $assetType = strtoupper((string) ($a['asset_type'] ?? ''));
+            $status = strtoupper((string) ($a['status'] ?? ''));
+
+            if ($a['parent_asset_id'] !== null || $assetType === 'CORPORATE_ACTION_SUB') {
                 continue;
             }
             $parentOptions[] = [
                 'id'         => $a['id'],
-                'name'       => $a['name'],
-                'isin'       => $a['isin'],
-                'ticker'     => $a['ticker'],
-                'asset_type' => $a['asset_type'],
-                'status'     => $a['status'],
+                'name'       => $name,
+                'isin'       => $isin,
+                'ticker'     => $ticker,
+                'asset_type' => $assetType,
+                'status'     => $status,
             ];
 
-            if (in_array($a['status'], ['ACTIVE', 'WATCHLIST', 'INDIRECT_HOLDING'], true)) {
-                $base = strtolower(CorporateActionEngine::extractBaseCompanyName($a['name']));
+            if (in_array($status, ['ACTIVE', 'WATCHLIST', 'INDIRECT_HOLDING'], true)) {
+                $base = strtolower(CorporateActionEngine::extractBaseCompanyName($name));
                 if ($base !== '') {
                     $activeParentsByBase[$base] = $a['id'];
                 }
-                $activeParentsByName[strtolower(trim($a['name']))] = $a['id'];
+                $trimmedName = strtolower(trim($name));
+                if ($trimmedName !== '') {
+                    $activeParentsByName[$trimmedName] = $a['id'];
+                }
             }
         }
 
@@ -578,13 +587,18 @@ final class AssetRegistryService
         $linked = [];
 
         foreach ($assets as $a) {
+            $name = (string) ($a['name'] ?? '');
+            $isin = $a['isin'] !== null ? (string) $a['isin'] : null;
+            $assetType = strtoupper((string) ($a['asset_type'] ?? ''));
+            $status = strtoupper((string) ($a['status'] ?? ''));
+
             if ($a['parent_asset_id'] !== null) {
                 $linked[] = [
                     'id'              => $a['id'],
-                    'name'            => $a['name'],
-                    'isin'            => $a['isin'],
-                    'asset_type'      => $a['asset_type'],
-                    'status'          => $a['status'],
+                    'name'            => $name,
+                    'isin'            => $isin,
+                    'asset_type'      => $assetType,
+                    'status'          => $status,
                     'tx_count'        => $a['tx_count'],
                     'parent_asset_id' => $a['parent_asset_id'],
                     'parent_name'     => $a['parent_name'],
@@ -593,13 +607,14 @@ final class AssetRegistryService
                 continue;
             }
 
-            $isSub = strtoupper((string) $a['asset_type']) === 'CORPORATE_ACTION_SUB'
-                || CorporateActionEngine::isCorporateActionSubIsin($a['isin'])
-                || CorporateActionEngine::isCorporateActionSubName($a['name'])
-                || CorporateActionEngine::isWarrantToName($a['name']);
+            $isSub = $assetType === 'CORPORATE_ACTION_SUB'
+                || CorporateActionEngine::isCorporateActionSubIsin($isin)
+                || CorporateActionEngine::isCorporateActionSubName($name)
+                || CorporateActionEngine::isWarrantToName($name);
 
-            $base = strtolower(CorporateActionEngine::extractBaseCompanyName($a['name']));
-            $sameNameActiveParent = $activeParentsByName[strtolower(trim($a['name']))] ?? null;
+            $base = strtolower(CorporateActionEngine::extractBaseCompanyName($name));
+            $trimmedName = strtolower(trim($name));
+            $sameNameActiveParent = $trimmedName !== '' ? ($activeParentsByName[$trimmedName] ?? null) : null;
             $baseActiveParent = $base !== '' ? ($activeParentsByBase[$base] ?? null) : null;
 
             $suggestedParentId = null;
@@ -610,10 +625,10 @@ final class AssetRegistryService
                 if ($baseActiveParent !== null && $baseActiveParent !== $a['id']) {
                     $suggestedParentId = $baseActiveParent;
                 }
-            } elseif ($a['status'] === 'EXITED' && $sameNameActiveParent !== null && $sameNameActiveParent !== $a['id']) {
+            } elseif ($status === 'EXITED' && $sameNameActiveParent !== null && $sameNameActiveParent !== $a['id']) {
                 $suggestedParentId = $sameNameActiveParent;
                 $reason = 'Sannolikt gammalt ISIN efter split/namnbyte';
-            } elseif ($a['status'] === 'EXITED' && $baseActiveParent !== null && $baseActiveParent !== $a['id'] && strlen($base) >= 4) {
+            } elseif ($status === 'EXITED' && $baseActiveParent !== null && $baseActiveParent !== $a['id'] && strlen($base) >= 4) {
                 $suggestedParentId = $baseActiveParent;
                 $reason = 'Liknande bolagsnamn som aktivt innehav';
             }
@@ -621,10 +636,10 @@ final class AssetRegistryService
             if ($isSub || $suggestedParentId !== null) {
                 $unlinked[] = [
                     'id'                  => $a['id'],
-                    'name'                => $a['name'],
-                    'isin'                => $a['isin'],
-                    'asset_type'          => $a['asset_type'],
-                    'status'              => $a['status'],
+                    'name'                => $name,
+                    'isin'                => $isin,
+                    'asset_type'          => $assetType,
+                    'status'              => $status,
                     'tx_count'            => $a['tx_count'],
                     'suggestedParentId'   => $suggestedParentId,
                     'reason'              => $reason ?? 'Möjlig koppling',

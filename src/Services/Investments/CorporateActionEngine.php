@@ -96,47 +96,71 @@ final class CorporateActionEngine
         }
     }
 
-    public static function isCorporateActionSubIsin(string $isin): bool
+    public static function isCorporateActionSubIsin(?string $isin): bool
     {
+        if ($isin === null || trim($isin) === '') {
+            return false;
+        }
         $clean = strtoupper(trim($isin));
         return str_starts_with($clean, 'XX') || str_starts_with($clean, 'ZZ');
     }
 
-    public static function isCorporateActionSubName(string $name): bool
+    public static function isCorporateActionSubName(?string $name): bool
     {
+        if ($name === null || trim($name) === '') {
+            return false;
+        }
         return (bool) preg_match('/\b(BTU|BTA|TR|UR|IL|IA|TO\s*\d+[A-Z]?|TECKNINGSRÄTT|TECKNINGSOPTION|UNITRÄTT|INTERIM|DELRÄTT|FRAKTIONER)\b/iu', $name);
     }
 
-    public static function isWarrantToName(string $name): bool
+    public static function isWarrantToName(?string $name): bool
     {
+        if ($name === null || trim($name) === '') {
+            return false;
+        }
         return (bool) preg_match('/\bTO\s*\d+[A-Z]?\b/iu', $name);
     }
 
     /**
      * Deterministisk riktningsdetektion för certifikat (Bull/Tracker = LONG, Bear = INVERSE).
      */
-    public static function detectCertificateDirection(string $name): string
+    public static function detectCertificateDirection(?string $name): string
     {
+        if ($name === null || trim($name) === '') {
+            return 'LONG';
+        }
         return preg_match('/\bBEAR\b/iu', $name) === 1 ? 'INVERSE' : 'LONG';
     }
 
-    public static function isCertificateName(string $name): bool
+    public static function isCertificateName(?string $name): bool
     {
+        if ($name === null || trim($name) === '') {
+            return false;
+        }
         return (bool) preg_match('/\b(TRACKER|CERTIFIKAT|CERTIFICATE)\b|\b(BULL|BEAR)\s+[A-Z0-9]/iu', $name);
     }
 
-    public static function isEtfName(string $name): bool
+    public static function isEtfName(?string $name): bool
     {
+        if ($name === null || trim($name) === '') {
+            return false;
+        }
         return (bool) preg_match('/\b(XACT|ETF|ISHARES|VANGUARD|UCITS)\b/iu', $name);
     }
 
-    public static function isFundName(string $name): bool
+    public static function isFundName(?string $name): bool
     {
+        if ($name === null || trim($name) === '') {
+            return false;
+        }
         return (bool) preg_match('/\b(FOND|FUND|SPILTAN|AVANZA ZERO)\b/iu', $name);
     }
 
-    public static function extractBaseCompanyName(string $name): string
+    public static function extractBaseCompanyName(?string $name): string
     {
+        if ($name === null || trim($name) === '') {
+            return '';
+        }
         $clean = trim($name);
         $clean = preg_replace('/^OMVANDLING\s+/iu', '', $clean) ?? $clean;
         $clean = preg_replace('/\b(BTU|BTA|TR|UR|IL|IA|TO\s*\d+[A-Z]?|TECKNINGSRÄTT|TECKNINGSOPTION|UNITRÄTT|INTERIM|DELRÄTT|FRAKTIONER|PREF|A|B|C|D)\b.*$/iu', '', $clean) ?? $clean;

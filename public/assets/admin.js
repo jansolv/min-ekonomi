@@ -53,6 +53,7 @@ window.MinEkonomiAdmin = (() => {
     invHierarchy: { unlinked_candidates: [], linked_children: [], parent_options: [] },
     invSectorsData: { sectors: [], universal_kpis: [] },
     invMarketStatus: null,
+    invErrors: { assets: null, hierarchy: null, sectors: null, market: null },
     invAssetModal: null,
     invSectorModal: null,
     invKpiModal: null,
@@ -123,16 +124,40 @@ window.MinEkonomiAdmin = (() => {
         const res = await window.MinEkonomiApp.apiFetch(`/api/admin/ai-usage.php?months=${encodeURIComponent(String(state.aiUsageMonths || 6))}`);
         state.aiUsageData = res.data;
       } else if (state.activeTab === 'investments-registry') {
-        const [astRes, hieRes, secRes, mktRes] = await Promise.all([
+        const [astRes, hieRes, secRes, mktRes] = await Promise.allSettled([
           window.MinEkonomiApp.apiFetch('/api/investments/assets.php?status=ALL'),
           window.MinEkonomiApp.apiFetch('/api/investments/hierarchy.php'),
           window.MinEkonomiApp.apiFetch('/api/admin/sectors.php'),
           window.MinEkonomiApp.apiFetch('/api/investments/market-status.php'),
         ]);
-        state.invAssets = astRes.data?.assets || [];
-        state.invHierarchy = hieRes.data || { unlinked_candidates: [], linked_children: [], parent_options: [] };
-        state.invSectorsData = secRes.data || { sectors: [], universal_kpis: [] };
-        state.invMarketStatus = mktRes.data || null;
+        const extractErr = (reason, fallback) => ({
+          message: reason?.message || fallback,
+          errorId: reason?.errorId || null,
+        });
+        if (astRes.status === 'fulfilled') {
+          state.invAssets = astRes.value?.data?.assets || [];
+          state.invErrors.assets = null;
+        } else {
+          state.invErrors.assets = extractErr(astRes.reason, 'Kunde inte ladda tillgångsregistret.');
+        }
+        if (hieRes.status === 'fulfilled') {
+          state.invHierarchy = hieRes.value?.data || { unlinked_candidates: [], linked_children: [], parent_options: [] };
+          state.invErrors.hierarchy = null;
+        } else {
+          state.invErrors.hierarchy = extractErr(hieRes.reason, 'Kunde inte ladda Parent_Asset_ID-länkaren.');
+        }
+        if (secRes.status === 'fulfilled') {
+          state.invSectorsData = secRes.value?.data || { sectors: [], universal_kpis: [] };
+          state.invErrors.sectors = null;
+        } else {
+          state.invErrors.sectors = extractErr(secRes.reason, 'Kunde inte ladda sektorer och KPI-definitioner.');
+        }
+        if (mktRes.status === 'fulfilled') {
+          state.invMarketStatus = mktRes.value?.data || null;
+          state.invErrors.market = null;
+        } else {
+          state.invErrors.market = extractErr(mktRes.reason, 'Kunde inte ladda marknadsdatastatus.');
+        }
       }
     } catch (err) {
       window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda inställningsdata.', 'error');
@@ -1855,12 +1880,30 @@ window.MinEkonomiAdmin = (() => {
     bindInvRegistryEvents(container);
   }
 
+  function renderInvPanelError(key) {
+    const err = state.invErrors?.[key];
+    if (!err) return '';
+    const msg = String(err.message || 'Ett fel uppstod vid hämtning.');
+    const showId = err.errorId && !msg.includes(err.errorId);
+    return `
+      <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900">
+        <div>
+          <span class="font-semibold">Kunde inte ladda denna panel:</span> ${esc(msg)}${showId ? ` <span class="font-mono text-[11px] text-rose-700">(Fel-ID: ${esc(err.errorId)})</span>` : ''}
+        </div>
+        <button type="button" data-inv-retry class="rounded-lg border border-rose-300 bg-white px-3 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100">
+          Försök igen
+        </button>
+      </div>
+    `;
+  }
+
   function renderInvestmentsRegistryTab() {
+    const errs = state.invErrors || {};
     const subTabs = [
-      { id: 'assets', label: `Tillgångsregister (${state.invAssets.length})` },
-      { id: 'hierarchy', label: `Parent_Asset_ID-länkare (${(state.invHierarchy.unlinked_candidates || []).length})` },
-      { id: 'sectors', label: `Sektorer & KPI-definitioner (${(state.invSectorsData.sectors || []).length})` },
-      { id: 'market', label: 'Marknadsdatastatus' },
+      { id: 'assets', label: errs.assets ? 'Tillgångsregister ⚠' : `Tillgångsregister (${state.invAssets.length})` },
+      { id: 'hierarchy', label: errs.hierarchy ? 'Parent_Asset_ID-länkare ⚠' : `Parent_Asset_ID-länkare (${(state.invHierarchy.unlinked_candidates || []).length})` },
+      { id: 'sectors', label: errs.sectors ? 'Sektorer & KPI-definitioner ⚠' : `Sektorer & KPI-definitioner (${(state.invSectorsData.sectors || []).length})` },
+      { id: 'market', label: errs.market ? 'Marknadsdatastatus ⚠' : 'Marknadsdatastatus' },
     ];
 
     let panel = '';
@@ -1893,7 +1936,13 @@ window.MinEkonomiAdmin = (() => {
 
   function renderInvAssetsPanel() {
     const rows = state.invAssets || [];
+    const errBanner = renderInvPanelError('assets');
+    if (errBanner && rows.length === 0) {
+      return errBanner;
+    }
     return `
+      <div class="space-y-4">
+      ${errBanner}
       <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
         <div class="flex items-center justify-between border-b border-slate-200 bg-slate-50/70 px-4 py-3">
           <div>
@@ -1939,6 +1988,7 @@ window.MinEkonomiAdmin = (() => {
           </table>
         </div>
       </div>
+      </div>
     `;
   }
 
@@ -1946,9 +1996,14 @@ window.MinEkonomiAdmin = (() => {
     const candidates = state.invHierarchy.unlinked_candidates || [];
     const linked = state.invHierarchy.linked_children || [];
     const parents = state.invHierarchy.parent_options || [];
+    const errBanner = renderInvPanelError('hierarchy');
+    if (errBanner && candidates.length === 0 && linked.length === 0) {
+      return errBanner;
+    }
 
     return `
       <div class="space-y-4">
+        ${errBanner}
         <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
           <div class="border-b border-slate-200 bg-slate-50/70 px-4 py-3">
             <h3 class="text-sm font-semibold text-slate-900">Okopplade dotterinstrument &amp; gamla split-ISIN (${candidates.length})</h3>
@@ -2024,8 +2079,13 @@ window.MinEkonomiAdmin = (() => {
   function renderInvSectorsPanel() {
     const sectors = state.invSectorsData.sectors || [];
     const canEditGlobal = Boolean(currentUser()?.is_system_admin);
+    const errBanner = renderInvPanelError('sectors');
+    if (errBanner && sectors.length === 0) {
+      return errBanner;
+    }
     return `
       <div class="space-y-4">
+        ${errBanner}
         <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
           <div>
             <h3 class="text-sm font-semibold text-slate-900">Sektorer &amp; KPI-definitioner</h3>
@@ -2085,9 +2145,14 @@ window.MinEkonomiAdmin = (() => {
     const omx = ms.omxspi || null;
     const assets = ms.assets || [];
     const fx = ms.fx_rates || [];
+    const errBanner = renderInvPanelError('market');
+    if (errBanner && !state.invMarketStatus) {
+      return errBanner;
+    }
 
     return `
       <div class="space-y-4">
+        ${errBanner}
         <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
           <div class="text-xs text-slate-600 space-y-0.5">
             <div><strong class="text-slate-900">${sum.total_assets || 0}</strong> aktiva/bevakade tillgångar · <strong class="${(sum.missing_price || 0) > 0 ? 'text-rose-600' : 'text-emerald-700'}">${sum.missing_price || 0}</strong> saknar kurs · <strong class="${(sum.stale_price || 0) > 0 ? 'text-amber-700' : 'text-emerald-700'}">${sum.stale_price || 0}</strong> äldre än 5 d</div>
@@ -2316,6 +2381,10 @@ window.MinEkonomiAdmin = (() => {
   }
 
   function bindInvRegistryEvents(container) {
+    container.querySelectorAll('[data-inv-retry]').forEach((btn) => {
+      btn.addEventListener('click', () => loadTabData(container));
+    });
+
     container.querySelectorAll('[data-inv-subtab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.invSubTab = btn.getAttribute('data-inv-subtab') || 'assets';

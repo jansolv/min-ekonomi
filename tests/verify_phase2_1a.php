@@ -412,6 +412,22 @@ try {
 }
 $assert($twoNodeCycle, 'Parent_Asset_ID-länkaren blockerar cirkulär kedja (CONFLICT_CYCLE)');
 
+// Regressionstest ERR-cd2517ce: NULL i isin och ticker får aldrig kasta TypeError i CorporateActionEngine/getHierarchy()
+$assert(CorporateActionEngine::isCorporateActionSubIsin(null) === false, 'isCorporateActionSubIsin(null) returnerar false utan TypeError');
+$assert(CorporateActionEngine::isCorporateActionSubIsin('   ') === false, 'isCorporateActionSubIsin("   ") returnerar false utan TypeError');
+$assert(CorporateActionEngine::extractBaseCompanyName(null) === '', 'extractBaseCompanyName(null) returnerar tom sträng utan TypeError');
+$pdo->exec("INSERT INTO family_assets (family_id, isin, ticker, name, asset_type, currency, status, is_active) VALUES (1, NULL, NULL, 'Utan ISIN Fond', 'FUND', 'SEK', 'ACTIVE', 1)");
+$pdo->exec("INSERT INTO family_assets (family_id, isin, ticker, name, asset_type, currency, status, is_active) VALUES (1, NULL, NULL, 'Ericsson TR', 'CORPORATE_ACTION_SUB', 'SEK', 'ACTIVE', 1)");
+$nullSubId = (int) $pdo->lastInsertId();
+$hier = $reg->getHierarchy($adminCtx);
+$foundNullSub = false;
+foreach ($hier['unlinked_candidates'] as $cand) {
+    if ((int) $cand['id'] === $nullSubId && $cand['suggestedParentId'] === $ericId) {
+        $foundNullSub = true;
+    }
+}
+$assert($foundNullSub, 'getHierarchy() hanterar tillgångar med isin=NULL & ticker=NULL utan TypeError och föreslår rätt moder');
+
 // Sektorer: FAMILY_ADMIN får skapa familjesektor men INTE global
 $deniedGlobalSec = false;
 try {
