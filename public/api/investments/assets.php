@@ -24,7 +24,7 @@ try {
 
     if ($method === 'POST') {
         $created = $service->createAsset($ctx, $body);
-        Response::ok(['asset' => $created], 201);
+        Response::ok(['asset' => $created], [], 201);
     }
 
     if ($method === 'PATCH' || $method === 'PUT') {

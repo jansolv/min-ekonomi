@@ -586,6 +586,65 @@ Config::loadArray([
 $assert(MindStudioClient::resolveWorkflowName('quarterly_report', 'fallback.flow') === 'canonical_report.flow', 'resolveWorkflowName prioriterar mindstudio.workflows.* före legacy-toppnyckel');
 $assert(MindStudioClient::resolveWorkflowName('finance_chat', 'fallback.flow') === 'legacy_finance_chat.flow', 'resolveWorkflowName faller tyst tillbaka på legacy-toppnyckel chat_workflow');
 
+echo "\n=== 6. Statisk kontroll av Response::ok()-signatur i public/api/ ===\n";
+$badResponseCalls = [];
+$apiDir = dirname(__DIR__) . '/public/api';
+$it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($apiDir));
+foreach ($it as $file) {
+    if (!$file->isFile() || strtolower($file->getExtension()) !== 'php') {
+        continue;
+    }
+    $tokens = token_get_all((string) file_get_contents($file->getPathname()));
+    $n = count($tokens);
+    for ($i = 0; $i < $n - 4; $i++) {
+        if (!is_array($tokens[$i]) || $tokens[$i][0] !== T_STRING || $tokens[$i][1] !== 'Response') {
+            continue;
+        }
+        if (!is_array($tokens[$i + 1]) || $tokens[$i + 1][0] !== T_DOUBLE_COLON) {
+            continue;
+        }
+        if (!is_array($tokens[$i + 2]) || $tokens[$i + 2][0] !== T_STRING || $tokens[$i + 2][1] !== 'ok') {
+            continue;
+        }
+        $line = $tokens[$i][2];
+        $j = $i + 3;
+        while ($j < $n && $tokens[$j] !== '(') {
+            $j++;
+        }
+        $depth = 0;
+        $args = [''];
+        $argIdx = 0;
+        for ($k = $j + 1; $k < $n; $k++) {
+            $t = $tokens[$k];
+            $text = is_array($t) ? $t[1] : $t;
+            if ($text === '(' || $text === '[') {
+                $depth++;
+                $args[$argIdx] .= $text;
+            } elseif ($text === ')' || $text === ']') {
+                if ($depth === 0 && $text === ')') {
+                    break;
+                }
+                $depth--;
+                $args[$argIdx] .= $text;
+            } elseif ($text === ',' && $depth === 0) {
+                $argIdx++;
+                $args[$argIdx] = '';
+            } else {
+                $args[$argIdx] .= $text;
+            }
+        }
+        $arg2 = isset($args[1]) ? trim($args[1]) : '';
+        if ($arg2 !== '' && preg_match('/^\d+$/', $arg2) === 1) {
+            $badResponseCalls[] = $file->getPathname() . ':' . $line . ' (arg2=' . $arg2 . ')';
+        }
+    }
+}
+$assert(
+    $badResponseCalls === [],
+    'Inga Response::ok(..., <int>) med heltal som $meta i public/api/'
+        . ($badResponseCalls !== [] ? ' — hittade: ' . implode(', ', $badResponseCalls) : '')
+);
+
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "====================================\n";

@@ -24,9 +24,9 @@ try {
 
     if ($method === 'POST') {
         if ($entity === 'kpi') {
-            Response::ok(['kpi' => $service->createKpi($ctx, $body)], 201);
+            Response::ok(['kpi' => $service->createKpi($ctx, $body)], [], 201);
         }
-        Response::ok(['sector' => $service->createSector($ctx, $body)], 201);
+        Response::ok(['sector' => $service->createSector($ctx, $body)], [], 201);
     }
 
     if ($method === 'PATCH' || $method === 'PUT') {
