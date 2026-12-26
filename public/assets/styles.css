@@ -129,3 +129,73 @@
   background-color: #F0FDFA;
   outline: none;
 }
+
+/* PWA & Mobilskal (Fas 2.2, v2.3.0 — aktiveras under 768px eller ?view=mobile) */
+html,
+body {
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+.mobile-topbar {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.mobile-bottom-nav {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.mobile-content-pad {
+  padding-bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+}
+
+.mobile-fixed-above-nav {
+  bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+}
+
+.mobile-swipe-card {
+  touch-action: pan-y;
+  will-change: transform;
+}
+
+.mobile-sheet-backdrop {
+  background-color: rgba(15, 23, 42, 0.35);
+  backdrop-filter: blur(2px);
+}
+
+.mobile-chat-shell {
+  height: calc(100dvh - 56px - 64px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  min-height: 360px;
+}
+
+@supports not (height: 100dvh) {
+  .mobile-chat-shell {
+    height: calc(100vh - 120px);
+  }
+}
+
+.mobile-secondary-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 767px) {
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+
+  #toast-container {
+    left: 12px;
+    right: 12px;
+    bottom: calc(78px + env(safe-area-inset-bottom, 0px));
+    max-width: none;
+  }
+
+  .mobile-secondary-wrap table {
+    min-width: 560px;
+  }
+}

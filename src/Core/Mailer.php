@@ -33,21 +33,20 @@ final class Mailer
         $this->timeoutSeconds = $timeoutSeconds ?? 15;
     }
 
-    public function sendMagicLink(string $toEmail, string $loginUrl, string $controlCode, int $ttlMinutes): void
+    public function sendMagicLink(string $toEmail, string $loginUrl, int $ttlMinutes): void
     {
-        $subject = sprintf('Din inloggningslänk till Min Ekonomi (kod %s)', $controlCode);
+        $subject = 'Din inloggningslänk till Min Ekonomi';
         $safeUrl = htmlspecialchars($loginUrl, ENT_QUOTES, 'UTF-8');
-        $safeCode = htmlspecialchars($controlCode, ENT_QUOTES, 'UTF-8');
 
         $textBody = implode("\n", [
             'Hej!',
             '',
             'Du har begärt en engångslänk för att logga in på Min Ekonomi.',
             '',
-            'Kontrollkod: ' . $controlCode,
-            'Inloggningslänk: ' . $loginUrl,
+            'Öppna länken nedan för att logga in direkt:',
+            $loginUrl,
             '',
-            sprintf('Länken och kontrollkoden gäller i %d minuter och kan bara användas en gång.', $ttlMinutes),
+            sprintf('Länken gäller i %d minuter och kan bara användas en gång.', $ttlMinutes),
             'Om du inte begärde inloggningen kan du ignorera detta meddelande.',
         ]);
 
@@ -59,18 +58,14 @@ final class Mailer
   <div style="max-width:520px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:12px;padding:32px;">
     <p style="margin:0 0 8px 0;font-size:12px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#0F766E;">Min Ekonomi</p>
     <h1 style="margin:0 0 16px 0;font-size:20px;font-weight:600;color:#0F172A;">Logga in på ditt konto</h1>
-    <p style="margin:0 0 20px 0;font-size:14px;line-height:1.6;color:#475569;">
-      Klicka på knappen nedan och ange den 2-siffriga kontrollkoden för att slutföra inloggningen.
+    <p style="margin:0 0 24px 0;font-size:14px;line-height:1.6;color:#475569;">
+      Klicka på knappen nedan för att logga in direkt på Min Ekonomi.
     </p>
-    <div style="margin:0 0 24px 0;padding:16px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;text-align:center;">
-      <div style="font-size:12px;text-transform:uppercase;letter-spacing:0.08em;color:#64748B;margin-bottom:4px;">Kontrollkod</div>
-      <div style="font-size:32px;font-weight:700;letter-spacing:0.18em;color:#0F172A;font-variant-numeric:tabular-nums;">{$safeCode}</div>
-    </div>
     <p style="margin:0 0 24px 0;text-align:center;">
-      <a href="{$safeUrl}" style="display:inline-block;padding:12px 24px;background:#0F766E;color:#FFFFFF;text-decoration:none;font-size:14px;font-weight:600;border-radius:8px;">Öppna inloggningslänk</a>
+      <a href="{$safeUrl}" style="display:inline-block;padding:12px 28px;background:#0F766E;color:#FFFFFF;text-decoration:none;font-size:14px;font-weight:600;border-radius:8px;">Logga in på Min Ekonomi</a>
     </p>
     <p style="margin:0 0 8px 0;font-size:12px;color:#64748B;">
-      Länken gäller i {$ttlMinutes} minuter och kan bara användas en gång.
+      Länken gäller i {$ttlMinutes} minuter och kan bara användas en gång. Om du inte begärde inloggningen kan du ignorera detta meddelande.
     </p>
     <p style="margin:0;font-size:12px;color:#94A3B8;word-break:break-all;">
       Fungerar inte knappen? Kopiera länken: {$safeUrl}

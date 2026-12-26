@@ -1,6 +1,6 @@
-# Kravspecifikation: Min Ekonomi (v1.4)
+# Kravspecifikation: Min Ekonomi (v1.5)
 
-> **Version:** v1.4 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.5 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Projektöversikt & Mål
 * **Syfte:** En webbapplikation för att budgetera, följa upp kassaflöde, hantera skulder/fordringar samt spåra familjens sparande och investeringar.
@@ -36,7 +36,7 @@
   * **`SYSTEM_ADMIN` (Appägare/Utvecklare):** Skapar/inaktiverar familjer, hanterar globala bank-/importmallar, övervakar global kurssynk, systemhälsa och totala AI-kostnader per familj. Har i normalläget ingen insyn i andra familjers dekrypterade kontonummer eller privata transaktioner.
   * **`FAMILY_ADMIN` (Familjeadministratör):** Full åtkomst inom den egna familjen — hanterar familjemedlemmar, konton, Avanza-kontofilter (familj vs. ignorerade pensionskonton), kategorier, budgetar, kategoriseringsregler, filimporter, karantän, avstämning samt ser familjens totala AI-kostnad.
   * **`FAMILY_MEMBER` (Familjemedlem):** Full läsåtkomst till familjens dashboard, budget, transaktioner och investeringar; kan kategorisera/flagga/splitta transaktioner, ladda upp underlag (CSV/Excel/skärmdump/PDF till staging), använda AI-chatt och se egen AI-användning.
-* **FR-1.4 (Lösenordslös Magic Link & Sessionslogg):** Cross-Device Magic Link-inloggning med 2-siffrig kontrollkod, konfigurerbar inaktivitetstimeout (15 min–8 tim), server-side sessionsstädning, CSRF-skydd samt revisionslogg (`user_sessions`, `audit_logs`).
+* **FR-1.4 (Lösenordslös direktinloggning via Magic Link & Sessionslogg):** Direktinloggning via engångslänk i e-post (utan kontrollkodsteg, med anti-prefetch GET-inspektion och same-browser-cookie), rate-limiting, konfigurerbar inaktivitetstimeout (15 min–8 tim), server-side sessionsstädning, CSRF-skydd samt revisionslogg (`user_sessions`, `audit_logs`).
 
 ### 3.2 Konton, Kryptering, Fordringar & Skulder
 * **FR-2.1 (Sex kontoklasser för komplett balansräkning):**
@@ -123,7 +123,7 @@
   * Balans- & Kontostatus (Bank, Kreditkort, Avanza, Fordringar, Bolån/Skulder) med grön/gul avstämningsindikator och likviditets-/nettoförmögenhetskurva.
   * Åtgärdskort: *Att granska (okategoriserade/AI-förslag)*, *Karantän* och *Senaste import per konto*.
 * **FR-7.2 (3-nivåers Drill-down):** Dashboard (Huvudkategori) → Underkategorier (månadsutveckling mot budget) → Filtrerad transaktionslista med inline-redigering, split, extraordinär-toggle och *"Skapa regel"*. Motsvarande drill-down från portföljöversikt till enskilt värdepapper.
-* **FR-7.3 (Fas 2 — Mobilvy):** Komprimerad 4-fliks mobilvy (*Översikt*, *Granska*, *Ladda upp*, *Chatt*).
+* **FR-7.3 (Fas 2.2 — Mobilvy / PWA, levererad i v2.3.0):** Komprimerad 4-fliks mobilvy under `768px` (*Översikt*, *Granska*, *Ladda upp*, *Chatt*) med PWA-manifest, säkerhetshärdad Service Worker (cachar aldrig API, autentiserad HTML eller ekonomidata), nya logotyper/favikoner/PWA-ikoner, kamerauppladdning, svepbar granskningskö och `CLEAR_CACHES` vid utloggning.
 
 ---
 
@@ -146,3 +146,4 @@
 | v1.2 | 2026-12-25 | Lade till krav för Generell & Självlärande Importmotor (Fas 1.4.5): `FR-4.6` (4 kanoniska måldomäner), `FR-4.7` (SHA-256-formatprofiler + MindStudio `analyze_import_format`) och `FR-4.8` (Universal Pre-Import Gate inkl. RBAC) samt uppdaterade Avsnitt 2, `FR-4.2`, `FR-4.3`, `FR-4.4` och `FR-4.5` (`ACCOUNT_BALANCES`-rollback och omedelbar filradering vid paus). |
 | v1.3 | 2026-12-25 | Uppdaterade `FR-4.4` och `FR-4.6` till levererad tvåspårsmodell: Spår 1 (`.csv`/`.xlsx`/`.xlsm` med formatprofiler) och Spår 2 (`.pdf`/`.png`/`.jpg`/`.jpeg`/`.webp` via MindStudio `extract_document_rows`, deterministisk `bcmath`-saldokontroll och obligatorisk mänsklig granskning). |
 | v1.4 | 2026-12-26 | **Fas 2.2 (v2.2.0):** Lade till `FR-6.4` (kontoklass `PENSION`, obligatorisk `owner_user_id`, strikt privata konton som standard, `READ_ONLY`-fullmakter i `account_access_grants`, dedikerad `/pension`-vy, 3-läges pensionsfilter och integritetsskydd i nyhetssvep/veckobrev/AI-chatt) samt uppdaterade `FR-4.3` (konsoliderad Avanza-import via `/import` → `UniversalImportGate` med 11-kol Avanza CSV-mall och `FAMILY_MEMBER`-stöd för egna `PENSION`-konton). |
+| v1.5 | 2026-12-26 | **Fas 2.2 (v2.3.0):** Uppdaterade `FR-1.4` till direktinloggning via Magic Link utan kontrollkod (anti-prefetch GET-inspektion, same-browser-cookie & rate-limiting) samt markerade `FR-7.3` (4-fliks PWA-mobilvy, manifest, säker Service Worker och ikoner) som levererad. |

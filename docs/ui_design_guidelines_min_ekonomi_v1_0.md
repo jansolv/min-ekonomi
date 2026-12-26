@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.11)
+# UI Design Guidelines: Min Ekonomi (v1.12)
 
-> **Version:** v1.11 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.12 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -153,10 +153,12 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 
 ---
 
-## 7. Förberedelse för Fas 2: Mobilvy (PWA)
-Även om Fas 1 är PC-optimerad säkerställer följande regler att mobilvyn i Fas 2 kan byggas ovanpå samma designsystem och REST-API:
-* **4 bottenflikar (under `768px`):** `Översikt` (komprimerade KPI-kort + månadens budgetstatus), `Granska` (kortbaserad 1-klicks-/svep-kö för AI-förslag), `Ladda upp` (direkt kamera/skärmdumpsuppladdning till OCR-staging) och `Chatt`.
-* **Inga tunga 12-månadersmatriser i mobilvy:** Budgetredigering, regeladministration, Avanza-pensionsfilter och systemadmin är medvetet PC-exklusiva vyer.
+## 7. Mobilvy (PWA — levererad i Fas 2.2 / v2.3.0)
+Aktiveras automatiskt under `768px` (eller via `?view=mobile` på PC för testning) utan att påverka PC-vyn (`≥ 1280px`):
+* **Logotyp & PWA-ikoner:** `logo-mark.png`, `favicon.ico`, `favicon-16x16.png`, `favicon-32x32.png`, `apple-touch-icon.png` (`#F8FAFC`, 11 % marginal), `icon-192.png`, `icon-512.png` och `icon-maskable-512.png` (`#F8FAFC`, 18 % safe-zone) genererade från `logo-source.png`.
+* **4 bottenflikar (`≥ 44×44 px` tryckytor, `env(safe-area-inset-bottom)`):** `Översikt` (månadsväljare, `Inkl. bostad/lån` & `Inkl. pension`, 2×2 KPI-kort, kategoristatus + bottom-sheet, kontosaldon), `Granska` (svepbar kortkö med `Godkänn` / sökbar `Byt kategori` / `Extraordinär` / `+ Skapa regel`), `Ladda upp` (fil-/kameraväljare + mobilanpassad Universal Pre-Import Gate) och `Chatt` (fullhöjds mobilläge med historik-sheet).
+* **iOS/Android-härdning:** `viewport-fit=cover`, `font-size: 16px` på formulärfält under `768px` (förhindrar auto-zoom), `touch-action: pan-y` på svepkort samt `overflow-x: hidden`.
+* **Inga tunga 12-månadersmatriser i mobilvy:** `/budget`, `/admin` och `/sysadmin` visar ett tydligt PC-anpassat kort med valfri knapp för skrollbart läge; `/investments`, `/pension` och `/news` öppnas via toppmenyn i horisontellt skrollbara behållare.
 
 ---
 
@@ -183,3 +185,4 @@ Alla grafer delar en gemensam konfigurationsmodul (`charts.js`) så utseendet bl
 | v1.9 | 2026-12-25 | Synkade designriktlinjerna för **Fas 1.5 (v1.0.0)**: PC-Dashboard med global kontrollrad och 5 KPI-kort (`dashboard.js`), inline 3-nivåers drill-down med brödsmulebanner i `/transactions`, AI-chatt (`/chat` + `max-w-[520px]` drawer, `Snabb`/`Standard`/`Djupanalys`, XSS-säker Markdown & upp till 4 inline ApexCharts via `js/charts.js`) samt fliken **AI-användning & Kostnad** / **Min AI-användning** i `/admin`. |
 | v1.10 | 2026-12-26 | Dokumenterade **Fas 2.1d (v2.0.0)** UI-mönster: XSS-säker GFM Markdown-tabellrendering (`tabular-nums`, auto-högerjustering), inline `[[CHART:i]]`-placering med `stacked`/`horizontal`/`sort`-badges, kopieringsknappar (*Kopiera svar* & *Kopiera chatt (Markdown)*), auto-växande `Shift+Enter`-textarea, bolagskontext-pill (*Fokus: Bolag (TICKER)*) samt kompakt 3-zons/52V-värderingsmätare (`valuation-gauge.js`) i `/investments`-tabellen. |
 | v1.11 | 2026-12-26 | Dokumenterade **Fas 2.2 (v2.2.0)**: nya SPA-vyn `/pension` (`pension.js`), sidomenyvalet *Pension*, 7:e kontoklassen **Pensionssparande** med ägar-/fullmaktsbadges (`Mitt` / `Delat av ...`), Dashboard-togglen **Inkl. pension** + violett `Pension`-serie i nettoförmögenhetsgrafen, 3-läges pensionsfilter i `/investments` samt konsoliderad Avanza-/pensionsimport i `/import` (borttagen separat Avanza-flik, *Ignorerade externa konton* under *Formatprofiler & Alias*, obligatorisk ägarväljare vid `PENSION` i Steg B). |
+| v1.12 | 2026-12-26 | Uppdaterade Avsnitt 7 för **Fas 2.2 (v2.3.0)**: komplett 4-fliks PWA-mobilvy (`mobile.js`, safe-area-insets, `16px`-inputskydd, svepkort, bottom-sheets), nya logotypen/favikoner/PWA-ikoner från `logo-source.png` samt förenklad direktinloggningsvy (`/login` utan kontrollkod). |

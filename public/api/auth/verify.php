@@ -7,18 +7,23 @@ require_once dirname(__DIR__, 3) . '/src/bootstrap.php';
 use MinEkonomi\Core\Auth;
 use MinEkonomi\Core\Response;
 
-Response::requireMethod('POST');
+$method = Response::requireMethod(['GET', 'POST']);
+
+if ($method === 'GET') {
+    // Skanningsskyddad inspektion: förbrukar ALDRIG token (skyddar mot e-postskannrar/prefetch)
+    $rawToken = trim((string) ($_GET['token'] ?? ''));
+    Response::ok(Auth::inspectMagicLink($rawToken));
+}
 
 $body = Response::readJsonBody();
 $token = trim((string) ($body['token'] ?? ''));
-$controlCode = trim((string) ($body['control_code'] ?? ''));
 
-if ($token === '' || !preg_match('/^\d{2}$/', $controlCode)) {
-    Response::error('Ange giltig inloggningslänk och 2-siffrig kontrollkod.', 400, 'INVALID_CREDENTIALS');
+if ($token === '') {
+    Response::error('Ogiltig inloggningslänk.', 400, 'INVALID_CREDENTIALS');
 }
 
 try {
-    $ctx = Auth::verifyMagicLink($token, $controlCode);
+    $ctx = Auth::verifyMagicLink($token);
 } catch (RuntimeException $e) {
     Response::error($e->getMessage(), 401, 'MAGIC_LINK_VERIFICATION_FAILED');
 }

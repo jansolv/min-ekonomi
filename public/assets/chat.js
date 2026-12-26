@@ -24,6 +24,7 @@ window.MinEkonomiChat = (() => {
     contextFilters: {},
     contextAsset: null, // null | { id, name, ticker }
     clearContextPending: false,
+    mobileHistoryOpen: false,
     loading: false,
     sending: false,
     draft: '',
@@ -657,6 +658,8 @@ window.MinEkonomiChat = (() => {
 
     if (state.mode === 'drawer') {
       c.innerHTML = renderMainChatPane();
+    } else if (state.mode === 'mobile') {
+      c.innerHTML = renderMobileChatPane();
     } else {
       c.innerHTML = `
         <div class="grid grid-cols-12 gap-4 h-[calc(100vh-110px)] min-h-[560px]">
@@ -778,6 +781,107 @@ window.MinEkonomiChat = (() => {
       e.preventDefault();
       sendQuestion();
     });
+    c.querySelectorAll('[data-chat-mobile-history]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.mobileHistoryOpen = !state.mobileHistoryOpen;
+        render();
+      });
+    });
+    c.querySelectorAll('[data-chat-mobile-close-history]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        if (el.hasAttribute('data-chat-backdrop') && e.target !== el) return;
+        state.mobileHistoryOpen = false;
+        render();
+      });
+    });
+  }
+
+  function renderMobileChatPane() {
+    const sessCost = state.activeSession ? formatCostBadge(state.activeSession.total_cost_usd, state.activeSession.total_cost_sek) : '';
+    const ca = state.contextAsset;
+    const historySheet = state.mobileHistoryOpen ? `
+      <div class="fixed inset-0 z-50 flex items-end mobile-sheet-backdrop" data-chat-mobile-close-history data-chat-backdrop="1">
+        <div class="w-full max-h-[75vh] flex flex-col rounded-t-2xl border-t border-slate-200 bg-white shadow-xl">
+          <div class="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+            <h3 class="text-sm font-semibold text-slate-900">Tidigare chattar</h3>
+            <button type="button" data-chat-mobile-close-history class="min-h-[44px] min-w-[44px] rounded-lg text-slate-500 hover:bg-slate-100" aria-label="Stäng">✕</button>
+          </div>
+          <div class="flex-1 overflow-y-auto divide-y divide-slate-100">
+            ${state.sessions.length === 0 ? '<div class="p-5 text-sm text-slate-400">Inga sparade chattar ännu.</div>' : state.sessions.map((s) => {
+              const active = Number(state.activeSession?.id) === Number(s.id);
+              const sAsset = s.context_asset || null;
+              return `
+                <div class="flex items-center justify-between gap-2 px-4 py-3 ${active ? 'bg-indigo-50/70' : ''}" data-chat-session="${s.id}">
+                  <button type="button" class="min-w-0 flex-1 text-left">
+                    <div class="truncate text-sm font-medium ${active ? 'text-indigo-900' : 'text-slate-800'}">${esc(s.title)}</div>
+                    <div class="flex items-center gap-1.5 text-xs text-slate-400">
+                      <span class="tabular-nums">${esc(formatCostBadge(s.total_cost_usd, s.total_cost_sek) || '0,00 kr')}</span>
+                      ${sAsset ? `<span class="truncate rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] text-indigo-700">${esc(sAsset.ticker || sAsset.name)}</span>` : ''}
+                    </div>
+                  </button>
+                  <button type="button" data-chat-del="${s.id}" title="Radera chatt" class="min-h-[44px] min-w-[44px] rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600">✕</button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      </div>
+    ` : '';
+
+    return `
+      <div class="mobile-chat-shell flex flex-col bg-slate-50">
+        <!-- Kompakt toppkontrollrad -->
+        <div class="shrink-0 border-b border-slate-200 bg-white px-3 py-2 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+              ${MODE_OPTIONS.map(([val, lbl]) => `
+                <button type="button" data-chat-mode="${val}"
+                  class="min-h-[34px] rounded-md px-2.5 py-1 font-semibold transition-colors ${state.modelMode === val ? 'bg-indigo-600 text-white' : 'text-slate-600'}">
+                  ${val === 'deep' ? 'Djup' : lbl}
+                </button>
+              `).join('')}
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button type="button" data-chat-mobile-history class="min-h-[36px] rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-700">
+                Tidigare
+              </button>
+              <button type="button" data-chat-new class="min-h-[36px] rounded-lg bg-indigo-50 border border-indigo-200 px-2.5 text-xs font-semibold text-indigo-700">
+                + Ny
+              </button>
+            </div>
+          </div>
+          ${(ca || sessCost || state.contextFilters?.pension_only || state.contextFilters?.include_pension) ? `
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div class="flex flex-wrap items-center gap-1.5">
+                ${state.contextFilters?.pension_only ? '<span class="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 font-semibold text-teal-800">Endast pension</span>' : (state.contextFilters?.include_pension ? '<span class="rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 font-semibold text-teal-800">Inkl. pension</span>' : '')}
+                ${ca ? `<span class="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-800">${esc(ca.ticker || ca.name)} <button type="button" data-clear-context-asset aria-label="Ta bort fokus">✕</button></span>` : ''}
+              </div>
+              ${sessCost ? `<span class="tabular-nums text-slate-400">${esc(sessCost)}</span>` : ''}
+            </div>
+          ` : ''}
+        </div>
+
+        <!-- Meddelandelista -->
+        <div data-chat-scroll class="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3">
+          ${renderMessages()}
+        </div>
+
+        <!-- Sticky inmatningsfält -->
+        <form data-chat-form class="shrink-0 border-t border-slate-200 bg-white px-3 py-2">
+          <div class="flex items-end gap-2">
+            <textarea data-chat-input rows="1" placeholder="${ca ? `Fråga om ${esc(ca.name)}…` : 'Ställ en fråga om ekonomin…'}"
+              class="flex-1 min-h-[44px] max-h-[120px] resize-none rounded-xl border border-slate-300 px-3 py-2.5 text-sm leading-snug text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20">${esc(state.draft)}</textarea>
+            <button type="submit" ${state.sending ? 'disabled' : ''} aria-label="Skicka"
+              class="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50">
+              <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 12h14M12 5l7 7-7 7" />
+              </svg>
+            </button>
+          </div>
+        </form>
+      </div>
+      ${historySheet}
+    `;
   }
 
   function parseMountOptions(rawOpts = {}) {
@@ -835,11 +939,42 @@ window.MinEkonomiChat = (() => {
     loadHistory(state.activeSession?.id || null, false);
   }
 
+  function mountMobile(container, rawOpts = {}) {
+    const { contextFilters, contextAsset } = parseMountOptions(rawOpts);
+    state.mode = 'mobile';
+    state.container = container;
+    state.contextFilters = contextFilters;
+    state.mobileHistoryOpen = false;
+    if (contextAsset) {
+      state.contextAsset = contextAsset;
+      state.clearContextPending = false;
+      loadHistory(null, true);
+      return;
+    }
+    loadHistory(state.activeSession?.id || null, false);
+  }
+
+  function clearState() {
+    state.sessions = [];
+    state.activeSession = null;
+    state.messages = [];
+    state.contextFilters = {};
+    state.contextAsset = null;
+    state.clearContextPending = false;
+    state.mobileHistoryOpen = false;
+    state.draft = '';
+    state.sending = false;
+    state.loading = false;
+    if (window.MinEkonomiCharts) {
+      window.MinEkonomiCharts.destroyPrefix('chat_chart_');
+    }
+  }
+
   function openDrawer(options = {}) {
     if (window.MinEkonomiApp?.openChatDrawer) {
       window.MinEkonomiApp.openChatDrawer(options);
     }
   }
 
-  return { mountFullPage, mountDrawer, openDrawer };
+  return { mountFullPage, mountDrawer, mountMobile, openDrawer, clearState };
 })();

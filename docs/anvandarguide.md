@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.27)
+# Användarguide: Min Ekonomi (v1.28)
 
-> **Version:** v1.27 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.28 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -13,8 +13,12 @@
   3. Du loggas in automatiskt och kommer direkt till din familjs arbetsyta.
 - **Inloggning med Magic Link (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   1. Gå till `/login`, ange din registrerade e-postadress och klicka på **Skicka inloggningslänk**.
-  2. Öppna e-postmeddelandet: det innehåller en engångslänk samt en **2-siffrig kontrollkod** (giltig i 15 minuter).
-  3. Klicka på länken i e-postmeddelandet (eller ange token manuellt om du loggar in på en annan enhet), skriv in den 2-siffriga kontrollkoden och klicka på **Verifiera och logga in**.
+  2. Kolla din inkorg och klicka på länken i e-postmeddelandet (giltig i 15 minuter, engångslänk).
+  3. Om du öppnar länken i samma webbläsare loggas du in direkt till appen. Öppnar du länken på en annan enhet trycker du på knappen **Logga in i Min Ekonomi** (ingen kontrollkod behövs).
+- **Mobilvy & installera som app (PWA — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - På skärmar under 768 px (eller via `?view=mobile` på PC) visas automatiskt mobilvyn med 4 bottenflikar: **Översikt** (månadsstatus, `Inkl. bostad/lån`, `Inkl. pension` & kontosaldon), **Granska** (svep höger för godkänn, vänster för byt kategori), **Ladda upp** (välj skärmdump/fil eller fota kvitto direkt med kameran) och **Chatt** (fullhöjd AI-chatt med historik).
+  - Öppna toppmenyn (☰) för att nå **Investeringar**, **Pensionssparande**, **Nyheter & Veckobrev**, **Sessionstimeout** och **Logga ut**.
+  - På **iPhone (Safari):** tryck på *Dela* → *Lägg till på hemskärmen*. På **Android (Chrome):** välj *Installera app* / *Lägg till på startskärmen*.
 - **Sessionstimeout & Utloggning (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Klicka på ditt namn uppe till höger i toppbaren (eller gå till **Inställningar** `/admin`) för att ställa in din personliga **inaktivitetstimeout** mellan **15 och 480 minuter** (standard: 120 minuter).
   - Klicka på **Logga ut** i användarmenyn för att avsluta sessionen omedelbart på både klient och server.
@@ -238,3 +242,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.25 | 2026-12-26 | Uppdaterade Avsnitt 7 (**Fas 2.2 — v2.2.0**): konsoliderad Avanza-import via den enhetliga uppladdningen i `/import` (borttagen separat Avanza-flik, 11-kol Avanza CSV-stöd, *Ignorerade externa konton* under *Formatprofiler & Alias*, `FAMILY_MEMBER`-stöd för egna `PENSION`-konton), ny dedikerad vy **`/pension`** (*Översikt & Innehav* samt *Fullmakter & Delning* med `READ_ONLY`-fullmakter per konto eller alla egna), `Inkl. pension`-switch i Översikt samt 3-läges pensionsfilter i `/investments`. |
 | v1.26 | 2026-12-26 | Uppdaterade Avsnitt 5 & 7 (**v2.2.1**): stöd för Avanzas 13-kolumners UTF-8 BOM CSV (`Transaktionsvaluta`, `Valutakurs`, `Instrumentvaluta`, `Resultat`), automatisk paus i Steg A om en matchad profil tolkar `< 95 %` giltiga rader, ny knapp **Analysera format med AI** i Steg A (`FAMILY_ADMIN`) samt förtydligad rollback av karantänrader i `/import` → *Batchhistorik*. |
 | v1.27 | 2026-12-26 | Uppdaterade Avsnitt 5 & 7 (**v2.2.3**): förbättrad förifyllning i *Steg B* (kort banknamn och maskat kontonamn i stället för AI-beskrivning), stabil kontomatchning även om källnamn ändras i *Steg A*, automatisk 0-token-matchning av Avanzas 13-kolumners CSV samt stöd för **Återbetalning utländsk källskatt**. |
+| v1.28 | 2026-12-26 | Uppdaterade Avsnitt 1 (**Fas 2.2 — v2.3.0**): ny direktinloggning via Magic Link utan kontrollkod, guide för 4-fliks mobilvy (*Översikt*, *Granska*, *Ladda upp*, *Chatt*), kamerauppladdning samt installation som PWA-app på iPhone och Android. |

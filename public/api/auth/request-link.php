@@ -16,9 +16,14 @@ if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
     Response::error('Ange en giltig e-postadress.', 400, 'INVALID_EMAIL');
 }
 
-$result = Auth::requestMagicLink($email);
+try {
+    $result = Auth::requestMagicLink($email);
+} catch (RuntimeException $e) {
+    $status = $e->getCode() === 429 ? 429 : 400;
+    Response::error($e->getMessage(), $status, $status === 429 ? 'RATE_LIMITED' : 'MAGIC_LINK_ERROR');
+}
 
 Response::ok([
-    'message'     => 'Om din e-postadress är registrerad har vi skickat en inloggningslänk och en 2-siffrig kontrollkod.',
+    'message'     => 'Om din e-postadress är registrerad har vi skickat en inloggningslänk. Kolla din inkorg och klicka på länken för att logga in.',
     'ttl_minutes' => $result['ttl_minutes'],
 ]);

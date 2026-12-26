@@ -8,15 +8,79 @@ use PDO;
 use RuntimeException;
 
 /**
- * Lösenordslös Cross-Device Magic Link-autentisering, privat sessionshantering i /storage/sessions,
+ * Lösenordslös direktinloggning via Magic Link (med anti-prefetch GET-inspektion och
+ * same-browser-cookie), privat sessionshantering i /storage/sessions,
  * server-side sessionstimeout (15–480 min), CSRF-token samt revisionsloggning (audit_logs).
  */
 final class Auth
 {
     public const MIN_IDLE_TIMEOUT = 15;
     public const MAX_IDLE_TIMEOUT = 480;
+    public const LOGIN_CTX_COOKIE = 'minekonomi_login_ctx';
+    public const MAGIC_LINK_RATE_WINDOW_SECONDS = 900;
+    public const MAGIC_LINK_RATE_MAX_PER_EMAIL = 5;
+    public const MAGIC_LINK_RATE_MAX_PER_IP = 15;
 
     private static bool $sessionStarted = false;
+
+    public static function isHttps(): bool
+    {
+        if (!empty($_SERVER['HTTPS']) && strtolower((string) $_SERVER['HTTPS']) !== 'off') {
+            return true;
+        }
+        if (isset($_SERVER['SERVER_PORT']) && (int) $_SERVER['SERVER_PORT'] === 443) {
+            return true;
+        }
+        $forwardedProto = strtolower((string) ($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? ''));
+        if ($forwardedProto === 'https') {
+            return true;
+        }
+
+        return (bool) Config::get('security.session_cookie_secure', false);
+    }
+
+    public static function setLoginContextCookie(string $rawToken, int $ttlSeconds = 900): void
+    {
+        if (headers_sent()) {
+            return;
+        }
+
+        setcookie(self::LOGIN_CTX_COOKIE, $rawToken, [
+            'expires'  => time() + max(60, $ttlSeconds),
+            'path'     => '/',
+            'domain'   => '',
+            'secure'   => self::isHttps(),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+    }
+
+    public static function getLoginContextCookie(): ?string
+    {
+        $value = $_COOKIE[self::LOGIN_CTX_COOKIE] ?? null;
+        if (!is_string($value)) {
+            return null;
+        }
+
+        $trimmed = trim($value);
+        return $trimmed !== '' ? $trimmed : null;
+    }
+
+    public static function clearLoginContextCookie(): void
+    {
+        if (headers_sent()) {
+            return;
+        }
+
+        setcookie(self::LOGIN_CTX_COOKIE, '', [
+            'expires'  => time() - 3600,
+            'path'     => '/',
+            'domain'   => '',
+            'secure'   => self::isHttps(),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+    }
 
     public static function startSession(): void
     {
@@ -61,21 +125,64 @@ final class Auth
     }
 
     /**
-     * Skapar en engångslänk (SHA-256-hashad i DB) och 2-siffrig kontrollkod för Cross-Device Magic Link.
+     * Skapar en engångslänk (SHA-256-hashad i DB) för direktinloggning via Magic Link.
+     * Sätter kortlivad HttpOnly-cookie för same-browser-detektion och tillämpar rate-limiting.
      * Returnerar alltid neutral metadata för att förhindra e-postenumerering.
      *
+     * @param (callable(string, string, int): void)|null $mailSender Valfri e-postavsändare (t.ex. i CLI-tester)
      * @return array{sent: bool, ttl_minutes: int}
      */
-    public static function requestMagicLink(string $email): array
+    public static function requestMagicLink(string $email, ?callable $mailSender = null): array
     {
         $normalizedEmail = mb_strtolower(trim($email));
         $ttlMinutes = max(5, min(60, (int) Config::get('security.magic_link_ttl_minutes', 15)));
+        $ttlSeconds = $ttlMinutes * 60;
 
         if (!filter_var($normalizedEmail, FILTER_VALIDATE_EMAIL)) {
             return ['sent' => false, 'ttl_minutes' => $ttlMinutes];
         }
 
         $pdo = Database::connection();
+        $nowStr = date('Y-m-d H:i:s');
+        $sinceStr = date('Y-m-d H:i:s', time() - self::MAGIC_LINK_RATE_WINDOW_SECONDS);
+        $clientIp = self::clientIp();
+
+        // Rate-limiting per e-post och per IP (SQLite- & MySQL-portabel)
+        $emailCountStmt = $pdo->prepare(
+            'SELECT COUNT(*) FROM login_tokens WHERE email = :email AND created_at >= :since'
+        );
+        $emailCountStmt->execute([
+            ':email' => $normalizedEmail,
+            ':since' => $sinceStr,
+        ]);
+        if ((int) $emailCountStmt->fetchColumn() >= self::MAGIC_LINK_RATE_MAX_PER_EMAIL) {
+            throw new RuntimeException(
+                'Du har begärt för många inloggningslänkar på kort tid. Vänta 15 minuter och försök igen.',
+                429
+            );
+        }
+
+        if ($clientIp !== null && $clientIp !== '') {
+            $ipCountStmt = $pdo->prepare(
+                'SELECT COUNT(*) FROM login_tokens WHERE request_ip = :ip AND created_at >= :since'
+            );
+            $ipCountStmt->execute([
+                ':ip'    => $clientIp,
+                ':since' => $sinceStr,
+            ]);
+            if ((int) $ipCountStmt->fetchColumn() >= self::MAGIC_LINK_RATE_MAX_PER_IP) {
+                throw new RuntimeException(
+                    'Du har begärt för många inloggningslänkar på kort tid. Vänta 15 minuter och försök igen.',
+                    429
+                );
+            }
+        }
+
+        // Sätt alltid kortlivad kontext-cookie även för okända adresser (anti-enumerering)
+        $rawCtx = bin2hex(random_bytes(32));
+        $challengeId = substr(hash('sha256', $rawCtx), 0, 32);
+        self::setLoginContextCookie($rawCtx, $ttlSeconds);
+
         $stmt = $pdo->prepare('SELECT id, email, is_active FROM users WHERE email = :email LIMIT 1');
         $stmt->execute([':email' => $normalizedEmail]);
         $user = $stmt->fetch();
@@ -88,33 +195,37 @@ final class Auth
         $userId = (int) $user['id'];
         $rawToken = bin2hex(random_bytes(32));
         $tokenHash = hash('sha256', $rawToken);
-        $controlCode = sprintf('%02d', random_int(0, 99));
-        $challengeId = bin2hex(random_bytes(16));
-        $expiresAt = date('Y-m-d H:i:s', time() + ($ttlMinutes * 60));
+        $expiresAt = date('Y-m-d H:i:s', time() + $ttlSeconds);
 
-        // Ogiltigförklara eventuella tidigare ej använda login-tokens äldre än utgångstid
-        $pdo->prepare('DELETE FROM login_tokens WHERE expires_at < NOW()')->execute();
+        // Städa utgångna tokens äldre än rate-limit-fönstret (bevarar rate-limit-historik)
+        $pdo->prepare('DELETE FROM login_tokens WHERE expires_at < :cutoff')
+            ->execute([':cutoff' => $sinceStr]);
 
         $insert = $pdo->prepare(
-            'INSERT INTO login_tokens (user_id, email, token_hash, control_code, challenge_id, request_ip, user_agent, expires_at)
-             VALUES (:user_id, :email, :token_hash, :control_code, :challenge_id, :ip, :ua, :expires_at)'
+            'INSERT INTO login_tokens (user_id, email, token_hash, control_code, challenge_id, request_ip, user_agent, expires_at, created_at)
+             VALUES (:user_id, :email, :token_hash, :control_code, :challenge_id, :ip, :ua, :expires_at, :created_at)'
         );
         $insert->execute([
             ':user_id'      => $userId,
             ':email'        => $normalizedEmail,
             ':token_hash'   => $tokenHash,
-            ':control_code' => $controlCode,
+            ':control_code' => '00',
             ':challenge_id' => $challengeId,
-            ':ip'           => self::clientIp(),
+            ':ip'           => $clientIp,
             ':ua'           => self::clientUserAgent(),
             ':expires_at'   => $expiresAt,
+            ':created_at'   => $nowStr,
         ]);
 
         $baseUrl = rtrim((string) Config::require('app.url'), '/');
         $loginUrl = $baseUrl . '/login?token=' . urlencode($rawToken);
 
-        $mailer = new Mailer();
-        $mailer->sendMagicLink($normalizedEmail, $loginUrl, $controlCode, $ttlMinutes);
+        if ($mailSender !== null) {
+            $mailSender($normalizedEmail, $loginUrl, $ttlMinutes);
+        } else {
+            $mailer = new Mailer();
+            $mailer->sendMagicLink($normalizedEmail, $loginUrl, $ttlMinutes);
+        }
 
         self::auditLog(null, $userId, 'USER', 'AUTH_MAGIC_LINK_REQUESTED', 'user', (string) $userId, [
             'challenge_id' => $challengeId,
@@ -124,29 +235,102 @@ final class Auth
     }
 
     /**
-     * Verifierar Magic Link-token + 2-siffrig kontrollkod och etablerar serververifierad session.
+     * Skanningsskyddad read-only-kontroll av Magic Link (förbrukar ALDRIG token).
+     * Skyddar mot e-postklienters förhandsladdning / länkskannrar.
+     *
+     * @return array{valid: bool, status: string, message: string, same_browser: bool}
      */
-    public static function verifyMagicLink(string $rawToken, string $controlCode): TenantContext
+    public static function inspectMagicLink(string $rawToken): array
     {
         $token = trim($rawToken);
-        $code = trim($controlCode);
-
-        if ($token === '' || !preg_match('/^\d{2}$/', $code)) {
-            throw new RuntimeException('Ogiltig inloggningslänk eller kontrollkod.');
+        if (!preg_match('/^[a-f0-9]{64}$/i', $token)) {
+            return [
+                'valid'        => false,
+                'status'       => 'invalid',
+                'message'      => 'Inloggningslänken är ogiltig.',
+                'same_browser' => false,
+            ];
         }
 
-        $tokenHash = hash('sha256', $token);
+        $tokenHash = hash('sha256', strtolower($token));
         $pdo = Database::connection();
 
-        $userRow = Database::transaction(static function (PDO $tx) use ($tokenHash, $code): array {
+        $stmt = $pdo->prepare(
+            'SELECT lt.challenge_id, lt.expires_at, lt.consumed_at, u.is_active
+             FROM login_tokens lt
+             INNER JOIN users u ON u.id = lt.user_id
+             WHERE lt.token_hash = :hash
+             LIMIT 1'
+        );
+        $stmt->execute([':hash' => $tokenHash]);
+        $row = $stmt->fetch();
+
+        if (!is_array($row) || (int) $row['is_active'] !== 1) {
+            return [
+                'valid'        => false,
+                'status'       => 'invalid',
+                'message'      => 'Inloggningslänken är ogiltig eller kontot är inaktiverat.',
+                'same_browser' => false,
+            ];
+        }
+
+        if ($row['consumed_at'] !== null) {
+            return [
+                'valid'        => false,
+                'status'       => 'consumed',
+                'message'      => 'Denna inloggningslänk har redan använts.',
+                'same_browser' => false,
+            ];
+        }
+
+        if (strtotime((string) $row['expires_at']) < time()) {
+            return [
+                'valid'        => false,
+                'status'       => 'expired',
+                'message'      => 'Inloggningslänken har gått ut. Begär en ny länk för att logga in.',
+                'same_browser' => false,
+            ];
+        }
+
+        $cookieVal = self::getLoginContextCookie();
+        $sameBrowser = false;
+        if ($cookieVal !== null && is_string($row['challenge_id']) && strlen($row['challenge_id']) === 32) {
+            $sameBrowser = hash_equals($row['challenge_id'], substr(hash('sha256', $cookieVal), 0, 32));
+        }
+
+        return [
+            'valid'        => true,
+            'status'       => 'pending',
+            'message'      => 'Länken är giltig.',
+            'same_browser' => $sameBrowser,
+        ];
+    }
+
+    /**
+     * Verifierar engångs Magic Link-token direkt utan kontrollkod och etablerar serververifierad session.
+     */
+    public static function verifyMagicLink(string $rawToken): TenantContext
+    {
+        $token = trim($rawToken);
+
+        if (!preg_match('/^[a-f0-9]{64}$/i', $token)) {
+            throw new RuntimeException('Ogiltig inloggningslänk.');
+        }
+
+        $tokenHash = hash('sha256', strtolower($token));
+        $nowStr = date('Y-m-d H:i:s');
+
+        $userRow = Database::transaction(static function (PDO $tx) use ($tokenHash, $nowStr): array {
+            $isSqlite = $tx->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
+            $lockClause = $isSqlite ? '' : ' FOR UPDATE';
+
             $stmt = $tx->prepare(
-                'SELECT lt.id AS token_id, lt.user_id, lt.control_code, lt.expires_at, lt.consumed_at,
+                'SELECT lt.id AS token_id, lt.user_id, lt.expires_at, lt.consumed_at,
                         u.email, u.display_name, u.is_system_admin, u.is_active, u.session_idle_timeout_minutes
                  FROM login_tokens lt
                  INNER JOIN users u ON u.id = lt.user_id
                  WHERE lt.token_hash = :hash
-                 LIMIT 1
-                 FOR UPDATE'
+                 LIMIT 1' . $lockClause
             );
             $stmt->execute([':hash' => $tokenHash]);
             $row = $stmt->fetch();
@@ -167,19 +351,16 @@ final class Auth
                 throw new RuntimeException('Användarkontot är inaktiverat.');
             }
 
-            if (!hash_equals((string) $row['control_code'], $code)) {
-                throw new RuntimeException('Felaktig kontrollkod. Kontrollera koden i e-postmeddelandet.');
-            }
+            $tx->prepare('UPDATE login_tokens SET consumed_at = :now WHERE id = :id')
+                ->execute([':now' => $nowStr, ':id' => (int) $row['token_id']]);
 
-            $tx->prepare('UPDATE login_tokens SET consumed_at = NOW() WHERE id = :id')
-                ->execute([':id' => (int) $row['token_id']]);
-
-            $tx->prepare('UPDATE users SET last_login_at = NOW() WHERE id = :uid')
-                ->execute([':uid' => (int) $row['user_id']]);
+            $tx->prepare('UPDATE users SET last_login_at = :now WHERE id = :uid')
+                ->execute([':now' => $nowStr, ':uid' => (int) $row['user_id']]);
 
             return $row;
         });
 
+        self::clearLoginContextCookie();
         $context = self::establishSessionForUser($userRow);
 
         self::auditLog(
@@ -229,25 +410,48 @@ final class Auth
         $expiresAt = date('Y-m-d H:i:s', time() + ($idleTimeout * 60));
 
         $pdo = Database::connection();
-        $stmt = $pdo->prepare(
-            'INSERT INTO user_sessions (session_id_hash, user_id, active_family_id, ip_address, user_agent, idle_timeout_minutes, last_activity_at, expires_at)
-             VALUES (:sid_hash, :user_id, :family_id, :ip, :ua, :timeout, NOW(), :expires_at)
-             ON DUPLICATE KEY UPDATE
-                active_family_id = VALUES(active_family_id),
-                idle_timeout_minutes = VALUES(idle_timeout_minutes),
-                last_activity_at = NOW(),
-                expires_at = VALUES(expires_at),
-                revoked_at = NULL'
-        );
-        $stmt->execute([
-            ':sid_hash'   => $sidHash,
-            ':user_id'    => $userId,
-            ':family_id'  => $activeFamilyId,
-            ':ip'         => self::clientIp(),
-            ':ua'         => self::clientUserAgent(),
-            ':timeout'    => $idleTimeout,
-            ':expires_at' => $expiresAt,
-        ]);
+        $nowStr = date('Y-m-d H:i:s');
+        $isSqlite = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
+
+        if ($isSqlite) {
+            $pdo->prepare('DELETE FROM user_sessions WHERE session_id_hash = :sid_hash')
+                ->execute([':sid_hash' => $sidHash]);
+            $stmt = $pdo->prepare(
+                'INSERT INTO user_sessions (session_id_hash, user_id, active_family_id, ip_address, user_agent, idle_timeout_minutes, last_activity_at, expires_at, revoked_at)
+                 VALUES (:sid_hash, :user_id, :family_id, :ip, :ua, :timeout, :now_ts, :expires_at, NULL)'
+            );
+            $stmt->execute([
+                ':sid_hash'   => $sidHash,
+                ':user_id'    => $userId,
+                ':family_id'  => $activeFamilyId,
+                ':ip'         => self::clientIp(),
+                ':ua'         => self::clientUserAgent(),
+                ':timeout'    => $idleTimeout,
+                ':now_ts'     => $nowStr,
+                ':expires_at' => $expiresAt,
+            ]);
+        } else {
+            $stmt = $pdo->prepare(
+                'INSERT INTO user_sessions (session_id_hash, user_id, active_family_id, ip_address, user_agent, idle_timeout_minutes, last_activity_at, expires_at)
+                 VALUES (:sid_hash, :user_id, :family_id, :ip, :ua, :timeout, :now_ts, :expires_at)
+                 ON DUPLICATE KEY UPDATE
+                    active_family_id = VALUES(active_family_id),
+                    idle_timeout_minutes = VALUES(idle_timeout_minutes),
+                    last_activity_at = VALUES(last_activity_at),
+                    expires_at = VALUES(expires_at),
+                    revoked_at = NULL'
+            );
+            $stmt->execute([
+                ':sid_hash'   => $sidHash,
+                ':user_id'    => $userId,
+                ':family_id'  => $activeFamilyId,
+                ':ip'         => self::clientIp(),
+                ':ua'         => self::clientUserAgent(),
+                ':timeout'    => $idleTimeout,
+                ':now_ts'     => $nowStr,
+                ':expires_at' => $expiresAt,
+            ]);
+        }
 
         self::cleanupExpiredSessions($pdo);
 
@@ -542,7 +746,9 @@ final class Auth
     {
         // Städa gamla utgångna/återkallade sessioner > 7 dagar med låg sannolikhet för minimal overhead
         if (random_int(1, 20) === 1) {
-            $pdo->exec('DELETE FROM user_sessions WHERE expires_at < DATE_SUB(NOW(), INTERVAL 7 DAY)');
+            $cutoff = date('Y-m-d H:i:s', time() - (7 * 86400));
+            $pdo->prepare('DELETE FROM user_sessions WHERE expires_at < :cutoff')
+                ->execute([':cutoff' => $cutoff]);
         }
     }
 

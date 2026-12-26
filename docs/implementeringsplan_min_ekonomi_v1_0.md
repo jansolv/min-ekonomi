@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.14)
+# Implementeringsplan: Min Ekonomi (v1.15)
 
-> **Version:** v1.14 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.15 | **Senast uppdaterad:** 2026-12-26
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation** och **Arkitekturspecifikation**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -19,7 +19,7 @@ Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för 
 | **FR-4.4** | Tvåspårsimport Spår 2: MindStudio `extract_document_rows` för PDF & skärmdumpar med `bcmath`-saldokontroll och redigerbar Universal Pre-Import Gate | **Levererad (v0.8.0)** | 
 | **FR-6.2 & FR-7.1–7.2** | PC-dashboard (KPI:er, Budget vs. Utfall, Balans), 3-nivåers drill-down & AI-chatt | **Levererad (Fas 1.5 / v1.0.0)** | 
 | **FR-6.3** | Avancerad investerings-AI (6-sektions rapportanalys, PDF-export, nyhetssvep, veckobrev, djupkopplad chatt) | **Levererad (Fas 2.1 / v2.0.0)** | 
-| **FR-7.3** | Komprimerad mobilversion (4-fliks PWA-vy) | **Fas 2.2** | 
+| **FR-7.3** | Komprimerad mobilversion (4-fliks PWA-vy) | **Levererad (Fas 2.2 / v2.3.0)** | 
 | **NFR-1 – NFR-6** | Kryptering, TenantGuard, Zero AI Math, 0 `vendor/`, kostnadslogg & ren PHP-backup | **Alla faser** | 
 
 ## 2. Detaljerad Fasplan
@@ -134,9 +134,11 @@ Detaljerad specifikation, gap-analys, databasmigrering (37 → 47 tabeller), Min
 
 * [x] **Fas 2.1d — AI-Chatt Djupkoppling, Familjens baskontext & UX-paritet (`v2.0.0`, `tests/verify_phase2_1d.php` 18/18 OK):** Berikad `ChatContextBuilder` (värderingsband, RSI, 1V/1M/52V, statusar, `focused_asset` med 6-sektionsrapport + 5 nyheter + kopplade certifikat, redigerbar `ai_base_context` per familj via `/api/admin/ai-context.php`, `PiiScrubber::scrubPublicFinanceArray()`), `ChatException`, `chat_sessions.context_family_asset_id`, GFM Markdown-tabeller, kopieringsknappar, `Shift+Enter`, `[[CHART:i]]` inline, `stacked`/`sort` i `charts.js`, *"Fråga AI om detta bolag"*, kompakt värderingsmätare i innehavstabellen och uppdaterad AI-kostnadsgraf med färger för alla 10 workflows + `SYSTEM_CRON`. **Hela Fas 2.1 komplett (v2.0.0).**
 
-### Fas 2.2: Mobilversion (v2.0 — PWA-anpassad)
+### Fas 2.2: Mobilversion (PWA-anpassad), Direktinloggning & Ikoner *(Levererad — v2.3.0)*
 
-* Komprimerad 4-fliks mobilvy (*Översikt*, *Granska*, *Ladda upp*, *Chatt*) med fokus på månadsstatus mot budget, aktuella kontosaldon, snabb AI-kategorisering och skärmdumpsuppladdning direkt från telefonen.
+* [x] **4-fliks PWA-mobilvy (`public/assets/mobile.js`, `styles.css`, `chat.js`, `app.js`):** Aktiveras automatiskt under `768px` (eller `?view=mobile` för PC-test) utan regressioner på PC-vyn (`≥ 1280px`). Innehåller *Översikt* (månadsväljare, `Inkl. bostad/lån` & `Inkl. pension`, 2×2 KPI-kort, kategoristatus med drill-down-sheet, kontosaldon), *Granska* (svepbar kortkö med `Godkänn`, sökbar `Byt kategori`, `Extraordinär`, `+ Skapa regel` för `FAMILY_ADMIN`), *Ladda upp* (fil-/kamerauppladdning, mobilanpassad Universal Pre-Import Gate med `bcmath`-saldokontroll och `PENSION`-stöd) och *Chatt* (fullhöjdsmobilläge med historik-sheet).
+* [x] **PWA Manifest, Säkerhetshärdad Service Worker & Ikoner:** `public/manifest.webmanifest`, `public/sw.js` (cachar ALDRIG `/api/*`, `/login`, `/invite`, `/auth`, icke-`GET`, `Authorization`/`X-CSRF-Token` eller HTML; svensk offline-sida; `CLEAR_CACHES` vid utloggning) samt 8 PHP GD-genererade ikon-/favikonvarianter från `logo-source.png` (`favicon-16x16.png`, `favicon-32x32.png`, `favicon.ico`, `logo-mark.png`, `icon-192.png`, `icon-512.png`, `apple-touch-icon.png`, `icon-maskable-512.png`).
+* [x] **Direktinloggning via Magic Link (`Auth.php`, `Mailer.php`, `request-link.php`, `verify.php`, `app.js`):** Enkelt klick-flöde utan 2-siffrig kontrollkod (matchar Min Lista & Min Meny), med read-only anti-prefetch GET-inspektion (`inspectMagicLink`), same-browser `HttpOnly`-cookie (`minekonomi_login_ctx`), engångsförbrukning, 15 min TTL, rate-limiting (5/e-post, 15/IP per 15 min), `session_regenerate_id(true)`, `audit_logs` och verifierat via `tests/verify_phase2_2_pwa.php`.
 
 ---
 
@@ -159,3 +161,4 @@ Detaljerad specifikation, gap-analys, databasmigrering (37 → 47 tabeller), Min
 | v1.12 | 2026-12-26 | Markerade **Fas 2.1b** som levererad (`v1.2.0`, migrering `2026_12_26_phase2_1b_reports.sql`, `tests/verify_phase2_1b.php` 31/31 OK). |
 | v1.13 | 2026-12-26 | Markerade **Fas 2.1c** som levererad (`v1.3.0`, migrering `2026_12_26_phase2_1c_news_newsletter.sql`, `tests/verify_phase2_1c.php` 34/34 OK). |
 | v1.14 | 2026-12-26 | Markerade **Fas 2.1d** och hela **Fas 2.1 (v2.0.0)** som levererad i RTM och fasplan (migrering `2026_12_26_phase2_1d_chat_context.sql`, `tests/verify_phase2_1d.php`). |
+| v1.15 | 2026-12-26 | Markerade **Fas 2.2 (`FR-7.3` — PWA 4-fliks mobilvy, säkerhetshärdad Service Worker, nya ikoner/favikoner samt direktinloggning via Magic Link utan kontrollkod)** som levererad (`v2.3.0`, `tests/verify_phase2_2_pwa.php`). |
