@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MinEkonomi\Services\Investments;
 
+use DateTimeImmutable;
 use MinEkonomi\Core\Config;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
@@ -48,7 +49,8 @@ final class PriceSyncService
         $fxFallback = 0;
         $fxFailed = 0;
 
-        foreach (self::SYNC_CURRENCIES as $ccy) {
+        $targetCurrencies = $this->resolveTargetCurrencies();
+        foreach ($targetCurrencies as $ccy) {
             if (!$force && $this->hasFxRateForDate($ccy, $date)) {
                 continue;
             }
@@ -70,6 +72,7 @@ final class PriceSyncService
         }
 
         $sheetMap = $this->loadGoogleSheetPriceMap();
+        $priceSymbolsByGlobal = $this->loadFamilyPriceSymbolsByGlobalId();
 
         $assets = $this->pdo->query(
             'SELECT id, isin, ticker, yahoo_symbol, ft_symbol, name, asset_type, currency
@@ -93,24 +96,34 @@ final class PriceSyncService
             $ticker = $asset['ticker'] !== null ? strtoupper(trim((string) $asset['ticker'])) : '';
             $yahooSym = $asset['yahoo_symbol'] !== null ? trim((string) $asset['yahoo_symbol']) : '';
             $ftSym = $asset['ft_symbol'] !== null ? trim((string) $asset['ft_symbol']) : '';
+            $familySym = $priceSymbolsByGlobal[$gid] ?? '';
             $defaultCcy = strtoupper(trim((string) ($asset['currency'] ?? 'SEK'))) ?: 'SEK';
 
             $quote = null;
 
             $assetType = strtoupper(trim((string) ($asset['asset_type'] ?? 'STOCK')));
 
+            // 0. Avanza-certifikat (AVANZA:<orderbookId>)
+            $avanzaId = self::extractAvanzaOrderbookId($familySym !== '' ? $familySym : $yahooSym);
+            if ($avanzaId !== null) {
+                $quote = $this->fetchAvanzaCertificateQuote($avanzaId, $defaultCcy);
+            }
+
             // 1. Google Sheets CSV (om konfigurerad i config/.env.php)
-            if ($isin !== '' && isset($sheetMap[$isin])) {
+            if ($quote === null && $isin !== '' && isset($sheetMap[$isin])) {
                 $quote = $sheetMap[$isin];
-            } elseif ($ticker !== '' && isset($sheetMap[$ticker])) {
+            } elseif ($quote === null && $ticker !== '' && isset($sheetMap[$ticker])) {
                 $quote = $sheetMap[$ticker];
             }
 
-            // 2. Yahoo Finance (direkt symbol, annars ISIN-uppslag — primärt för aktier/ETF/index)
+            // 2. Yahoo Finance (direkt symbol, familjesymbol eller ISIN-uppslag — primärt för aktier/ETF/index)
             if ($quote === null && $this->isYahooEnabled() && $assetType !== 'FUND') {
-                $resolvedSymbol = $yahooSym !== '' ? $yahooSym : $this->resolveYahooSymbol($isin, $ticker);
+                $convertedFamily = $familySym !== '' ? self::convertSymbolToYahoo($familySym, $assetType, $ticker) : null;
+                $resolvedSymbol = $yahooSym !== ''
+                    ? self::convertSymbolToYahoo($yahooSym, $assetType, $ticker)
+                    : ($convertedFamily ?? $this->resolveYahooSymbol($isin, $ticker));
                 if ($resolvedSymbol !== null && $resolvedSymbol !== '') {
-                    if ($yahooSym === '') {
+                    if ($yahooSym === '' && $avanzaId === null) {
                         $this->pdo->prepare('UPDATE global_assets SET yahoo_symbol = :sym WHERE id = :id')
                             ->execute([':sym' => $resolvedSymbol, ':id' => $gid]);
                     }
@@ -141,6 +154,14 @@ final class PriceSyncService
                 if ($priceDate !== $date) {
                     $this->upsertDailyPrice($gid, $date, $quote['price'], $quote['currency'], $quote['source']);
                 }
+
+                // Auto-backfill 90 dagars historik om kurshistoriken är tunn (< 15 dagar) så RSI(14) fylls direkt
+                if ($this->countPriceDays($gid) < 15 && $assetType !== 'FUND') {
+                    $this->backfillHistoryForAsset($gid, $familySym !== '' ? $familySym : $yahooSym, $defaultCcy);
+                } else {
+                    $this->recalculateIndicatorsForAsset($gid, $priceDate);
+                }
+
                 $assetsSynced++;
                 $details[] = [
                     'global_asset_id' => $gid,
@@ -157,6 +178,7 @@ final class PriceSyncService
             $fallbackQuote = $this->findFallbackAssetPrice($gid);
             if ($fallbackQuote !== null && DecimalMath::compare((string) $fallbackQuote['price'], '0', 6) > 0) {
                 $this->upsertDailyPrice($gid, $date, $fallbackQuote['price'], $fallbackQuote['currency'], 'FALLBACK_LAST_KNOWN');
+                $this->recalculateIndicatorsForAsset($gid, $date);
                 $assetsFallback++;
                 $details[] = [
                     'global_asset_id' => $gid,
@@ -177,15 +199,407 @@ final class PriceSyncService
         }
 
         return [
-            'date'            => $date,
-            'fx_updated'      => $fxUpdated,
-            'fx_fallback'     => $fxFallback,
-            'fx_failed'       => $fxFailed,
-            'assets_synced'   => $assetsSynced,
-            'assets_fallback' => $assetsFallback,
-            'assets_failed'   => $assetsFailed,
-            'details'         => $details,
+            'date'              => $date,
+            'target_currencies' => $targetCurrencies,
+            'fx_updated'        => $fxUpdated,
+            'fx_fallback'       => $fxFallback,
+            'fx_failed'         => $fxFailed,
+            'assets_synced'     => $assetsSynced,
+            'assets_fallback'   => $assetsFallback,
+            'assets_failed'     => $assetsFailed,
+            'details'           => $details,
         ];
+    }
+
+    /**
+     * Dynamisk valutalista: utgår från SYNC_CURRENCIES och lägger till alla 3-ställiga ISO-valutor (<> SEK)
+     * från aktiva/bevakade/indirekta familjetillgångar och aktiva global_assets (t.ex. KRW, CHF, JPY, AUD).
+     *
+     * @return list<string>
+     */
+    public function resolveTargetCurrencies(): array
+    {
+        $set = [];
+        foreach (self::SYNC_CURRENCIES as $c) {
+            $set[$c] = true;
+        }
+
+        try {
+            $hasStatus = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'status');
+            $sql = $hasStatus
+                ? "SELECT DISTINCT UPPER(TRIM(currency)) AS ccy FROM family_assets WHERE status IN ('ACTIVE', 'WATCHLIST', 'INDIRECT_HOLDING') AND currency IS NOT NULL"
+                : 'SELECT DISTINCT UPPER(TRIM(currency)) AS ccy FROM family_assets WHERE is_active = 1 AND currency IS NOT NULL';
+            $stmt = $this->pdo->query($sql);
+            if ($stmt !== false) {
+                foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $ccy) {
+                    $code = strtoupper(trim((string) $ccy));
+                    if ($code !== '' && $code !== 'SEK' && preg_match('/^[A-Z]{3}$/', $code) === 1) {
+                        $set[$code] = true;
+                    }
+                }
+            }
+        } catch (Throwable) {
+            // Ignorera om tabell saknas
+        }
+
+        try {
+            $stmt = $this->pdo->query('SELECT DISTINCT UPPER(TRIM(currency)) AS ccy FROM global_assets WHERE is_active = 1 AND currency IS NOT NULL');
+            if ($stmt !== false) {
+                foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $ccy) {
+                    $code = strtoupper(trim((string) $ccy));
+                    if ($code !== '' && $code !== 'SEK' && preg_match('/^[A-Z]{3}$/', $code) === 1) {
+                        $set[$code] = true;
+                    }
+                }
+            }
+        } catch (Throwable) {
+            // Ignorera
+        }
+
+        $list = array_keys($set);
+        sort($list, SORT_STRING);
+        return $list;
+    }
+
+    public static function extractAvanzaOrderbookId(?string $symbol): ?string
+    {
+        if ($symbol === null || trim($symbol) === '') {
+            return null;
+        }
+        return preg_match('/^AVANZA:(\d+)$/i', trim($symbol), $m) === 1 ? $m[1] : null;
+    }
+
+    public static function convertSymbolToYahoo(string $symbol, string $assetType = '', string $ticker = ''): ?string
+    {
+        $upperType = strtoupper(trim($assetType));
+        $upperTicker = strtoupper(trim($ticker));
+        if ($upperType === 'BENCHMARK' || $upperType === 'BENCHMARK_INDEX' || $upperTicker === 'OMXSPI') {
+            return '^OMXSPI';
+        }
+        $s = trim($symbol);
+        if ($s === '') {
+            return null;
+        }
+        $u = strtoupper($s);
+        if (in_array($u, ['^OMXSPI', 'OMXSPI', 'INDEXOMX:OMXSPI', 'INDEXNASDAQ:OMXSPI'], true)) {
+            return '^OMXSPI';
+        }
+        if (self::extractAvanzaOrderbookId($s) !== null) {
+            return null;
+        }
+        if (!str_contains($s, ':')) {
+            return $s;
+        }
+        [$market, $code] = array_pad(explode(':', $s, 2), 2, '');
+        $market = strtoupper(trim($market));
+        $code = trim($code);
+        if ($code === '') {
+            return null;
+        }
+        return match ($market) {
+            'STO'            => $code . '.ST',
+            'CPH'            => $code . '.CO',
+            'AMS'            => $code . '.AS',
+            'ETR', 'FRA'     => $code . '.DE',
+            'KRX'            => $code . '.KS',
+            'NASDAQ', 'NYSE' => $code,
+            'INDEXOMX', 'INDEXNASDAQ' => strtoupper($code) === 'OMXSPI' ? '^OMXSPI' : ('^' . $code),
+            default          => null,
+        };
+    }
+
+    /**
+     * Hämtar 90 dagars historiska stängningskurser (Avanza price-chart eller Yahoo 3mo)
+     * och räknar om Wilder's RSI_14 + 1V/1M-indikatorer.
+     */
+    public function backfillHistoryForAsset(int $globalAssetId, ?string $priceSymbol = null, string $defaultCurrency = 'SEK'): int
+    {
+        $avanzaId = self::extractAvanzaOrderbookId($priceSymbol);
+        $inserted = 0;
+        $minDate = null;
+
+        if ($avanzaId !== null) {
+            $url = 'https://www.avanza.se/_api/price-chart/stock/' . rawurlencode($avanzaId) . '?timePeriod=three_months';
+            $raw = ($this->httpGet)($url);
+            $json = is_string($raw) ? json_decode($raw, true) : null;
+            $ohlc = is_array($json['ohlc'] ?? null) ? $json['ohlc'] : [];
+            foreach ($ohlc as $bar) {
+                if (!is_array($bar) || !isset($bar['timestamp'], $bar['close']) || !is_numeric($bar['close']) || (float) $bar['close'] <= 0) {
+                    continue;
+                }
+                $dt = date('Y-m-d', (int) floor(((float) $bar['timestamp']) / 1000));
+                $price = DecimalMath::normalize((string) $bar['close'], 6);
+                $this->upsertDailyPrice($globalAssetId, $dt, $price, $defaultCurrency, 'AVANZA_API');
+                $minDate = ($minDate === null || $dt < $minDate) ? $dt : $minDate;
+                $inserted++;
+            }
+        } else {
+            if (!$this->isYahooEnabled()) {
+                return 0;
+            }
+            $stmt = $this->pdo->prepare('SELECT yahoo_symbol, isin, ticker, asset_type, currency FROM global_assets WHERE id = :id LIMIT 1');
+            $stmt->execute([':id' => $globalAssetId]);
+            $ga = $stmt->fetch() ?: [];
+            $candidate = trim((string) ($priceSymbol ?: ($ga['yahoo_symbol'] ?? '')));
+            $ySym = self::convertSymbolToYahoo(
+                $candidate,
+                (string) ($ga['asset_type'] ?? ''),
+                (string) ($ga['ticker'] ?? '')
+            );
+            if ($ySym === null || $ySym === '') {
+                return 0;
+            }
+            $url = 'https://query1.finance.yahoo.com/v8/finance/chart/' . rawurlencode($ySym) . '?interval=1d&range=3mo';
+            $raw = ($this->httpGet)($url);
+            $json = is_string($raw) ? json_decode($raw, true) : null;
+            $res = $json['chart']['result'][0] ?? null;
+            if (is_array($res)) {
+                $ccy = strtoupper(trim((string) ($res['meta']['currency'] ?? $ga['currency'] ?? $defaultCurrency))) ?: $defaultCurrency;
+                $timestamps = is_array($res['timestamp'] ?? null) ? $res['timestamp'] : [];
+                $closes = is_array($res['indicators']['quote'][0]['close'] ?? null) ? $res['indicators']['quote'][0]['close'] : [];
+                foreach ($timestamps as $idx => $ts) {
+                    $c = $closes[$idx] ?? null;
+                    if (!is_numeric($ts) || !is_numeric($c) || (float) $c <= 0) {
+                        continue;
+                    }
+                    $dt = date('Y-m-d', (int) $ts);
+                    $price = DecimalMath::normalize((string) $c, 6);
+                    $this->upsertDailyPrice($globalAssetId, $dt, $price, mb_substr($ccy, 0, 3), 'YAHOO');
+                    $minDate = ($minDate === null || $dt < $minDate) ? $dt : $minDate;
+                    $inserted++;
+                }
+            }
+        }
+
+        if ($inserted > 0) {
+            $this->recalculateIndicatorsForAsset($globalAssetId, $minDate);
+        }
+
+        return $inserted;
+    }
+
+    /**
+     * Deterministisk beräkning av Wilder's RSI(14) och helgsäker 1V (<= T-7d) / 1M (<= T-30d)
+     * med DecimalMath (bcmath). Kräver minst 15 kursdagar för RSI(14).
+     */
+    public function recalculateIndicatorsForAsset(int $globalAssetId, ?string $minTouchedDate = null): int
+    {
+        if (
+            !CorporateActionEngine::hasColumn($this->pdo, 'daily_prices', 'rsi_14')
+            || !CorporateActionEngine::hasColumn($this->pdo, 'daily_prices', 'change_1v_pct')
+            || !CorporateActionEngine::hasColumn($this->pdo, 'daily_prices', 'change_1m_pct')
+        ) {
+            return 0;
+        }
+
+        $stmt = $this->pdo->prepare(
+            'SELECT id, price_date, close_price
+             FROM daily_prices
+             WHERE global_asset_id = :gid AND (close_price + 0) > 0
+             ORDER BY price_date ASC'
+        );
+        $stmt->execute([':gid' => $globalAssetId]);
+        $series = $stmt->fetchAll();
+        $count = count($series);
+        if ($count === 0) {
+            return 0;
+        }
+
+        $updStmt = $this->pdo->prepare(
+            'UPDATE daily_prices SET rsi_14 = :rsi14, change_1v_pct = :chg1v, change_1m_pct = :chg1m WHERE id = :id'
+        );
+
+        $period = 14;
+        $scale = 8;
+        $sumGain = '0.00000000';
+        $sumLoss = '0.00000000';
+        $avgGain = null;
+        $avgLoss = null;
+        $updated = 0;
+
+        $norm = [];
+        foreach ($series as $row) {
+            $norm[] = [
+                'id'    => (int) $row['id'],
+                'date'  => (string) $row['price_date'],
+                'close' => DecimalMath::normalize((string) $row['close_price'], 6),
+            ];
+        }
+
+        for ($i = 0; $i < $count; $i++) {
+            $curr = $norm[$i];
+            $rsiValue = null;
+
+            if ($i > 0) {
+                $delta = DecimalMath::sub($curr['close'], $norm[$i - 1]['close'], $scale);
+                $gain = DecimalMath::compare($delta, '0', $scale) > 0 ? $delta : '0.00000000';
+                $loss = DecimalMath::compare($delta, '0', $scale) < 0 ? DecimalMath::abs($delta, $scale) : '0.00000000';
+
+                if ($i < $period) {
+                    $sumGain = DecimalMath::add($sumGain, $gain, $scale);
+                    $sumLoss = DecimalMath::add($sumLoss, $loss, $scale);
+                } elseif ($i === $period) {
+                    // 15:e kursdagen (14:e förändringen): initial Wilder SMA-seed
+                    $sumGain = DecimalMath::add($sumGain, $gain, $scale);
+                    $sumLoss = DecimalMath::add($sumLoss, $loss, $scale);
+                    $avgGain = DecimalMath::div($sumGain, '14', $scale);
+                    $avgLoss = DecimalMath::div($sumLoss, '14', $scale);
+                } else {
+                    $avgGain = DecimalMath::div(
+                        DecimalMath::add(DecimalMath::mul((string) $avgGain, '13', $scale), $gain, $scale),
+                        '14',
+                        $scale
+                    );
+                    $avgLoss = DecimalMath::div(
+                        DecimalMath::add(DecimalMath::mul((string) $avgLoss, '13', $scale), $loss, $scale),
+                        '14',
+                        $scale
+                    );
+                }
+
+                if ($i >= $period && $avgGain !== null && $avgLoss !== null) {
+                    $gZero = DecimalMath::compare($avgGain, '0', $scale) === 0;
+                    $lZero = DecimalMath::compare($avgLoss, '0', $scale) === 0;
+                    if ($gZero && $lZero) {
+                        $rsiValue = '50.00';
+                    } elseif ($lZero) {
+                        $rsiValue = '100.00';
+                    } elseif ($gZero) {
+                        $rsiValue = '0.00';
+                    } else {
+                        $rs = DecimalMath::div($avgGain, $avgLoss, $scale);
+                        $denom = DecimalMath::add('1', $rs, $scale);
+                        $rsiRaw = DecimalMath::sub('100', DecimalMath::div('100', $denom, $scale), 2);
+                        if (DecimalMath::compare($rsiRaw, '0.00', 2) < 0) {
+                            $rsiRaw = '0.00';
+                        } elseif (DecimalMath::compare($rsiRaw, '100.00', 2) > 0) {
+                            $rsiRaw = '100.00';
+                        }
+                        $rsiValue = $rsiRaw;
+                    }
+                }
+            }
+
+            if ($minTouchedDate === null || $curr['date'] >= $minTouchedDate) {
+                $chg1v = self::computeLookbackPct($norm, $i, 7);
+                $chg1m = self::computeLookbackPct($norm, $i, 30);
+                $updStmt->execute([
+                    ':rsi14' => $rsiValue,
+                    ':chg1v' => $chg1v,
+                    ':chg1m' => $chg1m,
+                    ':id'    => $curr['id'],
+                ]);
+                $updated++;
+            }
+        }
+
+        return $updated;
+    }
+
+    /**
+     * @param list<array{id: int, date: string, close: string}> $series
+     */
+    private static function computeLookbackPct(array $series, int $currentIndex, int $daysBack): ?string
+    {
+        if ($currentIndex <= 0) {
+            return null;
+        }
+        try {
+            $targetDate = (new DateTimeImmutable($series[$currentIndex]['date']))
+                ->modify("-{$daysBack} days")
+                ->format('Y-m-d');
+        } catch (Throwable) {
+            return null;
+        }
+
+        $refClose = null;
+        for ($j = $currentIndex - 1; $j >= 0; $j--) {
+            if ($series[$j]['date'] <= $targetDate) {
+                $refClose = $series[$j]['close'];
+                break;
+            }
+        }
+        if ($refClose === null || DecimalMath::compare($refClose, '0', 6) <= 0) {
+            return null;
+        }
+
+        $pct = DecimalMath::mul(
+            DecimalMath::div(DecimalMath::sub($series[$currentIndex]['close'], $refClose, 8), $refClose, 8),
+            '100',
+            2
+        );
+        if (DecimalMath::compare($pct, '9999.99', 2) > 0) {
+            return '9999.99';
+        }
+        if (DecimalMath::compare($pct, '-9999.99', 2) < 0) {
+            return '-9999.99';
+        }
+        return $pct;
+    }
+
+    /**
+     * Hämtar live-kurs för Avanza-certifikat via publik JSON-endpoint (AVANZA:<orderbookId>).
+     *
+     * @return array{price: string, currency: string, source: string, date: ?string}|null
+     */
+    private function fetchAvanzaCertificateQuote(string $orderbookId, string $defaultCurrency): ?array
+    {
+        $url = 'https://www.avanza.se/_api/market-guide/certificate/' . rawurlencode($orderbookId);
+        $raw = ($this->httpGet)($url);
+        if (!is_string($raw) || $raw === '') {
+            return null;
+        }
+        $json = json_decode($raw, true);
+        $q = is_array($json['quote'] ?? null) ? $json['quote'] : null;
+        if ($q === null) {
+            return null;
+        }
+        $val = $q['last'] ?? $q['buy'] ?? $q['previousClosingPrice'] ?? null;
+        if (!is_numeric($val) || (float) $val <= 0) {
+            return null;
+        }
+        $ccy = strtoupper(trim((string) ($json['listing']['currency'] ?? $defaultCurrency))) ?: $defaultCurrency;
+        return [
+            'price'    => DecimalMath::normalize((string) $val, 6),
+            'currency' => mb_substr($ccy, 0, 3),
+            'source'   => 'AVANZA_API',
+            'date'     => date('Y-m-d'),
+        ];
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function loadFamilyPriceSymbolsByGlobalId(): array
+    {
+        if (!CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'price_symbol')) {
+            return [];
+        }
+        $map = [];
+        try {
+            $rows = $this->pdo->query(
+                "SELECT global_asset_id, price_symbol
+                 FROM family_assets
+                 WHERE global_asset_id IS NOT NULL AND price_symbol IS NOT NULL AND TRIM(price_symbol) <> ''
+                 ORDER BY id DESC"
+            )->fetchAll();
+            foreach ($rows as $r) {
+                $gid = (int) $r['global_asset_id'];
+                if (!isset($map[$gid])) {
+                    $map[$gid] = trim((string) $r['price_symbol']);
+                }
+            }
+        } catch (Throwable) {
+            // Ignorera
+        }
+        return $map;
+    }
+
+    private function countPriceDays(int $globalAssetId): int
+    {
+        $stmt = $this->pdo->prepare('SELECT COUNT(*) FROM daily_prices WHERE global_asset_id = :gid AND (close_price + 0) > 0');
+        $stmt->execute([':gid' => $globalAssetId]);
+        return (int) $stmt->fetchColumn();
     }
 
     private function fetchYahooFxToSek(string $currency): ?string
@@ -564,8 +978,8 @@ final class PriceSyncService
             CURLOPT_CONNECTTIMEOUT => min(8, $timeout),
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
-            CURLOPT_USERAGENT      => 'MinEkonomi/1.0 (+https://minekonomi.local)',
-            CURLOPT_HTTPHEADER     => ['Accept: application/json,text/csv,text/html'],
+            CURLOPT_USERAGENT      => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            CURLOPT_HTTPHEADER     => ['Accept: application/json,text/csv,text/html', 'Referer: https://www.avanza.se/'],
         ]);
 
         $body = curl_exec($ch);

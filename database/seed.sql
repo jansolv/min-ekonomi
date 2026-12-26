@@ -187,3 +187,191 @@ WHERE NOT EXISTS (
     SELECT 1 FROM `import_profiles`
     WHERE `family_id` IS NULL AND `format_fingerprint` = 'be3c9a2adad2f66258aa6f155947521a665e26b95b6e75aeae6748ac12662e72'
 );
+
+-- -----------------------------------------------------------------------------
+-- 5. Globala sektorer & KPI-definitioner (Fas 2.1a — idempotent NULL-skyddad seed)
+-- -----------------------------------------------------------------------------
+
+INSERT INTO `sectors` (`family_id`, `name`, `description`, `is_active`, `sort_order`)
+SELECT NULL, 'Industri & Verkstad', 'Tillverkande industri, verkstad, automation och komponentbolag', 1, 10
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `sectors` WHERE `family_id` IS NULL AND `name` = 'Industri & Verkstad');
+
+INSERT INTO `sectors` (`family_id`, `name`, `description`, `is_active`, `sort_order`)
+SELECT NULL, 'Teknik & Mjukvara', 'Mjukvara, SaaS, halvledare, IT-konsulter och molntjänster', 1, 20
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `sectors` WHERE `family_id` IS NULL AND `name` = 'Teknik & Mjukvara');
+
+INSERT INTO `sectors` (`family_id`, `name`, `description`, `is_active`, `sort_order`)
+SELECT NULL, 'Hälsovård & Läkemedel', 'Läkemedelsbolag, bioteknik och medicinteknik', 1, 30
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `sectors` WHERE `family_id` IS NULL AND `name` = 'Hälsovård & Läkemedel');
+
+INSERT INTO `sectors` (`family_id`, `name`, `description`, `is_active`, `sort_order`)
+SELECT NULL, 'Finans & Investmentbolag', 'Banker, försäkring, nischbanker och substansdrivna investmentbolag', 1, 40
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `sectors` WHERE `family_id` IS NULL AND `name` = 'Finans & Investmentbolag');
+
+INSERT INTO `sectors` (`family_id`, `name`, `description`, `is_active`, `sort_order`)
+SELECT NULL, 'Fastighet', 'Kommersiella fastighetsbolag, logistik och bostadsfastigheter', 1, 50
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `sectors` WHERE `family_id` IS NULL AND `name` = 'Fastighet');
+
+INSERT INTO `sectors` (`family_id`, `name`, `description`, `is_active`, `sort_order`)
+SELECT NULL, 'Energi & Råvaror', 'Gruvdrift, smältverk, skog, energi och basmetaller', 1, 60
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `sectors` WHERE `family_id` IS NULL AND `name` = 'Energi & Råvaror');
+
+INSERT INTO `sectors` (`family_id`, `name`, `description`, `is_active`, `sort_order`)
+SELECT NULL, 'Konsument & Handel', 'Dagligvaror, sällanköpsvaror, varumärken och e-handel', 1, 70
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `sectors` WHERE `family_id` IS NULL AND `name` = 'Konsument & Handel');
+
+INSERT INTO `sectors` (`family_id`, `name`, `description`, `is_active`, `sort_order`)
+SELECT NULL, 'Telekom & Media', 'Teleoperatörer, fibernät, streaming och mediebolag', 1, 80
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `sectors` WHERE `family_id` IS NULL AND `name` = 'Telekom & Media');
+
+INSERT INTO `sectors` (`family_id`, `name`, `description`, `is_active`, `sort_order`)
+SELECT NULL, 'Försvar & Säkerhet', 'Försvarsindustri, cyber-/fysisk säkerhet och övervakningsteknik', 1, 90
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `sectors` WHERE `family_id` IS NULL AND `name` = 'Försvar & Säkerhet');
+
+INSERT INTO `sectors` (`family_id`, `name`, `description`, `is_active`, `sort_order`)
+SELECT NULL, 'Övrigt', 'Övriga noterade bolag, konglomerat och specialsituationsinnehav', 1, 100
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `sectors` WHERE `family_id` IS NULL AND `name` = 'Övrigt');
+
+-- 5A. Universella rådata-KPI:er (sector_id IS NULL, family_id IS NULL)
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, NULL, 'Omsättning', 'Mkr / MUSD / MEUR', 'Nettoomsättning (Net Sales / Revenue) för kvartalet', 10, 1
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `kpi_definitions` WHERE `family_id` IS NULL AND `sector_id` IS NULL AND `name` = 'Omsättning');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, NULL, 'Rörelseresultat (EBIT)', 'Mkr / MUSD / MEUR', 'Rörelseresultat (Operating Profit / EBIT, ange om justerat)', 20, 1
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `kpi_definitions` WHERE `family_id` IS NULL AND `sector_id` IS NULL AND `name` = 'Rörelseresultat (EBIT)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, NULL, 'EBITDA', 'Mkr / MUSD / MEUR', 'Rörelseresultat före av- och nedskrivningar', 30, 1
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `kpi_definitions` WHERE `family_id` IS NULL AND `sector_id` IS NULL AND `name` = 'EBITDA');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, NULL, 'Årets / Periodens resultat', 'Mkr / MUSD / MEUR', 'Nettoresultat hänförligt till moderbolagets aktieägare', 40, 1
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `kpi_definitions` WHERE `family_id` IS NULL AND `sector_id` IS NULL AND `name` = 'Årets / Periodens resultat');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, NULL, 'Fritt kassaflöde', 'Mkr / MUSD / MEUR', 'Kassaflöde från löpande verksamhet minus Capex (FCF)', 50, 1
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `kpi_definitions` WHERE `family_id` IS NULL AND `sector_id` IS NULL AND `name` = 'Fritt kassaflöde');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, NULL, 'Capex', 'Mkr / MUSD / MEUR', 'Investeringar i materiella och immateriella anläggningstillgångar', 60, 1
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `kpi_definitions` WHERE `family_id` IS NULL AND `sector_id` IS NULL AND `name` = 'Capex');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, NULL, 'Nettoskuld', 'Mkr / MUSD / MEUR', 'Räntebärande skulder inkl. leasing minus likvida medel', 70, 1
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `kpi_definitions` WHERE `family_id` IS NULL AND `sector_id` IS NULL AND `name` = 'Nettoskuld');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, NULL, 'Utestående aktier', 'Miljoner st', 'Genomsnittligt eller utgående antal aktier efter utspädning', 80, 1
+FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `kpi_definitions` WHERE `family_id` IS NULL AND `sector_id` IS NULL AND `name` = 'Utestående aktier');
+
+-- 5B. Sektorspecifika KPI-definitioner
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Orderingång & Book-to-Bill', 'Mkr / kvot', 'Kvartalets orderingång, organisk ordertillväxt och book-to-bill-kvot', 110, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Industri & Verkstad'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Orderingång & Book-to-Bill');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Organisk tillväxt & EBITA-marginal', '%', 'Organisk omsättningstillväxt samt justerad EBITA-marginal', 120, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Industri & Verkstad'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Organisk tillväxt & EBITA-marginal');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Återkommande intäkter (ARR / Recurring)', '% / MEUR', 'Andel återkommande moln- och prenumerationsintäkter samt organisk tillväxt', 110, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Teknik & Mjukvara'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Återkommande intäkter (ARR / Recurring)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Justerad rörelsemarginal', '%', 'Adjusted operating profit margin (%) i konstant valuta', 120, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Teknik & Mjukvara'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Justerad rörelsemarginal');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Net Revenue Retention (NRR)', '%', 'Kundretention inkl. merförsäljning för befintliga SaaS-kunder', 130, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Teknik & Mjukvara'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Net Revenue Retention (NRR)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Tillväxt i konstant valuta (CER)', '%', 'Omsättningstillväxt i fasta växelkurser (Constant Exchange Rates)', 110, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Hälsovård & Läkemedel'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Tillväxt i konstant valuta (CER)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'FoU-andel av omsättning (R&D %)', '%', 'Forsknings- och utvecklingskostnader i procent av omsättning samt pipeline-uppdateringar', 120, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Hälsovård & Läkemedel'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'FoU-andel av omsättning (R&D %)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Bruttomarginal (Hälsovård)', '%', 'Bruttomarginal efter produktmix, patentutgångar och pristryck', 130, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Hälsovård & Läkemedel'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Bruttomarginal (Hälsovård)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Substansvärde per aktie (NAV) & Rabatt', 'kr / %', 'Justerat substansvärde per aktie samt substansrabatt/premie mot börskurs', 110, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Finans & Investmentbolag'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Substansvärde per aktie (NAV) & Rabatt');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Räntenetto (NII) & K/I-tal', 'Mkr / %', 'Bankens räntenetto, provisionsnetto samt kostnad/intäkt-tal (C/I)', 120, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Finans & Investmentbolag'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Räntenetto (NII) & K/I-tal');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Kärnprimärkapitalrelation (CET1)', '%', 'Regulatorisk kapitaltäckning samt avkastning på eget kapital (ROE)', 130, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Finans & Investmentbolag'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Kärnprimärkapitalrelation (CET1)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Förvaltningsresultat & Belåningsgrad (LTV)', 'Mkr / %', 'Förvaltningsresultat per aktie, räntetäckningsgrad (ICR) och belåningsgrad (LTV)', 110, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Fastighet'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Förvaltningsresultat & Belåningsgrad (LTV)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Långsiktigt substansvärde (EPRA NRV)', 'kr/aktie', 'EPRA NRV per aktie samt genomsnittlig räntebindning och uthyrningsgrad', 120, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Fastighet'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Långsiktigt substansvärde (EPRA NRV)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Rörelseresultat exkl. PIR', 'Mkr', 'Rörelseresultat exklusive omvärdering av processlager (PIR)', 110, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Energi & Råvaror'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Rörelseresultat exkl. PIR');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Anrikad volym & metallhalter', 'kton / %', 'Anrikad malmvolym och genomsnittlig koppar-/zinkhalt per nyckelgruva', 120, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Energi & Råvaror'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Anrikad volym & metallhalter');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Organisk tillväxt (Volym / Pris / Mix)', '%', 'Uppdelning av organisk tillväxt mellan volym och pris/mix', 110, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Konsument & Handel'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Organisk tillväxt (Volym / Pris / Mix)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Bruttomarginal & Lageromsättning', '% / dagar', 'Bruttomarginal och lager i relation till försäljning', 120, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Konsument & Handel'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Bruttomarginal & Lageromsättning');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'ARPU & Kundbortfall (Churn)', 'kr/mån / %', 'Genomsnittlig intäkt per användare och kvartalsvis kundbortfall', 110, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Telekom & Media'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'ARPU & Kundbortfall (Churn)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'EBITDAaL & CapEx/Omsättning', 'Mkr / %', 'EBITDA efter leasingavskrivningar samt nätinvesteringar i procent av omsättning', 120, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Telekom & Media'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'EBITDAaL & CapEx/Omsättning');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Orderstock (Backlog)', 'Mdr / Mkr', 'Total orderstock och förväntad leveranshorisont kommande 12–36 månader', 110, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Försvar & Säkerhet'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Orderstock (Backlog)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Book-to-Bill (Försvar)', 'kvot', 'Orderingång dividerat med nettoomsättning för perioden', 120, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Försvar & Säkerhet'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Book-to-Bill (Försvar)');
+
+INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extraction_hint`, `sort_order`, `is_active`)
+SELECT NULL, s.`id`, 'Utdelning per aktie & Payout', 'kr / %', 'Föreslagen eller guidad utdelning per aktie samt utdelningsandel av vinst/FCF', 110, 1
+FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Övrigt'
+  AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Utdelning per aktie & Payout');

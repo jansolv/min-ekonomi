@@ -48,6 +48,15 @@ window.MinEkonomiAdmin = (() => {
     lastRecategorizeResult: null,
     aiUsageData: null,
     aiUsageMonths: 6,
+    invSubTab: 'assets', // assets | hierarchy | sectors | market
+    invAssets: [],
+    invHierarchy: { unlinked_candidates: [], linked_children: [], parent_options: [] },
+    invSectorsData: { sectors: [], universal_kpis: [] },
+    invMarketStatus: null,
+    invAssetModal: null,
+    invSectorModal: null,
+    invKpiModal: null,
+    invBusy: false,
   };
 
   function esc(val) {
@@ -113,6 +122,17 @@ window.MinEkonomiAdmin = (() => {
       } else if (state.activeTab === 'ai-usage') {
         const res = await window.MinEkonomiApp.apiFetch(`/api/admin/ai-usage.php?months=${encodeURIComponent(String(state.aiUsageMonths || 6))}`);
         state.aiUsageData = res.data;
+      } else if (state.activeTab === 'investments-registry') {
+        const [astRes, hieRes, secRes, mktRes] = await Promise.all([
+          window.MinEkonomiApp.apiFetch('/api/investments/assets.php?status=ALL'),
+          window.MinEkonomiApp.apiFetch('/api/investments/hierarchy.php'),
+          window.MinEkonomiApp.apiFetch('/api/admin/sectors.php'),
+          window.MinEkonomiApp.apiFetch('/api/investments/market-status.php'),
+        ]);
+        state.invAssets = astRes.data?.assets || [];
+        state.invHierarchy = hieRes.data || { unlinked_candidates: [], linked_children: [], parent_options: [] };
+        state.invSectorsData = secRes.data || { sectors: [], universal_kpis: [] };
+        state.invMarketStatus = mktRes.data || null;
       }
     } catch (err) {
       window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda inställningsdata.', 'error');
@@ -131,6 +151,7 @@ window.MinEkonomiAdmin = (() => {
       { id: 'accounts', label: 'Konton & Saldon', show: hasFam },
       { id: 'categories', label: 'Kategorier', show: hasFam },
       { id: 'rules', label: 'Kategoriseringsregler', show: hasFam && admin },
+      { id: 'investments-registry', label: 'Investeringsregister & Sektorer', show: hasFam && admin },
       { id: 'excel-seed', label: 'Excel Seed-import', show: hasFam && admin },
       { id: 'members', label: 'Familjemedlemmar', show: hasFam },
       { id: 'ai-usage', label: admin ? 'AI-användning & Kostnad' : 'Min AI-användning', show: hasFam },
@@ -165,6 +186,8 @@ window.MinEkonomiAdmin = (() => {
       bodyHtml = renderCategoriesTab(admin);
     } else if (state.activeTab === 'rules') {
       bodyHtml = renderRulesTab();
+    } else if (state.activeTab === 'investments-registry') {
+      bodyHtml = renderInvestmentsRegistryTab();
     } else if (state.activeTab === 'excel-seed') {
       bodyHtml = renderExcelSeedTab();
     } else if (state.activeTab === 'members') {
@@ -187,6 +210,7 @@ window.MinEkonomiAdmin = (() => {
       ${renderCategoryModal()}
       ${renderCategoryConfirmModal()}
       ${renderRuleModal()}
+      ${renderInvRegistryModals()}
     `;
 
     bindEvents(container);
@@ -1825,6 +1849,705 @@ window.MinEkonomiAdmin = (() => {
         await loadTabData(container);
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Kunde inte spara regeln.', 'error');
+      }
+    });
+
+    bindInvRegistryEvents(container);
+  }
+
+  function renderInvestmentsRegistryTab() {
+    const subTabs = [
+      { id: 'assets', label: `Tillgångsregister (${state.invAssets.length})` },
+      { id: 'hierarchy', label: `Parent_Asset_ID-länkare (${(state.invHierarchy.unlinked_candidates || []).length})` },
+      { id: 'sectors', label: `Sektorer & KPI-definitioner (${(state.invSectorsData.sectors || []).length})` },
+      { id: 'market', label: 'Marknadsdatastatus' },
+    ];
+
+    let panel = '';
+    if (state.invSubTab === 'assets') {
+      panel = renderInvAssetsPanel();
+    } else if (state.invSubTab === 'hierarchy') {
+      panel = renderInvHierarchyPanel();
+    } else if (state.invSubTab === 'sectors') {
+      panel = renderInvSectorsPanel();
+    } else {
+      panel = renderInvMarketPanel();
+    }
+
+    return `
+      <div class="space-y-4">
+        <div class="flex flex-wrap items-center gap-2">
+          ${subTabs.map((st) => `
+            <button type="button" data-inv-subtab="${st.id}"
+              class="rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                state.invSubTab === st.id
+                  ? 'border-teal-700 bg-teal-700 text-white'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }">${esc(st.label)}</button>
+          `).join('')}
+        </div>
+        ${panel}
+      </div>
+    `;
+  }
+
+  function renderInvAssetsPanel() {
+    const rows = state.invAssets || [];
+    return `
+      <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div class="flex items-center justify-between border-b border-slate-200 bg-slate-50/70 px-4 py-3">
+          <div>
+            <h3 class="text-sm font-semibold text-slate-900">Familjens tillgångsregister</h3>
+            <p class="text-xs text-slate-500">Hantera status, sektor, land, kurssymbol (<code>STO:BOL</code>, <code>AVANZA:&lt;id&gt;</code>) och certifikatlänkar.</p>
+          </div>
+          <button type="button" id="inv-reg-new-asset-btn" class="rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">+ Ny tillgång</button>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="min-w-full divide-y divide-slate-200 text-xs">
+            <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+              <tr>
+                <th class="px-4 py-2.5 text-left">Namn / ISIN</th>
+                <th class="px-3 py-2.5 text-left">Status</th>
+                <th class="px-3 py-2.5 text-left">Typ</th>
+                <th class="px-3 py-2.5 text-left">Sektor</th>
+                <th class="px-3 py-2.5 text-left">Kurssymbol</th>
+                <th class="px-3 py-2.5 text-left">Underliggande</th>
+                <th class="px-3 py-2.5 text-right">Tx</th>
+                <th class="px-4 py-2.5 text-right">Åtgärd</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+              ${rows.length === 0 ? '<tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">Inga tillgångar registrerade ännu.</td></tr>' : rows.map((a) => `
+                <tr class="hover:bg-slate-50/70">
+                  <td class="px-4 py-2.5">
+                    <div class="font-semibold text-slate-900">${esc(a.name)}</div>
+                    <div class="text-[11px] text-slate-400 tabular-nums">${esc(a.isin || a.ticker || '—')} · ${esc(a.currency)}${a.country ? ' · ' + esc(a.country) : ''}</div>
+                  </td>
+                  <td class="px-3 py-2.5"><span class="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">${esc(a.status)}</span></td>
+                  <td class="px-3 py-2.5 text-slate-600">${esc(a.asset_type)}${a.exposure_direction ? ` <span class="text-[10px] text-slate-400">(${esc(a.exposure_direction)})</span>` : ''}</td>
+                  <td class="px-3 py-2.5 text-slate-700">${esc(a.sector_name || 'Övrigt')}</td>
+                  <td class="px-3 py-2.5 font-mono text-[11px] text-slate-600">${esc(a.price_symbol || '—')}</td>
+                  <td class="px-3 py-2.5 text-slate-600">${a.underlying_name ? esc(a.underlying_name) : (a.parent_name ? `<span class="text-teal-700">↳ ${esc(a.parent_name)}</span>` : '—')}</td>
+                  <td class="px-3 py-2.5 text-right tabular-nums text-slate-500">${a.tx_count}</td>
+                  <td class="px-4 py-2.5 text-right whitespace-nowrap">
+                    <button type="button" data-inv-edit-asset="${a.id}" class="font-semibold text-teal-700 hover:underline mr-2">Redigera</button>
+                    ${Number(a.tx_count) === 0 ? `<button type="button" data-inv-del-asset="${a.id}" class="font-semibold text-rose-600 hover:underline">Ta bort</button>` : ''}
+                  </td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderInvHierarchyPanel() {
+    const candidates = state.invHierarchy.unlinked_candidates || [];
+    const linked = state.invHierarchy.linked_children || [];
+    const parents = state.invHierarchy.parent_options || [];
+
+    return `
+      <div class="space-y-4">
+        <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div class="border-b border-slate-200 bg-slate-50/70 px-4 py-3">
+            <h3 class="text-sm font-semibold text-slate-900">Okopplade dotterinstrument &amp; gamla split-ISIN (${candidates.length})</h3>
+            <p class="text-xs text-slate-500">Koppla UR/TR/BTU/BTA/TO eller äldre ISIN till rätt modertillgång. Cykler blockeras automatiskt.</p>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+              <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th class="px-4 py-2.5 text-left">Kandidat</th>
+                  <th class="px-3 py-2.5 text-left">Anledning</th>
+                  <th class="px-3 py-2.5 text-left">Modertillgång</th>
+                  <th class="px-4 py-2.5 text-right">Åtgärd</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${candidates.length === 0 ? '<tr><td colspan="4" class="px-4 py-8 text-center text-slate-400">Inga okopplade dotterinstrument hittades.</td></tr>' : candidates.map((c) => `
+                  <tr>
+                    <td class="px-4 py-2.5">
+                      <div class="font-semibold text-slate-900">${esc(c.name)}</div>
+                      <div class="text-[11px] text-slate-400 tabular-nums">${esc(c.isin || '—')} · ${esc(c.asset_type)} · ${c.tx_count} tx</div>
+                    </td>
+                    <td class="px-3 py-2.5 text-slate-600">${esc(c.reason || '')}</td>
+                    <td class="px-3 py-2.5">
+                      <select id="hier-parent-${c.id}" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs">
+                        <option value="">Välj modertillgång…</option>
+                        ${parents.filter((p) => Number(p.id) !== Number(c.id)).map((p) =>
+                          `<option value="${p.id}" ${Number(c.suggestedParentId) === Number(p.id) ? 'selected' : ''}>${esc(p.name)} (${esc(p.isin || p.status)})</option>`
+                        ).join('')}
+                      </select>
+                    </td>
+                    <td class="px-4 py-2.5 text-right">
+                      <button type="button" data-hier-link="${c.id}" class="rounded-lg bg-teal-700 px-3 py-1 text-xs font-semibold text-white hover:bg-teal-800">Länka</button>
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div class="border-b border-slate-200 bg-slate-50/70 px-4 py-3">
+            <h3 class="text-sm font-semibold text-slate-900">Aktiva länkar (${linked.length})</h3>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+              <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th class="px-4 py-2.5 text-left">Dotter / Gammalt ISIN</th>
+                  <th class="px-3 py-2.5 text-left">Länkad till moder</th>
+                  <th class="px-4 py-2.5 text-right">Åtgärd</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${linked.length === 0 ? '<tr><td colspan="3" class="px-4 py-6 text-center text-slate-400">Inga parent_asset_id-länkar konfigurerade.</td></tr>' : linked.map((l) => `
+                  <tr>
+                    <td class="px-4 py-2.5 font-medium text-slate-900">${esc(l.name)} <span class="text-slate-400 tabular-nums">(${esc(l.isin || '—')})</span></td>
+                    <td class="px-3 py-2.5 text-teal-800 font-medium">${esc(l.parent_name || '')} <span class="text-slate-400 tabular-nums">(${esc(l.parent_isin || '—')})</span></td>
+                    <td class="px-4 py-2.5 text-right">
+                      <button type="button" data-hier-unlink="${l.id}" class="font-semibold text-rose-600 hover:underline">Lossa</button>
+                    </td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderInvSectorsPanel() {
+    const sectors = state.invSectorsData.sectors || [];
+    const canEditGlobal = Boolean(currentUser()?.is_system_admin);
+    return `
+      <div class="space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
+          <div>
+            <h3 class="text-sm font-semibold text-slate-900">Sektorer &amp; KPI-definitioner</h3>
+            <p class="text-xs text-slate-500">Globala mallar används i rapportanalys. Som familjeadministratör kan du lägga till egna sektorer och KPI:er.</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="button" id="inv-new-kpi-btn" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">+ Ny KPI</button>
+            <button type="button" id="inv-new-sector-btn" class="rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">+ Ny sektor</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          ${sectors.map((s) => {
+            const editable = s.is_global ? canEditGlobal : true;
+            return `
+              <div class="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5">
+                <div class="flex items-start justify-between gap-2">
+                  <div>
+                    <div class="flex items-center gap-2">
+                      <span class="text-sm font-semibold text-slate-900">${esc(s.name)}</span>
+                      <span class="rounded-full border px-2 py-0.5 text-[10px] font-medium ${s.is_global ? 'border-slate-200 bg-slate-50 text-slate-500' : 'border-teal-200 bg-teal-50 text-teal-800'}">${s.is_global ? 'Global mall' : 'Familjens'}</span>
+                    </div>
+                    ${s.description ? `<p class="text-xs text-slate-500 mt-0.5">${esc(s.description)}</p>` : ''}
+                  </div>
+                  ${editable ? `
+                    <div class="flex items-center gap-2 text-xs">
+                      <button type="button" data-inv-edit-sector="${s.id}" class="font-semibold text-teal-700 hover:underline">Ändra</button>
+                      <button type="button" data-inv-del-sector="${s.id}" class="font-semibold text-rose-600 hover:underline">Ta bort</button>
+                    </div>
+                  ` : ''}
+                </div>
+                <div class="space-y-1 border-t border-slate-100 pt-2">
+                  ${(s.kpis || []).length === 0 ? '<div class="text-[11px] text-slate-400">Inga KPI-definitioner kopplade.</div>' : (s.kpis || []).map((k) => `
+                    <div class="flex items-center justify-between text-xs rounded bg-slate-50 px-2.5 py-1.5">
+                      <div>
+                        <span class="font-medium text-slate-800">${esc(k.name)}</span>
+                        <span class="ml-1 text-[10px] text-slate-500">(${esc(k.unit)})</span>
+                        ${k.extraction_hint ? `<div class="text-[10px] text-slate-400">${esc(k.extraction_hint)}</div>` : ''}
+                      </div>
+                      ${(k.is_global ? canEditGlobal : true) ? `
+                        <button type="button" data-inv-del-kpi="${k.id}" class="text-[11px] font-semibold text-rose-600 hover:underline ml-2">Ta bort</button>
+                      ` : ''}
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderInvMarketPanel() {
+    const ms = state.invMarketStatus || {};
+    const sum = ms.summary || {};
+    const omx = ms.omxspi || null;
+    const assets = ms.assets || [];
+    const fx = ms.fx_rates || [];
+
+    return `
+      <div class="space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
+          <div class="text-xs text-slate-600 space-y-0.5">
+            <div><strong class="text-slate-900">${sum.total_assets || 0}</strong> aktiva/bevakade tillgångar · <strong class="${(sum.missing_price || 0) > 0 ? 'text-rose-600' : 'text-emerald-700'}">${sum.missing_price || 0}</strong> saknar kurs · <strong class="${(sum.stale_price || 0) > 0 ? 'text-amber-700' : 'text-emerald-700'}">${sum.stale_price || 0}</strong> äldre än 5 d</div>
+            <div>OMXSPI: ${omx ? `<strong>${esc(String(omx.latest_price).replace('.', ','))}</strong> (${esc(omx.latest_date)}, ${esc(omx.source)})` : '<span class="text-slate-400">Ingen kurs synkad ännu</span>'}</div>
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="button" id="inv-mkt-backfill-btn" ${state.invBusy ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+              ${state.invBusy ? 'Arbetar…' : 'Kör 90d historikbackfill'}
+            </button>
+            <button type="button" id="inv-mkt-sync-btn" ${state.invBusy ? 'disabled' : ''} class="rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+              ${state.invBusy ? 'Arbetar…' : 'Synka kurser nu'}
+            </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-12 gap-4">
+          <div class="col-span-8 rounded-xl border border-slate-200 bg-white overflow-hidden">
+            <div class="border-b border-slate-200 bg-slate-50/70 px-4 py-2.5 text-xs font-semibold text-slate-800">Senaste kurser &amp; indikatorstatus</div>
+            <div class="overflow-x-auto">
+              <table class="min-w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th class="px-4 py-2 text-left">Tillgång</th>
+                    <th class="px-3 py-2 text-left">Symbol / Källa</th>
+                    <th class="px-3 py-2 text-right">Kurs</th>
+                    <th class="px-3 py-2 text-right">Datum</th>
+                    <th class="px-3 py-2 text-right">Dagar</th>
+                    <th class="px-3 py-2 text-right">RSI(14)</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${assets.length === 0 ? '<tr><td colspan="6" class="px-4 py-6 text-center text-slate-400">Inga aktiva/bevakade tillgångar.</td></tr>' : assets.map((a) => `
+                    <tr>
+                      <td class="px-4 py-2 font-medium text-slate-900">${esc(a.name)} <span class="text-[10px] text-slate-400">${esc(a.status)}</span></td>
+                      <td class="px-3 py-2 font-mono text-[11px] text-slate-500">${esc(a.price_symbol || '—')} ${a.source ? `· ${esc(a.source)}` : ''}</td>
+                      <td class="px-3 py-2 text-right tabular-nums">${a.latest_price ? esc(String(a.latest_price).replace('.', ',')) + ' ' + esc(a.currency) : '<span class="text-rose-600">Saknas</span>'}</td>
+                      <td class="px-3 py-2 text-right tabular-nums ${a.is_stale ? 'text-amber-700 font-semibold' : 'text-slate-600'}">${esc(a.latest_date || '—')}</td>
+                      <td class="px-3 py-2 text-right tabular-nums text-slate-600">${a.history_days}</td>
+                      <td class="px-3 py-2 text-right tabular-nums">${a.rsi_14 ? esc(String(a.rsi_14).replace('.', ',')) : '<span class="text-slate-400">—</span>'}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="col-span-4 rounded-xl border border-slate-200 bg-white overflow-hidden">
+            <div class="border-b border-slate-200 bg-slate-50/70 px-4 py-2.5 text-xs font-semibold text-slate-800">Dynamiska FX-kurser (mot SEK)</div>
+            <table class="min-w-full divide-y divide-slate-200 text-xs">
+              <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th class="px-4 py-2 text-left">Valuta</th>
+                  <th class="px-3 py-2 text-right">Kurs</th>
+                  <th class="px-3 py-2 text-right">Datum</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100">
+                ${fx.map((f) => `
+                  <tr>
+                    <td class="px-4 py-2 font-semibold text-slate-800">${esc(f.currency)}</td>
+                    <td class="px-3 py-2 text-right tabular-nums">${f.rate_to_sek ? esc(String(f.rate_to_sek).replace('.', ',')) : '<span class="text-rose-600">Saknas</span>'}</td>
+                    <td class="px-3 py-2 text-right tabular-nums text-slate-500">${esc(f.rate_date || '—')}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderInvRegistryModals() {
+    let html = '';
+    if (state.invAssetModal) {
+      const a = state.invAssetModal.asset || {};
+      const isEdit = state.invAssetModal.mode === 'edit';
+      const sectors = state.invSectorsData.sectors || [];
+      html += `
+        <div class="fixed inset-0 z-40 flex items-center justify-center drawer-backdrop p-4">
+          <div class="w-full max-w-xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+            <div class="flex items-center justify-between">
+              <h3 class="text-base font-semibold text-slate-900">${isEdit ? 'Redigera tillgång' : 'Ny tillgång i registret'}</h3>
+              <button type="button" data-close-inv-reg-modals class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
+            </div>
+            <form id="admin-inv-asset-form" class="mt-4 space-y-3">
+              <input type="hidden" name="id" value="${a.id || ''}">
+              <div class="grid grid-cols-2 gap-3">
+                <div class="col-span-2">
+                  <label class="block text-xs font-medium text-slate-600">Namn *</label>
+                  <input type="text" name="name" required value="${esc(a.name || '')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">ISIN</label>
+                  <input type="text" name="isin" maxlength="12" ${isEdit ? 'readonly' : ''} value="${esc(a.isin || '')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm uppercase ${isEdit ? 'bg-slate-50 text-slate-500' : ''}">
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Ticker</label>
+                  <input type="text" name="ticker" value="${esc(a.ticker || '')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm uppercase">
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Status</label>
+                  <select name="status" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                    ${['ACTIVE', 'WATCHLIST', 'INDIRECT_HOLDING', 'EXITED', 'DELISTED_FROZEN'].map((st) =>
+                      `<option value="${st}" ${(a.status || 'WATCHLIST') === st ? 'selected' : ''}>${st}</option>`
+                    ).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Typ</label>
+                  <select name="asset_type" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                    ${['STOCK', 'FUND', 'ETF', 'CERTIFICATE', 'BOND', 'CORPORATE_ACTION_SUB', 'OTHER'].map((t) =>
+                      `<option value="${t}" ${(a.asset_type || 'STOCK') === t ? 'selected' : ''}>${t}</option>`
+                    ).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Valuta</label>
+                  <input type="text" name="currency" maxlength="3" required value="${esc(a.currency || 'SEK')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm uppercase">
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Land</label>
+                  <input type="text" name="country" value="${esc(a.country || '')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Sektor</label>
+                  <select name="sector_id" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                    <option value="">Ingen</option>
+                    ${sectors.map((sec) => `<option value="${sec.id}" ${Number(a.sector_id) === Number(sec.id) ? 'selected' : ''}>${esc(sec.name)}</option>`).join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-600">Kurssymbol</label>
+                  <input type="text" name="price_symbol" value="${esc(a.price_symbol || '')}" placeholder="STO:BOL" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+                  <p class="mt-0.5 text-[10px] text-slate-400"><code>STO:BOL</code>, <code>NASDAQ:FLEX</code>, <code>005930.KS</code>, <code>AVANZA:&lt;id&gt;</code></p>
+                </div>
+                <div class="col-span-2">
+                  <label class="block text-xs font-medium text-slate-600">Underliggande bolag (för certifikat)</label>
+                  <select name="underlying_asset_id" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                    <option value="">Ingen koppling</option>
+                    ${state.invAssets.filter((x) => Number(x.id) !== Number(a.id)).map((x) =>
+                      `<option value="${x.id}" ${Number(a.underlying_asset_id) === Number(x.id) ? 'selected' : ''}>${esc(x.name)} (${esc(x.status)})</option>`
+                    ).join('')}
+                  </select>
+                </div>
+              </div>
+              <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                <button type="button" data-close-inv-reg-modals class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700">Avbryt</button>
+                <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white">Spara</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    if (state.invSectorModal) {
+      const s = state.invSectorModal.sector || {};
+      const isEdit = state.invSectorModal.mode === 'edit';
+      html += `
+        <div class="fixed inset-0 z-40 flex items-center justify-center drawer-backdrop p-4">
+          <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+            <div class="flex items-center justify-between">
+              <h3 class="text-base font-semibold text-slate-900">${isEdit ? 'Redigera sektor' : 'Ny familjesektor'}</h3>
+              <button type="button" data-close-inv-reg-modals class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
+            </div>
+            <form id="admin-inv-sector-form" class="mt-4 space-y-3">
+              <input type="hidden" name="id" value="${s.id || ''}">
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Namn *</label>
+                <input type="text" name="name" required value="${esc(s.name || '')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Beskrivning</label>
+                <input type="text" name="description" value="${esc(s.description || '')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+              </div>
+              <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                <button type="button" data-close-inv-reg-modals class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700">Avbryt</button>
+                <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white">Spara</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    if (state.invKpiModal) {
+      const sectors = state.invSectorsData.sectors || [];
+      html += `
+        <div class="fixed inset-0 z-40 flex items-center justify-center drawer-backdrop p-4">
+          <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+            <div class="flex items-center justify-between">
+              <h3 class="text-base font-semibold text-slate-900">Ny KPI-definition</h3>
+              <button type="button" data-close-inv-reg-modals class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
+            </div>
+            <form id="admin-inv-kpi-form" class="mt-4 space-y-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Sektor *</label>
+                <select name="sector_id" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                  ${sectors.map((sec) => `<option value="${sec.id}">${esc(sec.name)}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">KPI-namn *</label>
+                <input type="text" name="name" required placeholder="t.ex. ARR-tillväxt" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Enhet</label>
+                <input type="text" name="unit" value="%" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Extraktionshint för AI</label>
+                <input type="text" name="extraction_hint" placeholder="Vad ska rapportanalysen leta efter?" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+              </div>
+              <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+                <button type="button" data-close-inv-reg-modals class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700">Avbryt</button>
+                <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white">Skapa KPI</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    return html;
+  }
+
+  function bindInvRegistryEvents(container) {
+    container.querySelectorAll('[data-inv-subtab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.invSubTab = btn.getAttribute('data-inv-subtab') || 'assets';
+        render(container);
+      });
+    });
+
+    container.querySelectorAll('[data-close-inv-reg-modals]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.invAssetModal = null;
+        state.invSectorModal = null;
+        state.invKpiModal = null;
+        render(container);
+      });
+    });
+
+    container.querySelector('#inv-reg-new-asset-btn')?.addEventListener('click', () => {
+      state.invAssetModal = { mode: 'create', asset: { status: 'WATCHLIST', asset_type: 'STOCK', currency: 'SEK' } };
+      render(container);
+    });
+
+    container.querySelectorAll('[data-inv-edit-asset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number(btn.getAttribute('data-inv-edit-asset'));
+        const found = state.invAssets.find((x) => Number(x.id) === id);
+        if (found) {
+          state.invAssetModal = { mode: 'edit', asset: found };
+          render(container);
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-inv-del-asset]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.getAttribute('data-inv-del-asset'));
+        if (!window.confirm('Ta bort tillgången permanent?')) return;
+        try {
+          await window.MinEkonomiApp.apiFetch(`/api/investments/assets.php?id=${id}`, { method: 'DELETE' });
+          window.MinEkonomiApp.toast('Tillgång borttagen.', 'success');
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte ta bort.', 'error');
+        }
+      });
+    });
+
+    container.querySelector('#admin-inv-asset-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const isEdit = state.invAssetModal?.mode === 'edit';
+      const payload = {
+        name: String(fd.get('name') || '').trim(),
+        ticker: String(fd.get('ticker') || '').trim() || null,
+        status: String(fd.get('status') || 'WATCHLIST'),
+        asset_type: String(fd.get('asset_type') || 'STOCK'),
+        currency: String(fd.get('currency') || 'SEK').trim().toUpperCase(),
+        country: String(fd.get('country') || '').trim() || null,
+        sector_id: fd.get('sector_id') ? Number(fd.get('sector_id')) : null,
+        price_symbol: String(fd.get('price_symbol') || '').trim() || null,
+        underlying_asset_id: fd.get('underlying_asset_id') ? Number(fd.get('underlying_asset_id')) : null,
+      };
+      if (isEdit) payload.id = Number(fd.get('id'));
+      else payload.isin = String(fd.get('isin') || '').trim().toUpperCase() || null;
+
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/investments/assets.php', { method: isEdit ? 'PATCH' : 'POST', body: payload });
+        state.invAssetModal = null;
+        window.MinEkonomiApp.toast(isEdit ? 'Tillgång uppdaterad.' : 'Tillgång skapad.', 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara tillgång.', 'error');
+      }
+    });
+
+    container.querySelectorAll('[data-hier-link]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const assetId = Number(btn.getAttribute('data-hier-link'));
+        const sel = container.querySelector(`#hier-parent-${assetId}`);
+        const parentId = sel && sel.value ? Number(sel.value) : null;
+        if (!parentId) {
+          window.MinEkonomiApp.toast('Välj en modertillgång först.', 'error');
+          return;
+        }
+        try {
+          await window.MinEkonomiApp.apiFetch('/api/investments/hierarchy.php', {
+            method: 'POST',
+            body: { asset_id: assetId, parent_asset_id: parentId },
+          });
+          window.MinEkonomiApp.toast('Tillgångar sammanlänkade och portföljen omräknad.', 'success');
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte länka tillgångar.', 'error');
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-hier-unlink]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const assetId = Number(btn.getAttribute('data-hier-unlink'));
+        try {
+          await window.MinEkonomiApp.apiFetch('/api/investments/hierarchy.php', {
+            method: 'POST',
+            body: { asset_id: assetId, parent_asset_id: null },
+          });
+          window.MinEkonomiApp.toast('Länk borttagen och portföljen omräknad.', 'success');
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte lossa länk.', 'error');
+        }
+      });
+    });
+
+    container.querySelector('#inv-new-sector-btn')?.addEventListener('click', () => {
+      state.invSectorModal = { mode: 'create', sector: {} };
+      render(container);
+    });
+
+    container.querySelectorAll('[data-inv-edit-sector]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number(btn.getAttribute('data-inv-edit-sector'));
+        const found = (state.invSectorsData.sectors || []).find((x) => Number(x.id) === id);
+        if (found) {
+          state.invSectorModal = { mode: 'edit', sector: found };
+          render(container);
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-inv-del-sector]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.getAttribute('data-inv-del-sector'));
+        if (!window.confirm('Ta bort denna sektor?')) return;
+        try {
+          await window.MinEkonomiApp.apiFetch(`/api/admin/sectors.php?entity=sector&id=${id}`, { method: 'DELETE' });
+          window.MinEkonomiApp.toast('Sektor borttagen.', 'success');
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte ta bort sektor.', 'error');
+        }
+      });
+    });
+
+    container.querySelector('#admin-inv-sector-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const isEdit = state.invSectorModal?.mode === 'edit';
+      const payload = {
+        entity: 'sector',
+        name: String(fd.get('name') || '').trim(),
+        description: String(fd.get('description') || '').trim() || null,
+      };
+      if (isEdit) payload.id = Number(fd.get('id'));
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/admin/sectors.php', { method: isEdit ? 'PATCH' : 'POST', body: payload });
+        state.invSectorModal = null;
+        window.MinEkonomiApp.toast(isEdit ? 'Sektor uppdaterad.' : 'Sektor skapad.', 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara sektor.', 'error');
+      }
+    });
+
+    container.querySelector('#inv-new-kpi-btn')?.addEventListener('click', () => {
+      state.invKpiModal = { mode: 'create' };
+      render(container);
+    });
+
+    container.querySelector('#admin-inv-kpi-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/admin/sectors.php', {
+          method: 'POST',
+          body: {
+            entity: 'kpi',
+            sector_id: Number(fd.get('sector_id')),
+            name: String(fd.get('name') || '').trim(),
+            unit: String(fd.get('unit') || '%').trim(),
+            extraction_hint: String(fd.get('extraction_hint') || '').trim(),
+          },
+        });
+        state.invKpiModal = null;
+        window.MinEkonomiApp.toast('KPI-definition skapad.', 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara KPI.', 'error');
+      }
+    });
+
+    container.querySelectorAll('[data-inv-del-kpi]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.getAttribute('data-inv-del-kpi'));
+        if (!window.confirm('Ta bort KPI-definitionen?')) return;
+        try {
+          await window.MinEkonomiApp.apiFetch(`/api/admin/sectors.php?entity=kpi&id=${id}`, { method: 'DELETE' });
+          window.MinEkonomiApp.toast('KPI borttagen.', 'success');
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte ta bort KPI.', 'error');
+        }
+      });
+    });
+
+    container.querySelector('#inv-mkt-sync-btn')?.addEventListener('click', async () => {
+      state.invBusy = true;
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/investments/market-status.php', { method: 'POST', body: { action: 'sync' } });
+        const d = res.data || {};
+        window.MinEkonomiApp.toast(`Kurssynk klar: ${d.assets_synced || 0} uppdaterade, ${d.fx_updated || 0} FX.`, 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kurssynk misslyckades.', 'error');
+      } finally {
+        state.invBusy = false;
+        render(container);
+      }
+    });
+
+    container.querySelector('#inv-mkt-backfill-btn')?.addEventListener('click', async () => {
+      state.invBusy = true;
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/investments/market-status.php', { method: 'POST', body: { action: 'backfill_90d' } });
+        const d = res.data || {};
+        window.MinEkonomiApp.toast(`90d historikbackfill klar: ${d.inserted_days || 0} kursdagar inlästa för ${d.assets_count || 0} tillgångar.`, 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Historikbackfill misslyckades.', 'error');
+      } finally {
+        state.invBusy = false;
+        render(container);
       }
     });
   }

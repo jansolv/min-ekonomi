@@ -29,6 +29,12 @@ final class AiUsageService
         'CHAT_DEEP'             => 'Chatt djup (äldre)',
         'REPORT_ANALYSIS'       => 'Rapportanalys',
         'NEWS_SWEEP'            => 'Nyhetssvep',
+        'QUARTERLY_REPORT'      => 'Kvartalsrapport (AI)',
+        'REPORT_REWRITE'        => 'Lättläst omskrivning',
+        'ENTITY_DISCOVERY'      => 'Entitetsupptäckt',
+        'DAILY_NEWS_SWEEP'      => 'Dagligt nyhetssvep',
+        'WEEKLY_NEWSLETTER'     => 'Veckobrev',
+        'SINGLE_ASSET_ANALYSIS' => 'Bolagsanalys (On-demand)',
     ];
 
     private PDO $pdo;
@@ -183,7 +189,10 @@ final class AiUsageService
             if (!isset($byUser[$uidKey])) {
                 $byUser[$uidKey] = [
                     'user_id'      => $uidKey > 0 ? $uidKey : null,
-                    'display_name' => (string) ($r['user_display_name'] ?: ($r['user_email'] ?: 'System / Cron')),
+                    'is_cron'      => $uidKey === 0,
+                    'display_name' => $uidKey > 0
+                        ? (string) ($r['user_display_name'] ?: ($r['user_email'] ?: 'Användare'))
+                        : 'SYSTEM_CRON (Automatiska jobb)',
                     'calls'        => 0,
                     'cost_usd'     => '0.000000',
                     'cost_sek'     => '0.00',

@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.19)
+# Användarguide: Min Ekonomi (v1.20)
 
-> **Version:** v1.19 | **Senast uppdaterad:** 2026-12-25
+> **Version:** v1.20 | **Senast uppdaterad:** 2026-12-26
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -131,11 +131,18 @@
   - **Prioritetsregel mot dubbelräkning:** Om ett Avanza-konto först har ett manuellt saldosnapshot (t.ex. `100 000 kr` före import) och därefter får importerade transaktioner eller positioner, överskuggas det manuella snapshotet automatiskt av den importerade portföljdatan (likvid beräknas deterministiskt ur importerade transaktioner — aldrig ovanpå ett äldre totalsaldo). Saknar kontot importerad data visas det manuella saldosnapshotet som fallback.
   - **Kontomatrisen** listar familjens inkluderade Avanza-konton — klicka på ett konto för att filtrera innehavstabellen och grafen.
   - **Avkastningsgrafen (ApexCharts)** jämför portföljens utveckling mot indexet **OMXSPI**.
-  - **Innehavstabellen** slår ihop historiska ISIN-byten och splits via `Parent_Asset_ID` och har reglaget **Visa avslutade innehav (`EXITED`)**.
+  - **Innehavstabellen** slår ihop historiska ISIN-byten och splits via `Parent_Asset_ID`, har **5-stegs statusfilter** (*Aktiva*, *Bevakning*, *Indirekta*, *Avslutade*, *Avnoterade*, *Alla*), klickbar kolumnsortering, kolumner för **1V**, **1M** och **RSI(14)** samt badges/länkar mellan certifikat (`Bull / LONG`, `Bear / INVERSE`) och underliggande bolag. Avnoterade (`DELISTED_FROZEN`) visas alltid med värdet `0 kr`, och indirekt exponerade bolag (`INDIRECT_HOLDING`) dubbelräknas aldrig i portföljvärdet.
+  - **`+ Ny köpkandidat` (`FAMILY_ADMIN`, `FAMILY_MEMBER`):** Lägg till nya bevakningskandidater (`WATCHLIST`) direkt från `/investments`. Som `FAMILY_MEMBER` kan du skapa, redigera och ta bort `WATCHLIST`-kandidater utan transaktioner; så snart ett värdepapper köps via Avanza-import uppgraderas det automatiskt till `ACTIVE`.
 - **Värdepappersdetalj (`/investments/asset/{id}`) & Kurssynk:**
-  - Klicka på valfri rad i innehavstabellen för att se GAV-utveckling, kurshistorik, fördelning per konto samt samtliga transaktioner och corporate actions.
+  - Klicka på valfri rad i innehavstabellen för att öppna detaljvyn med **asset-switcher** i toppen (snabbbyte grupperat per status), indikator-pills för **1D**, **1V**, **1M**, **I år (YTD)**, **RSI(14)** (färgkodad ≥ 70 / ≤ 30) och **52V-spann**, länkade certifikat / underliggande bolag, fördelning per konto samt samtliga transaktioner och corporate actions.
+  - **Interaktiv kursgraf (ApexCharts):** Slå på/av överläggen **GAV**, **MA50**, **MA200** samt **Köp/Sälj-markörer** (`K`/`S`). Behöriga användare kan även klicka på **Redigera** / **Ta bort** direkt i detaljvyn.
   - Både aktier, fonder (`FUND`), ETF:er och certifikat stöds i `positioner.csv`; när en fil saknar egen `Kurs`-kolumn beräknas NAV-kursen automatiskt (`Marknadsvärde / Volym`) så att fonders marknadsvärde och senaste kurs visas direkt.
-  - Klicka på **Synka kurser nu** (`FAMILY_ADMIN` / `SYSTEM_ADMIN`) för att manuellt hämta senaste kurser (inkl. Financial Times NAV för fonder) och valutakurser mot SEK; misslyckad extern hämtning skriver aldrig över värdet med `0 kr`. Daglig automatisk synk kan köras via `/cron/sync_prices.php`.
+  - Klicka på **Synka kurser nu** (`FAMILY_ADMIN` / `SYSTEM_ADMIN`) för att manuellt hämta senaste kurser (inkl. Financial Times NAV för fonder och `AVANZA:<orderbookId>` för certifikat) samt dynamiska valutakurser mot SEK för samtliga valutor i familjens register; misslyckad extern hämtning skriver aldrig över värdet med `0 kr`. Daglig automatisk synk kan köras via `/cron/sync_prices.php`.
+- **Investeringsregister & Sektorer (`/admin` → *Investeringsregister & Sektorer* — endast `FAMILY_ADMIN`):**
+  - **Tillgångsregister:** Redigera status, typ, sektor, land, kurssymbol (t.ex. `STO:BOL`, `NASDAQ:FLEX`, `005930.KS`, `AVANZA:<id>`) och `underlying_asset_id` för certifikat.
+  - **`Parent_Asset_ID`-länkare:** Koppla okopplade dotterinstrument (UR/TR/BTU/BTA/TO) eller gamla split-ISIN till rätt modertillgång med automatiskt förslag och cykelskydd; portföljen räknas om direkt.
+  - **Sektorer & KPI-definitioner:** Överblick över systemets globala sektorer/KPI-mallar (skrivskyddade för familjer, underhålls av `SYSTEM_ADMIN`) samt CRUD för familjens egna sektorer och KPI:er.
+  - **Marknadsdatastatus:** Visar saknade eller gamla kurser, antal historikdagar, RSI-status, OMXSPI samt dynamiska FX-kurser — med knappar för **Synka kurser nu** och **Kör 90d historikbackfill**.
 
 ## 8. AI-Chatt & Live AI-kostnadsvy
 - **AI-Chatt (`/chat` & global slide-over-drawer — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
@@ -198,3 +205,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.17 | 2026-12-25 | Dokumenterade `SYSTEM_ADMIN`-flödet för globala importmallar i Avsnitt 9 (`/sysadmin` → *Globala importmallar*: befordran, redigering, aktivering/inaktivering, JSON-export/import och radering) samt snabbknappen **Publicera globalt** och badgen **Global mall** i Avsnitt 5. |
 | v1.18 | 2026-12-25 | Uppdaterade Avsnitt 5 med tvåspårsimporten: skillnaden mellan Spår 1 (CSV/Excel med formatprofiler) och Spår 2 (PDF/skärmdumpar med AI-extraktion, `bcmath`-saldokontroll, inline-redigering och rollback). |
 | v1.19 | 2026-12-25 | Fyllde i Avsnitt 2 (*Ekonomiöversikt & 3-nivåers drill-down*) och Avsnitt 8 (*AI-Chatt `/chat` + slide-over drawer med 3 modelllägen & Live AI-kostnadsvy i `/admin`*) för **Min Ekonomi v1.0.0 (Fas 1.5)**. |
+| v1.20 | 2026-12-26 | Uppdaterade Avsnitt 7 för **Fas 2.1a (v1.1.0)**: 5-stegs statusfilter, kolumnsortering, `1V`/`1M`/`RSI(14)`, `+ Ny köpkandidat` (`WATCHLIST`), certifikatlänkar (`LONG`/`INVERSE`), asset-switcher, `52V`-spann, kursgraf med GAV/MA50/MA200/Köp&Sälj-markörer samt nya fliken `/admin` → *Investeringsregister & Sektorer*. |

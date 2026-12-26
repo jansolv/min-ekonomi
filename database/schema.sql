@@ -1,5 +1,5 @@
 -- =============================================================================
--- Min Ekonomi — Komplett Multi-Tenant Databasschema (Fas 1, 34 tabeller)
+-- Min Ekonomi — Komplett Multi-Tenant Databasschema (Fas 1 + Fas 2.1a, 39 tabeller)
 -- Kompatibel med MySQL 8.0+ och MariaDB 10.6+ (InnoDB, utf8mb4_unicode_ci)
 --
 -- Kör denna fil i phpMyAdmin på Miss Hosting följt av database/seed.sql.
@@ -568,6 +568,9 @@ CREATE TABLE IF NOT EXISTS `daily_prices` (
     `close_price` DECIMAL(18,6) NOT NULL,
     `currency` CHAR(3) NOT NULL DEFAULT 'SEK',
     `source` VARCHAR(40) NOT NULL DEFAULT 'YAHOO',
+    `rsi_14` DECIMAL(6,2) NULL,
+    `change_1v_pct` DECIMAL(8,2) NULL,
+    `change_1m_pct` DECIMAL(8,2) NULL,
     `fetched_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (`id`),
     UNIQUE KEY `uq_daily_prices_asset_date` (`global_asset_id`, `price_date`),
@@ -589,29 +592,74 @@ CREATE TABLE IF NOT EXISTS `fx_rates` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
--- DOMÄN 6: Investeringar (Familj, 5 tabeller)
+-- DOMÄN 6: Investeringar & Sektorregister (7 tabeller, inkl. Fas 2.1a)
 -- -----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS `sectors` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NULL COMMENT 'NULL = global standardsektor, annars familjespecifik',
+    `name` VARCHAR(100) NOT NULL,
+    `description` VARCHAR(255) NULL,
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `sort_order` INT NOT NULL DEFAULT 0,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_sectors_family_name` (`family_id`, `name`),
+    KEY `idx_sectors_family_active` (`family_id`, `is_active`, `sort_order`),
+    CONSTRAINT `fk_sectors_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `kpi_definitions` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NULL COMMENT 'NULL = global standardmall, annars familjespecifik',
+    `sector_id` INT UNSIGNED NULL COMMENT 'NULL = universellt rådata-KPI för alla bolag',
+    `name` VARCHAR(120) NOT NULL,
+    `unit` VARCHAR(32) NOT NULL DEFAULT '',
+    `extraction_hint` VARCHAR(255) NULL,
+    `sort_order` INT NOT NULL DEFAULT 0,
+    `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_kpi_defs_family_sector` (`family_id`, `sector_id`, `sort_order`),
+    CONSTRAINT `fk_kpi_defs_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_kpi_defs_sector` FOREIGN KEY (`sector_id`) REFERENCES `sectors` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `family_assets` (
     `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
     `family_id` INT UNSIGNED NOT NULL,
     `global_asset_id` INT UNSIGNED NULL,
-    `parent_asset_id` INT UNSIGNED NULL COMMENT 'Sammanlänkar historiska ISIN-byten/splits till aktiv moderpost',
+    `parent_asset_id` INT UNSIGNED NULL COMMENT 'Sammanlänkar historiska ISIN-byten/splits/dotterinstrument till aktiv moderpost',
+    `underlying_asset_id` INT UNSIGNED NULL COMMENT 'Kopplar certifikat till underliggande bolag (utan dubbelräkning)',
+    `exposure_direction` ENUM('LONG', 'INVERSE') NULL,
     `isin` VARCHAR(20) NULL,
     `ticker` VARCHAR(32) NULL,
     `name` VARCHAR(160) NOT NULL,
-    `asset_type` ENUM('STOCK', 'FUND', 'ETF', 'BOND', 'CERTIFICATE', 'OTHER') NOT NULL DEFAULT 'STOCK',
+    `asset_type` ENUM('STOCK', 'FUND', 'ETF', 'BOND', 'CERTIFICATE', 'CORPORATE_ACTION_SUB', 'OTHER') NOT NULL DEFAULT 'STOCK',
+    `sector_id` INT UNSIGNED NULL,
     `currency` CHAR(3) NOT NULL DEFAULT 'SEK',
+    `market_mic` VARCHAR(16) NULL,
+    `country` VARCHAR(64) NULL,
+    `price_symbol` VARCHAR(64) NULL,
     `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+    `status` ENUM('ACTIVE', 'INDIRECT_HOLDING', 'WATCHLIST', 'EXITED', 'DELISTED_FROZEN') NOT NULL DEFAULT 'ACTIVE',
+    `search_profile_json` LONGTEXT NULL,
+    `search_profile_updated_at` DATETIME NULL,
     `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (`id`),
     KEY `idx_family_assets_family_isin` (`family_id`, `isin`),
     KEY `idx_family_assets_family_parent` (`family_id`, `parent_asset_id`),
+    KEY `idx_family_assets_family_underlying` (`family_id`, `underlying_asset_id`),
     KEY `idx_family_assets_family_global` (`family_id`, `global_asset_id`),
+    KEY `idx_family_assets_family_status` (`family_id`, `status`),
+    KEY `idx_family_assets_sector` (`sector_id`),
     CONSTRAINT `fk_family_assets_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_family_assets_global` FOREIGN KEY (`global_asset_id`) REFERENCES `global_assets` (`id`) ON DELETE SET NULL,
-    CONSTRAINT `fk_family_assets_parent` FOREIGN KEY (`parent_asset_id`) REFERENCES `family_assets` (`id`) ON DELETE SET NULL
+    CONSTRAINT `fk_family_assets_parent` FOREIGN KEY (`parent_asset_id`) REFERENCES `family_assets` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_family_assets_underlying` FOREIGN KEY (`underlying_asset_id`) REFERENCES `family_assets` (`id`) ON DELETE SET NULL,
+    CONSTRAINT `fk_family_assets_sector` FOREIGN KEY (`sector_id`) REFERENCES `sectors` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `transaction_type_mappings` (
@@ -721,7 +769,7 @@ CREATE TABLE IF NOT EXISTS `ai_usage_logs` (
     `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     `family_id` INT UNSIGNED NOT NULL,
     `user_id` INT UNSIGNED NULL,
-    `workflow_type` ENUM('CATEGORIZE_BATCH', 'ANALYZE_IMPORT_FORMAT', 'EXTRACT_DOCUMENT_ROWS', 'FINANCE_CHAT', 'VISION_OCR', 'CHAT_SIMPLE', 'CHAT_DEEP', 'REPORT_ANALYSIS', 'NEWS_SWEEP') NOT NULL,
+    `workflow_type` ENUM('CATEGORIZE_BATCH', 'ANALYZE_IMPORT_FORMAT', 'EXTRACT_DOCUMENT_ROWS', 'FINANCE_CHAT', 'VISION_OCR', 'CHAT_SIMPLE', 'CHAT_DEEP', 'REPORT_ANALYSIS', 'NEWS_SWEEP', 'QUARTERLY_REPORT', 'REPORT_REWRITE', 'ENTITY_DISCOVERY', 'DAILY_NEWS_SWEEP', 'WEEKLY_NEWSLETTER', 'SINGLE_ASSET_ANALYSIS') NOT NULL,
     `model_name` VARCHAR(80) NULL,
     `model_mode` VARCHAR(20) NULL,
     `tokens_in` INT UNSIGNED NOT NULL DEFAULT 0,

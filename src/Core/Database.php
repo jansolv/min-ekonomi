@@ -58,6 +58,23 @@ final class Database
     }
 
     /**
+     * Släpper nuvarande PDO-anslutning (inför långa externa AI-anrop så MySQL wait_timeout inte triggar).
+     */
+    public static function reset(): void
+    {
+        self::$connection = null;
+    }
+
+    /**
+     * Stänger nuvarande PDO-singleton och öppnar en ny databasanslutning.
+     */
+    public static function reconnect(): PDO
+    {
+        self::reset();
+        return self::connection();
+    }
+
+    /**
      * Kör en callback inuti en databastransaktion med automatisk commit/rollback.
      *
      * @template T

@@ -290,6 +290,157 @@ window.MinEkonomiCharts = (() => {
     });
   }
 
+  function renderAssetDetailChart(el, opts = {}) {
+    const points = Array.isArray(opts.points) ? opts.points : [];
+    if (!el || points.length === 0 || typeof window.ApexCharts === 'undefined') {
+      return null;
+    }
+
+    const currency = String(opts.currency || 'SEK');
+    const showGav = Boolean(opts.showGav);
+    const gavValue = Number.parseFloat(String(opts.gavValue ?? '0'));
+    const showMa50 = Boolean(opts.showMa50);
+    const showMa200 = Boolean(opts.showMa200);
+    const showTrades = Boolean(opts.showTrades);
+    const tradeMarkers = Array.isArray(opts.tradeMarkers) ? opts.tradeMarkers : [];
+
+    const labels = points.map((p) => String(p.date || ''));
+    const closeData = points.map((p) => {
+      const v = Number.parseFloat(String(p.close_price ?? '0'));
+      return Number.isFinite(v) ? v : null;
+    });
+
+    const ma50Map = new Map((opts.ma50Series || []).map((m) => [String(m.date), Number(m.value)]));
+    const ma200Map = new Map((opts.ma200Series || []).map((m) => [String(m.date), Number(m.value)]));
+
+    const series = [{ name: `Kurs (${currency})`, data: closeData }];
+    const colors = ['#0F766E'];
+    const strokeWidths = [2.25];
+    const dashArrays = [0];
+
+    if (showMa50) {
+      series.push({
+        name: 'MA50',
+        data: labels.map((dt) => (ma50Map.has(dt) ? ma50Map.get(dt) : null)),
+      });
+      colors.push('#2563EB');
+      strokeWidths.push(1.75);
+      dashArrays.push(0);
+    }
+
+    if (showMa200) {
+      series.push({
+        name: 'MA200',
+        data: labels.map((dt) => (ma200Map.has(dt) ? ma200Map.get(dt) : null)),
+      });
+      colors.push('#D97706');
+      strokeWidths.push(1.75);
+      dashArrays.push(4);
+    }
+
+    const yaxisAnnotations = [];
+    if (showGav && Number.isFinite(gavValue) && gavValue > 0) {
+      yaxisAnnotations.push({
+        y: gavValue,
+        borderColor: '#475569',
+        strokeDashArray: 5,
+        label: {
+          borderColor: '#475569',
+          style: { color: '#FFFFFF', background: '#475569', fontSize: '10px', fontWeight: 600 },
+          text: `GAV ${formatNumber(gavValue, 2)}`,
+          position: 'left',
+          offsetX: 6,
+        },
+      });
+    }
+
+    const pointAnnotations = [];
+    if (showTrades && tradeMarkers.length > 0 && labels.length > 0) {
+      const priceByDate = new Map();
+      points.forEach((p, idx) => {
+        if (closeData[idx] !== null) {
+          priceByDate.set(String(p.date), closeData[idx]);
+        }
+      });
+
+      tradeMarkers.forEach((tm) => {
+        const dt = String(tm.date || '');
+        if (!dt) return;
+        let matchDate = null;
+        if (priceByDate.has(dt)) {
+          matchDate = dt;
+        } else {
+          for (const lbl of labels) {
+            if (lbl >= dt) {
+              matchDate = lbl;
+              break;
+            }
+          }
+        }
+        if (!matchDate) return;
+        const yVal = priceByDate.get(matchDate);
+        if (!Number.isFinite(yVal)) return;
+        const isBuy = String(tm.type || '').toUpperCase() === 'BUY';
+        pointAnnotations.push({
+          x: matchDate,
+          y: yVal,
+          marker: {
+            size: 5,
+            fillColor: isBuy ? '#059669' : '#E11D48',
+            strokeColor: '#FFFFFF',
+            strokeWidth: 1.5,
+          },
+          label: {
+            borderColor: isBuy ? '#059669' : '#E11D48',
+            style: { color: '#FFFFFF', background: isBuy ? '#059669' : '#E11D48', fontSize: '9px', fontWeight: 700 },
+            text: isBuy ? 'K' : 'S',
+            offsetY: isBuy ? 14 : -10,
+          },
+        });
+      });
+    }
+
+    return mount('asset_detail_price', el, {
+      chart: {
+        height: 280,
+        type: 'line',
+        toolbar: { show: false },
+        animations: { enabled: false },
+        fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+      },
+      series,
+      colors,
+      stroke: { width: strokeWidths, dashArray: dashArrays, curve: 'smooth' },
+      markers: { size: 0, hover: { size: 4 } },
+      xaxis: {
+        categories: labels,
+        tickAmount: Math.min(8, labels.length),
+        axisBorder: { show: false },
+        axisTicks: { show: false },
+        labels: { style: { fontSize: '11px', colors: '#64748B' } },
+      },
+      yaxis: {
+        labels: {
+          formatter: (v) => (Number.isFinite(v) ? formatNumber(v, 2) : ''),
+          style: { fontSize: '11px', colors: '#64748B' },
+        },
+      },
+      grid: { borderColor: '#E2E8F0', strokeDashArray: 4 },
+      legend: { position: 'top', horizontalAlign: 'left', fontSize: '11px' },
+      annotations: {
+        yaxis: yaxisAnnotations,
+        points: pointAnnotations,
+      },
+      tooltip: {
+        shared: true,
+        intersect: false,
+        y: {
+          formatter: (v) => (Number.isFinite(v) ? `${formatNumber(v, 2)} ${currency}` : '—'),
+        },
+      },
+    });
+  }
+
   return {
     PALETTE,
     formatNumber,
@@ -300,5 +451,6 @@ window.MinEkonomiCharts = (() => {
     renderNetWorthChart,
     renderAiUsageChart,
     renderAiChart,
+    renderAssetDetailChart,
   };
 })();

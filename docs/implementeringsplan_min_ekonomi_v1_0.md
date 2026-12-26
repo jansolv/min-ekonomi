@@ -1,6 +1,6 @@
-# Implementeringsplan: Min Ekonomi (v1.10)
+# Implementeringsplan: Min Ekonomi (v1.11)
 
-> **Version:** v1.10 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.11 | **Senast uppdaterad:** 2026-12-26
 
 Denna implementeringsplan kartlägger utvecklingen av **Min Ekonomi** steg för steg mot samtliga krav i **Kravspecifikation** och **Arkitekturspecifikation**. Planen är sekvenserad så att den deterministiska databas-, säkerhets- och bokföringskärnan byggs och verifieras innan AI-flöden kopplas på.
 
@@ -126,7 +126,7 @@ Detaljerad specifikation, gap-analys, databasmigrering (37 → 47 tabeller), Min
 
 * **Spikade arkitekturbeslut:** Tenant-isolerad rapportlagring i `storage/reports/{raw,generated,backups}/<family_id>/` (privata bank-/Avanza-filer raderas fortsatt via `unlink()`), per-funktion MindStudio App-ID-nycklar med automatisk fallback till `mindstudio.app_id`, samt fyra separat verifierbara delsteg (`tests/verify_phase2_1a.php` – `tests/verify_phase2_1d.php`).
 
-* **Fas 2.1a — Databasgrund, Investeringskärna, Kurssynk-indikatorer & Tillgångsregister:** 5-stegs status (`ACTIVE`/`INDIRECT_HOLDING`/`WATCHLIST`/`EXITED`/`DELISTED_FROZEN`), `underlying_asset_id` (`LONG`/`INVERSE`), `CORPORATE_ACTION_SUB`-härdning, `Parent_Asset_ID`-länkare, `sectors`/`kpi_definitions`, Wilder's `RSI_14` + `1V`/`1M` + `AVANZA:<orderbookId>` + dynamiska FX-valutor, `Database::reset()/reconnect()`, MindStudio multi-step `_debugInfo` och CSRF auto-heal.
+* [x] **Fas 2.1a — Databasgrund, Investeringskärna, Kurssynk-indikatorer & Tillgångsregister (`v1.1.0`, `tests/verify_phase2_1a.php` 37/37 OK):** 5-stegs status (`ACTIVE`/`INDIRECT_HOLDING`/`WATCHLIST`/`EXITED`/`DELISTED_FROZEN`), `underlying_asset_id` (`LONG`/`INVERSE`), `CORPORATE_ACTION_SUB`-härdning, `Parent_Asset_ID`-länkare, `sectors`/`kpi_definitions` (10 globala sektorer, 30 KPI:er), Wilder's `RSI_14` + `1V`/`1M` + `AVANZA:<orderbookId>` + dynamiska FX-valutor, `Database::reset()/reconnect()`, MindStudio App-ID-fallback & multi-step `_debugInfo`, CSRF auto-heal, ny flik *Investeringsregister & Sektorer* i `/admin` samt uppgraderad `/investments`- och detaljvy.
 
 * **Fas 2.1b — Kvartalsrapportanalys (6 sektioner), Lättläst omskrivning & Pure-PHP PDF-export:** `ReportTextExtractor`, `ReportIngestionService`, `ReportAnalysisService`, `SimpleSwedishPdfWriter` (PDF 1.4 med ÅÄÖ), `FinancialGlossaryLoader`, `valuation-gauge.js` samt batch-omskrivning med backup och låsta värderingsband.
 
@@ -155,3 +155,4 @@ Detaljerad specifikation, gap-analys, databasmigrering (37 → 47 tabeller), Min
 | v1.8 | 2026-12-25 | Markerade `FR-4.4` (PDF- och skärmdumpsimport via MindStudio `extract_document_rows`, `bcmath`-saldokontroll och redigerbar staging i tvåspårsmodellen) som levererad i v0.8.0. |
 | v1.9 | 2026-12-25 | Markerade samtliga leveranser i **Fas 1.5** (`PC-Dashboard`, `3-nivåers drill-down`, `AI-chatt` med `finance_chat`, `Live AI-kostnadsvy` & `tests/verify_phase1_5.php`) som levererade samt **Fas 1 (v1.0.0)** som komplett. |
 | v1.10 | 2026-12-26 | Kompletterade Fas 2.1 med etappindelning (2.1a–2.1d) och länk till detaljerad implementeringsplan [implementeringsplan_fas2_1_okalen_paritet.md](implementeringsplan_fas2_1_okalen_paritet.md). |
+| v1.11 | 2026-12-26 | Markerade **Fas 2.1a** som levererad (`v1.1.0`, migrering `2026_12_26_phase2_1a_investment_core.sql`, `tests/verify_phase2_1a.php` 37/37 OK). |

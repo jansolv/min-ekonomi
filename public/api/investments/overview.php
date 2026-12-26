@@ -17,8 +17,11 @@ $accountId = isset($_GET['account_id']) && ctype_digit((string) $_GET['account_i
     ? (int) $_GET['account_id']
     : null;
 $includeExited = ($_GET['include_exited'] ?? '0') === '1';
+$statusFilter = isset($_GET['status']) && trim((string) $_GET['status']) !== ''
+    ? strtoupper(trim((string) $_GET['status']))
+    : null;
 
 $service = new PortfolioOverviewService();
-$overview = $service->getOverview($familyId, $accountId, $includeExited);
+$overview = $service->getOverview($familyId, $accountId, $includeExited, $statusFilter);
 
 Response::ok($overview);

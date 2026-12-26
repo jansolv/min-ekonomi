@@ -1,6 +1,6 @@
-# Implementeringsplan Fas 2.1: Avancerad Investerings-AI & Okalen-paritet (v1.0)
+# Implementeringsplan Fas 2.1: Avancerad Investerings-AI & Okalen-paritet (v1.1)
 
-> **Version:** v1.0 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.1 | **Senast uppdaterad:** 2026-12-26
 
 Denna plan beskriver hur **Min Ekonomi** uppnår full funktionell paritet med referensprojektet **Okalen** (`C:\Users\jan\Projects\okalen-app`) inom investeringskärna, kurssynk, kvartalsrapportanalys, PDF-export, nyhetsbevakning, fredags-veckobrev, on-demand bolagsanalys, AI-chattkontext och UX — korrekt anpassat till Min Ekonomis multi-tenant-arkitektur (`family_id` / `TenantGuard`), delade/privata tillgångsmodell (`global_assets` + `family_assets`), 3-nivåers RBAC (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`), `CryptoService` och `PiiScrubber`.
 
@@ -214,7 +214,8 @@ Gäller `cron/daily_news.php` och `cron/weekly_newsletter.php`:
 
 > **Frontend-konvention:** Samtliga JavaScript-filer skrivs i Min Ekonomis strikta Vanilla JS IIFE-mönster (`window.MinEkonomi...`), **utan** ESM `import`/`export` och **utan** Node-byggsteg.
 
-### Delsteg 2.1a — Databasgrund, Investeringskärna, Kurssynk-indikatorer & Tillgångsregister
+### Delsteg 2.1a — Databasgrund, Investeringskärna, Kurssynk-indikatorer & Tillgångsregister `[x] Levererad (v1.1.0)`
+- **Status:** `[x]` Levererad 2026-12-26 (`tests/verify_phase2_1a.php`: 37/37 OK).
 - **Mål:** Etablera stabil databas-, drift-, beräknings- och kurssynkgrund för alla efterföljande AI-moduler.
 - **Databas & migrering:** `database/migrations/2026_12_26_phase2_1a_investment_core.sql` + uppdatering av `database/schema.sql` och `database/seed.sql` (`sectors`, `kpi_definitions` med 10 sektorer / ~30 KPI:er, `ALTER TABLE` på `family_assets`, `daily_prices`, `ai_usage_logs`).
 - **Filkarta (Okalen → Min Ekonomi):**
@@ -314,3 +315,4 @@ Följande manuella engångssteg utförs successivt när respektive delsteg imple
 | Version | Datum | Ändring |
 | :--- | :--- | :--- |
 | v1.0 | 2026-12-26 | Ursprunglig detaljerad implementeringsplan för Fas 2.1 (Okalen-paritet, Delsteg 2.1a–2.1d) baserad på fullständig kodinventering och gap-analys. |
+| v1.1 | 2026-12-26 | Markerade **Delsteg 2.1a** som levererad (`v1.1.0`, `tests/verify_phase2_1a.php` 37/37 OK). |

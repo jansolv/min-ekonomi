@@ -83,6 +83,12 @@ return [
         'api_base_url'          => 'https://api.mindstudio.ai/developer/v2',
         'api_key'               => 'BYT_UT_MOT_MINDSTUDIO_API_NYCKEL',
         'app_id'                => 'BYT_UT_MOT_MINDSTUDIO_APP_ID',
+        // Valfria separata App-ID:n per Fas 2.1-modul (tom sträng faller automatiskt tillbaka via kedjan):
+        // report_app_id -> app_id | news_app_id -> app_id | entity_app_id/newsletter_app_id -> news_app_id -> app_id
+        'report_app_id'         => '',
+        'news_app_id'           => '',
+        'entity_app_id'         => '',
+        'newsletter_app_id'     => '',
         'workflows'             => [
             'categorize_batch'      => 'categorize_batch',            // Verifierat MindStudio-workflow
             'analyze_import_format' => 'analyze_import_format',       // Självlärande importformatanalys (Fas 1.4.5)
@@ -91,15 +97,29 @@ return [
             'vision_ocr'            => 'extract_screenshot_pdf.flow', // Multimodal Vision/OCR
             'chat_simple'           => 'finance_chat_fast.flow',      // Enkel fråga (Tier 1)
             'chat_deep'             => 'finance_chat_deep.flow',      // Djupanalys (Tier 2)
+            // Fas 2.1 — Investerings-AI (Okalen-paritet)
+            'quarterly_report'      => 'Main.flow',
+            'report_rewrite'        => 'rewrite_reports.flow',
+            'entity_discovery'      => 'EntityDiscovery.flow',
+            'daily_news_sweep'      => 'Main.flow',
+            'weekly_newsletter'     => 'WeeklyNewsletter.flow',
+            'single_asset_analysis' => 'single_asset_analysis.flow',
         ],
         'analyze_import_workflow'   => 'analyze_import_format',
         'extract_document_workflow' => 'extract_document_rows',
         'chat_workflow'             => 'finance_chat',
+        'report_workflow'           => 'Main.flow',
+        'report_rewrite_workflow'   => 'rewrite_reports.flow',
+        'entity_workflow'           => 'EntityDiscovery.flow',
+        'news_workflow'             => 'Main.flow',
+        'newsletter_workflow'       => 'WeeklyNewsletter.flow',
+        'single_asset_workflow'     => 'single_asset_analysis.flow',
         'extract_max_file_bytes'    => 10 * 1024 * 1024, // Max filstorlek (10 MB) för Spår 2 (PDF/skärmdump)
         'import_auto_confidence'    => 90,    // Lägsta AI-konfidens (%) för importprofil utan extra paus
         'categorize_batch_size'   => 30,    // Max antal transaktioner per AI-anrop
         'auto_approve_confidence' => 90,    // Lägsta konfidens (%) för AI_AUTO när always_review ej matchar
         'timeout_seconds'         => 60,
+        'long_timeout_seconds'    => 180,   // Timeout för långa rapport-/nyhets-/veckobrevsanrop (Fas 2.1)
         'fallback_usd_sek_rate'   => 10.50, // Reservkurs om fx_rates saknar aktuell USD/SEK
     ],
 

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MinEkonomi\Services\AI;
 
 use MinEkonomi\Core\Config;
+use MinEkonomi\Core\Database;
 use MinEkonomi\Core\PiiScrubber;
 use MinEkonomi\Core\TenantContext;
 use PDO;
@@ -19,6 +20,8 @@ use Throwable;
  */
 final class MindStudioClient
 {
+    public const DEFAULT_MODEL_FALLBACK = 'mindstudio';
+
     private ?PDO $pdo;
     private AiUsageLogger $usageLogger;
 
@@ -30,6 +33,351 @@ final class MindStudioClient
         $this->pdo = $pdo;
         $this->usageLogger = new AiUsageLogger($pdo);
         $this->transport = $transport;
+    }
+
+    /**
+     * Löser App-ID per funktion med automatisk fallback-kedja:
+     *  - report:     report_app_id -> app_id
+     *  - news:       news_app_id -> app_id
+     *  - entity:     entity_app_id -> news_app_id -> app_id
+     *  - newsletter: newsletter_app_id -> news_app_id -> app_id
+     *  - default:    app_id
+     */
+    public static function resolveAppId(string $purpose = 'default'): string
+    {
+        if (!Config::isLoaded()) {
+            return '';
+        }
+
+        $chain = match (strtolower(trim($purpose))) {
+            'report'     => ['mindstudio.report_app_id', 'mindstudio.app_id'],
+            'news'       => ['mindstudio.news_app_id', 'mindstudio.app_id'],
+            'entity'     => ['mindstudio.entity_app_id', 'mindstudio.news_app_id', 'mindstudio.app_id'],
+            'newsletter' => ['mindstudio.newsletter_app_id', 'mindstudio.news_app_id', 'mindstudio.app_id'],
+            default      => ['mindstudio.app_id'],
+        };
+
+        foreach ($chain as $key) {
+            $val = trim((string) Config::get($key, ''));
+            if ($val !== '' && !str_contains($val, 'BYT_UT_MOT')) {
+                return $val;
+            }
+        }
+
+        return '';
+    }
+
+    public static function resolveWorkflowName(string $key, string $default): string
+    {
+        if (!Config::isLoaded()) {
+            return $default;
+        }
+        $direct = trim((string) Config::get('mindstudio.' . $key, ''));
+        if ($direct !== '') {
+            return $direct;
+        }
+        $nested = trim((string) Config::get('mindstudio.workflows.' . $key, ''));
+        return $nested !== '' ? $nested : $default;
+    }
+
+    public static function resolveTimeoutSeconds(bool $longRunning = false): int
+    {
+        if (!Config::isLoaded()) {
+            return $longRunning ? 180 : 60;
+        }
+        if ($longRunning) {
+            return max(30, (int) Config::get('mindstudio.long_timeout_seconds', 180));
+        }
+        return max(5, (int) Config::get('mindstudio.timeout_seconds', 60));
+    }
+
+    /**
+     * Extraherar tokens och slutgiltig modell ur MindStudio API v2-svar.
+     * Summerar `tokensSent`/`tokensReceived` över samtliga steg i `thread.posts[*].chatMessage._debugInfo`
+     * och fångar SISTA `resolvedModelId` (svarsmodellen istället för ev. routermodell).
+     *
+     * @param array<string, mixed> $decoded
+     * @return array{tokens_in: int, tokens_out: int, model_name: string}
+     */
+    public static function extractUsageMetadata(array $decoded, string $fallbackModel = self::DEFAULT_MODEL_FALLBACK): array
+    {
+        $tokensIn = 0;
+        $tokensOut = 0;
+        $modelName = '';
+
+        // 1. Direkt usage-objekt på toppnivå
+        if (isset($decoded['usage']) && is_array($decoded['usage'])) {
+            $u = $decoded['usage'];
+            $tokensIn += max(0, (int) ($u['tokensIn'] ?? $u['tokens_in'] ?? $u['prompt_tokens'] ?? $u['promptTokens'] ?? $u['input_tokens'] ?? $u['inputTokens'] ?? $u['tokensSent'] ?? 0));
+            $tokensOut += max(0, (int) ($u['tokensOut'] ?? $u['tokens_out'] ?? $u['completion_tokens'] ?? $u['completionTokens'] ?? $u['output_tokens'] ?? $u['outputTokens'] ?? $u['tokensReceived'] ?? 0));
+            if (is_string($u['model'] ?? null) && trim($u['model']) !== '') {
+                $modelName = trim($u['model']);
+            }
+        }
+
+        // 2. Top-level modellmetadata
+        if ($modelName === '') {
+            foreach (['resolvedModelId', 'model', 'modelName', 'model_name'] as $mk) {
+                if (isset($decoded[$mk]) && is_string($decoded[$mk]) && trim($decoded[$mk]) !== '') {
+                    $modelName = trim($decoded[$mk]);
+                    break;
+                }
+            }
+        }
+
+        // 3. Flerstegs thread.posts[*].chatMessage._debugInfo (MindStudio v2)
+        $thread = is_array($decoded['thread'] ?? null) ? $decoded['thread'] : null;
+        if ($thread !== null) {
+            if ($modelName === '' && is_string($thread['model'] ?? null) && trim($thread['model']) !== '') {
+                $modelName = trim($thread['model']);
+            }
+            if ($tokensIn === 0 && $tokensOut === 0 && isset($thread['usage']) && is_array($thread['usage'])) {
+                $tu = $thread['usage'];
+                $tokensIn += max(0, (int) ($tu['tokensIn'] ?? $tu['tokens_in'] ?? $tu['prompt_tokens'] ?? $tu['promptTokens'] ?? $tu['input_tokens'] ?? $tu['inputTokens'] ?? $tu['tokensSent'] ?? 0));
+                $tokensOut += max(0, (int) ($tu['tokensOut'] ?? $tu['tokens_out'] ?? $tu['completion_tokens'] ?? $tu['completionTokens'] ?? $tu['output_tokens'] ?? $tu['outputTokens'] ?? $tu['tokensReceived'] ?? 0));
+            }
+            $posts = is_array($thread['posts'] ?? null) ? $thread['posts'] : [];
+            if ($posts !== []) {
+                $sumPostTokens = ($tokensIn === 0 && $tokensOut === 0);
+                $lastPostModel = '';
+                foreach ($posts as $post) {
+                    if (!is_array($post)) {
+                        continue;
+                    }
+                    $chatMsg = is_array($post['chatMessage'] ?? null) ? $post['chatMessage'] : null;
+                    $debugInfo = ($chatMsg !== null && is_array($chatMsg['_debugInfo'] ?? null))
+                        ? $chatMsg['_debugInfo']
+                        : (is_array($post['_debugInfo'] ?? null) ? $post['_debugInfo'] : null);
+
+                    if ($debugInfo !== null) {
+                        if ($sumPostTokens) {
+                            $tokensIn += max(0, (int) ($debugInfo['tokensSent'] ?? $debugInfo['prompt_tokens'] ?? $debugInfo['promptTokens'] ?? $debugInfo['input_tokens'] ?? 0));
+                            $tokensOut += max(0, (int) ($debugInfo['tokensReceived'] ?? $debugInfo['completion_tokens'] ?? $debugInfo['completionTokens'] ?? $debugInfo['output_tokens'] ?? 0));
+                        }
+                        foreach (['resolvedModelId', 'modelId', 'model', 'modelName'] as $dk) {
+                            if (isset($debugInfo[$dk]) && is_string($debugInfo[$dk]) && trim($debugInfo[$dk]) !== '') {
+                                $lastPostModel = trim($debugInfo[$dk]);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+
+                    $pu = is_array($post['usage'] ?? null)
+                        ? $post['usage']
+                        : (is_array($post['tokenUsage'] ?? null) ? $post['tokenUsage'] : null);
+                    if ($sumPostTokens && $pu !== null) {
+                        $tokensIn += max(0, (int) ($pu['tokensSent'] ?? $pu['prompt_tokens'] ?? $pu['promptTokens'] ?? $pu['input_tokens'] ?? 0));
+                        $tokensOut += max(0, (int) ($pu['tokensReceived'] ?? $pu['completion_tokens'] ?? $pu['completionTokens'] ?? $pu['output_tokens'] ?? 0));
+                    }
+                    if (is_string($post['model'] ?? null) && trim($post['model']) !== '') {
+                        $lastPostModel = trim($post['model']);
+                    }
+                }
+                if ($lastPostModel !== '') {
+                    $modelName = $lastPostModel;
+                }
+            }
+        }
+
+        if ($modelName === '') {
+            $modelName = $fallbackModel !== '' ? $fallbackModel : self::DEFAULT_MODEL_FALLBACK;
+        }
+        if (mb_strlen($modelName, 'UTF-8') > 80) {
+            $modelName = mb_substr($modelName, 0, 80, 'UTF-8');
+        }
+
+        return [
+            'tokens_in'  => $tokensIn,
+            'tokens_out' => $tokensOut,
+            'model_name' => $modelName,
+        ];
+    }
+
+    /**
+     * Generell runner för Fas 2.1-workflows (rapporter, entitetsupptäckt, nyheter, veckobrev, on-demand).
+     * Stöder per-funktion App-ID-fallback, long_timeout_seconds och Database::reset()/reconnect().
+     *
+     * @param array<string, mixed> $variables
+     * @return array{
+     *   result: mixed,
+     *   model_name: string,
+     *   tokens_in: int,
+     *   tokens_out: int,
+     *   cost_usd: string,
+     *   usage: array<string, mixed>
+     * }
+     */
+    public function runWorkflow(
+        int $familyId,
+        ?int $userId,
+        string $purpose,
+        string $workflow,
+        string $usageWorkflowType,
+        array $variables,
+        bool $longRunning = true
+    ): array {
+        $appId = self::resolveAppId($purpose);
+        $scrubbedVars = PiiScrubber::scrubArray($variables);
+        $payload = [
+            'appId'              => $appId,
+            'workflow'           => $workflow,
+            'includeBillingCost' => true,
+            'variables'          => $scrubbedVars,
+        ];
+
+        $timeout = self::resolveTimeoutSeconds($longRunning);
+        $startedAt = microtime(true);
+        try {
+            $response = $this->postJson('/apps/run', $payload, $timeout, $longRunning);
+            $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
+
+            if (($response['success'] ?? null) !== true) {
+                $errMsg = 'MindStudio returnerade success=false';
+                if (isset($response['error']['message']) && is_string($response['error']['message'])) {
+                    $errMsg = $response['error']['message'];
+                } elseif (isset($response['error']) && is_string($response['error']) && $response['error'] !== '') {
+                    $errMsg = $response['error'];
+                } elseif (isset($response['message']) && is_string($response['message']) && $response['message'] !== '') {
+                    $errMsg = $response['message'];
+                }
+                throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
+            }
+
+            $meta = self::extractUsageMetadata($response, 'mindstudio:' . $workflow);
+            $rawCost = $response['billingCost']
+                ?? $response['cost']
+                ?? ($response['thread']['billingCost'] ?? null)
+                ?? ($response['usage']['costUsd'] ?? null)
+                ?? ($response['usage']['cost_usd'] ?? '0.000000');
+            $costUsd = AiUsageLogger::parseBillingCostUsd($rawCost);
+
+            $logged = $this->usageLogger->log(
+                $familyId,
+                $userId,
+                $usageWorkflowType,
+                $meta['model_name'],
+                $meta['tokens_in'],
+                $meta['tokens_out'],
+                $costUsd,
+                $latencyMs,
+                'SUCCESS',
+                null
+            );
+
+            return [
+                'result'     => $response['result'] ?? ($response['output'] ?? null),
+                'model_name' => $meta['model_name'],
+                'tokens_in'  => $meta['tokens_in'],
+                'tokens_out' => $meta['tokens_out'],
+                'cost_usd'   => $costUsd,
+                'usage'      => $logged,
+            ];
+        } catch (Throwable $e) {
+            $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
+            $this->usageLogger->log(
+                $familyId,
+                $userId,
+                $usageWorkflowType,
+                null,
+                0,
+                0,
+                '0.000000',
+                $latencyMs,
+                'ERROR',
+                mb_substr($e->getMessage(), 0, 64)
+            );
+            throw $e;
+        }
+    }
+
+    public static function lastRunLogPath(): string
+    {
+        $logsDir = Config::isLoaded()
+            ? (string) Config::get('storage.logs_path', dirname(__DIR__, 3) . '/storage/logs')
+            : dirname(__DIR__, 3) . '/storage/logs';
+        return rtrim($logsDir, '/\\') . DIRECTORY_SEPARATOR . 'mindstudio_last_run.json';
+    }
+
+    /**
+     * Skriver senaste körning till storage/logs/mindstudio_last_run.json
+     * Strikt tvättad via PiiScrubber + redaktering av API-nyckel.
+     *
+     * @param array<string, mixed> $variables
+     */
+    public function writeSanitizedDebugLog(
+        string $appId,
+        string $workflow,
+        array $variables,
+        int $httpStatus,
+        int $durationMs,
+        int $curlErrno,
+        string $curlError,
+        ?string $rawResponseBody,
+        string $apiKey = ''
+    ): void {
+        try {
+            $logPath = self::lastRunLogPath();
+            $logDir = dirname($logPath);
+            if (!is_dir($logDir)) {
+                @mkdir($logDir, 0750, true);
+            }
+            if (!is_dir($logDir)) {
+                return;
+            }
+
+            $scrubbedVars = $this->redactRecursive(PiiScrubber::scrubArray($variables), $apiKey);
+            $scrubbedBody = null;
+            if ($rawResponseBody !== null) {
+                $scrubbedBody = $this->redactSecret(PiiScrubber::scrubString($rawResponseBody), $apiKey);
+            }
+
+            $entry = [
+                'timestamp'         => gmdate('Y-m-d\TH:i:s\Z'),
+                'endpoint'          => '/apps/run',
+                'appId'             => $this->redactSecret($appId, $apiKey),
+                'workflow'          => $workflow,
+                'request_variables' => $scrubbedVars,
+                'http_status'       => $httpStatus,
+                'duration_ms'       => max(0, $durationMs),
+                'curl_errno'        => $curlErrno,
+                'curl_error'        => $this->redactSecret(PiiScrubber::scrubString($curlError), $apiKey),
+                'raw_response_body' => $scrubbedBody,
+            ];
+
+            $encoded = json_encode($entry, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+            if ($encoded !== false) {
+                @file_put_contents($logPath, $encoded . "\n", LOCK_EX);
+            }
+        } catch (Throwable) {
+            // Debug-loggning får aldrig bryta ordinarie exekvering
+        }
+    }
+
+    /**
+     * @param mixed $value
+     */
+    private function redactRecursive(mixed $value, string $secret): mixed
+    {
+        if (is_string($value)) {
+            return $this->redactSecret(PiiScrubber::scrubString($value), $secret);
+        }
+        if (is_array($value)) {
+            $out = [];
+            foreach ($value as $k => $v) {
+                $out[$k] = $this->redactRecursive($v, $secret);
+            }
+            return $out;
+        }
+        return $value;
+    }
+
+    private function redactSecret(string $text, string $secret): string
+    {
+        if ($secret === '' || $text === '') {
+            return $text;
+        }
+        return str_replace($secret, '[REDACTED]', $text);
     }
 
     /**
@@ -146,9 +494,10 @@ final class MindStudioClient
                 throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
             }
 
-            $modelName = (string) ($response['model'] ?? $response['model_name'] ?? ('mindstudio:' . $workflow));
-            $tokensIn = (int) ($response['usage']['tokensIn'] ?? $response['usage']['tokens_in'] ?? 0);
-            $tokensOut = (int) ($response['usage']['tokensOut'] ?? $response['usage']['tokens_out'] ?? 0);
+            $meta = self::extractUsageMetadata($response, 'mindstudio:' . $workflow);
+            $modelName = $meta['model_name'];
+            $tokensIn = $meta['tokens_in'];
+            $tokensOut = $meta['tokens_out'];
             $rawCost = $response['billingCost']
                 ?? $response['usage']['costUsd']
                 ?? $response['usage']['cost_usd']
@@ -290,9 +639,10 @@ final class MindStudioClient
                 throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
             }
 
-            $modelName = (string) ($response['model'] ?? $response['model_name'] ?? ('mindstudio:' . $workflow));
-            $tokensIn = (int) ($response['usage']['tokensIn'] ?? $response['usage']['tokens_in'] ?? 0);
-            $tokensOut = (int) ($response['usage']['tokensOut'] ?? $response['usage']['tokens_out'] ?? 0);
+            $meta = self::extractUsageMetadata($response, 'mindstudio:' . $workflow);
+            $modelName = $meta['model_name'];
+            $tokensIn = $meta['tokens_in'];
+            $tokensOut = $meta['tokens_out'];
             $rawCost = $response['billingCost']
                 ?? $response['usage']['costUsd']
                 ?? $response['usage']['cost_usd']
@@ -400,9 +750,10 @@ final class MindStudioClient
                 throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
             }
 
-            $modelName = (string) ($response['model'] ?? $response['model_name'] ?? ('mindstudio:' . $workflow));
-            $tokensIn = (int) ($response['usage']['tokensIn'] ?? $response['usage']['tokens_in'] ?? 0);
-            $tokensOut = (int) ($response['usage']['tokensOut'] ?? $response['usage']['tokens_out'] ?? 0);
+            $meta = self::extractUsageMetadata($response, 'mindstudio:' . $workflow);
+            $modelName = $meta['model_name'];
+            $tokensIn = $meta['tokens_in'];
+            $tokensOut = $meta['tokens_out'];
             $rawCost = $response['billingCost']
                 ?? $response['usage']['costUsd']
                 ?? $response['usage']['cost_usd']
@@ -533,9 +884,10 @@ final class MindStudioClient
                 throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
             }
 
-            $modelName = (string) ($response['model'] ?? $response['model_name'] ?? ('mindstudio:' . $workflow));
-            $tokensIn = (int) ($response['usage']['tokensIn'] ?? $response['usage']['tokens_in'] ?? 0);
-            $tokensOut = (int) ($response['usage']['tokensOut'] ?? $response['usage']['tokens_out'] ?? 0);
+            $meta = self::extractUsageMetadata($response, 'mindstudio:' . $workflow);
+            $modelName = $meta['model_name'];
+            $tokensIn = $meta['tokens_in'];
+            $tokensOut = $meta['tokens_out'];
             $rawCost = $response['billingCost']
                 ?? $response['usage']['costUsd']
                 ?? $response['usage']['cost_usd']
@@ -679,7 +1031,7 @@ final class MindStudioClient
         return $valid;
     }
 
-    public function isConfigured(): bool
+    public function isConfigured(string $purpose = 'default'): bool
     {
         if ($this->transport !== null) {
             return true;
@@ -688,7 +1040,7 @@ final class MindStudioClient
             return false;
         }
         $apiKey = (string) Config::get('mindstudio.api_key', '');
-        $appId = (string) Config::get('mindstudio.app_id', '');
+        $appId = self::resolveAppId($purpose);
         return $apiKey !== ''
             && !str_contains($apiKey, 'BYT_UT_MOT')
             && $appId !== ''
@@ -699,8 +1051,12 @@ final class MindStudioClient
      * @param array<string, mixed> $payload
      * @return array<string, mixed>
      */
-    private function postJson(string $path, array $payload): array
-    {
+    private function postJson(
+        string $path,
+        array $payload,
+        ?int $timeoutSeconds = null,
+        bool $reconnectDb = false
+    ): array {
         if ($this->transport !== null) {
             $res = ($this->transport)($path, $payload);
             if (!is_array($res)) {
@@ -713,23 +1069,48 @@ final class MindStudioClient
             throw new RuntimeException('PHP-tillägget curl krävs för MindStudioClient.');
         }
 
-        if (!$this->isConfigured()) {
+        $apiKey = (string) Config::get('mindstudio.api_key', '');
+        $resolvedAppId = trim((string) ($payload['appId'] ?? ''));
+        if ($apiKey === '' || str_contains($apiKey, 'BYT_UT_MOT') || $resolvedAppId === '' || str_contains($resolvedAppId, 'BYT_UT_MOT')) {
             throw new RuntimeException('MindStudio API-nyckel eller App-ID är inte konfigurerad i config/.env.php.');
         }
 
         $baseUrl = rtrim((string) Config::get('mindstudio.api_base_url', 'https://api.mindstudio.ai/developer/v2'), '/');
-        $apiKey = (string) Config::get('mindstudio.api_key', '');
-        $timeout = max(5, (int) Config::get('mindstudio.timeout_seconds', 60));
+        $timeout = $timeoutSeconds !== null
+            ? max(5, $timeoutSeconds)
+            : max(5, (int) Config::get('mindstudio.timeout_seconds', 60));
 
         $body = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         if ($body === false) {
             throw new RuntimeException('Kunde inte JSON-koda MindStudio-payload.');
         }
 
+        $shouldReconnect = $reconnectDb || $timeout >= 90;
+        if ($shouldReconnect) {
+            try {
+                Database::reset();
+            } catch (Throwable) {
+                // Ignorera
+            }
+        }
+
         $ch = curl_init($baseUrl . $path);
         if ($ch === false) {
+            if ($shouldReconnect) {
+                try {
+                    Database::reconnect();
+                } catch (Throwable) {
+                    // Ignorera
+                }
+            }
             throw new RuntimeException('Kunde inte initiera cURL för MindStudio.');
         }
+
+        $startedAt = microtime(true);
+        $raw = false;
+        $httpCode = 0;
+        $curlErrno = 0;
+        $curlErr = '';
 
         try {
             curl_setopt_array($ch, [
@@ -747,34 +1128,55 @@ final class MindStudioClient
 
             $raw = curl_exec($ch);
             $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $curlErrno = curl_errno($ch);
             $curlErr = curl_error($ch);
-
-            if ($raw === false) {
-                throw new RuntimeException('MindStudio-anrop misslyckades: ' . $curlErr);
-            }
-
-            $decoded = json_decode((string) $raw, true);
-            if ($httpCode !== 200) {
-                $errMsg = 'HTTP ' . $httpCode;
-                if (is_array($decoded)) {
-                    if (isset($decoded['error']['message']) && is_string($decoded['error']['message'])) {
-                        $errMsg = $decoded['error']['message'];
-                    } elseif (isset($decoded['error']) && is_string($decoded['error']) && $decoded['error'] !== '') {
-                        $errMsg = $decoded['error'];
-                    } elseif (isset($decoded['message']) && is_string($decoded['message']) && $decoded['message'] !== '') {
-                        $errMsg = $decoded['message'];
-                    }
-                }
-                throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
-            }
-
-            if (!is_array($decoded)) {
-                throw new RuntimeException('Ogiltigt JSON-svar från MindStudio API.');
-            }
-
-            return $decoded;
         } finally {
             curl_close($ch);
+            if ($shouldReconnect) {
+                try {
+                    Database::reconnect();
+                } catch (Throwable) {
+                    // Ignorera om anslutning hanteras externt
+                }
+            }
         }
+
+        $durationMs = (int) round((microtime(true) - $startedAt) * 1000);
+        $this->writeSanitizedDebugLog(
+            $resolvedAppId,
+            (string) ($payload['workflow'] ?? ''),
+            is_array($payload['variables'] ?? null) ? $payload['variables'] : [],
+            $httpCode,
+            $durationMs,
+            $curlErrno,
+            $curlErr,
+            is_string($raw) ? $raw : null,
+            $apiKey
+        );
+
+        if ($raw === false) {
+            throw new RuntimeException('MindStudio-anrop misslyckades: ' . $this->redactSecret($curlErr, $apiKey));
+        }
+
+        $decoded = json_decode((string) $raw, true);
+        if ($httpCode !== 200) {
+            $errMsg = 'HTTP ' . $httpCode;
+            if (is_array($decoded)) {
+                if (isset($decoded['error']['message']) && is_string($decoded['error']['message'])) {
+                    $errMsg = $decoded['error']['message'];
+                } elseif (isset($decoded['error']) && is_string($decoded['error']) && $decoded['error'] !== '') {
+                    $errMsg = $decoded['error'];
+                } elseif (isset($decoded['message']) && is_string($decoded['message']) && $decoded['message'] !== '') {
+                    $errMsg = $decoded['message'];
+                }
+            }
+            throw new RuntimeException('MindStudio API-fel: ' . $this->redactSecret($errMsg, $apiKey));
+        }
+
+        if (!is_array($decoded)) {
+            throw new RuntimeException('Ogiltigt JSON-svar från MindStudio API.');
+        }
+
+        return $decoded;
     }
 }

@@ -16,11 +16,132 @@ use RuntimeException;
  */
 final class CorporateActionEngine
 {
+    public const DUST_THRESHOLD = '0.000001';
+
+    /** @var \WeakMap<PDO, array<string, array<string, bool>>>|null */
+    private static ?\WeakMap $schemaColumnCache = null;
+
     private PDO $pdo;
 
     public function __construct(?PDO $pdo = null)
     {
         $this->pdo = $pdo ?? Database::connection();
+    }
+
+    /**
+     * Portabel kontroll (SQLite & MySQL/MariaDB) om en kolumn existerar i angiven tabell.
+     * Cachas säkert per PDO-instans via WeakMap så äldre Fas 1-testdatabaser fungerar utan ändring.
+     */
+    public static function hasColumn(PDO $pdo, string $table, string $column): bool
+    {
+        if (self::$schemaColumnCache === null) {
+            self::$schemaColumnCache = new \WeakMap();
+        }
+        $tableKey = strtolower(trim($table));
+        $colKey = strtolower(trim($column));
+
+        $perPdo = self::$schemaColumnCache->offsetExists($pdo) ? self::$schemaColumnCache[$pdo] : [];
+        if (!isset($perPdo[$tableKey])) {
+            $cols = [];
+            try {
+                $driver = (string) $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+                if ($driver === 'sqlite') {
+                    $stmt = $pdo->query("PRAGMA table_info(`{$tableKey}`)");
+                    if ($stmt !== false) {
+                        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                            $name = strtolower((string) ($r['name'] ?? ''));
+                            if ($name !== '') {
+                                $cols[$name] = true;
+                            }
+                        }
+                    }
+                } else {
+                    $stmt = $pdo->query("SHOW COLUMNS FROM `{$tableKey}`");
+                    if ($stmt !== false) {
+                        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                            $name = strtolower((string) ($r['Field'] ?? ''));
+                            if ($name !== '') {
+                                $cols[$name] = true;
+                            }
+                        }
+                    }
+                }
+            } catch (\Throwable) {
+                $cols = [];
+            }
+            $perPdo[$tableKey] = $cols;
+            self::$schemaColumnCache[$pdo] = $perPdo;
+        }
+
+        return isset($perPdo[$tableKey][$colKey]);
+    }
+
+    public static function hasTable(PDO $pdo, string $table): bool
+    {
+        $tableKey = strtolower(trim($table));
+        try {
+            $driver = (string) $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+            if ($driver === 'sqlite') {
+                $stmt = $pdo->prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND LOWER(name) = :t LIMIT 1");
+                $stmt->execute([':t' => $tableKey]);
+                return $stmt->fetchColumn() !== false;
+            }
+            $stmt = $pdo->prepare(
+                'SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = :t LIMIT 1'
+            );
+            $stmt->execute([':t' => $tableKey]);
+            return $stmt->fetchColumn() !== false;
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    public static function isCorporateActionSubIsin(string $isin): bool
+    {
+        $clean = strtoupper(trim($isin));
+        return str_starts_with($clean, 'XX') || str_starts_with($clean, 'ZZ');
+    }
+
+    public static function isCorporateActionSubName(string $name): bool
+    {
+        return (bool) preg_match('/\b(BTU|BTA|TR|UR|IL|IA|TO\s*\d+[A-Z]?|TECKNINGSRÄTT|TECKNINGSOPTION|UNITRÄTT|INTERIM|DELRÄTT|FRAKTIONER)\b/iu', $name);
+    }
+
+    public static function isWarrantToName(string $name): bool
+    {
+        return (bool) preg_match('/\bTO\s*\d+[A-Z]?\b/iu', $name);
+    }
+
+    /**
+     * Deterministisk riktningsdetektion för certifikat (Bull/Tracker = LONG, Bear = INVERSE).
+     */
+    public static function detectCertificateDirection(string $name): string
+    {
+        return preg_match('/\bBEAR\b/iu', $name) === 1 ? 'INVERSE' : 'LONG';
+    }
+
+    public static function isCertificateName(string $name): bool
+    {
+        return (bool) preg_match('/\b(TRACKER|CERTIFIKAT|CERTIFICATE)\b|\b(BULL|BEAR)\s+[A-Z0-9]/iu', $name);
+    }
+
+    public static function isEtfName(string $name): bool
+    {
+        return (bool) preg_match('/\b(XACT|ETF|ISHARES|VANGUARD|UCITS)\b/iu', $name);
+    }
+
+    public static function isFundName(string $name): bool
+    {
+        return (bool) preg_match('/\b(FOND|FUND|SPILTAN|AVANZA ZERO)\b/iu', $name);
+    }
+
+    public static function extractBaseCompanyName(string $name): string
+    {
+        $clean = trim($name);
+        $clean = preg_replace('/^OMVANDLING\s+/iu', '', $clean) ?? $clean;
+        $clean = preg_replace('/\b(BTU|BTA|TR|UR|IL|IA|TO\s*\d+[A-Z]?|TECKNINGSRÄTT|TECKNINGSOPTION|UNITRÄTT|INTERIM|DELRÄTT|FRAKTIONER|PREF|A|B|C|D)\b.*$/iu', '', $clean) ?? $clean;
+        $clean = preg_replace('/\s+/', ' ', trim($clean)) ?? trim($clean);
+        return $clean;
     }
 
     /**
@@ -59,13 +180,24 @@ final class CorporateActionEngine
             $cursor = $parentMap[$cursor] ?? null;
         }
 
-        $this->pdo->prepare(
-            'UPDATE family_assets SET parent_asset_id = :pid, is_active = 0 WHERE id = :cid AND family_id = :fid'
-        )->execute([
-            ':pid' => $parentAssetId,
-            ':cid' => $childAssetId,
-            ':fid' => $familyId,
-        ]);
+        $hasStatusCol = self::hasColumn($this->pdo, 'family_assets', 'status');
+        if ($hasStatusCol) {
+            $this->pdo->prepare(
+                "UPDATE family_assets SET parent_asset_id = :pid, is_active = 0, status = 'EXITED' WHERE id = :cid AND family_id = :fid"
+            )->execute([
+                ':pid' => $parentAssetId,
+                ':cid' => $childAssetId,
+                ':fid' => $familyId,
+            ]);
+        } else {
+            $this->pdo->prepare(
+                'UPDATE family_assets SET parent_asset_id = :pid, is_active = 0 WHERE id = :cid AND family_id = :fid'
+            )->execute([
+                ':pid' => $parentAssetId,
+                ':cid' => $childAssetId,
+                ':fid' => $familyId,
+            ]);
+        }
 
         $this->recalculateForFamily($familyId, true);
     }
@@ -121,6 +253,47 @@ final class CorporateActionEngine
         $accAssetState = [];
         /** @var array<int, array<string, string>> $txRunningState */
         $txRunningState = [];
+        // Isolerade buckets för CORPORATE_ACTION_SUB (UR/TR/BTU/BTA/TO) per konto+root
+        /** @var array<string, array<int, string>> $subQtyByKey */
+        $subQtyByKey = [];
+        /** @var array<string, array<int, string>> $subCostByKey */
+        $subCostByKey = [];
+        /** @var array<string, string> $exercisedSubCostPool */
+        $exercisedSubCostPool = [];
+
+        $adjustSubQty = static function (array &$bucket, string $k, int $aid, string $delta) : void {
+            $cur = (string) ($bucket[$k][$aid] ?? '0.000000');
+            $next = DecimalMath::add($cur, $delta, 6);
+            if (DecimalMath::compare($next, '0', 6) < 0) {
+                $next = '0.000000';
+            }
+            $bucket[$k][$aid] = $next;
+        };
+
+        $flushSubCostToMother = static function (array &$st, string $k) use (&$exercisedSubCostPool, &$subCostByKey): void {
+            $added = '0.000000';
+            $pooled = (string) ($exercisedSubCostPool[$k] ?? '0.000000');
+            if (DecimalMath::compare($pooled, '0', 6) > 0) {
+                $added = DecimalMath::add($added, $pooled, 6);
+                $exercisedSubCostPool[$k] = '0.000000';
+            }
+            if (!empty($subCostByKey[$k])) {
+                foreach (array_keys($subCostByKey[$k]) as $sid) {
+                    $sidInt = (int) $sid;
+                    $sc = (string) ($subCostByKey[$k][$sidInt] ?? '0.000000');
+                    if (DecimalMath::compare($sc, '0', 6) > 0) {
+                        $added = DecimalMath::add($added, $sc, 6);
+                    }
+                    $subCostByKey[$k][$sidInt] = '0.000000';
+                }
+            }
+            if (DecimalMath::compare($added, '0', 6) > 0) {
+                $st['cost_basis_sek'] = DecimalMath::add((string) $st['cost_basis_sek'], $added, 6);
+                $st['avg_cost_sek'] = DecimalMath::compare((string) $st['quantity'], self::DUST_THRESHOLD, 6) > 0
+                    ? DecimalMath::div((string) $st['cost_basis_sek'], (string) $st['quantity'], 6)
+                    : '0.000000';
+            }
+        };
 
         foreach ($transactions as $tx) {
             $txId = (int) $tx['id'];
@@ -128,6 +301,12 @@ final class CorporateActionEngine
             $rawAssetId = $tx['family_asset_id'] !== null ? (int) $tx['family_asset_id'] : null;
             $rootAssetId = ($rawAssetId !== null && isset($rootMap[$rawAssetId])) ? $rootMap[$rawAssetId] : $rawAssetId;
             $code = strtoupper(trim((string) $tx['canonical_behavior_code']));
+            $rawTypeLower = mb_strtolower(trim((string) ($tx['broker_type_raw'] ?? '')), 'UTF-8');
+
+            // Normalisera även "Teckning likvid" -> SUBSCRIPTION_PAYMENT_CASH så den ALDRIG ökar antal
+            if ($code === 'SUBSCRIPTION' && str_contains($rawTypeLower, 'teckning likvid')) {
+                $code = 'SUBSCRIPTION_PAYMENT_CASH';
+            }
 
             $qty = DecimalMath::normalize((string) ($tx['quantity'] ?? '0'), 6);
             $amtSek = DecimalMath::normalize((string) ($tx['amount_sek'] ?? '0'), 2);
@@ -135,6 +314,19 @@ final class CorporateActionEngine
             $taxSek = DecimalMath::normalize((string) ($tx['tax_sek'] ?? '0'), 2);
             $priceNative = $tx['price_native'] !== null ? DecimalMath::normalize((string) $tx['price_native'], 6) : '0.000000';
             $fxRate = DecimalMath::normalize((string) ($tx['fx_rate'] ?? '1.000000'), 6);
+
+            $rawAssetMeta = ($rawAssetId !== null && isset($assets[$rawAssetId])) ? $assets[$rawAssetId] : null;
+            $rawAssetType = strtoupper((string) ($rawAssetMeta['asset_type'] ?? ''));
+            $rawAssetName = (string) ($rawAssetMeta['name'] ?? '');
+            $rawAssetIsin = (string) ($rawAssetMeta['isin'] ?? '');
+            $isChildAsset = ($rawAssetId !== null && $rootAssetId !== null && $rawAssetId !== $rootAssetId);
+            $isSubAsset = ($rawAssetType === 'CORPORATE_ACTION_SUB')
+                || ($isChildAsset && (
+                    self::isCorporateActionSubName($rawAssetName)
+                    || self::isCorporateActionSubName((string) ($tx['broker_type_raw'] ?? ''))
+                    || self::isCorporateActionSubIsin($rawAssetIsin)
+                ));
+            $isWarrantTo = self::isWarrantToName($rawAssetName);
 
             if (!isset($accountSummaries[$accountId])) {
                 $accountSummaries[$accountId] = [
@@ -176,30 +368,121 @@ final class CorporateActionEngine
             $txRealized = '0.00';
 
             switch ($code) {
+                case 'SUBSCRIPTION_PAYMENT_CASH':
+                    // Teckning likvid (-Amount_SEK): ökar ALDRIG volym, även om Avanza fyller Antal (t.ex. 200 BTU)
+                    if ($key !== null && DecimalMath::compare($absAmt, '0', 2) > 0) {
+                        if ($isSubAsset && $rawAssetId !== null) {
+                            $subCostByKey[$key][$rawAssetId] = DecimalMath::add(
+                                (string) ($subCostByKey[$key][$rawAssetId] ?? '0.000000'),
+                                $absAmt,
+                                6
+                            );
+                        } else {
+                            $newCost = DecimalMath::add((string) $accAssetState[$key]['cost_basis_sek'], $absAmt, 6);
+                            $curQty = (string) $accAssetState[$key]['quantity'];
+                            $accAssetState[$key]['cost_basis_sek'] = $newCost;
+                            $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($curQty, self::DUST_THRESHOLD, 6) > 0
+                                ? DecimalMath::div($newCost, $curQty, 6)
+                                : '0.000000';
+                        }
+                        $accAssetState[$key]['fees_sek'] = DecimalMath::add((string) $accAssetState[$key]['fees_sek'], $absFee, 2);
+                    }
+                    $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
+                    $accountSummaries[$accountId]['fees_sek'] = DecimalMath::add($accountSummaries[$accountId]['fees_sek'], $absFee, 2);
+                    break;
+
+                case 'RIGHTS_ALLOTMENT':
+                    // Tilldelning nyemission (0 SEK) på sub-instrument påverkar aldrig moderbolagets antal eller GAV
+                    if ($key !== null && $isSubAsset && $rawAssetId !== null && DecimalMath::compare($qty, '0', 6) > 0) {
+                        $adjustSubQty($subQtyByKey, $key, $rawAssetId, $absQty);
+                    }
+                    break;
+
+                case 'STOCK_DIVIDEND_IN_KIND':
+                    if ($key !== null && !$isSubAsset && DecimalMath::compare($absQty, '0', 6) > 0) {
+                        $newQty = DecimalMath::add((string) $accAssetState[$key]['quantity'], $absQty, 6);
+                        $accAssetState[$key]['quantity'] = $newQty;
+                        $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) > 0
+                            ? DecimalMath::div((string) $accAssetState[$key]['cost_basis_sek'], $newQty, 6)
+                            : '0.000000';
+                    }
+                    break;
+
                 case 'BUY':
                 case 'SUBSCRIPTION':
+                case 'SUBSCRIPTION_DELIVERY_IN':
                 case 'RIGHTS_ISSUE':
+                case 'RIGHTS_EXERCISE_OUT':
                 case 'SECURITY_TRANSFER':
+                case 'SECURITY_TRANSFER_IN':
+                case 'SECURITY_TRANSFER_OUT':
+                case 'SECURITY_CONVERSION':
                 case 'SPINOFF':
+                    // Isolera dotterinstrument (UR/TR/BTU/BTA/TO) i egen bucket tills konvertering/inlösen
+                    if ($key !== null && $isSubAsset && $rawAssetId !== null) {
+                        $costAdd = DecimalMath::compare($absAmt, '0', 2) > 0 ? $absAmt : '0.000000';
+                        if (DecimalMath::compare($qty, '0', 6) >= 0) {
+                            $adjustSubQty($subQtyByKey, $key, $rawAssetId, $absQty);
+                            if (DecimalMath::compare($costAdd, '0', 6) > 0) {
+                                $subCostByKey[$key][$rawAssetId] = DecimalMath::add(
+                                    (string) ($subCostByKey[$key][$rawAssetId] ?? '0.000000'),
+                                    $costAdd,
+                                    6
+                                );
+                            }
+                        } else {
+                            // -Qty på sub-instrument (t.ex. inlösen/omvandling BTU -> moderaktie): flytta kostnad till pool
+                            $adjustSubQty($subQtyByKey, $key, $rawAssetId, DecimalMath::negate($absQty, 6));
+                            $movedCost = (string) ($subCostByKey[$key][$rawAssetId] ?? '0.000000');
+                            if (DecimalMath::compare($movedCost, '0', 6) > 0) {
+                                $exercisedSubCostPool[$key] = DecimalMath::add(
+                                    (string) ($exercisedSubCostPool[$key] ?? '0.000000'),
+                                    $movedCost,
+                                    6
+                                );
+                                $subCostByKey[$key][$rawAssetId] = '0.000000';
+                            }
+                        }
+                        if (!in_array($code, ['SECURITY_TRANSFER', 'SECURITY_TRANSFER_IN', 'SECURITY_TRANSFER_OUT', 'SECURITY_CONVERSION', 'SPINOFF'], true)) {
+                            $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
+                        }
+                        $accountSummaries[$accountId]['fees_sek'] = DecimalMath::add($accountSummaries[$accountId]['fees_sek'], $absFee, 2);
+                        break;
+                    }
+
+                    // Fria avknoppade TO-optioner (0 SEK) får inte späda ut moderbolagets antal
+                    if ($isWarrantTo && $isChildAsset) {
+                        break;
+                    }
+
                     if ($key !== null && DecimalMath::compare($absQty, '0', 6) > 0) {
                         $costAdd = DecimalMath::compare($absAmt, '0', 2) > 0
                             ? $absAmt
-                            : DecimalMath::add(
-                                DecimalMath::mul(DecimalMath::mul($absQty, $priceNative, 6), $fxRate, 6),
-                                $absFee,
-                                6
-                            );
-                        if ($code === 'BUY' && DecimalMath::compare($absAmt, '0', 2) === 0 && DecimalMath::compare($absFee, '0', 2) > 0) {
-                            $costAdd = DecimalMath::add($costAdd, $absFee, 6);
-                        }
+                            : (in_array($code, ['BUY'], true)
+                                ? DecimalMath::add(
+                                    DecimalMath::mul(DecimalMath::mul($absQty, $priceNative, 6), $fxRate, 6),
+                                    $absFee,
+                                    6
+                                )
+                                : '0.000000');
 
                         if (DecimalMath::compare($qty, '0', 6) >= 0) {
                             $newQty = DecimalMath::add((string) $accAssetState[$key]['quantity'], $absQty, 6);
                             $newCost = DecimalMath::add((string) $accAssetState[$key]['cost_basis_sek'], $costAdd, 6);
+                            $accAssetState[$key]['quantity'] = $newQty;
+                            $accAssetState[$key]['cost_basis_sek'] = $newCost;
+                            $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) > 0
+                                ? DecimalMath::div($newCost, $newQty, 6)
+                                : '0.000000';
+
+                            // Om aktier levereras från emission/konvertering, töm ev. ackumulerad sub-kostnad till moderaktien
+                            if (in_array($code, ['SUBSCRIPTION', 'SUBSCRIPTION_DELIVERY_IN', 'RIGHTS_ISSUE', 'RIGHTS_EXERCISE_OUT', 'SECURITY_CONVERSION', 'SECURITY_TRANSFER', 'SECURITY_TRANSFER_IN'], true)) {
+                                $flushSubCostToMother($accAssetState[$key], $key);
+                            }
                         } else {
-                            // Utgående flytt av värdepapper minskar antal proportionellt
+                            // Utgående flytt av värdepapper minskar antal proportionellt (dust-skyddad)
                             $curQty = (string) $accAssetState[$key]['quantity'];
-                            if (DecimalMath::compare($curQty, '0', 6) > 0) {
+                            if (DecimalMath::compare($curQty, self::DUST_THRESHOLD, 6) > 0) {
                                 $ratio = DecimalMath::div(
                                     DecimalMath::compare($absQty, $curQty, 6) > 0 ? $curQty : $absQty,
                                     $curQty,
@@ -207,7 +490,7 @@ final class CorporateActionEngine
                                 );
                                 $costRemoved = DecimalMath::mul((string) $accAssetState[$key]['cost_basis_sek'], $ratio, 6);
                                 $newQty = DecimalMath::sub($curQty, $absQty, 6);
-                                if (DecimalMath::compare($newQty, '0', 6) <= 0) {
+                                if (DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) <= 0) {
                                     $newQty = '0.000000';
                                     $newCost = '0.000000';
                                 } else {
@@ -217,25 +500,24 @@ final class CorporateActionEngine
                                 $newQty = '0.000000';
                                 $newCost = '0.000000';
                             }
+                            $accAssetState[$key]['quantity'] = $newQty;
+                            $accAssetState[$key]['cost_basis_sek'] = $newCost;
+                            $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) > 0
+                                ? DecimalMath::div($newCost, $newQty, 6)
+                                : '0.000000';
                         }
-
-                        $accAssetState[$key]['quantity'] = $newQty;
-                        $accAssetState[$key]['cost_basis_sek'] = $newCost;
-                        $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, '0', 6) > 0
-                            ? DecimalMath::div($newCost, $newQty, 6)
-                            : '0.000000';
                         $accAssetState[$key]['fees_sek'] = DecimalMath::add((string) $accAssetState[$key]['fees_sek'], $absFee, 2);
                     } elseif ($key !== null && in_array($code, ['SUBSCRIPTION', 'RIGHTS_ISSUE'], true) && DecimalMath::compare($absAmt, '0', 2) > 0) {
-                        // Kontant betalningsben för teckning (t.ex. "Teckning likvid") ökar anskaffningsvärdet utan att ändra antal
+                        // Kontant betalningsben för teckning ökar anskaffningsvärdet utan att ändra antal
                         $newCost = DecimalMath::add((string) $accAssetState[$key]['cost_basis_sek'], $absAmt, 6);
                         $curQty = (string) $accAssetState[$key]['quantity'];
                         $accAssetState[$key]['cost_basis_sek'] = $newCost;
-                        $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($curQty, '0', 6) > 0
+                        $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($curQty, self::DUST_THRESHOLD, 6) > 0
                             ? DecimalMath::div($newCost, $curQty, 6)
                             : '0.000000';
                         $accAssetState[$key]['fees_sek'] = DecimalMath::add((string) $accAssetState[$key]['fees_sek'], $absFee, 2);
                     }
-                    if ($code !== 'SECURITY_TRANSFER' && $code !== 'SPINOFF') {
+                    if (!in_array($code, ['SECURITY_TRANSFER', 'SECURITY_TRANSFER_IN', 'SECURITY_TRANSFER_OUT', 'SECURITY_CONVERSION', 'SPINOFF'], true)) {
                         $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
                     }
                     $accountSummaries[$accountId]['fees_sek'] = DecimalMath::add($accountSummaries[$accountId]['fees_sek'], $absFee, 2);
@@ -243,22 +525,49 @@ final class CorporateActionEngine
 
                 case 'SELL':
                 case 'REDEMPTION':
+                case 'REDEMPTION_EXPIRATION':
                 case 'FUND_SWITCH':
+                    if ($key !== null && $isSubAsset && $rawAssetId !== null) {
+                        $curSubQty = (string) ($subQtyByKey[$key][$rawAssetId] ?? '0.000000');
+                        $curSubCost = (string) ($subCostByKey[$key][$rawAssetId] ?? '0.000000');
+                        $costRemoved = '0.000000';
+                        if (DecimalMath::compare($curSubCost, '0', 6) > 0) {
+                            if (DecimalMath::compare($curSubQty, '0', 6) > 0 && DecimalMath::compare($absQty, $curSubQty, 6) < 0) {
+                                $costRemoved = DecimalMath::mul(DecimalMath::div($curSubCost, $curSubQty, 6), $absQty, 6);
+                            } else {
+                                $costRemoved = $curSubCost;
+                            }
+                            if (DecimalMath::compare($costRemoved, $curSubCost, 6) > 0) {
+                                $costRemoved = $curSubCost;
+                            }
+                            $nextSubCost = DecimalMath::sub($curSubCost, $costRemoved, 6);
+                            $subCostByKey[$key][$rawAssetId] = DecimalMath::compare($nextSubCost, '0', 6) > 0 ? $nextSubCost : '0.000000';
+                        }
+                        $adjustSubQty($subQtyByKey, $key, $rawAssetId, DecimalMath::negate($absQty, 6));
+                        $proceeds = DecimalMath::compare($amtSek, '0', 2) > 0 ? $amtSek : '0.00';
+                        $txRealized = DecimalMath::sub($proceeds, $costRemoved, 2);
+                        $accAssetState[$key]['realized_pnl_sek'] = DecimalMath::add((string) $accAssetState[$key]['realized_pnl_sek'], $txRealized, 2);
+                        $accAssetState[$key]['fees_sek'] = DecimalMath::add((string) $accAssetState[$key]['fees_sek'], $absFee, 2);
+                        $accountSummaries[$accountId]['realized_pnl_sek'] = DecimalMath::add($accountSummaries[$accountId]['realized_pnl_sek'], $txRealized, 2);
+                        $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
+                        $accountSummaries[$accountId]['fees_sek'] = DecimalMath::add($accountSummaries[$accountId]['fees_sek'], $absFee, 2);
+                        break;
+                    }
+
                     if ($key !== null && DecimalMath::compare($absQty, '0', 6) > 0) {
                         $curQty = (string) $accAssetState[$key]['quantity'];
                         $curCost = (string) $accAssetState[$key]['cost_basis_sek'];
 
                         if (DecimalMath::compare($qty, '0', 6) > 0 && $code === 'FUND_SWITCH') {
-                            // Inkommande ben vid fondbyte ökar innehav med nytt anskaffningsvärde
                             $newQty = DecimalMath::add($curQty, $absQty, 6);
                             $newCost = DecimalMath::add($curCost, $absAmt, 6);
                             $accAssetState[$key]['quantity'] = $newQty;
                             $accAssetState[$key]['cost_basis_sek'] = $newCost;
-                            $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, '0', 6) > 0
+                            $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) > 0
                                 ? DecimalMath::div($newCost, $newQty, 6)
                                 : '0.000000';
                         } else {
-                            if (DecimalMath::compare($curQty, '0', 6) > 0) {
+                            if (DecimalMath::compare($curQty, self::DUST_THRESHOLD, 6) > 0) {
                                 $soldQty = DecimalMath::compare($absQty, $curQty, 6) > 0 ? $curQty : $absQty;
                                 $avgCost = (string) $accAssetState[$key]['avg_cost_sek'];
                                 $costRemoved = DecimalMath::compare($soldQty, $curQty, 6) === 0
@@ -273,14 +582,14 @@ final class CorporateActionEngine
 
                                 $newQty = DecimalMath::sub($curQty, $soldQty, 6);
                                 $newCost = DecimalMath::sub($curCost, $costRemoved, 6);
-                                if (DecimalMath::compare($newQty, '0', 6) <= 0) {
+                                if (DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) <= 0) {
                                     $newQty = '0.000000';
                                     $newCost = '0.000000';
                                 }
 
                                 $accAssetState[$key]['quantity'] = $newQty;
                                 $accAssetState[$key]['cost_basis_sek'] = $newCost;
-                                $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, '0', 6) > 0
+                                $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) > 0
                                     ? DecimalMath::div($newCost, $newQty, 6)
                                     : '0.000000';
                                 $accAssetState[$key]['realized_pnl_sek'] = DecimalMath::add((string) $accAssetState[$key]['realized_pnl_sek'], $txRealized, 2);
@@ -294,29 +603,32 @@ final class CorporateActionEngine
                     break;
 
                 case 'SPLIT':
+                case 'SPLIT_ISIN_CHANGE':
                 case 'REVERSE_SPLIT':
                 case 'NAME_OR_ISIN_CHANGE':
                 case 'MERGER':
-                    // Corporate actions bevarar totalt anskaffningsvärde (0 kr realiserat resultat) och räknar om GAV/andel
+                    if ($key !== null && $isSubAsset && $rawAssetId !== null) {
+                        $adjustSubQty($subQtyByKey, $key, $rawAssetId, $qty);
+                        break;
+                    }
                     if ($key !== null && DecimalMath::compare($absQty, '0', 6) > 0) {
                         $curQty = (string) $accAssetState[$key]['quantity'];
                         if (DecimalMath::compare($qty, '0', 6) >= 0) {
                             $newQty = DecimalMath::add($curQty, $absQty, 6);
                         } else {
                             $newQty = DecimalMath::sub($curQty, $absQty, 6);
-                            if (DecimalMath::compare($newQty, '0', 6) < 0) {
+                            if (DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) <= 0) {
                                 $newQty = '0.000000';
                             }
                         }
 
-                        // Vissa ISIN-byten eller fusioner kan innehålla kontant ersättning (boot)
                         $curCost = (string) $accAssetState[$key]['cost_basis_sek'];
                         if (DecimalMath::compare($amtSek, '0', 2) > 0) {
                             $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
                         }
 
                         $accAssetState[$key]['quantity'] = $newQty;
-                        $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, '0', 6) > 0
+                        $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) > 0
                             ? DecimalMath::div($curCost, $newQty, 6)
                             : '0.000000';
                     }
@@ -338,13 +650,23 @@ final class CorporateActionEngine
                     break;
 
                 case 'WITHHOLDING_TAX':
+                case 'FOREIGN_TAX_CHARGE':
+                case 'FOREIGN_TAX_REFUND':
                 case 'PRELIMINARY_TAX':
                 case 'ACCOUNT_TAX':
                     $taxVal = DecimalMath::compare($absTax, '0', 2) > 0 ? $absTax : $absAmt;
                     if ($key !== null) {
-                        $accAssetState[$key]['taxes_sek'] = DecimalMath::add((string) $accAssetState[$key]['taxes_sek'], $taxVal, 2);
+                        if ($code === 'FOREIGN_TAX_REFUND') {
+                            $accAssetState[$key]['taxes_sek'] = DecimalMath::sub((string) $accAssetState[$key]['taxes_sek'], $taxVal, 2);
+                        } else {
+                            $accAssetState[$key]['taxes_sek'] = DecimalMath::add((string) $accAssetState[$key]['taxes_sek'], $taxVal, 2);
+                        }
                     }
-                    $accountSummaries[$accountId]['taxes_sek'] = DecimalMath::add($accountSummaries[$accountId]['taxes_sek'], $taxVal, 2);
+                    if ($code === 'FOREIGN_TAX_REFUND') {
+                        $accountSummaries[$accountId]['taxes_sek'] = DecimalMath::sub($accountSummaries[$accountId]['taxes_sek'], $taxVal, 2);
+                    } else {
+                        $accountSummaries[$accountId]['taxes_sek'] = DecimalMath::add($accountSummaries[$accountId]['taxes_sek'], $taxVal, 2);
+                    }
                     $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
                     break;
 
@@ -454,15 +776,35 @@ final class CorporateActionEngine
      */
     private function loadFamilyAssets(int $familyId): array
     {
+        $select = 'id, global_asset_id, parent_asset_id, isin, ticker, name, asset_type, currency, is_active';
+        if (self::hasColumn($this->pdo, 'family_assets', 'status')) {
+            $select .= ', status';
+        }
+        if (self::hasColumn($this->pdo, 'family_assets', 'underlying_asset_id')) {
+            $select .= ', underlying_asset_id';
+        }
+        if (self::hasColumn($this->pdo, 'family_assets', 'exposure_direction')) {
+            $select .= ', exposure_direction';
+        }
+
         $stmt = $this->pdo->prepare(
-            'SELECT id, global_asset_id, parent_asset_id, isin, ticker, name, asset_type, currency, is_active
+            "SELECT {$select}
              FROM family_assets
              WHERE family_id = :fid
-             ORDER BY id ASC'
+             ORDER BY id ASC"
         );
         $stmt->execute([':fid' => $familyId]);
         $map = [];
         foreach ($stmt->fetchAll() as $r) {
+            if (!array_key_exists('status', $r)) {
+                $r['status'] = ((int) ($r['is_active'] ?? 1)) === 1 ? 'ACTIVE' : 'EXITED';
+            }
+            if (!array_key_exists('underlying_asset_id', $r)) {
+                $r['underlying_asset_id'] = null;
+            }
+            if (!array_key_exists('exposure_direction', $r)) {
+                $r['exposure_direction'] = null;
+            }
             $map[(int) $r['id']] = $r;
         }
         return $map;
@@ -584,12 +926,11 @@ final class CorporateActionEngine
              WHERE family_id = :fid AND is_quarantined = 0
              ORDER BY transaction_date ASC,
                       CASE
-                          WHEN canonical_behavior_code IN ('BUY', 'SUBSCRIPTION', 'RIGHTS_ISSUE', 'SPINOFF', 'SECURITY_TRANSFER') THEN 1
-                          WHEN canonical_behavior_code IN ('SPLIT', 'REVERSE_SPLIT', 'NAME_OR_ISIN_CHANGE', 'MERGER') AND CAST(quantity AS DECIMAL(18,6)) >= 0 THEN 2
-                          WHEN canonical_behavior_code IN ('SPLIT', 'REVERSE_SPLIT', 'NAME_OR_ISIN_CHANGE', 'MERGER') THEN 3
-                          WHEN canonical_behavior_code IN ('SELL', 'REDEMPTION', 'FUND_SWITCH') THEN 4
-                          ELSE 5
+                          WHEN (quantity + 0) > 0 THEN 0
+                          WHEN (quantity + 0) = 0 THEN 1
+                          ELSE 2
                       END ASC,
+                      intra_day_seq ASC,
                       id ASC"
         );
         $stmt->execute([':fid' => $familyId]);
@@ -631,25 +972,120 @@ final class CorporateActionEngine
      */
     private function syncAssetActiveFlags(int $familyId, array $assets, array $positionsByRoot, array $snapActiveRoots): void
     {
-        $upd = $this->pdo->prepare('UPDATE family_assets SET is_active = :active WHERE id = :id AND family_id = :fid');
-
-        foreach ($assets as $aid => $asset) {
-            if ($asset['parent_asset_id'] !== null) {
-                if ((int) $asset['is_active'] !== 0) {
-                    $upd->execute([':active' => 0, ':id' => $aid, ':fid' => $familyId]);
+        $hasStatusCol = self::hasColumn($this->pdo, 'family_assets', 'status');
+        if (!$hasStatusCol) {
+            $upd = $this->pdo->prepare('UPDATE family_assets SET is_active = :active WHERE id = :id AND family_id = :fid');
+            foreach ($assets as $aid => $asset) {
+                if ($asset['parent_asset_id'] !== null) {
+                    if ((int) $asset['is_active'] !== 0) {
+                        $upd->execute([':active' => 0, ':id' => $aid, ':fid' => $familyId]);
+                    }
+                    continue;
                 }
+                $qty = isset($positionsByRoot[$aid]) ? (string) $positionsByRoot[$aid]['quantity'] : '0.000000';
+                $hasPos = DecimalMath::compare($qty, self::DUST_THRESHOLD, 6) > 0;
+                if (!$hasPos && !isset($positionsByRoot[$aid]) && isset($snapActiveRoots[$aid])) {
+                    $hasPos = true;
+                }
+                $desired = $hasPos ? 1 : 0;
+                if ((int) $asset['is_active'] !== $desired) {
+                    $upd->execute([':active' => $desired, ':id' => $aid, ':fid' => $familyId]);
+                }
+            }
+            return;
+        }
+
+        $upd = $this->pdo->prepare(
+            'UPDATE family_assets SET is_active = :active, status = :status WHERE id = :id AND family_id = :fid'
+        );
+
+        // Steg A: Volymbaserad statussynk (dust-tröskel 0.000001). Rör aldrig DELISTED_FROZEN.
+        $afterStepA = [];
+        foreach ($assets as $aid => $asset) {
+            $currentStatus = strtoupper((string) ($asset['status'] ?? (((int) $asset['is_active'] === 1) ? 'ACTIVE' : 'EXITED')));
+            $assetType = strtoupper((string) ($asset['asset_type'] ?? 'STOCK'));
+
+            if ($currentStatus === 'DELISTED_FROZEN') {
+                if ((int) $asset['is_active'] !== 0) {
+                    $upd->execute([':active' => 0, ':status' => 'DELISTED_FROZEN', ':id' => $aid, ':fid' => $familyId]);
+                }
+                $afterStepA[$aid] = ['status' => 'DELISTED_FROZEN', 'hasPos' => false];
+                continue;
+            }
+
+            if ($asset['parent_asset_id'] !== null || $assetType === 'CORPORATE_ACTION_SUB') {
+                if ((int) $asset['is_active'] !== 0 || $currentStatus !== 'EXITED') {
+                    $upd->execute([':active' => 0, ':status' => 'EXITED', ':id' => $aid, ':fid' => $familyId]);
+                }
+                $afterStepA[$aid] = ['status' => 'EXITED', 'hasPos' => false];
                 continue;
             }
 
             $qty = isset($positionsByRoot[$aid]) ? (string) $positionsByRoot[$aid]['quantity'] : '0.000000';
-            $hasPos = DecimalMath::compare($qty, '0', 6) > 0;
+            $hasPos = DecimalMath::compare($qty, self::DUST_THRESHOLD, 6) > 0;
             if (!$hasPos && !isset($positionsByRoot[$aid]) && isset($snapActiveRoots[$aid])) {
                 $hasPos = true;
             }
 
-            $desired = $hasPos ? 1 : 0;
-            if ((int) $asset['is_active'] !== $desired) {
-                $upd->execute([':active' => $desired, ':id' => $aid, ':fid' => $familyId]);
+            $nextStatus = $currentStatus;
+            $nextActive = (int) $asset['is_active'];
+
+            if ($hasPos) {
+                // WATCHLIST, EXITED eller INDIRECT_HOLDING med direkt volym > dust -> ACTIVE
+                $nextStatus = 'ACTIVE';
+                $nextActive = 1;
+            } elseif ($currentStatus === 'ACTIVE') {
+                $nextStatus = 'EXITED';
+                $nextActive = 0;
+            } elseif ($currentStatus === 'WATCHLIST') {
+                // WATCHLIST utan transaktioner/volym nedgraderas aldrig till EXITED
+                $nextStatus = 'WATCHLIST';
+                $nextActive = 0;
+            }
+
+            $afterStepA[$aid] = [
+                'status'     => $nextStatus,
+                'hasPos'     => $hasPos,
+                'oldStatus'  => $currentStatus,
+                'oldActive'  => (int) $asset['is_active'],
+                'nextActive' => $nextActive,
+            ];
+        }
+
+        // Steg B: Skydda / uppgradera / avsluta INDIRECT_HOLDING utifrån länkade ACTIVE-certifikat
+        $activeLinkedUnderlying = [];
+        foreach ($assets as $aid => $asset) {
+            $uId = $asset['underlying_asset_id'] !== null ? (int) $asset['underlying_asset_id'] : 0;
+            if ($uId <= 0) {
+                continue;
+            }
+            $stA = $afterStepA[$aid]['status'] ?? 'EXITED';
+            $aType = strtoupper((string) ($asset['asset_type'] ?? ''));
+            if ($stA === 'ACTIVE' && $aType !== 'CORPORATE_ACTION_SUB') {
+                $activeLinkedUnderlying[$uId] = true;
+            }
+        }
+
+        foreach ($afterStepA as $aid => $info) {
+            if (!isset($info['oldStatus'])) {
+                continue;
+            }
+            $finalStatus = $info['status'];
+            $finalActive = $info['nextActive'];
+
+            if (!$info['hasPos'] && $finalStatus !== 'DELISTED_FROZEN') {
+                $hasActiveCert = isset($activeLinkedUnderlying[$aid]);
+                if ($hasActiveCert && in_array($finalStatus, ['WATCHLIST', 'EXITED', 'INDIRECT_HOLDING'], true)) {
+                    $finalStatus = 'INDIRECT_HOLDING';
+                    $finalActive = 1;
+                } elseif (!$hasActiveCert && $finalStatus === 'INDIRECT_HOLDING') {
+                    $finalStatus = 'EXITED';
+                    $finalActive = 0;
+                }
+            }
+
+            if ($finalStatus !== $info['oldStatus'] || $finalActive !== $info['oldActive']) {
+                $upd->execute([':active' => $finalActive, ':status' => $finalStatus, ':id' => $aid, ':fid' => $familyId]);
             }
         }
     }
@@ -688,6 +1124,11 @@ final class CorporateActionEngine
             }
 
             $asset = $assets[$rid] ?? null;
+            $assetStatus = strtoupper((string) ($asset['status'] ?? 'ACTIVE'));
+            if ($assetStatus === 'DELISTED_FROZEN' || $assetStatus === 'INDIRECT_HOLDING') {
+                // DELISTED_FROZEN tvingas alltid till 0.00 SEK; INDIRECT_HOLDING räknas via sitt certifikat
+                continue;
+            }
             $globalId = is_array($asset) && $asset['global_asset_id'] !== null ? (int) $asset['global_asset_id'] : null;
             $currency = strtoupper((string) ($asset['currency'] ?? 'SEK'));
             $fx = $currency === 'SEK' ? '1.000000' : ($latestFx[$currency] ?? '1.000000');

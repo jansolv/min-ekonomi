@@ -102,32 +102,71 @@ window.MinEkonomiApp = (() => {
     }, 4200);
   }
 
+  async function refreshCsrfToken() {
+    try {
+      const res = await fetch('/api/auth/me.php', {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+      });
+      const payload = await res.json();
+      const fresh = payload?.data?.csrf_token || payload?.csrf_token || '';
+      if (fresh && typeof fresh === 'string') {
+        state.csrfToken = fresh;
+        return fresh;
+      }
+    } catch {
+      // Ignorera och låt ursprungliga anropet kasta fel
+    }
+    return '';
+  }
+
+  function isCsrfMismatch(status, payload) {
+    if (status !== 403 || !payload || typeof payload !== 'object') return false;
+    const code = String(payload?.error?.code || '').toUpperCase();
+    const msg = String(payload?.error?.message || '');
+    return code.includes('CSRF') || /csrf/i.test(msg);
+  }
+
   async function apiFetch(url, options = {}) {
     const method = (options.method || 'GET').toUpperCase();
-    const headers = {
-      Accept: 'application/json',
-      ...(options.headers || {}),
+    const isMutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method);
+
+    const sendOnce = async (token) => {
+      const headers = {
+        Accept: 'application/json',
+        ...(options.headers || {}),
+      };
+      if (options.body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+      }
+      if (token && isMutating) {
+        headers['X-CSRF-Token'] = token;
+      }
+      const res = await fetch(url, {
+        method,
+        headers,
+        credentials: 'same-origin',
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      });
+      let payload = null;
+      try {
+        payload = await res.json();
+      } catch {
+        throw new Error(`Oväntat serversvar (HTTP ${res.status}).`);
+      }
+      return { res, payload };
     };
 
-    if (options.body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-    }
-    if (state.csrfToken && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
-      headers['X-CSRF-Token'] = state.csrfToken;
-    }
+    let { res, payload } = await sendOnce(state.csrfToken);
 
-    const res = await fetch(url, {
-      method,
-      headers,
-      credentials: 'same-origin',
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-    });
-
-    let payload = null;
-    try {
-      payload = await res.json();
-    } catch {
-      throw new Error(`Oväntat serversvar (HTTP ${res.status}).`);
+    // CSRF auto-heal: exakt 1 retry med färsk token vid 403 CSRF-mismatch
+    if (isMutating && isCsrfMismatch(res.status, payload)) {
+      const freshToken = await refreshCsrfToken();
+      if (freshToken) {
+        ({ res, payload } = await sendOnce(freshToken));
+      }
     }
 
     if (!res.ok || !payload || payload.ok === false) {
@@ -150,23 +189,33 @@ window.MinEkonomiApp = (() => {
   }
 
   async function apiUpload(url, formData) {
-    const headers = { Accept: 'application/json' };
-    if (state.csrfToken) {
-      headers['X-CSRF-Token'] = state.csrfToken;
-    }
+    const sendOnce = async (token) => {
+      const headers = { Accept: 'application/json' };
+      if (token) {
+        headers['X-CSRF-Token'] = token;
+      }
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        credentials: 'same-origin',
+        body: formData,
+      });
+      let payload = null;
+      try {
+        payload = await res.json();
+      } catch {
+        throw new Error(`Oväntat serversvar vid filuppladdning (HTTP ${res.status}).`);
+      }
+      return { res, payload };
+    };
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers,
-      credentials: 'same-origin',
-      body: formData,
-    });
+    let { res, payload } = await sendOnce(state.csrfToken);
 
-    let payload = null;
-    try {
-      payload = await res.json();
-    } catch {
-      throw new Error(`Oväntat serversvar vid filuppladdning (HTTP ${res.status}).`);
+    if (isCsrfMismatch(res.status, payload)) {
+      const freshToken = await refreshCsrfToken();
+      if (freshToken) {
+        ({ res, payload } = await sendOnce(freshToken));
+      }
     }
 
     if (!res.ok || !payload || payload.ok === false) {

@@ -27,7 +27,7 @@ final class PortfolioOverviewService
      *
      * @return array<string, mixed>
      */
-    public function getOverview(int $familyId, ?int $accountId = null, bool $includeExited = false): array
+    public function getOverview(int $familyId, ?int $accountId = null, bool $includeExited = false, ?string $statusFilter = null): array
     {
         $engine = new CorporateActionEngine($this->pdo);
         $calc = $engine->recalculateForFamily($familyId, false);
@@ -36,6 +36,7 @@ final class PortfolioOverviewService
         $assets = $this->loadFamilyAssets($familyId);
         $rootMap = $this->buildRootMap($assets);
         $childrenByRoot = $this->buildChildrenMap($assets, $rootMap);
+        $linkedCertsByUnderlying = $this->buildLinkedCertsMap($assets);
 
         $latestPrices = $this->loadLatestGlobalPrices();
         $latestFx = $this->loadLatestFxRates();
@@ -166,32 +167,15 @@ final class PortfolioOverviewService
             }
 
             if (!isset($rootAgg[$rid])) {
-                $rootAgg[$rid] = [
-                    'id'                  => $rid,
-                    'global_asset_id'     => $asset['global_asset_id'] !== null ? (int) $asset['global_asset_id'] : null,
-                    'isin'                => $asset['isin'] !== null ? (string) $asset['isin'] : null,
-                    'ticker'              => $asset['ticker'] !== null ? (string) $asset['ticker'] : null,
-                    'name'                => (string) $asset['name'],
-                    'asset_type'          => (string) $asset['asset_type'],
-                    'currency'            => (string) $asset['currency'],
-                    'quantity'            => '0.000000',
-                    'cost_basis_sek'      => '0.00',
-                    'avg_cost_sek'        => '0.000000',
-                    'current_price_native'=> $pricing['price_native'],
-                    'current_price_sek'   => $pricing['price_sek'],
-                    'price_date'          => $pricing['price_date'],
-                    'price_source'        => $pricing['price_source'],
-                    'market_value_sek'    => '0.00',
-                    'unrealized_pnl_sek'  => '0.00',
-                    'unrealized_pnl_pct'  => '0.00',
-                    'realized_pnl_sek'    => '0.00',
-                    'dividends_sek'       => '0.00',
-                    'fees_sek'            => '0.00',
-                    'taxes_sek'           => '0.00',
-                    'merged_child_count'  => count($childrenByRoot[$rid] ?? []),
-                    'merged_children'     => $childrenByRoot[$rid] ?? [],
-                    'account_ids'         => [],
-                ];
+                $rootAgg[$rid] = $this->buildBaseHoldingRow(
+                    $rid,
+                    $asset,
+                    $pricing,
+                    $assets,
+                    $childrenByRoot,
+                    $linkedCertsByUnderlying,
+                    $latestPrices
+                );
             }
 
             $rootAgg[$rid]['quantity'] = DecimalMath::add($rootAgg[$rid]['quantity'], $qty, 6);
@@ -202,6 +186,26 @@ final class PortfolioOverviewService
             $rootAgg[$rid]['fees_sek'] = DecimalMath::add($rootAgg[$rid]['fees_sek'], (string) $row['fees_sek'], 2);
             $rootAgg[$rid]['taxes_sek'] = DecimalMath::add($rootAgg[$rid]['taxes_sek'], (string) $row['taxes_sek'], 2);
             $rootAgg[$rid]['account_ids'][] = $aid;
+        }
+
+        // Lägg till rotposter utan transaktioner (WATCHLIST, INDIRECT_HOLDING, DELISTED_FROZEN, EXITED)
+        foreach ($assets as $rid => $asset) {
+            if (isset($rootAgg[$rid])) {
+                continue;
+            }
+            if ($asset['parent_asset_id'] !== null || strtoupper((string) $asset['asset_type']) === 'CORPORATE_ACTION_SUB') {
+                continue;
+            }
+            $pricing = $this->resolveMarketValuation($asset, '0.000000', '0.00', $latestPrices, $latestFx, null);
+            $rootAgg[$rid] = $this->buildBaseHoldingRow(
+                $rid,
+                $asset,
+                $pricing,
+                $assets,
+                $childrenByRoot,
+                $linkedCertsByUnderlying,
+                $latestPrices
+            );
         }
 
         // Slutför kontomatrisens KPI:er
@@ -224,24 +228,68 @@ final class PortfolioOverviewService
             }
         }
 
-        // Beräkna totalt marknadsvärde & anskaffningsvärde för portföljen
+        // Beräkna totalt marknadsvärde & anskaffningsvärde (exkludera DELISTED_FROZEN och dubbelräknade INDIRECT_HOLDING)
         $totalMarket = '0.00';
         $totalCost = '0.00';
-        foreach ($rootAgg as $h) {
-            $totalMarket = DecimalMath::add($totalMarket, $h['market_value_sek'], 2);
-            $totalCost = DecimalMath::add($totalCost, $h['cost_basis_sek'], 2);
+        $hasStatusCol = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'status');
+        foreach ($rootAgg as &$hRef) {
+            $dbStatus = strtoupper((string) ($assets[$hRef['id']]['status'] ?? 'ACTIVE'));
+            $hasPos = DecimalMath::compare($hRef['quantity'], CorporateActionEngine::DUST_THRESHOLD, 6) > 0;
+            if ($hasStatusCol) {
+                if ($dbStatus === 'DELISTED_FROZEN') {
+                    $hRef['status'] = 'DELISTED_FROZEN';
+                    $hRef['market_value_sek'] = '0.00';
+                } elseif ($hasPos) {
+                    $hRef['status'] = 'ACTIVE';
+                } elseif (in_array($dbStatus, ['WATCHLIST', 'INDIRECT_HOLDING', 'EXITED'], true)) {
+                    $hRef['status'] = $dbStatus;
+                } else {
+                    $hRef['status'] = 'EXITED';
+                }
+            } else {
+                $hRef['status'] = $hasPos ? 'ACTIVE' : 'EXITED';
+            }
+
+            if ($hRef['status'] === 'ACTIVE') {
+                $totalMarket = DecimalMath::add($totalMarket, $hRef['market_value_sek'], 2);
+                $totalCost = DecimalMath::add($totalCost, $hRef['cost_basis_sek'], 2);
+            }
+        }
+        unset($hRef);
+
+        $statusCounts = [
+            'ACTIVE'           => 0,
+            'WATCHLIST'        => 0,
+            'INDIRECT_HOLDING' => 0,
+            'EXITED'           => 0,
+            'DELISTED_FROZEN'  => 0,
+            'ALL'              => count($rootAgg),
+        ];
+        foreach ($rootAgg as $hItem) {
+            $stKey = (string) $hItem['status'];
+            if (isset($statusCounts[$stKey])) {
+                $statusCounts[$stKey]++;
+            }
+        }
+
+        $normalizedFilter = $statusFilter !== null ? strtoupper(trim($statusFilter)) : '';
+        if (!in_array($normalizedFilter, ['ACTIVE', 'WATCHLIST', 'INDIRECT_HOLDING', 'EXITED', 'DELISTED_FROZEN', 'ALL'], true)) {
+            $normalizedFilter = '';
         }
 
         $holdings = [];
         foreach ($rootAgg as $h) {
-            $isActive = DecimalMath::compare($h['quantity'], '0', 6) > 0;
-            $h['status'] = $isActive ? 'ACTIVE' : 'EXITED';
-
-            if (!$includeExited && !$isActive) {
+            $st = (string) $h['status'];
+            if ($normalizedFilter !== '') {
+                if ($normalizedFilter !== 'ALL' && $st !== $normalizedFilter) {
+                    continue;
+                }
+            } elseif (!$includeExited && $st !== 'ACTIVE') {
                 continue;
             }
 
-            $h['avg_cost_sek'] = $isActive
+            $isActive = $st === 'ACTIVE';
+            $h['avg_cost_sek'] = ($isActive && DecimalMath::compare($h['quantity'], CorporateActionEngine::DUST_THRESHOLD, 6) > 0)
                 ? DecimalMath::div($h['cost_basis_sek'], $h['quantity'], 2)
                 : '0.00';
             $h['unrealized_pnl_sek'] = $isActive
@@ -258,11 +306,19 @@ final class PortfolioOverviewService
             $holdings[] = $h;
         }
 
-        usort($holdings, static function (array $a, array $b): int {
+        $statusRank = [
+            'ACTIVE'           => 0,
+            'INDIRECT_HOLDING' => 1,
+            'WATCHLIST'        => 2,
+            'EXITED'           => 3,
+            'DELISTED_FROZEN'  => 4,
+        ];
+        usort($holdings, static function (array $a, array $b) use ($statusRank): int {
             if ($a['status'] !== $b['status']) {
-                return $a['status'] === 'ACTIVE' ? -1 : 1;
+                return ($statusRank[$a['status']] ?? 9) <=> ($statusRank[$b['status']] ?? 9);
             }
-            return DecimalMath::compare($b['market_value_sek'], $a['market_value_sek'], 2);
+            $cmpVal = DecimalMath::compare($b['market_value_sek'], $a['market_value_sek'], 2);
+            return $cmpVal !== 0 ? $cmpVal : strcasecmp((string) $a['name'], (string) $b['name']);
         });
 
         $totalUnrealized = DecimalMath::sub($totalMarket, $totalCost, 2);
@@ -281,8 +337,9 @@ final class PortfolioOverviewService
                 'dividends_sek'               => $totalDividends,
                 'realized_plus_dividends_sek' => $realizedPlusDividends,
                 'cash_balance_sek'            => $totalCash,
-                'active_holdings_count'       => count(array_filter($holdings, static fn (array $h): bool => $h['status'] === 'ACTIVE')),
+                'active_holdings_count'       => $statusCounts['ACTIVE'],
             ],
+            'status_counts'      => $statusCounts,
             'accounts_matrix'    => $accountsMatrix,
             'holdings'           => $holdings,
             'performance_series' => $this->loadPerformanceSeries($familyId, $accountId),
@@ -296,239 +353,117 @@ final class PortfolioOverviewService
      */
     public function getAssetDetail(int $familyId, int $assetId): array
     {
-        $assets = $this->loadFamilyAssets($familyId);
-        if (!isset($assets[$assetId])) {
-            throw new RuntimeException('Värdepapperet hittades inte i din familj.');
+        return (new AssetDetailService($this->pdo))->getAssetDetail($familyId, $assetId);
+    }
+
+    /**
+     * @param array<string, mixed> $asset
+     * @param array<string, mixed> $pricing
+     * @param array<int, array<string, mixed>> $allAssets
+     * @param array<int, list<array<string, mixed>>> $childrenByRoot
+     * @param array<int, list<array<string, mixed>>> $linkedCertsByUnderlying
+     * @param array<int, array<string, mixed>> $latestPrices
+     * @return array<string, mixed>
+     */
+    private function buildBaseHoldingRow(
+        int $rid,
+        array $asset,
+        array $pricing,
+        array $allAssets,
+        array $childrenByRoot,
+        array $linkedCertsByUnderlying,
+        array $latestPrices
+    ): array {
+        $gid = $asset['global_asset_id'] !== null ? (int) $asset['global_asset_id'] : null;
+        $dp = ($gid !== null && isset($latestPrices[$gid])) ? $latestPrices[$gid] : null;
+        $assetType = strtoupper((string) $asset['asset_type']);
+        $expDir = null;
+        if ($assetType === 'CERTIFICATE') {
+            $rawDir = strtoupper(trim((string) ($asset['exposure_direction'] ?? '')));
+            $expDir = in_array($rawDir, ['LONG', 'INVERSE'], true)
+                ? $rawDir
+                : CorporateActionEngine::detectCertificateDirection((string) $asset['name']);
         }
 
-        $rootMap = $this->buildRootMap($assets);
-        $rootId = $rootMap[$assetId] ?? $assetId;
-        $rootAsset = $assets[$rootId];
-        $childrenByRoot = $this->buildChildrenMap($assets, $rootMap);
-
-        $treeAssetIds = [$rootId];
-        foreach ($childrenByRoot[$rootId] ?? [] as $child) {
-            $treeAssetIds[] = (int) $child['id'];
-        }
-
-        $engine = new CorporateActionEngine($this->pdo);
-        $calc = $engine->recalculateForFamily($familyId, false);
-
-        $latestPrices = $this->loadLatestGlobalPrices();
-        $latestFx = $this->loadLatestFxRates();
-        $snapRows = $this->loadLatestPositionSnapshots($familyId);
-        $snapByAccRoot = [];
-        foreach ($snapRows as $sr) {
-            $rid = $rootMap[(int) $sr['family_asset_id']] ?? (int) $sr['family_asset_id'];
-            $snapByAccRoot[(int) $sr['account_id'] . ':' . $rid] = $sr;
-        }
-
-        $accounts = [];
-        foreach ($this->loadInvestmentAccounts($familyId) as $acc) {
-            $accounts[(int) $acc['id']] = $acc;
-        }
-
-        $perAccount = [];
-        $totalQty = '0.000000';
-        $totalCost = '0.00';
-        $totalMarket = '0.00';
-        $totalRealized = '0.00';
-        $totalDividends = '0.00';
-        $totalFees = '0.00';
-        $totalTaxes = '0.00';
-        $latestValuation = ['price_native' => null, 'price_sek' => null, 'price_date' => null, 'price_source' => null];
-
-        foreach ($calc['positions_by_account_asset'] as $key => $st) {
-            if ((int) $st['root_asset_id'] !== $rootId) {
-                continue;
-            }
-            $aid = (int) $st['account_id'];
-            $qty = (string) $st['quantity'];
-            $cost = DecimalMath::round((string) $st['cost_basis_sek'], 2);
-
-            $val = $this->resolveMarketValuation(
-                $rootAsset,
-                $qty,
-                $cost,
-                $latestPrices,
-                $latestFx,
-                $snapByAccRoot[$key] ?? null
-            );
-            $latestValuation = $val;
-
-            $unreal = DecimalMath::compare($qty, '0', 6) > 0
-                ? DecimalMath::sub($val['market_value_sek'], $cost, 2)
-                : '0.00';
-
-            $perAccount[] = [
-                'account_id'            => $aid,
-                'display_name'          => (string) ($accounts[$aid]['display_name'] ?? 'Konto'),
-                'account_number_masked' => (string) ($accounts[$aid]['account_number_masked'] ?? ''),
-                'quantity'              => $qty,
-                'avg_cost_sek'          => DecimalMath::round((string) $st['avg_cost_sek'], 2),
-                'cost_basis_sek'        => $cost,
-                'market_value_sek'      => $val['market_value_sek'],
-                'unrealized_pnl_sek'    => $unreal,
-                'realized_pnl_sek'      => (string) $st['realized_pnl_sek'],
-                'dividends_sek'         => (string) $st['dividends_sek'],
+        $uId = $asset['underlying_asset_id'] !== null ? (int) $asset['underlying_asset_id'] : 0;
+        $underlying = null;
+        if ($uId > 0 && isset($allAssets[$uId])) {
+            $ua = $allAssets[$uId];
+            $underlying = [
+                'id'       => $uId,
+                'name'     => (string) $ua['name'],
+                'ticker'   => $ua['ticker'] !== null ? (string) $ua['ticker'] : null,
+                'currency' => (string) $ua['currency'],
+                'status'   => (string) ($ua['status'] ?? 'ACTIVE'),
             ];
-
-            $totalQty = DecimalMath::add($totalQty, $qty, 6);
-            $totalCost = DecimalMath::add($totalCost, $cost, 2);
-            $totalMarket = DecimalMath::add($totalMarket, $val['market_value_sek'], 2);
-            $totalRealized = DecimalMath::add($totalRealized, (string) $st['realized_pnl_sek'], 2);
-            $totalDividends = DecimalMath::add($totalDividends, (string) $st['dividends_sek'], 2);
-            $totalFees = DecimalMath::add($totalFees, (string) $st['fees_sek'], 2);
-            $totalTaxes = DecimalMath::add($totalTaxes, (string) $st['taxes_sek'], 2);
-        }
-
-        // Komplettera med rena position_snapshots-innehav för konton utan transaktionshistorik
-        foreach ($snapByAccRoot as $key => $sr) {
-            if (isset($calc['positions_by_account_asset'][$key])) {
-                continue;
-            }
-            $aid = (int) $sr['account_id'];
-            $srRoot = $rootMap[(int) $sr['family_asset_id']] ?? (int) $sr['family_asset_id'];
-            if ($srRoot !== $rootId) {
-                continue;
-            }
-            $qty = DecimalMath::normalize((string) $sr['quantity'], 6);
-            $gav = DecimalMath::normalize((string) $sr['avg_cost_sek'], 6);
-            $cost = DecimalMath::mul($qty, $gav, 2);
-
-            $val = $this->resolveMarketValuation(
-                $rootAsset,
-                $qty,
-                $cost,
-                $latestPrices,
-                $latestFx,
-                $sr
-            );
-            $latestValuation = $val;
-
-            $unreal = DecimalMath::compare($qty, '0', 6) > 0
-                ? DecimalMath::sub($val['market_value_sek'], $cost, 2)
-                : '0.00';
-
-            $perAccount[] = [
-                'account_id'            => $aid,
-                'display_name'          => (string) ($accounts[$aid]['display_name'] ?? 'Konto'),
-                'account_number_masked' => (string) ($accounts[$aid]['account_number_masked'] ?? ''),
-                'quantity'              => $qty,
-                'avg_cost_sek'          => DecimalMath::round($gav, 2),
-                'cost_basis_sek'        => $cost,
-                'market_value_sek'      => $val['market_value_sek'],
-                'unrealized_pnl_sek'    => $unreal,
-                'realized_pnl_sek'      => '0.00',
-                'dividends_sek'         => '0.00',
-            ];
-
-            $totalQty = DecimalMath::add($totalQty, $qty, 6);
-            $totalCost = DecimalMath::add($totalCost, $cost, 2);
-            $totalMarket = DecimalMath::add($totalMarket, $val['market_value_sek'], 2);
-        }
-
-        $isActive = DecimalMath::compare($totalQty, '0', 6) > 0;
-        $avgCostSek = $isActive ? DecimalMath::div($totalCost, $totalQty, 2) : '0.00';
-        $totalUnreal = $isActive ? DecimalMath::sub($totalMarket, $totalCost, 2) : '0.00';
-        $totalUnrealPct = ($isActive && DecimalMath::compare($totalCost, '0', 2) > 0)
-            ? (DecimalMath::percent($totalUnreal, $totalCost, 2) ?? '0.00')
-            : '0.00';
-
-        // Ladda samtliga transaktioner för rot + historiska underposter
-        $ph = implode(',', array_fill(0, count($treeAssetIds), '?'));
-        $txStmt = $this->pdo->prepare(
-            "SELECT it.id, it.account_id, it.family_asset_id, it.transaction_date, it.settlement_date,
-                    it.broker_type_raw, it.canonical_behavior_code, it.quantity, it.price_native,
-                    it.amount_native, it.amount_sek, it.fee_sek, it.tax_sek, it.fx_rate, it.currency,
-                    a.display_name AS account_display_name, a.account_number_masked,
-                    fa.isin AS asset_isin, fa.name AS asset_name
-             FROM investment_transactions it
-             INNER JOIN accounts a ON a.id = it.account_id AND a.family_id = it.family_id
-             LEFT JOIN family_assets fa ON fa.id = it.family_asset_id AND fa.family_id = it.family_id
-             WHERE it.family_id = ? AND it.is_quarantined = 0 AND it.family_asset_id IN ({$ph})
-             ORDER BY it.transaction_date DESC, it.id DESC"
-        );
-        $txStmt->execute(array_merge([$familyId], $treeAssetIds));
-
-        $transactions = array_map(static function (array $r) use ($calc): array {
-            $txId = (int) $r['id'];
-            $run = $calc['tx_running_state'][$txId] ?? [];
-            return [
-                'id'                      => $txId,
-                'account_id'              => (int) $r['account_id'],
-                'account_display_name'    => (string) $r['account_display_name'],
-                'account_number_masked'   => (string) ($r['account_number_masked'] ?? ''),
-                'family_asset_id'         => (int) $r['family_asset_id'],
-                'asset_isin'              => $r['asset_isin'] !== null ? (string) $r['asset_isin'] : null,
-                'asset_name'              => $r['asset_name'] !== null ? (string) $r['asset_name'] : null,
-                'transaction_date'        => (string) $r['transaction_date'],
-                'broker_type_raw'         => (string) $r['broker_type_raw'],
-                'canonical_behavior_code' => (string) $r['canonical_behavior_code'],
-                'quantity'                => DecimalMath::normalize((string) $r['quantity'], 6),
-                'price_native'            => $r['price_native'] !== null ? DecimalMath::normalize((string) $r['price_native'], 2) : null,
-                'amount_sek'              => DecimalMath::normalize((string) $r['amount_sek'], 2),
-                'fee_sek'                 => DecimalMath::normalize((string) $r['fee_sek'], 2),
-                'tax_sek'                 => DecimalMath::normalize((string) $r['tax_sek'], 2),
-                'fx_rate'                 => DecimalMath::normalize((string) $r['fx_rate'], 4),
-                'currency'                => (string) $r['currency'],
-                'quantity_after'          => $run['quantity_after'] ?? '0.000000',
-                'avg_cost_sek_after'      => isset($run['avg_cost_sek_after']) ? DecimalMath::round((string) $run['avg_cost_sek_after'], 2) : '0.00',
-                'realized_pnl_sek'        => $run['realized_pnl_sek'] ?? '0.00',
-            ];
-        }, $txStmt->fetchAll());
-
-        $priceHistory = [];
-        if ($rootAsset['global_asset_id'] !== null) {
-            $pStmt = $this->pdo->prepare(
-                'SELECT price_date, close_price, currency, source
-                 FROM daily_prices
-                 WHERE global_asset_id = :gid
-                 ORDER BY price_date ASC
-                 LIMIT 180'
-            );
-            $pStmt->execute([':gid' => (int) $rootAsset['global_asset_id']]);
-            $priceHistory = array_map(static fn (array $p): array => [
-                'date'        => (string) $p['price_date'],
-                'close_price' => DecimalMath::normalize((string) $p['close_price'], 2),
-                'currency'    => (string) $p['currency'],
-                'source'      => (string) $p['source'],
-            ], $pStmt->fetchAll());
         }
 
         return [
-            'asset' => [
-                'id'              => $rootId,
-                'requested_id'    => $assetId,
-                'global_asset_id' => $rootAsset['global_asset_id'] !== null ? (int) $rootAsset['global_asset_id'] : null,
-                'isin'            => $rootAsset['isin'] !== null ? (string) $rootAsset['isin'] : null,
-                'ticker'          => $rootAsset['ticker'] !== null ? (string) $rootAsset['ticker'] : null,
-                'name'            => (string) $rootAsset['name'],
-                'asset_type'      => (string) $rootAsset['asset_type'],
-                'currency'        => (string) $rootAsset['currency'],
-                'status'          => $isActive ? 'ACTIVE' : 'EXITED',
-                'merged_children' => $childrenByRoot[$rootId] ?? [],
-            ],
-            'summary' => [
-                'quantity'             => $totalQty,
-                'avg_cost_sek'         => $avgCostSek,
-                'cost_basis_sek'       => $totalCost,
-                'current_price_native' => $latestValuation['price_native'],
-                'current_price_sek'    => $latestValuation['price_sek'],
-                'price_date'           => $latestValuation['price_date'],
-                'price_source'         => $latestValuation['price_source'],
-                'market_value_sek'     => $totalMarket,
-                'unrealized_pnl_sek'   => $totalUnreal,
-                'unrealized_pnl_pct'   => $totalUnrealPct,
-                'realized_pnl_sek'     => $totalRealized,
-                'dividends_sek'        => $totalDividends,
-                'fees_sek'             => $totalFees,
-                'taxes_sek'            => $totalTaxes,
-            ],
-            'per_account'   => $perAccount,
-            'price_history' => $priceHistory,
-            'transactions'  => $transactions,
+            'id'                   => $rid,
+            'global_asset_id'      => $gid,
+            'isin'                 => $asset['isin'] !== null ? (string) $asset['isin'] : null,
+            'ticker'               => $asset['ticker'] !== null ? (string) $asset['ticker'] : null,
+            'name'                 => (string) $asset['name'],
+            'asset_type'           => $assetType,
+            'sector_id'            => $asset['sector_id'] !== null ? (int) $asset['sector_id'] : null,
+            'sector_name'          => (string) ($asset['sector_name'] ?? 'Övrigt'),
+            'currency'             => (string) $asset['currency'],
+            'market_mic'           => $asset['market_mic'] !== null ? (string) $asset['market_mic'] : null,
+            'country'              => $asset['country'] !== null ? (string) $asset['country'] : null,
+            'price_symbol'         => $asset['price_symbol'] !== null ? (string) $asset['price_symbol'] : null,
+            'status'               => (string) ($asset['status'] ?? 'ACTIVE'),
+            'underlying_asset_id'  => $uId > 0 ? $uId : null,
+            'exposure_direction'   => $expDir,
+            'underlying_asset'     => $underlying,
+            'linked_certificates'  => $linkedCertsByUnderlying[$rid] ?? [],
+            'quantity'             => '0.000000',
+            'cost_basis_sek'       => '0.00',
+            'avg_cost_sek'         => '0.000000',
+            'current_price_native' => $pricing['price_native'],
+            'current_price_sek'    => $pricing['price_sek'],
+            'price_date'           => $pricing['price_date'],
+            'price_source'         => $pricing['price_source'],
+            'rsi_14'               => $dp['rsi_14'] ?? null,
+            'change_1v_pct'        => $dp['change_1v_pct'] ?? null,
+            'change_1m_pct'        => $dp['change_1m_pct'] ?? null,
+            'market_value_sek'     => '0.00',
+            'unrealized_pnl_sek'   => '0.00',
+            'unrealized_pnl_pct'   => '0.00',
+            'realized_pnl_sek'     => '0.00',
+            'dividends_sek'        => '0.00',
+            'fees_sek'             => '0.00',
+            'taxes_sek'            => '0.00',
+            'merged_child_count'   => count($childrenByRoot[$rid] ?? []),
+            'merged_children'      => $childrenByRoot[$rid] ?? [],
+            'account_ids'          => [],
         ];
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $assets
+     * @return array<int, list<array<string, mixed>>>
+     */
+    private function buildLinkedCertsMap(array $assets): array
+    {
+        $map = [];
+        foreach ($assets as $cid => $a) {
+            $uId = $a['underlying_asset_id'] !== null ? (int) $a['underlying_asset_id'] : 0;
+            if ($uId <= 0) {
+                continue;
+            }
+            $rawDir = strtoupper(trim((string) ($a['exposure_direction'] ?? '')));
+            $dir = in_array($rawDir, ['LONG', 'INVERSE'], true)
+                ? $rawDir
+                : CorporateActionEngine::detectCertificateDirection((string) $a['name']);
+            $map[$uId][] = [
+                'id'                 => $cid,
+                'name'               => (string) $a['name'],
+                'ticker'             => $a['ticker'] !== null ? (string) $a['ticker'] : null,
+                'status'             => (string) ($a['status'] ?? 'ACTIVE'),
+                'exposure_direction' => $dir,
+            ];
+        }
+        return $map;
     }
 
     /**
@@ -546,9 +481,20 @@ final class PortfolioOverviewService
         array $latestFx,
         ?array $snapRow
     ): array {
+        $status = strtoupper((string) ($asset['status'] ?? 'ACTIVE'));
+        if ($status === 'DELISTED_FROZEN') {
+            return [
+                'market_value_sek' => '0.00',
+                'price_native'     => null,
+                'price_sek'        => null,
+                'price_date'       => null,
+                'price_source'     => 'DELISTED_FROZEN',
+            ];
+        }
+
         $globalId = $asset['global_asset_id'] !== null ? (int) $asset['global_asset_id'] : null;
         $assetCcy = strtoupper((string) ($asset['currency'] ?? 'SEK'));
-        $isActive = DecimalMath::compare($qty, '0', 6) > 0;
+        $isActive = $status !== 'INDIRECT_HOLDING' && DecimalMath::compare($qty, CorporateActionEngine::DUST_THRESHOLD, 6) > 0;
 
         $dailyPrice = ($globalId !== null && isset($latestPrices[$globalId]) && DecimalMath::compare((string) $latestPrices[$globalId]['close_price'], '0', 6) > 0)
             ? $latestPrices[$globalId]
@@ -683,15 +629,33 @@ final class PortfolioOverviewService
      */
     private function loadFamilyAssets(int $familyId): array
     {
-        $stmt = $this->pdo->prepare(
-            'SELECT id, global_asset_id, parent_asset_id, isin, ticker, name, asset_type, currency, is_active
-             FROM family_assets
-             WHERE family_id = :fid
-             ORDER BY id ASC'
-        );
+        $hasStatus = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'status');
+        $hasUnder = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'underlying_asset_id');
+        $hasDir = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'exposure_direction');
+        $hasSector = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'sector_id');
+        $hasSectorsTable = $hasSector && CorporateActionEngine::hasTable($this->pdo, 'sectors');
+        $hasMic = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'market_mic');
+        $hasCountry = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'country');
+        $hasPriceSym = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'price_symbol');
+
+        $cols = 'fa.id, fa.global_asset_id, fa.parent_asset_id, fa.isin, fa.ticker, fa.name, fa.asset_type, fa.currency, fa.is_active';
+        $cols .= $hasStatus ? ', fa.status' : ', NULL AS status';
+        $cols .= $hasUnder ? ', fa.underlying_asset_id' : ', NULL AS underlying_asset_id';
+        $cols .= $hasDir ? ', fa.exposure_direction' : ', NULL AS exposure_direction';
+        $cols .= $hasSector ? ', fa.sector_id' : ', NULL AS sector_id';
+        $cols .= $hasSectorsTable ? ", COALESCE(s.name, 'Övrigt') AS sector_name" : ", 'Övrigt' AS sector_name";
+        $cols .= $hasMic ? ', fa.market_mic' : ', NULL AS market_mic';
+        $cols .= $hasCountry ? ', fa.country' : ', NULL AS country';
+        $cols .= $hasPriceSym ? ', fa.price_symbol' : ', NULL AS price_symbol';
+        $join = $hasSectorsTable ? ' LEFT JOIN sectors s ON s.id = fa.sector_id' : '';
+
+        $stmt = $this->pdo->prepare("SELECT {$cols} FROM family_assets fa{$join} WHERE fa.family_id = :fid ORDER BY fa.id ASC");
         $stmt->execute([':fid' => $familyId]);
         $map = [];
         foreach ($stmt->fetchAll() as $r) {
+            if ($r['status'] === null || $r['status'] === '') {
+                $r['status'] = ((int) ($r['is_active'] ?? 1)) === 1 ? 'ACTIVE' : 'EXITED';
+            }
             $map[(int) $r['id']] = $r;
         }
         return $map;
@@ -749,8 +713,16 @@ final class PortfolioOverviewService
      */
     private function loadLatestGlobalPrices(): array
     {
+        $hasRsi = CorporateActionEngine::hasColumn($this->pdo, 'daily_prices', 'rsi_14');
+        $has1v = CorporateActionEngine::hasColumn($this->pdo, 'daily_prices', 'change_1v_pct');
+        $has1m = CorporateActionEngine::hasColumn($this->pdo, 'daily_prices', 'change_1m_pct');
+
+        $extraCols = ($hasRsi ? ', dp.rsi_14' : ', NULL AS rsi_14')
+            . ($has1v ? ', dp.change_1v_pct' : ', NULL AS change_1v_pct')
+            . ($has1m ? ', dp.change_1m_pct' : ', NULL AS change_1m_pct');
+
         $rows = $this->pdo->query(
-            'SELECT dp.global_asset_id, dp.close_price, dp.currency, dp.price_date, dp.source
+            "SELECT dp.global_asset_id, dp.close_price, dp.currency, dp.price_date, dp.source{$extraCols}
              FROM daily_prices dp
              INNER JOIN (
                  SELECT global_asset_id, MAX(price_date) AS max_date
@@ -759,7 +731,7 @@ final class PortfolioOverviewService
                  GROUP BY global_asset_id
              ) latest ON latest.global_asset_id = dp.global_asset_id AND latest.max_date = dp.price_date
              WHERE (dp.close_price + 0) > 0
-             ORDER BY dp.id DESC'
+             ORDER BY dp.id DESC"
         )->fetchAll();
 
         $map = [];
@@ -768,10 +740,13 @@ final class PortfolioOverviewService
             $price = DecimalMath::normalize((string) $r['close_price'], 6);
             if (!isset($map[$gid]) && DecimalMath::compare($price, '0', 6) > 0) {
                 $map[$gid] = [
-                    'close_price' => $price,
-                    'currency'    => (string) $r['currency'],
-                    'price_date'  => (string) $r['price_date'],
-                    'source'      => (string) $r['source'],
+                    'close_price'   => $price,
+                    'currency'      => (string) $r['currency'],
+                    'price_date'    => (string) $r['price_date'],
+                    'source'        => (string) $r['source'],
+                    'rsi_14'        => $r['rsi_14'] !== null ? DecimalMath::normalize((string) $r['rsi_14'], 2) : null,
+                    'change_1v_pct' => $r['change_1v_pct'] !== null ? DecimalMath::normalize((string) $r['change_1v_pct'], 2) : null,
+                    'change_1m_pct' => $r['change_1m_pct'] !== null ? DecimalMath::normalize((string) $r['change_1m_pct'], 2) : null,
                 ];
             }
         }

@@ -339,7 +339,8 @@ final class AvanzaCsvImporter
                             $familyId,
                             $rawIsin !== '' ? $rawIsin : null,
                             $instrumentName !== '' ? $instrumentName : ($rawIsin ?: 'Okänt värdepapper'),
-                            $rawCcy
+                            $rawCcy,
+                            $behaviorCode
                         );
                     }
 
@@ -665,47 +666,84 @@ final class AvanzaCsvImporter
         return ['code' => 'OTHER_FEE_OR_ADJUSTMENT', 'qty' => 0, 'cost' => 0, 'cash' => 1];
     }
 
-    private function resolveOrCreateFamilyAsset(int $familyId, ?string $isin, string $name, string $currency): int
+    private function resolveOrCreateFamilyAsset(int $familyId, ?string $isin, string $name, string $currency, string $behaviorCode = ''): int
     {
         $cleanIsin = $isin !== null && trim($isin) !== '' && trim($isin) !== '-' ? strtoupper(trim($isin)) : null;
         $cleanName = mb_substr(trim($name), 0, 160);
         $cleanCcy = mb_substr(strtoupper(trim($currency)), 0, 3) ?: 'SEK';
+        $hasStatusCol = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'status');
 
         if ($cleanIsin !== null) {
             $find = $this->pdo->prepare(
-                'SELECT id FROM family_assets WHERE family_id = :fid AND isin = :isin ORDER BY id DESC LIMIT 1'
+                'SELECT id' . ($hasStatusCol ? ', status' : '') . ' FROM family_assets WHERE family_id = :fid AND isin = :isin ORDER BY id DESC LIMIT 1'
             );
             $find->execute([':fid' => $familyId, ':isin' => $cleanIsin]);
-            $existing = $find->fetchColumn();
-            if ($existing !== false) {
-                return (int) $existing;
+            $existing = $find->fetch();
+            if (is_array($existing)) {
+                $existingId = (int) $existing['id'];
+                if ($hasStatusCol && strtoupper($behaviorCode) === 'BUY' && strtoupper((string) ($existing['status'] ?? '')) === 'WATCHLIST') {
+                    $this->pdo->prepare("UPDATE family_assets SET status = 'ACTIVE', is_active = 1 WHERE id = :id AND family_id = :fid")
+                        ->execute([':id' => $existingId, ':fid' => $familyId]);
+                }
+                return $existingId;
             }
         } else {
             $findByName = $this->pdo->prepare(
-                'SELECT id FROM family_assets WHERE family_id = :fid AND LOWER(name) = LOWER(:name) ORDER BY id DESC LIMIT 1'
+                'SELECT id' . ($hasStatusCol ? ', status' : '') . ' FROM family_assets WHERE family_id = :fid AND LOWER(name) = LOWER(:name) ORDER BY id DESC LIMIT 1'
             );
             $findByName->execute([':fid' => $familyId, ':name' => $cleanName]);
-            $existing = $findByName->fetchColumn();
-            if ($existing !== false) {
-                return (int) $existing;
+            $existing = $findByName->fetch();
+            if (is_array($existing)) {
+                $existingId = (int) $existing['id'];
+                if ($hasStatusCol && strtoupper($behaviorCode) === 'BUY' && strtoupper((string) ($existing['status'] ?? '')) === 'WATCHLIST') {
+                    $this->pdo->prepare("UPDATE family_assets SET status = 'ACTIVE', is_active = 1 WHERE id = :id AND family_id = :fid")
+                        ->execute([':id' => $existingId, ':fid' => $familyId]);
+                }
+                return $existingId;
             }
+        }
+
+        $isSub = ($cleanIsin !== null && CorporateActionEngine::isCorporateActionSubIsin($cleanIsin))
+            || CorporateActionEngine::isCorporateActionSubName($cleanName)
+            || in_array(strtoupper($behaviorCode), ['RIGHTS_ALLOTMENT', 'RIGHTS_EXERCISE_OUT', 'SUBSCRIPTION_DELIVERY_IN', 'SUBSCRIPTION_PAYMENT_CASH'], true);
+        $assetType = 'STOCK';
+        $exposureDir = null;
+        if ($isSub) {
+            $assetType = 'CORPORATE_ACTION_SUB';
+        } elseif (CorporateActionEngine::isCertificateName($cleanName)) {
+            $assetType = 'CERTIFICATE';
+            $exposureDir = CorporateActionEngine::detectCertificateDirection($cleanName);
+        } elseif (CorporateActionEngine::isEtfName($cleanName)) {
+            $assetType = 'ETF';
+        } elseif (CorporateActionEngine::isFundName($cleanName)) {
+            $assetType = 'FUND';
         }
 
         $globalAssetId = $this->resolveOrCreateGlobalAsset($cleanIsin, $cleanName, $cleanCcy);
 
-        $this->pdo->prepare(
-            "INSERT INTO family_assets (
-                family_id, global_asset_id, isin, name, asset_type, currency, is_active
-             ) VALUES (
-                :fid, :gid, :isin, :name, 'STOCK', :ccy, 1
-             )"
-        )->execute([
-            ':fid'  => $familyId,
-            ':gid'  => $globalAssetId,
-            ':isin' => $cleanIsin,
-            ':name' => $cleanName,
-            ':ccy'  => $cleanCcy,
-        ]);
+        $cols = ['family_id', 'global_asset_id', 'isin', 'name', 'asset_type', 'currency', 'is_active'];
+        $vals = [':fid', ':gid', ':isin', ':name', ':atype', ':ccy', '1'];
+        $params = [
+            ':fid'   => $familyId,
+            ':gid'   => $globalAssetId,
+            ':isin'  => $cleanIsin,
+            ':name'  => $cleanName,
+            ':atype' => $assetType,
+            ':ccy'   => $cleanCcy,
+        ];
+        if ($hasStatusCol) {
+            $cols[] = 'status';
+            $vals[] = ':status';
+            $params[':status'] = 'ACTIVE';
+        }
+        if ($exposureDir !== null && CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'exposure_direction')) {
+            $cols[] = 'exposure_direction';
+            $vals[] = ':edir';
+            $params[':edir'] = $exposureDir;
+        }
+
+        $sql = 'INSERT INTO family_assets (' . implode(', ', $cols) . ') VALUES (' . implode(', ', $vals) . ')';
+        $this->pdo->prepare($sql)->execute($params);
 
         return (int) $this->pdo->lastInsertId();
     }

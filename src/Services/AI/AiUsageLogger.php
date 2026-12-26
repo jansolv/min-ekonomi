@@ -132,6 +132,12 @@ final class AiUsageLogger
             'CHAT_DEEP',
             'REPORT_ANALYSIS',
             'NEWS_SWEEP',
+            'QUARTERLY_REPORT',
+            'REPORT_REWRITE',
+            'ENTITY_DISCOVERY',
+            'DAILY_NEWS_SWEEP',
+            'WEEKLY_NEWSLETTER',
+            'SINGLE_ASSET_ANALYSIS',
         ];
         $wf = strtoupper(trim($workflowType));
         if (!in_array($wf, $allowedTypes, true)) {

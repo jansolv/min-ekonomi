@@ -2,24 +2,53 @@
 
 /**
  * Min Ekonomi — Investeringsportfölj (/investments & /investments/asset/{id})
- * Nordisk Fintech (PC-först >= 1280px, tabular-nums, högerjusterade belopp, ApexCharts mot OMXSPI).
+ * Nordisk Fintech (PC-först >= 1280px, tabular-nums, högerjusterade belopp,
+ * 5-stegs status, certifikatlänkar, MA50/MA200/GAV/RSI(14), köpkandidater).
  */
 window.MinEkonomiInvestments = (() => {
+  const STATUS_META = {
+    ACTIVE: { label: 'Aktiv', pill: 'Aktiva', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+    WATCHLIST: { label: 'Bevakning', pill: 'Bevakning', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
+    INDIRECT_HOLDING: { label: 'Indirekt', pill: 'Indirekta', cls: 'bg-violet-50 text-violet-700 border-violet-200' },
+    EXITED: { label: 'Avslutad', pill: 'Avslutade', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
+    DELISTED_FROZEN: { label: 'Avnoterad', pill: 'Avnoterade', cls: 'bg-rose-50 text-rose-700 border-rose-200' },
+  };
+
   const state = {
     assetId: null,
     loading: false,
     syncing: false,
     accountId: '',
-    includeExited: false,
+    statusFilter: 'ACTIVE', // ACTIVE | WATCHLIST | INDIRECT_HOLDING | EXITED | DELISTED_FROZEN | ALL
     search: '',
+    sortKey: 'market_value_sek',
+    sortDir: 'desc',
     overview: null,
     detail: null,
+    sectors: [],
+    allAssets: [],
     container: null,
     chartInstance: null,
+    chartToggles: {
+      gav: true,
+      ma50: true,
+      ma200: false,
+      trades: true,
+    },
+    assetModal: null, // null | { mode: 'create' | 'edit', asset: obj | null }
   };
 
   function esc(val) {
     return window.MinEkonomiApp.escapeHtml(val);
+  }
+
+  function currentUser() {
+    return window.MinEkonomiApp.getUser();
+  }
+
+  function isAdmin() {
+    const u = currentUser();
+    return u?.family_role === 'FAMILY_ADMIN' || u?.is_system_admin;
   }
 
   function formatKr(value, decimals = 0) {
@@ -41,10 +70,37 @@ window.MinEkonomiInvestments = (() => {
   }
 
   function formatPct(value, decimals = 2) {
-    const num = Number.parseFloat(String(value ?? '0'));
-    if (!Number.isFinite(num)) return '0,00 %';
+    if (value === null || value === undefined || value === '') return '—';
+    const num = Number.parseFloat(String(value));
+    if (!Number.isFinite(num)) return '—';
     const sign = num > 0 ? '+' : (num < 0 ? '\u2212' : '');
     return `${sign}${Math.abs(num).toFixed(decimals).replace('.', ',')} %`;
+  }
+
+  function pctClass(value) {
+    if (value === null || value === undefined || value === '') return 'text-slate-400';
+    const num = Number.parseFloat(String(value));
+    if (!Number.isFinite(num) || num === 0) return 'text-slate-600';
+    return num > 0 ? 'text-emerald-600' : 'text-rose-600';
+  }
+
+  function rsiBadge(value) {
+    if (value === null || value === undefined || value === '') return '<span class="text-slate-400">—</span>';
+    const num = Number.parseFloat(String(value));
+    if (!Number.isFinite(num)) return '<span class="text-slate-400">—</span>';
+    const formatted = num.toFixed(1).replace('.', ',');
+    if (num >= 70) {
+      return `<span class="inline-flex rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-rose-700" title="Överköpt (≥ 70)">${formatted}</span>`;
+    }
+    if (num <= 30) {
+      return `<span class="inline-flex rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-700" title="Översåld (≤ 30)">${formatted}</span>`;
+    }
+    return `<span class="text-xs tabular-nums text-slate-700">${formatted}</span>`;
+  }
+
+  function statusBadge(status) {
+    const m = STATUS_META[status] || { label: status || '—', cls: 'bg-slate-100 text-slate-600 border-slate-200' };
+    return `<span class="inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${m.cls}">${esc(m.label)}</span>`;
   }
 
   function formatQty(value) {
@@ -65,6 +121,22 @@ window.MinEkonomiInvestments = (() => {
       }
       state.chartInstance = null;
     }
+    if (window.MinEkonomiCharts) {
+      window.MinEkonomiCharts.destroyKey('asset_detail_price');
+    }
+  }
+
+  async function ensureModalMeta() {
+    try {
+      const [secRes, astRes] = await Promise.all([
+        window.MinEkonomiApp.apiFetch('/api/admin/sectors.php'),
+        window.MinEkonomiApp.apiFetch('/api/investments/assets.php?status=ALL'),
+      ]);
+      state.sectors = secRes.data?.sectors || [];
+      state.allAssets = astRes.data?.assets || [];
+    } catch {
+      // Fortsätt ändå med befintlig lista
+    }
   }
 
   async function loadView() {
@@ -81,7 +153,10 @@ window.MinEkonomiInvestments = (() => {
       } else {
         const qs = new URLSearchParams();
         if (state.accountId) qs.set('account_id', state.accountId);
-        if (state.includeExited) qs.set('include_exited', '1');
+        qs.set('status', state.statusFilter);
+        if (state.statusFilter === 'ALL' || state.statusFilter === 'EXITED') {
+          qs.set('include_exited', '1');
+        }
         const res = await window.MinEkonomiApp.apiFetch(`/api/investments/overview.php?${qs.toString()}`);
         state.overview = res.data;
         state.detail = null;
@@ -116,6 +191,33 @@ window.MinEkonomiInvestments = (() => {
     }
   }
 
+  function sortHoldings(list) {
+    const key = state.sortKey;
+    const dir = state.sortDir === 'asc' ? 1 : -1;
+    const numericKeys = new Set([
+      'quantity', 'avg_cost_sek', 'current_price_sek', 'market_value_sek',
+      'unrealized_pnl_sek', 'dividends_sek', 'weight_pct',
+      'change_1v_pct', 'change_1m_pct', 'rsi_14',
+    ]);
+
+    return [...list].sort((a, b) => {
+      if (numericKeys.has(key)) {
+        const av = a[key] === null || a[key] === undefined || a[key] === '' ? Number.NEGATIVE_INFINITY : Number.parseFloat(String(a[key]));
+        const bv = b[key] === null || b[key] === undefined || b[key] === '' ? Number.NEGATIVE_INFINITY : Number.parseFloat(String(b[key]));
+        if (av === bv) return String(a.name || '').localeCompare(String(b.name || ''), 'sv');
+        return (av > bv ? 1 : -1) * dir;
+      }
+      return String(a[key] || '').localeCompare(String(b[key] || ''), 'sv') * dir;
+    });
+  }
+
+  function sortTh(label, key, align = 'right') {
+    const active = state.sortKey === key;
+    const arrow = active ? (state.sortDir === 'asc' ? ' ▲' : ' ▼') : '';
+    const alignCls = align === 'left' ? 'text-left' : 'text-right';
+    return `<th class="px-3 py-3 ${alignCls} cursor-pointer select-none hover:text-slate-900 ${active ? 'text-teal-800' : ''}" data-sort-key="${key}">${esc(label)}${arrow}</th>`;
+  }
+
   function render() {
     const c = state.container;
     if (!c) return;
@@ -136,45 +238,59 @@ window.MinEkonomiInvestments = (() => {
     }
 
     if (state.assetId && state.detail) {
-      c.innerHTML = renderAssetDetail(state.detail);
+      c.innerHTML = renderAssetDetail(state.detail) + renderAssetModal();
       bindDetailEvents();
+      bindModalEvents();
       renderDetailChart(state.detail);
       return;
     }
 
-    c.innerHTML = renderOverview(state.overview || {});
+    c.innerHTML = renderOverview(state.overview || {}) + renderAssetModal();
     bindOverviewEvents();
+    bindModalEvents();
     renderOverviewChart(state.overview || {});
   }
 
   function renderOverview(data) {
     const kpis = data.kpis || {};
+    const statusCounts = data.status_counts || {};
     const accounts = data.accounts_matrix || [];
     const rawHoldings = data.holdings || [];
     const q = state.search.trim().toLowerCase();
-    const holdings = rawHoldings.filter((h) => {
+    const filtered = rawHoldings.filter((h) => {
       if (!q) return true;
       return (h.name || '').toLowerCase().includes(q)
         || (h.isin || '').toLowerCase().includes(q)
-        || (h.ticker || '').toLowerCase().includes(q);
+        || (h.ticker || '').toLowerCase().includes(q)
+        || (h.sector_name || '').toLowerCase().includes(q);
     });
+    const holdings = sortHoldings(filtered);
 
     const unrealNum = Number.parseFloat(kpis.unrealized_pnl_sek || '0');
     const unrealCls = unrealNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
     const realNum = Number.parseFloat(kpis.realized_plus_dividends_sek || '0');
     const realCls = realNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
+    const canSync = isAdmin();
 
-    const user = window.MinEkonomiApp.getUser();
-    const canSync = user?.family_role === 'FAMILY_ADMIN' || user?.is_system_admin;
+    const pills = [
+      { key: 'ACTIVE', label: 'Aktiva', count: statusCounts.ACTIVE ?? 0 },
+      { key: 'WATCHLIST', label: 'Bevakning', count: statusCounts.WATCHLIST ?? 0 },
+      { key: 'INDIRECT_HOLDING', label: 'Indirekta', count: statusCounts.INDIRECT_HOLDING ?? 0 },
+      { key: 'EXITED', label: 'Avslutade', count: statusCounts.EXITED ?? 0 },
+      { key: 'DELISTED_FROZEN', label: 'Avnoterade', count: statusCounts.DELISTED_FROZEN ?? 0 },
+      { key: 'ALL', label: 'Alla', count: statusCounts.ALL ?? rawHoldings.length },
+    ];
 
     return `
       <div class="space-y-5">
         <!-- Toppverktyg -->
         <div class="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <p class="text-xs text-slate-500">Endast familjens inkluderade investeringskonton — privata pensionskonton filtreras bort via Avanza Account Gate.</p>
-          </div>
+          <p class="text-xs text-slate-500">Endast familjens inkluderade investeringskonton — privata pensionskonton filtreras bort via Avanza Account Gate.</p>
           <div class="flex items-center gap-2">
+            <button type="button" id="new-watchlist-btn"
+              class="rounded-lg border border-teal-200 bg-teal-50 px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100">
+              + Ny köpkandidat
+            </button>
             <a href="/import" data-spa-link class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
               Importera Avanza CSV
             </a>
@@ -194,19 +310,16 @@ window.MinEkonomiInvestments = (() => {
             <div class="mt-2 text-2xl font-bold tabular-nums text-slate-900">${formatKr(kpis.total_portfolio_value_sek || 0, 0)}</div>
             <div class="mt-1 text-xs tabular-nums text-slate-500">Innehav: ${formatKr(kpis.total_market_value_sek || 0, 0)} · Anskaffat: ${formatKr(kpis.total_cost_basis_sek || 0, 0)}</div>
           </div>
-
           <div class="rounded-xl border border-slate-200 bg-white p-5">
             <div class="text-xs font-medium uppercase tracking-wider text-slate-500">Orealiserat resultat</div>
             <div class="mt-2 text-2xl font-bold tabular-nums ${unrealCls}">${formatSignedKr(kpis.unrealized_pnl_sek || 0, 0)}</div>
             <div class="mt-1 text-xs font-semibold tabular-nums ${unrealCls}">${formatPct(kpis.unrealized_pnl_pct || 0)}</div>
           </div>
-
           <div class="rounded-xl border border-slate-200 bg-white p-5">
             <div class="text-xs font-medium uppercase tracking-wider text-slate-500">Realiserat + Utdelningar</div>
             <div class="mt-2 text-2xl font-bold tabular-nums ${realCls}">${formatSignedKr(kpis.realized_plus_dividends_sek || 0, 0)}</div>
             <div class="mt-1 text-xs tabular-nums text-slate-500">Realiserat: ${formatSignedKr(kpis.realized_pnl_sek || 0, 0)} · Utdelning: ${formatKr(kpis.dividends_sek || 0, 0)}</div>
           </div>
-
           <div class="rounded-xl border border-slate-200 bg-white p-5">
             <div class="text-xs font-medium uppercase tracking-wider text-slate-500">Kontant saldo</div>
             <div class="mt-2 text-2xl font-bold tabular-nums text-slate-900">${formatKr(kpis.cash_balance_sek || 0, 0)}</div>
@@ -260,86 +373,107 @@ window.MinEkonomiInvestments = (() => {
           </div>
 
           <div class="col-span-7 rounded-xl border border-slate-200 bg-white p-5">
-            <div class="flex items-center justify-between mb-2">
-              <div>
-                <h2 class="text-sm font-semibold text-slate-900">Portföljutveckling vs. OMXSPI (Index = 100)</h2>
-                <p class="text-xs text-slate-500">Tidsserie baserad på deterministiska portföljsnapshots och dagliga indexkurser.</p>
-              </div>
+            <div class="mb-2">
+              <h2 class="text-sm font-semibold text-slate-900">Portföljutveckling vs. OMXSPI (Index = 100)</h2>
+              <p class="text-xs text-slate-500">Tidsserie baserad på deterministiska portföljsnapshots och dagliga indexkurser.</p>
             </div>
             <div id="portfolio-omxspi-chart" class="h-64"></div>
           </div>
         </div>
 
-        <!-- Innehavstabell -->
+        <!-- Innehavstabell med statusfilter & kolumnsortering -->
         <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
-          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/70 px-4 py-3">
-            <div class="flex items-center gap-3">
-              <h2 class="text-sm font-semibold text-slate-900">Innehav (<span class="tabular-nums">${holdings.length}</span>)</h2>
-              <input type="text" id="inv-search-input" value="${esc(state.search)}" placeholder="Sök aktie, fond, ISIN…"
-                class="w-64 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs text-slate-900 focus:border-teal-600 focus:outline-none">
-            </div>
-            <div class="flex items-center gap-4">
-              <select id="inv-account-filter" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-teal-600 focus:outline-none">
-                <option value="">Alla familjekonton</option>
-                ${accounts.map((a) => `
-                  <option value="${a.id}" ${String(state.accountId) === String(a.id) ? 'selected' : ''}>
-                    ${esc(a.display_name)}${a.account_number_masked ? ' (' + esc(a.account_number_masked) + ')' : ''}
-                  </option>
-                `).join('')}
-              </select>
-              <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-                <input type="checkbox" id="inv-exited-toggle" ${state.includeExited ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
-                Visa avslutade innehav (EXITED)
-              </label>
+          <div class="border-b border-slate-200 bg-slate-50/70 px-4 py-3 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <div class="flex flex-wrap items-center gap-1.5">
+                ${pills.map((p) => {
+                  const active = state.statusFilter === p.key;
+                  return `
+                    <button type="button" data-status-pill="${p.key}"
+                      class="rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
+                        active
+                          ? 'border-teal-700 bg-teal-700 text-white'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                      }">
+                      ${esc(p.label)} <span class="ml-1 tabular-nums opacity-80">${p.count}</span>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+              <div class="flex items-center gap-2.5">
+                <input type="text" id="inv-search-input" value="${esc(state.search)}" placeholder="Sök bolag, sektor, ISIN…"
+                  class="w-56 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs text-slate-900 focus:border-teal-600 focus:outline-none">
+                <select id="inv-account-filter" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-teal-600 focus:outline-none">
+                  <option value="">Alla familjekonton</option>
+                  ${accounts.map((a) => `
+                    <option value="${a.id}" ${String(state.accountId) === String(a.id) ? 'selected' : ''}>
+                      ${esc(a.display_name)}${a.account_number_masked ? ' (' + esc(a.account_number_masked) + ')' : ''}
+                    </option>
+                  `).join('')}
+                </select>
+              </div>
             </div>
           </div>
 
           ${holdings.length === 0 ? `
             <div class="p-12 text-center">
-              <p class="text-sm font-medium text-slate-700">Inga innehav att visa.</p>
-              <p class="mt-1 text-xs text-slate-500">Importera Avanza <code>transaktioner.csv</code> eller <code>positioner.csv</code> under <a href="/import" data-spa-link class="text-teal-700 underline">Import &amp; Avstämning</a>.</p>
+              <p class="text-sm font-medium text-slate-700">Inga värdepapper i vald kategori.</p>
+              <p class="mt-1 text-xs text-slate-500">Byt filter ovan, lägg till en <button type="button" id="empty-new-watchlist-btn" class="text-teal-700 underline">ny köpkandidat</button> eller importera Avanza CSV.</p>
             </div>
           ` : `
             <div class="overflow-x-auto">
               <table class="min-w-full divide-y divide-slate-200 text-sm">
                 <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
                   <tr>
-                    <th class="px-4 py-3 text-left">Värdepapper</th>
-                    <th class="px-3 py-3 text-right">Antal</th>
-                    <th class="px-3 py-3 text-right">GAV (SEK)</th>
-                    <th class="px-3 py-3 text-right">Senaste kurs</th>
-                    <th class="px-3 py-3 text-right">Marknadsvärde</th>
-                    <th class="px-3 py-3 text-right">Orealiserat</th>
-                    <th class="px-3 py-3 text-right">Utdelning</th>
-                    <th class="px-3 py-3 text-right">Andel</th>
+                    ${sortTh('Värdepapper', 'name', 'left')}
+                    ${sortTh('Antal', 'quantity')}
+                    ${sortTh('GAV', 'avg_cost_sek')}
+                    ${sortTh('Kurs', 'current_price_sek')}
+                    ${sortTh('1V', 'change_1v_pct')}
+                    ${sortTh('1M', 'change_1m_pct')}
+                    ${sortTh('RSI(14)', 'rsi_14')}
+                    ${sortTh('Marknadsvärde', 'market_value_sek')}
+                    ${sortTh('Orealiserat', 'unrealized_pnl_sek')}
+                    ${sortTh('Andel', 'weight_pct')}
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100 bg-white">
                   ${holdings.map((h) => {
-                    const isExited = h.status === 'EXITED';
+                    const isActive = h.status === 'ACTIVE';
+                    const isFrozen = h.status === 'DELISTED_FROZEN';
                     const uNum = Number.parseFloat(h.unrealized_pnl_sek || '0');
                     const uCls = uNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
+                    const linkedCerts = h.linked_certificates || [];
+                    const uAsset = h.underlying_asset || null;
                     return `
-                      <tr data-open-asset="${h.id}" class="cursor-pointer hover:bg-teal-50/40 ${isExited ? 'opacity-65' : ''}">
+                      <tr data-open-asset="${h.id}" class="cursor-pointer hover:bg-teal-50/40 ${h.status === 'EXITED' ? 'opacity-65' : ''}">
                         <td class="px-4 py-3">
-                          <div class="flex items-center gap-2">
+                          <div class="flex flex-wrap items-center gap-1.5">
                             <span class="font-semibold text-slate-900">${esc(h.name)}</span>
-                            ${h.merged_child_count > 0 ? `<span title="Sammanlänkad historik via Parent_Asset_ID" class="rounded-full bg-teal-50 border border-teal-200 px-1.5 py-0.5 text-[10px] font-medium text-teal-800">+${h.merged_child_count} historisk ISIN</span>` : ''}
-                            ${isExited ? '<span class="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">EXITED</span>' : ''}
+                            ${h.status !== 'ACTIVE' ? statusBadge(h.status) : ''}
+                            ${h.exposure_direction ? `<span class="rounded border px-1.5 py-0.5 text-[10px] font-semibold ${h.exposure_direction === 'INVERSE' ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-emerald-200 bg-emerald-50 text-emerald-700'}">${h.exposure_direction === 'INVERSE' ? 'Bear / INVERSE' : 'Bull / LONG'}</span>` : ''}
+                            ${h.merged_child_count > 0 ? `<span title="Sammanlänkad historik via Parent_Asset_ID" class="rounded-full bg-teal-50 border border-teal-200 px-1.5 py-0.5 text-[10px] font-medium text-teal-800">+${h.merged_child_count} ISIN</span>` : ''}
                           </div>
-                          <div class="text-xs text-slate-400 tabular-nums">${esc(h.isin || h.ticker || '—')} · ${esc(h.currency)}</div>
+                          <div class="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-slate-400 tabular-nums">
+                            <span>${esc(h.isin || h.ticker || '—')} · ${esc(h.currency)}</span>
+                            ${h.sector_name ? `<span class="text-slate-500">· ${esc(h.sector_name)}</span>` : ''}
+                            ${uAsset ? `<button type="button" data-jump-asset="${uAsset.id}" class="text-teal-700 hover:underline">↗ ${esc(uAsset.name)}</button>` : ''}
+                            ${linkedCerts.length > 0 ? `<span class="text-violet-700">${linkedCerts.length} certifikat</span>` : ''}
+                          </div>
                         </td>
-                        <td class="px-3 py-3 text-right text-xs font-medium tabular-nums text-slate-800">${formatQty(h.quantity)}</td>
-                        <td class="px-3 py-3 text-right text-xs tabular-nums text-slate-700">${formatKr(h.avg_cost_sek, 2)}</td>
+                        <td class="px-3 py-3 text-right text-xs font-medium tabular-nums text-slate-800">${isActive || isFrozen ? formatQty(h.quantity) : '—'}</td>
+                        <td class="px-3 py-3 text-right text-xs tabular-nums text-slate-700">${isActive ? formatKr(h.avg_cost_sek, 2) : '—'}</td>
                         <td class="px-3 py-3 text-right text-xs tabular-nums text-slate-700">
-                          ${h.current_price_sek ? formatKr(h.current_price_sek, 2) : '<span class="text-slate-400">—</span>'}
+                          ${isFrozen ? '<span class="text-rose-600 font-semibold">0,00 kr</span>' : (h.current_price_sek ? formatKr(h.current_price_sek, 2) : '<span class="text-slate-400">—</span>')}
                         </td>
-                        <td class="px-3 py-3 text-right font-semibold tabular-nums text-slate-900">${formatKr(h.market_value_sek, 0)}</td>
-                        <td class="px-3 py-3 text-right text-xs font-semibold tabular-nums ${isExited ? 'text-slate-400' : uCls}">
-                          ${isExited ? '—' : `${formatSignedKr(h.unrealized_pnl_sek, 0)}<div class="text-[11px]">${formatPct(h.unrealized_pnl_pct)}</div>`}
+                        <td class="px-3 py-3 text-right text-xs font-medium tabular-nums ${pctClass(h.change_1v_pct)}">${formatPct(h.change_1v_pct, 1)}</td>
+                        <td class="px-3 py-3 text-right text-xs font-medium tabular-nums ${pctClass(h.change_1m_pct)}">${formatPct(h.change_1m_pct, 1)}</td>
+                        <td class="px-3 py-3 text-right">${rsiBadge(h.rsi_14)}</td>
+                        <td class="px-3 py-3 text-right font-semibold tabular-nums text-slate-900">${isFrozen ? '0 kr' : (isActive ? formatKr(h.market_value_sek, 0) : '—')}</td>
+                        <td class="px-3 py-3 text-right text-xs font-semibold tabular-nums ${!isActive ? 'text-slate-400' : uCls}">
+                          ${!isActive ? '—' : `${formatSignedKr(h.unrealized_pnl_sek, 0)}<div class="text-[11px]">${formatPct(h.unrealized_pnl_pct)}</div>`}
                         </td>
-                        <td class="px-3 py-3 text-right text-xs tabular-nums text-slate-700">${formatKr(h.dividends_sek, 0)}</td>
-                        <td class="px-3 py-3 text-right text-xs tabular-nums text-slate-500">${esc(String(h.weight_pct).replace('.', ','))} %</td>
+                        <td class="px-3 py-3 text-right text-xs tabular-nums text-slate-500">${isActive ? `${esc(String(h.weight_pct).replace('.', ','))} %` : '—'}</td>
                       </tr>
                     `;
                   }).join('')}
@@ -355,31 +489,109 @@ window.MinEkonomiInvestments = (() => {
   function renderAssetDetail(detail) {
     const a = detail.asset || {};
     const s = detail.summary || {};
+    const ind = s.indicators || {};
     const txs = detail.transactions || [];
     const perAcc = detail.per_account || [];
     const merged = a.merged_children || [];
+    const switcher = detail.switcher_assets || [];
+    const linkedCerts = a.linked_certificates || [];
+    const uAsset = a.underlying_asset || null;
+    const range52w = ind.range_52w || null;
 
     const uNum = Number.parseFloat(s.unrealized_pnl_sek || '0');
     const uCls = uNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
     const rNum = Number.parseFloat(s.realized_pnl_sek || '0');
     const rCls = rNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
+    const canEdit = isAdmin() || (a.status === 'WATCHLIST' && Number(a.tx_count || 0) === 0);
+    const canDelete = (isAdmin() || a.status === 'WATCHLIST') && Number(a.tx_count || 0) === 0;
+
+    // Gruppera switcher per status
+    const groups = ['ACTIVE', 'INDIRECT_HOLDING', 'WATCHLIST', 'EXITED', 'DELISTED_FROZEN'];
+    const switcherHtml = groups.map((g) => {
+      const items = switcher.filter((x) => x.status === g);
+      if (items.length === 0) return '';
+      const meta = STATUS_META[g] || { pill: g };
+      return `<optgroup label="${esc(meta.pill)}">${items.map((x) =>
+        `<option value="${x.id}" ${Number(x.id) === Number(a.id) ? 'selected' : ''}>${esc(x.name)}${x.ticker ? ' (' + esc(x.ticker) + ')' : ''}</option>`
+      ).join('')}</optgroup>`;
+    }).join('');
 
     return `
       <div class="space-y-5">
-        <div class="flex flex-wrap items-center justify-between gap-3">
+        <!-- Header & Asset-switcher -->
+        <div class="flex flex-wrap items-start justify-between gap-4">
           <div>
             <a href="/investments" data-spa-link class="inline-flex items-center gap-1.5 text-xs font-semibold text-teal-700 hover:text-teal-900">
               ← Tillbaka till Investeringsportfölj
             </a>
-            <div class="mt-1.5 flex items-center gap-2.5">
+            <div class="mt-1.5 flex flex-wrap items-center gap-2.5">
               <h2 class="text-xl font-bold text-slate-900">${esc(a.name)}</h2>
-              <span class="rounded-full px-2.5 py-0.5 text-xs font-semibold ${a.status === 'ACTIVE' ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-slate-100 text-slate-600 border border-slate-200'}">${esc(a.status)}</span>
+              ${statusBadge(a.status)}
+              ${a.exposure_direction ? `<span class="rounded-full border px-2.5 py-0.5 text-xs font-semibold ${a.exposure_direction === 'INVERSE' ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-emerald-200 bg-emerald-50 text-emerald-700'}">${a.exposure_direction === 'INVERSE' ? 'Bear / INVERSE' : 'Bull / LONG'}</span>` : ''}
             </div>
             <p class="mt-0.5 text-xs text-slate-500 tabular-nums">
-              ISIN: ${esc(a.isin || '—')} · Valuta: ${esc(a.currency || 'SEK')}
+              ISIN: ${esc(a.isin || '—')} · Sektor: ${esc(a.sector_name || 'Övrigt')} · Valuta: ${esc(a.currency || 'SEK')}
+              ${a.country ? ` · Land: ${esc(a.country)}` : ''}
+              ${a.price_symbol ? ` · Symbol: <code>${esc(a.price_symbol)}</code>` : ''}
               ${merged.length > 0 ? ` · Sammanlänkad med: ${merged.map((m) => esc(m.isin || m.name)).join(', ')}` : ''}
             </p>
           </div>
+          <div class="flex flex-wrap items-center gap-2">
+            ${switcher.length > 1 ? `
+              <select id="asset-switcher-select" class="max-w-[260px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 focus:border-teal-600 focus:outline-none">
+                ${switcherHtml}
+              </select>
+            ` : ''}
+            ${canEdit ? `
+              <button type="button" id="edit-detail-asset-btn" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                Redigera
+              </button>
+            ` : ''}
+            ${canDelete ? `
+              <button type="button" id="delete-detail-asset-btn" class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100">
+                Ta bort
+              </button>
+            ` : ''}
+          </div>
+        </div>
+
+        <!-- Indikator-pills: 1D, 1V, 1M, YTD, RSI(14), 52V-spann -->
+        <div class="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
+          <div class="flex items-center gap-1.5 text-xs">
+            <span class="text-slate-500">1D</span>
+            <span class="font-semibold tabular-nums ${pctClass(ind.change_1d_pct)}">${formatPct(ind.change_1d_pct, 2)}</span>
+          </div>
+          <span class="text-slate-200">|</span>
+          <div class="flex items-center gap-1.5 text-xs">
+            <span class="text-slate-500">1V</span>
+            <span class="font-semibold tabular-nums ${pctClass(ind.change_1v_pct)}">${formatPct(ind.change_1v_pct, 2)}</span>
+          </div>
+          <span class="text-slate-200">|</span>
+          <div class="flex items-center gap-1.5 text-xs">
+            <span class="text-slate-500">1M</span>
+            <span class="font-semibold tabular-nums ${pctClass(ind.change_1m_pct)}">${formatPct(ind.change_1m_pct, 2)}</span>
+          </div>
+          <span class="text-slate-200">|</span>
+          <div class="flex items-center gap-1.5 text-xs">
+            <span class="text-slate-500">I år</span>
+            <span class="font-semibold tabular-nums ${pctClass(ind.change_ytd_pct)}">${formatPct(ind.change_ytd_pct, 2)}</span>
+          </div>
+          <span class="text-slate-200">|</span>
+          <div class="flex items-center gap-1.5 text-xs">
+            <span class="text-slate-500">RSI(14)</span>
+            ${rsiBadge(ind.rsi_14)}
+          </div>
+          ${range52w ? `
+            <span class="text-slate-200">|</span>
+            <div class="flex items-center gap-2 text-xs min-w-[230px]">
+              <span class="text-slate-500 whitespace-nowrap">52V-spann</span>
+              <span class="tabular-nums text-slate-600">${esc(String(range52w.low).replace('.', ','))}</span>
+              <div class="relative h-2 w-24 rounded-full bg-slate-200">
+                <div class="absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-teal-700 shadow" style="left: ${Math.max(0, Math.min(100, Number(range52w.position_pct || 50)))}%"></div>
+              </div>
+              <span class="tabular-nums text-slate-600">${esc(String(range52w.high).replace('.', ','))}</span>
+            </div>
+          ` : ''}
         </div>
 
         <!-- Nyckeltal -->
@@ -391,7 +603,7 @@ window.MinEkonomiInvestments = (() => {
           </div>
           <div class="rounded-xl border border-slate-200 bg-white p-4">
             <div class="text-[11px] font-medium uppercase tracking-wider text-slate-500">Marknadsvärde</div>
-            <div class="mt-1.5 text-xl font-bold tabular-nums text-slate-900">${formatKr(s.market_value_sek, 0)}</div>
+            <div class="mt-1.5 text-xl font-bold tabular-nums text-slate-900">${a.status === 'DELISTED_FROZEN' ? '0 kr' : formatKr(s.market_value_sek, 0)}</div>
             <div class="mt-0.5 text-xs tabular-nums text-slate-500">Kurs: ${s.current_price_sek ? formatKr(s.current_price_sek, 2) : '—'}</div>
           </div>
           <div class="rounded-xl border border-slate-200 bg-white p-4">
@@ -411,27 +623,77 @@ window.MinEkonomiInvestments = (() => {
           </div>
         </div>
 
-        <!-- Kurshistorik + Per konto -->
+        <!-- Kurshistorik + Högerkolumn -->
         <div class="grid grid-cols-12 gap-5">
-          <div class="col-span-7 rounded-xl border border-slate-200 bg-white p-5">
-            <h3 class="text-sm font-semibold text-slate-900 mb-2">Kurshistorik (${esc(a.currency || 'SEK')})</h3>
-            <div id="asset-price-chart" class="h-56"></div>
+          <div class="col-span-8 rounded-xl border border-slate-200 bg-white p-5">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <h3 class="text-sm font-semibold text-slate-900">Kurshistorik (${esc(a.currency || 'SEK')})</h3>
+              <div class="flex flex-wrap items-center gap-3 text-xs">
+                <label class="inline-flex items-center gap-1.5 cursor-pointer text-slate-700">
+                  <input type="checkbox" data-chart-toggle="gav" ${state.chartToggles.gav ? 'checked' : ''} class="rounded border-slate-300 text-slate-700"> GAV
+                </label>
+                <label class="inline-flex items-center gap-1.5 cursor-pointer text-blue-700">
+                  <input type="checkbox" data-chart-toggle="ma50" ${state.chartToggles.ma50 ? 'checked' : ''} class="rounded border-slate-300 text-blue-600"> MA50
+                </label>
+                <label class="inline-flex items-center gap-1.5 cursor-pointer text-amber-700">
+                  <input type="checkbox" data-chart-toggle="ma200" ${state.chartToggles.ma200 ? 'checked' : ''} class="rounded border-slate-300 text-amber-600"> MA200
+                </label>
+                <label class="inline-flex items-center gap-1.5 cursor-pointer text-emerald-700">
+                  <input type="checkbox" data-chart-toggle="trades" ${state.chartToggles.trades ? 'checked' : ''} class="rounded border-slate-300 text-emerald-600"> Köp/Sälj
+                </label>
+              </div>
+            </div>
+            <div id="asset-price-chart" class="h-72"></div>
           </div>
-          <div class="col-span-5 rounded-xl border border-slate-200 bg-white p-5">
-            <h3 class="text-sm font-semibold text-slate-900 mb-3">Fördelning per familjekonto</h3>
-            <div class="space-y-2">
-              ${perAcc.map((pa) => `
-                <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs">
-                  <div class="flex items-center justify-between font-semibold text-slate-900">
-                    <span>${esc(pa.display_name)} (${esc(pa.account_number_masked)})</span>
-                    <span class="tabular-nums">${formatKr(pa.market_value_sek, 0)}</span>
-                  </div>
-                  <div class="mt-1 flex justify-between text-slate-500 tabular-nums">
-                    <span>Antal: ${formatQty(pa.quantity)} · GAV ${formatKr(pa.avg_cost_sek, 2)}</span>
-                    <span>Utdelning: ${formatKr(pa.dividends_sek, 0)}</span>
-                  </div>
+
+          <div class="col-span-4 space-y-4">
+            ${uAsset ? `
+              <div class="rounded-xl border border-violet-200 bg-violet-50/50 p-4">
+                <div class="text-[11px] font-semibold uppercase tracking-wider text-violet-700">Underliggande bolag</div>
+                <button type="button" data-jump-asset="${uAsset.id}" class="mt-1 text-sm font-bold text-slate-900 hover:text-teal-700 hover:underline">
+                  ${esc(uAsset.name)} →
+                </button>
+                <div class="mt-0.5 text-xs text-slate-600 tabular-nums">${esc(uAsset.isin || uAsset.ticker || '—')} · ${esc(uAsset.status)}</div>
+                <p class="mt-2 text-[11px] text-slate-500">Räknas inte dubbelt i familjens totala portföljvärde.</p>
+              </div>
+            ` : ''}
+
+            ${linkedCerts.length > 0 ? `
+              <div class="rounded-xl border border-slate-200 bg-white p-4">
+                <h3 class="text-sm font-semibold text-slate-900 mb-2">Länkade certifikat (${linkedCerts.length})</h3>
+                <div class="space-y-2">
+                  ${linkedCerts.map((lc) => `
+                    <button type="button" data-jump-asset="${lc.id}" class="w-full rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 text-left hover:bg-teal-50/40">
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="text-xs font-semibold text-slate-900">${esc(lc.name)}</span>
+                        <span class="rounded border px-1.5 py-0.5 text-[10px] font-semibold ${lc.exposure_direction === 'INVERSE' ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-emerald-200 bg-emerald-50 text-emerald-700'}">${esc(lc.exposure_direction)}</span>
+                      </div>
+                      <div class="mt-1 flex justify-between text-[11px] text-slate-500 tabular-nums">
+                        <span>Antal: ${formatQty(lc.quantity)}</span>
+                        <span>${formatKr(lc.market_value_sek, 0)}</span>
+                      </div>
+                    </button>
+                  `).join('')}
                 </div>
-              `).join('') || '<div class="text-xs text-slate-400">Ingen kontodata.</div>'}
+              </div>
+            ` : ''}
+
+            <div class="rounded-xl border border-slate-200 bg-white p-4">
+              <h3 class="text-sm font-semibold text-slate-900 mb-2.5">Fördelning per familjekonto</h3>
+              <div class="space-y-2">
+                ${perAcc.map((pa) => `
+                  <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 text-xs">
+                    <div class="flex items-center justify-between font-semibold text-slate-900">
+                      <span>${esc(pa.display_name)} (${esc(pa.account_number_masked)})</span>
+                      <span class="tabular-nums">${formatKr(pa.market_value_sek, 0)}</span>
+                    </div>
+                    <div class="mt-1 flex justify-between text-slate-500 tabular-nums">
+                      <span>Antal: ${formatQty(pa.quantity)} · GAV ${formatKr(pa.avg_cost_sek, 2)}</span>
+                      <span>Utdelning: ${formatKr(pa.dividends_sek, 0)}</span>
+                    </div>
+                  </div>
+                `).join('') || '<div class="text-xs text-slate-400">Ingen kontodata (bevakning eller indirekt exponering).</div>'}
+              </div>
             </div>
           </div>
         </div>
@@ -441,45 +703,139 @@ window.MinEkonomiInvestments = (() => {
           <div class="border-b border-slate-200 bg-slate-50/70 px-4 py-3">
             <h3 class="text-sm font-semibold text-slate-900">Transaktioner &amp; Corporate Actions (${txs.length} st)</h3>
           </div>
-          <div class="overflow-x-auto">
-            <table class="min-w-full divide-y divide-slate-200 text-xs">
-              <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th class="px-4 py-2.5 text-left">Datum</th>
-                  <th class="px-3 py-2.5 text-left">Konto</th>
-                  <th class="px-3 py-2.5 text-left">Typ / Beteende</th>
-                  <th class="px-3 py-2.5 text-right">Antal</th>
-                  <th class="px-3 py-2.5 text-right">Belopp (SEK)</th>
-                  <th class="px-3 py-2.5 text-right">Antal efter</th>
-                  <th class="px-3 py-2.5 text-right">GAV efter</th>
-                  <th class="px-4 py-2.5 text-right">Realiserat</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-slate-100">
-                ${txs.map((t) => {
-                  const rVal = Number.parseFloat(t.realized_pnl_sek || '0');
-                  return `
-                    <tr class="hover:bg-slate-50/70">
-                      <td class="px-4 py-2.5 tabular-nums text-slate-600">${esc(t.transaction_date)}</td>
-                      <td class="px-3 py-2.5 text-slate-700">${esc(t.account_display_name)} <span class="text-slate-400 tabular-nums">(${esc(t.account_number_masked)})</span></td>
-                      <td class="px-3 py-2.5">
-                        <span class="font-semibold text-slate-900">${esc(t.broker_type_raw)}</span>
-                        <span class="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">${esc(t.canonical_behavior_code)}</span>
-                        ${t.asset_isin && t.asset_isin !== a.isin ? `<div class="text-[10px] text-teal-700">Tidigare ISIN: ${esc(t.asset_isin)}</div>` : ''}
-                      </td>
-                      <td class="px-3 py-2.5 text-right tabular-nums text-slate-800">${formatQty(t.quantity)}</td>
-                      <td class="px-3 py-2.5 text-right font-medium tabular-nums text-slate-900">${formatKr(t.amount_sek, 2)}</td>
-                      <td class="px-3 py-2.5 text-right tabular-nums text-slate-600">${formatQty(t.quantity_after)}</td>
-                      <td class="px-3 py-2.5 text-right tabular-nums text-slate-700">${formatKr(t.avg_cost_sek_after, 2)}</td>
-                      <td class="px-4 py-2.5 text-right font-semibold tabular-nums ${rVal > 0 ? 'text-emerald-600' : (rVal < 0 ? 'text-rose-600' : 'text-slate-400')}">
-                        ${rVal !== 0 ? formatSignedKr(t.realized_pnl_sek, 2) : '—'}
-                      </td>
-                    </tr>
-                  `;
-                }).join('')}
-              </tbody>
-            </table>
+          ${txs.length === 0 ? `
+            <div class="p-8 text-center text-xs text-slate-400">Inga importerade transaktioner kopplade till detta värdepapper.</div>
+          ` : `
+            <div class="overflow-x-auto">
+              <table class="min-w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th class="px-4 py-2.5 text-left">Datum</th>
+                    <th class="px-3 py-2.5 text-left">Konto</th>
+                    <th class="px-3 py-2.5 text-left">Typ / Beteende</th>
+                    <th class="px-3 py-2.5 text-right">Antal</th>
+                    <th class="px-3 py-2.5 text-right">Belopp (SEK)</th>
+                    <th class="px-3 py-2.5 text-right">Antal efter</th>
+                    <th class="px-3 py-2.5 text-right">GAV efter</th>
+                    <th class="px-4 py-2.5 text-right">Realiserat</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100">
+                  ${txs.map((t) => {
+                    const rVal = Number.parseFloat(t.realized_pnl_sek || '0');
+                    return `
+                      <tr class="hover:bg-slate-50/70">
+                        <td class="px-4 py-2.5 tabular-nums text-slate-600">${esc(t.transaction_date)}</td>
+                        <td class="px-3 py-2.5 text-slate-700">${esc(t.account_display_name)} <span class="text-slate-400 tabular-nums">(${esc(t.account_number_masked)})</span></td>
+                        <td class="px-3 py-2.5">
+                          <span class="font-semibold text-slate-900">${esc(t.broker_type_raw)}</span>
+                          <span class="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">${esc(t.canonical_behavior_code)}</span>
+                          ${t.asset_isin && t.asset_isin !== a.isin ? `<div class="text-[10px] text-teal-700">Tidigare ISIN: ${esc(t.asset_isin)}</div>` : ''}
+                        </td>
+                        <td class="px-3 py-2.5 text-right tabular-nums text-slate-800">${formatQty(t.quantity)}</td>
+                        <td class="px-3 py-2.5 text-right font-medium tabular-nums text-slate-900">${formatKr(t.amount_sek, 2)}</td>
+                        <td class="px-3 py-2.5 text-right tabular-nums text-slate-600">${formatQty(t.quantity_after)}</td>
+                        <td class="px-3 py-2.5 text-right tabular-nums text-slate-700">${formatKr(t.avg_cost_sek_after, 2)}</td>
+                        <td class="px-4 py-2.5 text-right font-semibold tabular-nums ${rVal > 0 ? 'text-emerald-600' : (rVal < 0 ? 'text-rose-600' : 'text-slate-400')}">
+                          ${rVal !== 0 ? formatSignedKr(t.realized_pnl_sek, 2) : '—'}
+                        </td>
+                      </tr>
+                    `;
+                  }).join('')}
+                </tbody>
+              </table>
+            </div>
+          `}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderAssetModal() {
+    if (!state.assetModal) return '';
+    const isEdit = state.assetModal.mode === 'edit';
+    const a = state.assetModal.asset || {};
+    const admin = isAdmin();
+    const lockWatchlist = !admin;
+
+    return `
+      <div class="fixed inset-0 z-40 flex items-center justify-center drawer-backdrop p-4">
+        <div class="w-full max-w-xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div class="flex items-center justify-between">
+            <h3 class="text-base font-semibold text-slate-900">${isEdit ? 'Redigera värdepapper' : 'Ny köpkandidat / Värdepapper'}</h3>
+            <button type="button" data-close-inv-modal class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700">✕</button>
           </div>
+          <form id="inv-asset-form" class="mt-4 space-y-3">
+            <input type="hidden" name="id" value="${a.id || ''}">
+            <div class="grid grid-cols-2 gap-3">
+              <div class="col-span-2">
+                <label class="block text-xs font-medium text-slate-600">Namn *</label>
+                <input type="text" name="name" required value="${esc(a.name || '')}" placeholder="t.ex. Evolution AB" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">ISIN (12 tecken, valfri)</label>
+                <input type="text" name="isin" maxlength="12" ${isEdit ? 'readonly' : ''} value="${esc(a.isin || '')}" placeholder="SE0012673267" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm uppercase tabular-nums ${isEdit ? 'bg-slate-50 text-slate-500' : ''}">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Ticker</label>
+                <input type="text" name="ticker" value="${esc(a.ticker || '')}" placeholder="EVO" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm uppercase">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Typ</label>
+                <select name="asset_type" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                  ${['STOCK', 'FUND', 'ETF', 'CERTIFICATE', 'BOND', 'OTHER'].map((t) =>
+                    `<option value="${t}" ${(a.asset_type || 'STOCK') === t ? 'selected' : ''}>${t}</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Status</label>
+                <select name="status" ${lockWatchlist ? 'disabled' : ''} class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm disabled:bg-slate-50">
+                  ${Object.entries(STATUS_META).map(([k, m]) =>
+                    `<option value="${k}" ${(a.status || 'WATCHLIST') === k ? 'selected' : ''}>${esc(m.label)} (${k})</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Valuta</label>
+                <input type="text" name="currency" maxlength="3" required value="${esc(a.currency || 'SEK')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm uppercase tabular-nums">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Land</label>
+                <input type="text" name="country" value="${esc(a.country || '')}" placeholder="Sverige" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Sektor</label>
+                <select name="sector_id" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                  <option value="">Ingen / Övrigt</option>
+                  ${state.sectors.map((sec) =>
+                    `<option value="${sec.id}" ${Number(a.sector_id) === Number(sec.id) ? 'selected' : ''}>${esc(sec.name)}</option>`
+                  ).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Kurssymbol</label>
+                <input type="text" name="price_symbol" value="${esc(a.price_symbol || '')}" placeholder="STO:EVO eller AVANZA:947022" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+                <p class="mt-0.5 text-[10px] text-slate-400">T.ex. <code>STO:BOL</code>, <code>NASDAQ:FLEX</code>, <code>005930.KS</code>, <code>AVANZA:&lt;id&gt;</code></p>
+              </div>
+              ${admin ? `
+                <div class="col-span-2">
+                  <label class="block text-xs font-medium text-slate-600">Underliggande bolag (för certifikat)</label>
+                  <select name="underlying_asset_id" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                    <option value="">Ingen koppling</option>
+                    ${state.allAssets.filter((x) => Number(x.id) !== Number(a.id)).map((x) =>
+                      `<option value="${x.id}" ${Number(a.underlying_asset_id) === Number(x.id) ? 'selected' : ''}>${esc(x.name)} (${esc(x.status)})</option>`
+                    ).join('')}
+                  </select>
+                </div>
+              ` : ''}
+            </div>
+            ${lockWatchlist ? '<p class="text-[11px] text-slate-500">Som familjemedlem kan du skapa och ändra bevakningskandidater (<code>WATCHLIST</code>) utan transaktioner.</p>' : ''}
+            <div class="flex justify-end gap-2 pt-3 border-t border-slate-100">
+              <button type="button" data-close-inv-modal class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
+              <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">Spara</button>
+            </div>
+          </form>
         </div>
       </div>
     `;
@@ -515,22 +871,35 @@ window.MinEkonomiInvestments = (() => {
     const el = document.getElementById('asset-price-chart');
     if (!el) return;
     const hist = detail.price_history || [];
-    if (hist.length === 0 || typeof window.ApexCharts === 'undefined') {
-      el.innerHTML = '<div class="flex h-full items-center justify-center text-xs text-slate-400">Ingen kurshistorik lagrad ännu.</div>';
+    if (hist.length === 0) {
+      el.innerHTML = '<div class="flex h-full items-center justify-center text-xs text-slate-400">Ingen kurshistorik lagrad ännu. Kör 90d backfill i Admin → Investeringsregister &amp; Sektorer.</div>';
       return;
     }
 
-    state.chartInstance = new window.ApexCharts(el, {
-      chart: { type: 'area', height: 220, toolbar: { show: false }, fontFamily: 'Inter, sans-serif' },
-      series: [{ name: detail.asset?.name || 'Kurs', data: hist.map((p) => Number.parseFloat(p.close_price)) }],
-      colors: ['#0F766E'],
-      fill: { type: 'gradient', gradient: { opacityFrom: 0.28, opacityTo: 0.02 } },
-      stroke: { width: 2, curve: 'smooth' },
-      xaxis: { categories: hist.map((p) => p.date), labels: { style: { fontSize: '11px', colors: '#64748B' } } },
-      yaxis: { labels: { formatter: (v) => `${Number(v).toFixed(2)}`, style: { fontSize: '11px', colors: '#64748B' } } },
-      grid: { borderColor: '#E2E8F0', strokeDashArray: 4 },
-    });
-    state.chartInstance.render();
+    const avgCostNative = (() => {
+      const avgSek = Number.parseFloat(detail.summary?.avg_cost_sek || '0');
+      const curSek = Number.parseFloat(detail.summary?.current_price_sek || '0');
+      const curNat = Number.parseFloat(detail.summary?.current_price_native || '0');
+      if (avgSek <= 0) return 0;
+      if (String(detail.asset?.currency || 'SEK') === 'SEK') return avgSek;
+      if (curSek > 0 && curNat > 0) return (avgSek / curSek) * curNat;
+      return 0;
+    })();
+
+    if (window.MinEkonomiCharts?.renderAssetDetailChart) {
+      state.chartInstance = window.MinEkonomiCharts.renderAssetDetailChart(el, {
+        points: hist,
+        ma50Series: detail.ma50_series || [],
+        ma200Series: detail.ma200_series || [],
+        currency: detail.asset?.currency || 'SEK',
+        showGav: state.chartToggles.gav && detail.asset?.status === 'ACTIVE',
+        gavValue: avgCostNative,
+        showMa50: state.chartToggles.ma50,
+        showMa200: state.chartToggles.ma200,
+        showTrades: state.chartToggles.trades,
+        tradeMarkers: detail.trade_markers || [],
+      });
+    }
   }
 
   function bindOverviewEvents() {
@@ -538,6 +907,14 @@ window.MinEkonomiInvestments = (() => {
     if (!c) return;
 
     document.getElementById('sync-prices-btn')?.addEventListener('click', syncPrices);
+
+    const openCreateModal = async () => {
+      await ensureModalMeta();
+      state.assetModal = { mode: 'create', asset: { status: 'WATCHLIST', asset_type: 'STOCK', currency: 'SEK' } };
+      render();
+    };
+    document.getElementById('new-watchlist-btn')?.addEventListener('click', openCreateModal);
+    document.getElementById('empty-new-watchlist-btn')?.addEventListener('click', openCreateModal);
 
     document.getElementById('clear-acc-filter-btn')?.addEventListener('click', () => {
       state.accountId = '';
@@ -552,13 +929,29 @@ window.MinEkonomiInvestments = (() => {
       });
     });
 
-    document.getElementById('inv-account-filter')?.addEventListener('change', (e) => {
-      state.accountId = e.target.value;
-      loadView();
+    c.querySelectorAll('[data-status-pill]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.statusFilter = btn.getAttribute('data-status-pill') || 'ACTIVE';
+        loadView();
+      });
     });
 
-    document.getElementById('inv-exited-toggle')?.addEventListener('change', (e) => {
-      state.includeExited = e.target.checked;
+    c.querySelectorAll('[data-sort-key]').forEach((th) => {
+      th.addEventListener('click', () => {
+        const key = th.getAttribute('data-sort-key');
+        if (!key) return;
+        if (state.sortKey === key) {
+          state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
+        } else {
+          state.sortKey = key;
+          state.sortDir = key === 'name' ? 'asc' : 'desc';
+        }
+        render();
+      });
+    });
+
+    document.getElementById('inv-account-filter')?.addEventListener('change', (e) => {
+      state.accountId = e.target.value;
       loadView();
     });
 
@@ -572,18 +965,116 @@ window.MinEkonomiInvestments = (() => {
       }
     });
 
+    c.querySelectorAll('[data-jump-asset]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const aid = btn.getAttribute('data-jump-asset');
+        if (aid) window.MinEkonomiApp.navigate(`/investments/asset/${aid}`);
+      });
+    });
+
     c.querySelectorAll('[data-open-asset]').forEach((row) => {
       row.addEventListener('click', () => {
         const aid = row.getAttribute('data-open-asset');
-        if (aid) {
-          window.MinEkonomiApp.navigate(`/investments/asset/${aid}`);
-        }
+        if (aid) window.MinEkonomiApp.navigate(`/investments/asset/${aid}`);
       });
     });
   }
 
   function bindDetailEvents() {
-    // Navigationslänkar hanteras av data-spa-link i app.js
+    const c = state.container;
+    if (!c) return;
+
+    document.getElementById('asset-switcher-select')?.addEventListener('change', (e) => {
+      const nextId = e.target.value;
+      if (nextId) window.MinEkonomiApp.navigate(`/investments/asset/${nextId}`);
+    });
+
+    c.querySelectorAll('[data-chart-toggle]').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const k = chk.getAttribute('data-chart-toggle');
+        if (k && k in state.chartToggles) {
+          state.chartToggles[k] = chk.checked;
+          renderDetailChart(state.detail);
+        }
+      });
+    });
+
+    c.querySelectorAll('[data-jump-asset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const aid = btn.getAttribute('data-jump-asset');
+        if (aid) window.MinEkonomiApp.navigate(`/investments/asset/${aid}`);
+      });
+    });
+
+    document.getElementById('edit-detail-asset-btn')?.addEventListener('click', async () => {
+      await ensureModalMeta();
+      state.assetModal = { mode: 'edit', asset: { ...(state.detail?.asset || {}) } };
+      render();
+    });
+
+    document.getElementById('delete-detail-asset-btn')?.addEventListener('click', async () => {
+      const a = state.detail?.asset;
+      if (!a) return;
+      if (!window.confirm(`Vill du ta bort "${a.name}" från familjens register?`)) return;
+      try {
+        await window.MinEkonomiApp.apiFetch(`/api/investments/assets.php?id=${a.id}`, { method: 'DELETE' });
+        window.MinEkonomiApp.toast('Värdepapperet togs bort.', 'success');
+        window.MinEkonomiApp.navigate('/investments');
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte ta bort värdepapperet.', 'error');
+      }
+    });
+  }
+
+  function bindModalEvents() {
+    const c = state.container;
+    if (!c) return;
+
+    c.querySelectorAll('[data-close-inv-modal]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.assetModal = null;
+        render();
+      });
+    });
+
+    document.getElementById('inv-asset-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const isEdit = state.assetModal?.mode === 'edit';
+      const payload = {
+        name: String(fd.get('name') || '').trim(),
+        ticker: String(fd.get('ticker') || '').trim() || null,
+        asset_type: String(fd.get('asset_type') || 'STOCK'),
+        currency: String(fd.get('currency') || 'SEK').trim().toUpperCase(),
+        country: String(fd.get('country') || '').trim() || null,
+        sector_id: fd.get('sector_id') ? Number(fd.get('sector_id')) : null,
+        price_symbol: String(fd.get('price_symbol') || '').trim() || null,
+      };
+      if (isAdmin()) {
+        payload.status = String(fd.get('status') || 'WATCHLIST');
+        payload.underlying_asset_id = fd.get('underlying_asset_id') ? Number(fd.get('underlying_asset_id')) : null;
+      } else {
+        payload.status = 'WATCHLIST';
+      }
+      if (isEdit) {
+        payload.id = Number(fd.get('id'));
+      } else {
+        payload.isin = String(fd.get('isin') || '').trim().toUpperCase() || null;
+      }
+
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/investments/assets.php', {
+          method: isEdit ? 'PATCH' : 'POST',
+          body: payload,
+        });
+        state.assetModal = null;
+        window.MinEkonomiApp.toast(isEdit ? 'Värdepapperet uppdaterades.' : 'Köpkandidat tillagd.', 'success');
+        await loadView();
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara värdepapperet.', 'error');
+      }
+    });
   }
 
   function mount(container, assetId = null) {
