@@ -16,18 +16,26 @@ if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
     Response::error('Ange en giltig e-postadress.', 400, 'INVALID_EMAIL');
 }
 
+$isStandalone = false;
+if (array_key_exists('is_standalone', $body)) {
+    $isStandalone = filter_var($body['is_standalone'], FILTER_VALIDATE_BOOLEAN);
+} elseif (isset($body['client_mode']) && is_string($body['client_mode'])) {
+    $isStandalone = strtolower(trim($body['client_mode'])) === 'pwa';
+}
+
 try {
-    $result = Auth::requestMagicLink($email);
+    $result = Auth::requestMagicLink($email, null, $isStandalone);
 } catch (RuntimeException $e) {
     $status = $e->getCode() === 429 ? 429 : 400;
     Response::error($e->getMessage(), $status, $status === 429 ? 'RATE_LIMITED' : 'MAGIC_LINK_ERROR');
 }
 
 Response::ok([
-    'message'           => 'Om e-postadressen är registrerad har vi skickat en inloggningslänk. Kontrollera din inkorg.',
-    'poll_token'        => $result['poll_token'],
-    'verification_code' => $result['verification_code'],
-    'device_name'       => $result['device_name'],
-    'expires_in'        => $result['expires_in'],
-    'ttl_minutes'       => $result['ttl_minutes'],
+    'message'            => 'Om e-postadressen är registrerad har vi skickat en inloggningslänk. Kontrollera din inkorg.',
+    'poll_token'         => $result['poll_token'],
+    'verification_code'  => $result['verification_code'],
+    'device_name'        => $result['device_name'],
+    'requested_from_pwa' => $result['requested_from_pwa'],
+    'expires_in'         => $result['expires_in'],
+    'ttl_minutes'        => $result['ttl_minutes'],
 ]);

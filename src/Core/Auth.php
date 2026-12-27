@@ -173,9 +173,9 @@ final class Auth
      * Returnerar alltid neutral metadata för att förhindra e-postenumerering.
      *
      * @param (callable(string, string, string, string, string, int): void)|null $mailSender Valfri e-postavsändare (t.ex. i CLI-tester)
-     * @return array{sent: bool, ttl_minutes: int, expires_in: int, poll_token: string, verification_code: string, device_name: string}
+     * @return array{sent: bool, ttl_minutes: int, expires_in: int, poll_token: string, verification_code: string, device_name: string, requested_from_pwa: bool}
      */
-    public static function requestMagicLink(string $email, ?callable $mailSender = null): array
+    public static function requestMagicLink(string $email, ?callable $mailSender = null, bool $isStandalone = false): array
     {
         $normalizedEmail = mb_strtolower(trim($email));
         $ttlMinutes = max(5, min(60, (int) Config::get('security.magic_link_ttl_minutes', 15)));
@@ -183,15 +183,19 @@ final class Auth
         $pollToken = bin2hex(random_bytes(32));
         $verificationCode = (string) random_int(10, 99);
         $deviceName = self::parseDeviceName($_SERVER['HTTP_USER_AGENT'] ?? null);
+        if ($isStandalone) {
+            $deviceName = mb_substr($deviceName . ' (app)', 0, 120, 'UTF-8');
+        }
 
         if (!filter_var($normalizedEmail, FILTER_VALIDATE_EMAIL)) {
             return [
-                'sent'              => false,
-                'ttl_minutes'       => $ttlMinutes,
-                'expires_in'        => $ttlSeconds,
-                'poll_token'        => $pollToken,
-                'verification_code' => $verificationCode,
-                'device_name'       => $deviceName,
+                'sent'               => false,
+                'ttl_minutes'        => $ttlMinutes,
+                'expires_in'         => $ttlSeconds,
+                'poll_token'         => $pollToken,
+                'verification_code'  => $verificationCode,
+                'device_name'        => $deviceName,
+                'requested_from_pwa' => $isStandalone,
             ];
         }
 
@@ -232,7 +236,7 @@ final class Auth
         }
 
         // Sätt alltid kortlivad kontext-cookie även för okända adresser (anti-enumerering)
-        $rawBrowserCookie = bin2hex(random_bytes(32));
+        $rawBrowserCookie = ($isStandalone ? 'pwa:' : 'browser:') . bin2hex(random_bytes(32));
         $browserCookieHash = hash('sha256', $rawBrowserCookie);
         self::setLoginContextCookie($rawBrowserCookie, $ttlSeconds);
 
@@ -250,12 +254,13 @@ final class Auth
 
         if (!is_array($user) || (int) $user['is_active'] !== 1) {
             return [
-                'sent'              => true,
-                'ttl_minutes'       => $ttlMinutes,
-                'expires_in'        => $ttlSeconds,
-                'poll_token'        => $pollToken,
-                'verification_code' => $verificationCode,
-                'device_name'       => $deviceName,
+                'sent'               => true,
+                'ttl_minutes'        => $ttlMinutes,
+                'expires_in'         => $ttlSeconds,
+                'poll_token'         => $pollToken,
+                'verification_code'  => $verificationCode,
+                'device_name'        => $deviceName,
+                'requested_from_pwa' => $isStandalone,
             ];
         }
 
@@ -306,17 +311,19 @@ final class Auth
         }
 
         self::auditLog(null, $userId, 'USER', 'AUTH_MAGIC_LINK_REQUESTED', 'user', (string) $userId, [
-            'challenge_id' => $challengeId,
-            'device_name'  => $deviceName,
+            'challenge_id'       => $challengeId,
+            'device_name'        => $deviceName,
+            'requested_from_pwa' => $isStandalone,
         ]);
 
         return [
-            'sent'              => true,
-            'ttl_minutes'       => $ttlMinutes,
-            'expires_in'        => $ttlSeconds,
-            'poll_token'        => $pollToken,
-            'verification_code' => $verificationCode,
-            'device_name'       => $deviceName,
+            'sent'               => true,
+            'ttl_minutes'        => $ttlMinutes,
+            'expires_in'         => $ttlSeconds,
+            'poll_token'         => $pollToken,
+            'verification_code'  => $verificationCode,
+            'device_name'        => $deviceName,
+            'requested_from_pwa' => $isStandalone,
         ];
     }
 
@@ -324,17 +331,18 @@ final class Auth
      * Skanningsskyddad read-only-kontroll av Magic Link (förbrukar ALDRIG token).
      * Skyddar mot e-postklienters förhandsladdning / länkskannrar.
      *
-     * @return array{valid: bool, status: string, message: string, device_name?: string, verification_code?: string, same_browser: bool, expires_at?: string}
+     * @return array{valid: bool, status: string, message: string, device_name?: string, verification_code?: string, same_browser: bool, same_browser_cookie?: bool, requested_from_pwa: bool, expires_at?: string}
      */
-    public static function inspectMagicLink(string $rawToken): array
+    public static function inspectMagicLink(string $rawToken, bool $viewerIsStandalone = false): array
     {
         $token = trim($rawToken);
         if (!preg_match('/^[a-f0-9]{64}$/i', $token)) {
             return [
-                'valid'        => false,
-                'status'       => 'invalid',
-                'message'      => 'Inloggningslänken är ogiltig.',
-                'same_browser' => false,
+                'valid'              => false,
+                'status'             => 'invalid',
+                'message'            => 'Inloggningslänken är ogiltig.',
+                'same_browser'       => false,
+                'requested_from_pwa' => false,
             ];
         }
 
@@ -354,56 +362,69 @@ final class Auth
 
         if (!is_array($row) || (int) $row['is_active'] !== 1) {
             return [
-                'valid'        => false,
-                'status'       => 'invalid',
-                'message'      => 'Inloggningslänken är ogiltig eller kontot är inaktiverat.',
-                'same_browser' => false,
+                'valid'              => false,
+                'status'             => 'invalid',
+                'message'            => 'Inloggningslänken är ogiltig eller kontot är inaktiverat.',
+                'same_browser'       => false,
+                'requested_from_pwa' => false,
             ];
         }
 
         $status = (string) ($row['status'] ?? 'pending');
         if ($status === 'consumed' || $row['consumed_at'] !== null) {
             return [
-                'valid'        => false,
-                'status'       => 'consumed',
-                'message'      => 'Denna inloggningslänk har redan använts.',
-                'same_browser' => false,
+                'valid'              => false,
+                'status'             => 'consumed',
+                'message'            => 'Denna inloggningslänk har redan använts.',
+                'same_browser'       => false,
+                'requested_from_pwa' => false,
             ];
         }
 
         if ($status === 'approved') {
             return [
-                'valid'        => false,
-                'status'       => 'approved',
-                'message'      => 'Inloggningen har redan godkänts på den andra enheten.',
-                'same_browser' => false,
+                'valid'              => false,
+                'status'             => 'approved',
+                'message'            => 'Inloggningen har redan godkänts på den andra enheten.',
+                'same_browser'       => false,
+                'requested_from_pwa' => false,
             ];
         }
 
         if ($status !== 'pending' || strtotime((string) $row['expires_at']) < time()) {
             return [
-                'valid'        => false,
-                'status'       => 'expired',
-                'message'      => 'Inloggningslänken har gått ut. Begär en ny länk för att logga in.',
-                'same_browser' => false,
+                'valid'              => false,
+                'status'             => 'expired',
+                'message'            => 'Inloggningslänken har gått ut. Begär en ny länk för att logga in.',
+                'same_browser'       => false,
+                'requested_from_pwa' => false,
             ];
         }
 
         $cookieVal = self::getLoginContextCookie();
         $storedCookieHash = (string) ($row['browser_cookie_hash'] ?? '');
-        $sameBrowser = false;
+        $sameBrowserCookie = false;
         if ($cookieVal !== null && strlen($storedCookieHash) === 64) {
-            $sameBrowser = hash_equals($storedCookieHash, hash('sha256', $cookieVal));
+            $sameBrowserCookie = hash_equals($storedCookieHash, hash('sha256', $cookieVal));
         }
 
+        $requestedFromPwa = str_ends_with((string) ($row['device_name'] ?? ''), ' (app)')
+            || ($sameBrowserCookie && str_starts_with((string) $cookieVal, 'pwa:'));
+
+        $sameBrowser = $requestedFromPwa
+            ? ($sameBrowserCookie && $viewerIsStandalone)
+            : $sameBrowserCookie;
+
         return [
-            'valid'             => true,
-            'status'            => 'pending',
-            'message'           => 'Länken är giltig.',
-            'device_name'       => (string) ($row['device_name'] ?? ''),
-            'verification_code' => (string) ($row['control_code'] ?? ''),
-            'same_browser'      => $sameBrowser,
-            'expires_at'        => (string) $row['expires_at'],
+            'valid'               => true,
+            'status'              => 'pending',
+            'message'             => 'Länken är giltig.',
+            'device_name'         => (string) ($row['device_name'] ?? ''),
+            'verification_code'   => (string) ($row['control_code'] ?? ''),
+            'same_browser'        => $sameBrowser,
+            'same_browser_cookie' => $sameBrowserCookie,
+            'requested_from_pwa'  => $requestedFromPwa,
+            'expires_at'          => (string) $row['expires_at'],
         ];
     }
 
@@ -562,7 +583,7 @@ final class Auth
         $pdo = Database::connection();
 
         $stmt = $pdo->prepare(
-            'SELECT id, status, expires_at, consumed_at
+            'SELECT id, user_id, status, expires_at, consumed_at
              FROM login_tokens
              WHERE poll_token_hash = :hash
              LIMIT 1'
@@ -588,6 +609,18 @@ final class Auth
         }
 
         if ($status === 'consumed' || $row['consumed_at'] !== null) {
+            $tokenUserId = (int) ($row['user_id'] ?? 0);
+            if (!$isExpired && $tokenUserId > 0) {
+                $activeCtx = self::currentContext();
+                if ($activeCtx !== null && $activeCtx->userId === $tokenUserId) {
+                    self::clearLoginContextCookie();
+                    return [
+                        'status'     => 'authenticated',
+                        'user'       => $activeCtx->toPublicArray(),
+                        'csrf_token' => $activeCtx->csrfToken,
+                    ];
+                }
+            }
             return ['status' => 'consumed'];
         }
 
@@ -779,8 +812,8 @@ final class Auth
         }
 
         if (strtotime((string) $row['expires_at']) < time()) {
-            $pdo->prepare('UPDATE user_sessions SET revoked_at = NOW() WHERE id = :id')
-                ->execute([':id' => (int) $row['session_row_id']]);
+            $pdo->prepare('UPDATE user_sessions SET revoked_at = :now WHERE id = :id')
+                ->execute([':now' => date('Y-m-d H:i:s'), ':id' => (int) $row['session_row_id']]);
             self::destroyLocalSession();
             return null;
         }
@@ -816,9 +849,10 @@ final class Auth
         // Förläng sessionens aktivitetstidpunkt
         $pdo->prepare(
             'UPDATE user_sessions
-             SET last_activity_at = NOW(), expires_at = :expires_at, active_family_id = :fid
+             SET last_activity_at = :now, expires_at = :expires_at, active_family_id = :fid
              WHERE id = :id'
         )->execute([
+            ':now'        => date('Y-m-d H:i:s'),
             ':expires_at' => $newExpires,
             ':fid'        => $activeFamilyId,
             ':id'         => (int) $row['session_row_id'],
@@ -898,8 +932,8 @@ final class Auth
 
         try {
             $pdo = Database::connection();
-            $pdo->prepare('UPDATE user_sessions SET revoked_at = NOW() WHERE session_id_hash = :sid')
-                ->execute([':sid' => $sidHash]);
+            $pdo->prepare('UPDATE user_sessions SET revoked_at = :now WHERE session_id_hash = :sid')
+                ->execute([':now' => date('Y-m-d H:i:s'), ':sid' => $sidHash]);
 
             if ($ctx !== null) {
                 self::auditLog(

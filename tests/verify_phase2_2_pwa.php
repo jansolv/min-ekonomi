@@ -234,6 +234,7 @@ $assert(is_array($manifest), 'manifest.webmanifest är giltig JSON');
 $assert(($manifest['name'] ?? '') === 'Min Ekonomi' && ($manifest['short_name'] ?? '') === 'Min Ekonomi', 'Manifest name/short_name = Min Ekonomi');
 $assert(($manifest['display'] ?? '') === 'standalone' && ($manifest['theme_color'] ?? '') === '#0F766E' && ($manifest['background_color'] ?? '') === '#F8FAFC', 'Manifest display/theme_color/background_color korrekta');
 $assert(is_array($manifest['icons'] ?? null) && count($manifest['icons']) >= 3, 'Manifest listar minst 3 ikoner (192, 512, maskable)');
+$assert(($manifest['launch_handler']['client_mode'] ?? null) === ['navigate-existing', 'auto'], 'Manifest har launch_handler client_mode = ["navigate-existing", "auto"]');
 
 $expectedIcons = [
     '/public/favicon-16x16.png'               => [16, 16, null],
@@ -264,8 +265,8 @@ $assert(str_contains($indexHtml, 'viewport-fit=cover'), 'index.html innehåller 
 $assert(str_contains($indexHtml, 'rel="manifest" href="/manifest.webmanifest"'), 'index.html länkar manifest.webmanifest');
 $assert(str_contains($indexHtml, 'apple-touch-icon.png'), 'index.html länkar apple-touch-icon.png');
 $assert(str_contains($indexHtml, 'favicon.ico') && str_contains($indexHtml, 'favicon-32x32.png') && str_contains($indexHtml, 'favicon-16x16.png'), 'index.html länkar alla favikoner');
-$assert(str_contains($indexHtml, '/assets/mobile.js?v=2.3.1'), 'index.html laddar mobile.js?v=2.3.1');
-$assert(str_contains($indexHtml, '/assets/app.js?v=2.3.1'), 'index.html laddar app.js?v=2.3.1');
+$assert(str_contains($indexHtml, '/assets/mobile.js?v=2.3.3'), 'index.html laddar mobile.js?v=2.3.3');
+$assert(str_contains($indexHtml, '/assets/app.js?v=2.3.3'), 'index.html laddar app.js?v=2.3.3');
 
 // -----------------------------------------------------------------------------
 // 3. Service Worker & Säkerhetsskydd
@@ -273,7 +274,7 @@ $assert(str_contains($indexHtml, '/assets/app.js?v=2.3.1'), 'index.html laddar a
 $swPath = $root . '/public/sw.js';
 $assert(is_file($swPath), 'public/sw.js existerar');
 $swSrc = (string) file_get_contents($swPath);
-$assert(str_contains($swSrc, "min-ekonomi-static-v2.3.1"), 'sw.js cache-namn är kopplat till v2.3.1');
+$assert(str_contains($swSrc, "min-ekonomi-static-v2.3.3"), 'sw.js cache-namn är kopplat till v2.3.3');
 $assert(str_contains($swSrc, "'/api/'"), 'sw.js blockerar /api/*');
 $assert(str_contains($swSrc, 'login|invite|auth'), 'sw.js blockerar /login, /invite och /auth');
 $assert(str_contains($swSrc, "req.method !== 'GET'"), 'sw.js släpper förbi icke-GET-anrop');
@@ -298,6 +299,14 @@ $assert(str_contains($appSrc, 'logo-mark.png'), 'app.js använder logo-mark.png'
 $assert(str_contains($appSrc, 'CLEAR_CACHES'), 'app.js skickar CLEAR_CACHES vid utloggning');
 $assert(!str_contains($appSrc, 'control_code') && str_contains($appSrc, 'poll-login.php') && str_contains($appSrc, 'verify-link.php'), 'app.js använder Min Listas 3-stegs polling utan manuell kodinmatning');
 $assert(str_contains($appSrc, 'view=mobile'), 'app.js stöder ?view=mobile för mobiltest');
+$assert(
+    str_contains($appSrc, 'display-mode: standalone')
+        && str_contains($appSrc, 'is_standalone')
+        && str_contains($appSrc, 'BroadcastChannel')
+        && str_contains($appSrc, 'min-ekonomi-auth')
+        && str_contains($appSrc, 'Öppna i webbläsaren istället'),
+    'app.js har Desktop PWA standalone-detektering, BroadcastChannel-synk och webbläsarfallback'
+);
 
 $chatSrc = (string) file_get_contents($root . '/public/assets/chat.js');
 $assert(str_contains($chatSrc, 'mountMobile') && str_contains($chatSrc, 'clearState'), 'chat.js exponerar mountMobile och clearState');

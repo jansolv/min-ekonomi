@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.30)
+# Användarguide: Min Ekonomi (v1.31)
 
-> **Version:** v1.30 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.31 | **Senast uppdaterad:** 2026-12-27
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -16,7 +16,7 @@
   2. Du ser vänteskärmen **Kontrollera din inkorg** med en visuell **2-siffrig kontrollkod**, live-nedräkning (`MM:SS`) och statusen *Väntar på godkännande från länken i mejlet…*.
   3. Öppna e-postmeddelandet (giltigt i 15 minuter, visar vilken enhet som begärde inloggningen och samma 2-siffriga kontrollkod) och klicka på **Logga in i Min Ekonomi**:
      - **Samma webbläsare:** Du loggas in automatiskt utan något extra steg.
-     - **Annan enhet (t.ex. mobilen när du startade från datorn eller PWA:n):** Jämför att den 2-siffriga koden stämmer och tryck på **Godkänn inloggning** — originalenheten loggas då in automatiskt utan att du behöver skriva in någon kod. (Vill du istället fortsätta i den webbläsare där länken öppnades väljer du *Öppna Min Ekonomi här istället*.)
+     - **Annan enhet eller installerad Desktop PWA:** Jämför att den 2-siffriga koden stämmer och tryck på **Godkänn inloggning** — originalenheten eller app-fönstret loggas då in automatiskt utan att du behöver skriva in någon kod. (Vill du istället fortsätta i den webbläsare där länken öppnades väljer du *Öppna i webbläsaren istället* / *Öppna Min Ekonomi här istället*.)
 - **Mobilvy & installera som app (PWA — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - På skärmar under 768 px (eller via `?view=mobile` på PC) visas automatiskt mobilvyn med 4 bottenflikar: **Översikt** (månadsstatus, `Inkl. bostad/lån`, `Inkl. pension` & kontosaldon), **Granska** (svep höger för godkänn, vänster för byt kategori), **Ladda upp** (välj skärmdump/fil eller fota kvitto direkt med kameran) och **Chatt** (fullhöjd AI-chatt med historik).
   - Öppna toppmenyn (☰) för att nå **Investeringar**, **Pensionssparande**, **Nyheter & Veckobrev**, **Sessionstimeout** och **Logga ut**.
@@ -251,3 +251,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.28 | 2026-12-26 | Uppdaterade Avsnitt 1 (**Fas 2.2 — v2.3.0**): ny direktinloggning via Magic Link utan kontrollkod, guide för 4-fliks mobilvy (*Översikt*, *Granska*, *Ladda upp*, *Chatt*), kamerauppladdning samt installation som PWA-app på iPhone och Android. |
 | v1.29 | 2026-12-26 | Uppdaterade Avsnitt 1 (**v2.3.1**): 3-stegs Magic Link-flöde som matchar Min Lista med visuell 2-siffrig kontrollkod, polling-vänteskärm och godkännande från annan enhet (utan manuell kodinmatning). |
 | v1.30 | 2026-12-26 | Dokumenterade fristående SQL-seedning (`database/seed_demo_family.sql`) och rensning (`database/cleanup_demo_family.sql`) av **Familjen Demo** för phpMyAdmin i Avsnitt 9 (**v2.3.2**). |
+| v1.31 | 2026-12-27 | Uppdaterade Avsnitt 1 (**v2.3.3**): inloggning från installerad **Desktop PWA** godkänns nu säkert när mejllänken öppnas i en vanlig webbläsarflik och synkar automatiskt in app-fönstret. |

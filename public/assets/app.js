@@ -4,6 +4,9 @@
  * Min Ekonomi — Huvudapplikation (PC-först SPA i Nordisk Fintech-stil, 0 externa ramverk)
  */
 window.MinEkonomiApp = (() => {
+  const AUTH_SYNC_CHANNEL = 'min-ekonomi-auth';
+  const AUTH_SYNC_STORAGE_KEY = 'minekonomi_auth_sync';
+
   const state = {
     authenticated: false,
     user: null,
@@ -14,7 +17,37 @@ window.MinEkonomiApp = (() => {
     chatDrawerOpen: false,
     loginPollTimer: null,
     loginCountdownTimer: null,
+    authSyncCleanup: null,
   };
+
+  function isStandalonePwa() {
+    try {
+      const mql = typeof window.matchMedia === 'function'
+        ? window.matchMedia('(display-mode: standalone)')
+        : null;
+      return Boolean((mql && mql.matches) || window.navigator.standalone === true);
+    } catch {
+      return false;
+    }
+  }
+
+  function notifyAuthSync(type) {
+    const payload = { type, ts: Date.now(), nonce: Math.random() };
+    try {
+      if (typeof BroadcastChannel === 'function') {
+        const ch = new BroadcastChannel(AUTH_SYNC_CHANNEL);
+        ch.postMessage(payload);
+        ch.close();
+      }
+    } catch {
+      // BroadcastChannel ej tillgänglig
+    }
+    try {
+      localStorage.setItem(AUTH_SYNC_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // localStorage ej tillgänglig
+    }
+  }
 
   function stopLoginTimers() {
     if (state.loginPollTimer !== null) {
@@ -24,6 +57,10 @@ window.MinEkonomiApp = (() => {
     if (state.loginCountdownTimer !== null) {
       window.clearInterval(state.loginCountdownTimer);
       state.loginCountdownTimer = null;
+    }
+    if (typeof state.authSyncCleanup === 'function') {
+      state.authSyncCleanup();
+      state.authSyncCleanup = null;
     }
   }
 
@@ -356,7 +393,7 @@ window.MinEkonomiApp = (() => {
         <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
           <div class="w-full max-w-md">
             <div class="mb-6 text-center">
-              <img src="/assets/icons/logo-mark.png?v=2.3.1" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
+              <img src="/assets/icons/logo-mark.png?v=2.3.3" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
               <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Min Ekonomi</h1>
             </div>
             <div class="rounded-xl border border-slate-200 bg-white p-7">
@@ -429,9 +466,14 @@ window.MinEkonomiApp = (() => {
         btn.textContent = 'Skickar länk…';
 
         try {
+          const standalone = isStandalonePwa();
           const res = await apiFetch('/api/auth/request-link.php', {
             method: 'POST',
-            body: { email },
+            body: {
+              email,
+              is_standalone: standalone,
+              client_mode: standalone ? 'pwa' : 'browser',
+            },
           });
           const d = res.data || {};
           showWaitingView(
@@ -505,9 +547,39 @@ window.MinEkonomiApp = (() => {
         }
       };
 
+      const finishAuthenticatedLogin = (user, csrfToken) => {
+        stopLoginTimers();
+        state.authenticated = true;
+        state.user = user;
+        state.csrfToken = csrfToken;
+        registerServiceWorkerIfAllowed();
+        toast(`Välkommen tillbaka, ${user.display_name || user.email}!`, 'success');
+        const landing = state.user.is_system_admin && !state.user.active_family_id ? '/sysadmin' : '/';
+        navigate(landing, true);
+      };
+
+      let sessionCheckInFlight = false;
+      const checkExistingSession = async () => {
+        if (sessionCheckInFlight || state.authenticated) return false;
+        sessionCheckInFlight = true;
+        try {
+          const meRes = await apiFetch('/api/auth/me.php');
+          const md = meRes.data || {};
+          if (md.authenticated && md.user) {
+            finishAuthenticatedLogin(md.user, md.csrf_token);
+            return true;
+          }
+        } catch {
+          // Tyst fallback till polling
+        } finally {
+          sessionCheckInFlight = false;
+        }
+        return false;
+      };
+
       let pollInFlight = false;
       const checkPoll = async () => {
-        if (!pollToken || pollInFlight) return;
+        if (!pollToken || pollInFlight || state.authenticated) return;
         pollInFlight = true;
         try {
           const res = await apiFetch('/api/auth/poll-login.php', {
@@ -516,14 +588,8 @@ window.MinEkonomiApp = (() => {
           });
           const d = res.data || {};
           if (d.status === 'authenticated' && d.user) {
-            stopLoginTimers();
-            state.authenticated = true;
-            state.user = d.user;
-            state.csrfToken = d.csrf_token;
-            registerServiceWorkerIfAllowed();
-            toast(`Välkommen tillbaka, ${d.user.display_name || d.user.email}!`, 'success');
-            const landing = state.user.is_system_admin && !state.user.active_family_id ? '/sysadmin' : '/';
-            navigate(landing, true);
+            notifyAuthSync('login_completed');
+            finishAuthenticatedLogin(d.user, d.csrf_token);
             return;
           }
           if (d.status === 'consumed') {
@@ -538,6 +604,47 @@ window.MinEkonomiApp = (() => {
         } finally {
           pollInFlight = false;
         }
+      };
+
+      const handleAuthSyncEvent = (data) => {
+        if (!data || typeof data !== 'object' || state.authenticated) return;
+        if (data.type === 'magic_link_approved') {
+          checkPoll();
+        } else if (data.type === 'login_completed') {
+          checkExistingSession().then((ok) => {
+            if (!ok) checkPoll();
+          });
+        }
+      };
+
+      let authChannel = null;
+      try {
+        if (typeof BroadcastChannel === 'function') {
+          authChannel = new BroadcastChannel(AUTH_SYNC_CHANNEL);
+          authChannel.addEventListener('message', (ev) => handleAuthSyncEvent(ev?.data));
+        }
+      } catch {
+        authChannel = null;
+      }
+      const onStorageSync = (ev) => {
+        if (ev.key !== AUTH_SYNC_STORAGE_KEY || !ev.newValue) return;
+        try {
+          handleAuthSyncEvent(JSON.parse(ev.newValue));
+        } catch {
+          // Ignorera ogiltig synkpayload
+        }
+      };
+      window.addEventListener('storage', onStorageSync);
+      state.authSyncCleanup = () => {
+        if (authChannel) {
+          try {
+            authChannel.close();
+          } catch {
+            // Ignorera
+          }
+          authChannel = null;
+        }
+        window.removeEventListener('storage', onStorageSync);
       };
 
       state.loginPollTimer = window.setInterval(checkPoll, 2500);
@@ -566,7 +673,8 @@ window.MinEkonomiApp = (() => {
 
       let check;
       try {
-        const res = await apiFetch(`/api/auth/verify-link.php?token=${encodeURIComponent(token)}`);
+        const viewerStandalone = isStandalonePwa() ? '1' : '0';
+        const res = await apiFetch(`/api/auth/verify-link.php?token=${encodeURIComponent(token)}&is_standalone=${viewerStandalone}`);
         check = res.data || {};
       } catch (err) {
         renderFrame(`
@@ -611,6 +719,7 @@ window.MinEkonomiApp = (() => {
           state.authenticated = true;
           state.user = res.data.user;
           state.csrfToken = res.data.csrf_token;
+          notifyAuthSync('login_completed');
           registerServiceWorkerIfAllowed();
           toast('Inloggning lyckades.', 'success');
           const landing = state.user.is_system_admin && !state.user.active_family_id ? '/sysadmin' : '/';
@@ -635,15 +744,25 @@ window.MinEkonomiApp = (() => {
         return;
       }
 
-      // Annan enhet (Cross-Device) -> visa visuell kontrollkod och knapp "Godkänn inloggning" (ingen kodinmatning)
+      // Annan enhet (Cross-Device) eller Desktop PWA öppnad i vanlig webbläsarflik
       const deviceName = check.device_name || 'Okänd enhet';
       const verificationCode = String(check.verification_code || '');
+      const requestedFromPwa = Boolean(check.requested_from_pwa);
+      const approveTitle = requestedFromPwa
+        ? 'Godkänn inloggning i Min Ekonomi-appen'
+        : `Godkänn inloggning för ${deviceName}`;
+      const approveDesc = requestedFromPwa
+        ? `Stämmer kontrollkoden ${verificationCode} med koden som visas i Min Ekonomi-appen?`
+        : `Stämmer kontrollkoden ${verificationCode} med koden som visas på den andra enheten?`;
+      const hereBtnLabel = requestedFromPwa
+        ? 'Öppna i webbläsaren istället'
+        : 'Öppna Min Ekonomi här istället';
 
       renderFrame(`
         <div class="space-y-5">
           <div>
-            <h2 class="text-lg font-semibold text-slate-900">Godkänn inloggning för ${escapeHtml(deviceName)}</h2>
-            <p class="mt-1 text-sm text-slate-600">Stämmer kontrollkoden ${escapeHtml(verificationCode)} med koden som visas på den andra enheten?</p>
+            <h2 class="text-lg font-semibold text-slate-900">${escapeHtml(approveTitle)}</h2>
+            <p class="mt-1 text-sm text-slate-600">${escapeHtml(approveDesc)}</p>
           </div>
 
           <div class="rounded-xl border border-teal-200 bg-teal-50/70 p-4 text-center" aria-label="Kontrollkod ${escapeHtml(verificationCode)}">
@@ -665,7 +784,7 @@ window.MinEkonomiApp = (() => {
               id="login-here-instead-btn"
               class="min-h-[44px] w-full rounded-lg px-4 py-2 text-sm font-medium text-teal-700 hover:bg-teal-50"
             >
-              Öppna Min Ekonomi här istället
+              ${escapeHtml(hereBtnLabel)}
             </button>
           </div>
         </div>
@@ -683,13 +802,62 @@ window.MinEkonomiApp = (() => {
             method: 'POST',
             body: { token, action: 'approve' },
           });
-          renderFrame(`
-            <div class="space-y-3 text-center py-2">
-              <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50 text-xl font-bold text-emerald-700 border border-emerald-200">✓</div>
-              <h2 class="text-lg font-semibold text-slate-900">Inloggning godkänd</h2>
-              <p class="text-sm text-slate-600">${escapeHtml(res.data?.message || `Inloggningen på ${deviceName} har godkänts. Du kan nu stänga denna flik.`)}</p>
-            </div>
-          `);
+          notifyAuthSync('magic_link_approved');
+
+          if (requestedFromPwa) {
+            renderFrame(`
+              <div class="space-y-4 text-center py-2">
+                <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50 text-xl font-bold text-emerald-700 border border-emerald-200">✓</div>
+                <h2 class="text-lg font-semibold text-slate-900">Inloggningen är godkänd!</h2>
+                <p class="text-sm text-slate-600">Inloggningen är godkänd! Du kan stänga denna flik och återgå till Min Ekonomi-appen.</p>
+                <div class="pt-1">
+                  <button
+                    type="button"
+                    id="open-in-browser-after-approve-btn"
+                    class="min-h-[40px] w-full rounded-lg px-4 py-2 text-xs font-medium text-slate-500 hover:bg-slate-50 hover:text-teal-700"
+                  >
+                    Öppna i webbläsaren istället
+                  </button>
+                </div>
+              </div>
+            `);
+            const openBrowserBtn = document.getElementById('open-in-browser-after-approve-btn');
+            openBrowserBtn?.addEventListener('click', async () => {
+              openBrowserBtn.disabled = true;
+              openBrowserBtn.textContent = 'Öppnar…';
+              const tryAttach = async () => {
+                const meRes = await apiFetch('/api/auth/me.php');
+                const md = meRes.data || {};
+                if (md.authenticated && md.user) {
+                  state.authenticated = true;
+                  state.user = md.user;
+                  state.csrfToken = md.csrf_token;
+                  registerServiceWorkerIfAllowed();
+                  const landing = state.user.is_system_admin && !state.user.active_family_id ? '/sysadmin' : '/';
+                  navigate(landing, true);
+                  return true;
+                }
+                return false;
+              };
+              try {
+                if (await tryAttach()) return;
+                await new Promise((r) => window.setTimeout(r, 700));
+                if (await tryAttach()) return;
+              } catch {
+                // Fallback nedan
+              }
+              toast('Öppna Min Ekonomi-appen eller begär en ny länk för webbläsaren.', 'info');
+              backToRequest();
+            });
+          } else {
+            renderFrame(`
+              <div class="space-y-3 text-center py-2">
+                <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50 text-xl font-bold text-emerald-700 border border-emerald-200">✓</div>
+                <h2 class="text-lg font-semibold text-slate-900">Inloggning godkänd</h2>
+                <p class="text-sm text-slate-600">${escapeHtml(res.data?.message || `Inloggningen på ${deviceName} har godkänts. Du kan nu stänga denna flik.`)}</p>
+              </div>
+            `);
+          }
         } catch (err) {
           toast(err.message || 'Kunde inte godkänna inloggningen.', 'error');
           approveBtn.disabled = false;
@@ -721,7 +889,7 @@ window.MinEkonomiApp = (() => {
       <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
         <div class="w-full max-w-md">
           <div class="mb-6 text-center">
-            <img src="/assets/icons/logo-mark.png?v=2.3.1" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
+            <img src="/assets/icons/logo-mark.png?v=2.3.3" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
             <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Min Ekonomi</h1>
             <p class="mt-1 text-sm text-slate-600">Familjeinbjudan</p>
           </div>
@@ -962,7 +1130,7 @@ window.MinEkonomiApp = (() => {
         }">
           <div class="flex h-14 items-center justify-between border-b border-slate-200 px-3.5">
             <a href="/" data-spa-link class="flex items-center gap-2.5 overflow-hidden">
-              <img src="/assets/icons/logo-mark.png?v=2.3.1" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">
+              <img src="/assets/icons/logo-mark.png?v=2.3.3" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">
               <span class="brand-text truncate text-sm font-semibold tracking-tight text-slate-900">Min Ekonomi</span>
             </a>
             <button

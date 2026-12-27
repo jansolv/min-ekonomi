@@ -238,7 +238,9 @@ $pdo->exec('
 ');
 $pdo->exec("INSERT INTO families (id, name, is_active) VALUES (1, 'Familjen Test', 1)");
 $pdo->exec("INSERT INTO users (id, email, display_name, is_system_admin, is_active) VALUES (1, 'janne@example.se', 'Janne Test', 0, 1)");
+$pdo->exec("INSERT INTO users (id, email, display_name, is_system_admin, is_active) VALUES (2, 'erik@example.se', 'Erik Test', 0, 1)");
 $pdo->exec("INSERT INTO family_memberships (family_id, user_id, role, is_active) VALUES (1, 1, 'FAMILY_ADMIN', 1)");
+$pdo->exec("INSERT INTO family_memberships (family_id, user_id, role, is_active) VALUES (1, 2, 'FAMILY_MEMBER', 1)");
 Database::setConnection($pdo);
 Config::loadArray([
     'app' => ['url' => 'https://minekonomi.test'],
@@ -271,10 +273,34 @@ $ins1 = Auth::inspectMagicLink($tok1);
 $assert($ins1['valid'] === true && $ins1['status'] === 'pending' && $ins1['verification_code'] === $req1['verification_code'] && $ins1['device_name'] === 'Edge på Windows', 'inspectMagicLink läser status/kod/enhet utan att förbruka token');
 $assert(Auth::pollMagicLinkLogin($req1['poll_token'])['status'] === 'pending', 'Polling svarar pending före godkännande');
 
-// 6b. Direktinloggning utan kodinmatning
+// 6b. Direktinloggning utan kodinmatning + delad cookie-burk (Desktop PWA) & cross-device-isolering
 $ctxDirect = Auth::verifyMagicLink($tok1);
-$assert($ctxDirect->userId === 1 && $ctxDirect->activeFamilyId === 1, 'verifyMagicLink slutför inloggning utan manuell kodinmatning');
-$assert(Auth::pollMagicLinkLogin($req1['poll_token'])['status'] === 'consumed', 'Polling visar consumed efter direktinloggning');
+$assert($ctxDirect->userId === 1 && $ctxDirect->activeFamilyId === 1, 'verifyMagicLink(token) loggar in direkt utan manuell kodinmatning');
+
+// Delad cookie-burk: samma webbläsarsession (user_id = 1) får authenticated istället för consumed
+$pollShared = Auth::pollMagicLinkLogin($req1['poll_token']);
+$assert(
+    $pollShared['status'] === 'authenticated'
+        && ($pollShared['user']['user_id'] ?? 0) === 1
+        && strlen((string) ($pollShared['csrf_token'] ?? '')) === 64,
+    'Delad cookie-burk: pollMagicLinkLogin returnerar authenticated när samma användare redan har aktiv session'
+);
+
+// Helt annan oautentiserad enhet/session nekas fortfarande
+Auth::logout($ctxDirect);
+$pollOtherDevice = Auth::pollMagicLinkLogin($req1['poll_token']);
+$assert($pollOtherDevice['status'] === 'consumed', 'Cross-device: oautentiserad polling efter direktinloggning returnerar consumed');
+
+// Annan inloggad användare (user_id = 2) får ALDRIG user_id = 1:s session via poll
+Auth::establishSessionForUser([
+    'user_id'                      => 2,
+    'email'                        => 'erik@example.se',
+    'display_name'                 => 'Erik Test',
+    'is_system_admin'              => 0,
+    'session_idle_timeout_minutes' => 120,
+]);
+$assert(Auth::pollMagicLinkLogin($req1['poll_token'])['status'] === 'consumed', 'Annan användares aktiva session matchar inte poll_token (strikt user_id-kontroll)');
+Auth::logout();
 $assertThrows(static fn () => Auth::verifyMagicLink($tok1), 'Återanvändning av förbrukad token nekas');
 
 // 6c. Cross-Device: approveMagicLink -> pollMagicLinkLogin ger aktiv session på originalenheten
@@ -288,9 +314,50 @@ $approveRes = Auth::approveMagicLink($tok2);
 $assert($approveRes['status'] === 'approved', 'approveMagicLink godkänner länk för originalenheten');
 $pollAuth = Auth::pollMagicLinkLogin($req2['poll_token']);
 $assert($pollAuth['status'] === 'authenticated' && ($pollAuth['user']['user_id'] ?? 0) === 1 && strlen((string) ($pollAuth['csrf_token'] ?? '')) === 64, 'pollMagicLinkLogin startar aktiv session på originalenheten efter godkännande');
-$assert(Auth::pollMagicLinkLogin($req2['poll_token'])['status'] === 'consumed', 'Samma poll_token kan inte logga in två gånger');
+Auth::logout();
+$assert(Auth::pollMagicLinkLogin($req2['poll_token'])['status'] === 'consumed', 'Samma poll_token kan inte logga in två gånger från annan session');
 
-// 6d. Utgången token nekas
+// 6d. Desktop PWA (isStandalone = true) öppnad i vanlig webbläsarflik (viewerIsStandalone = false)
+$pdo->exec('DELETE FROM login_tokens');
+$mailCapturePwa = [];
+$reqPwa = Auth::requestMagicLink('janne@example.se', static function (string $to, string $name, string $url, string $code, string $dev, int $ttl) use (&$mailCapturePwa): void {
+    $mailCapturePwa = compact('to', 'name', 'url', 'code', 'dev', 'ttl');
+}, true);
+$assert($reqPwa['requested_from_pwa'] === true && str_ends_with($reqPwa['device_name'], ' (app)'), 'requestMagicLink(isStandalone=true) märker begäran med requested_from_pwa och (app)');
+parse_str((string) parse_url((string) $mailCapturePwa['url'], PHP_URL_QUERY), $qPwa);
+$tokPwa = (string) ($qPwa['token'] ?? '');
+
+// Simulera delad cookie-burk på datorn (samma browser_cookie_hash i Edge/Chrome PWA och vanlig flik)
+$sharedPwaCookie = 'pwa:' . bin2hex(random_bytes(32));
+$pdo->prepare('UPDATE login_tokens SET browser_cookie_hash = :ch WHERE token_hash = :th')
+    ->execute([':ch' => hash('sha256', $sharedPwaCookie), ':th' => hash('sha256', $tokPwa)]);
+$_COOKIE[Auth::LOGIN_CTX_COOKIE] = $sharedPwaCookie;
+
+$insBrowserTab = Auth::inspectMagicLink($tokPwa, false);
+$assert(
+    $insBrowserTab['valid'] === true
+        && $insBrowserTab['requested_from_pwa'] === true
+        && ($insBrowserTab['same_browser_cookie'] ?? false) === true
+        && $insBrowserTab['same_browser'] === false,
+    'Desktop PWA-länk öppnad i vanlig webbläsarflik stjäls inte automatiskt (same_browser=false trots delad cookie)'
+);
+
+$insInsidePwa = Auth::inspectMagicLink($tokPwa, true);
+$assert(
+    $insInsidePwa['valid'] === true
+        && $insInsidePwa['requested_from_pwa'] === true
+        && $insInsidePwa['same_browser'] === true,
+    'Desktop PWA-länk öppnad inne i PWA-appen får same_browser=true för direktinloggning'
+);
+
+$approvePwa = Auth::approveMagicLink($tokPwa);
+$assert($approvePwa['status'] === 'approved', 'Vanlig webbläsarflik kan godkänna Desktop PWA-inloggning');
+$pollPwa = Auth::pollMagicLinkLogin($reqPwa['poll_token']);
+$assert($pollPwa['status'] === 'authenticated' && ($pollPwa['user']['user_id'] ?? 0) === 1, 'Pollande Desktop PWA-fönster loggas in automatiskt efter godkännande');
+Auth::logout();
+$_COOKIE = [];
+
+// 6e. Utgången token nekas
 $expiredTok = bin2hex(random_bytes(32));
 $expiredPoll = bin2hex(random_bytes(32));
 $pdo->prepare("INSERT INTO login_tokens (user_id, email, token_hash, poll_token_hash, browser_cookie_hash, control_code, challenge_id, device_name, status, expires_at, created_at) VALUES (1, 'janne@example.se', :th, :ph, :ch, '42', 'cid_exp', 'Safari på iPhone', 'pending', :exp, :now)")

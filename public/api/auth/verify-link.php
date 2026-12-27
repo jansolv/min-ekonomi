@@ -17,7 +17,13 @@ $method = Response::requireMethod(['GET', 'POST']);
 
 if ($method === 'GET') {
     $rawToken = trim((string) ($_GET['token'] ?? ''));
-    Response::ok(Auth::inspectMagicLink($rawToken));
+    $viewerIsStandalone = false;
+    if (array_key_exists('is_standalone', $_GET)) {
+        $viewerIsStandalone = filter_var($_GET['is_standalone'], FILTER_VALIDATE_BOOLEAN);
+    } elseif (isset($_GET['client_mode']) && is_string($_GET['client_mode'])) {
+        $viewerIsStandalone = strtolower(trim($_GET['client_mode'])) === 'pwa';
+    }
+    Response::ok(Auth::inspectMagicLink($rawToken, $viewerIsStandalone));
 }
 
 $body = Response::readJsonBody();
