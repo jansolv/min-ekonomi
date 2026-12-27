@@ -1505,6 +1505,8 @@ final class UniversalImportGate
      *   1. Matchar fullt clearing+kontonummer (t.ex. 9553-6328575) <-> enbart kontonummer (6328575)
      *      via Blind Index och lokal dekryptering av behöriga konton.
      *   2. Fallback: unik träff (exakt 1 behörigt konto) på sista 4 siffrorna (****8575 / ****-8575).
+     *   3. Namnmatchning: exakt normaliserad träff på `display_name` (t.ex. "Bilspar" -> "Bilspar (****6216)"),
+     *      prioriterat inom samma institut/kontoklass.
      *
      * @return array{id: int, label: string, reason: string}|null
      */
@@ -1516,13 +1518,12 @@ final class UniversalImportGate
         ?int $currentUserId,
         bool $isAdmin
     ): ?array {
-        if (!$this->crypto->isNumericAccountIdentifier($rawIdentifier)) {
+        $trimmedRaw = trim($rawIdentifier);
+        if ($trimmedRaw === '') {
             return null;
         }
-        $rawDigits = preg_replace('/\D+/', '', $rawIdentifier) ?? '';
-        if (strlen($rawDigits) < 4) {
-            return null;
-        }
+        $isNumeric = $this->crypto->isNumericAccountIdentifier($trimmedRaw);
+        $rawDigits = $isNumeric ? (preg_replace('/\D+/', '', $trimmedRaw) ?? '') : '';
 
         $visibleIds = $this->visibility->getVisibleAccountIds($familyId, $currentUserId, 'include', false);
         if ($visibleIds === []) {
@@ -1560,125 +1561,186 @@ final class UniversalImportGate
         }
 
         $isInvDomain = in_array(strtoupper($targetDomain), ['INVESTMENT_TRANSACTIONS', 'INVESTMENT_POSITIONS'], true);
+        $defaultCat = self::defaultCategoryForDomain($targetDomain);
         $formatLabel = static fn (array $row): string => trim((string) $row['display_name'])
             . (!empty($row['account_number_masked']) ? ' (' . (string) $row['account_number_masked'] . ')' : '');
 
-        $parsedRaw = SwedishBankHintDetector::extractSwedishClearingAndAccount($rawIdentifier);
-        $strippedRawDigits = $parsedRaw !== null ? $parsedRaw['account_digits'] : $rawDigits;
+        if ($isNumeric && strlen($rawDigits) >= 4) {
+            $parsedRaw = SwedishBankHintDetector::extractSwedishClearingAndAccount($trimmedRaw);
+            $strippedRawDigits = $parsedRaw !== null ? $parsedRaw['account_digits'] : $rawDigits;
 
-        // 1A. Blind Index-matchning för clearing-strippat kontonummer (t.ex. 9553-6328575 -> 6328575)
-        $sourcesToTry = [];
-        if (trim($sourceName) !== '') {
-            $sourcesToTry[strtoupper(trim($sourceName))] = trim($sourceName);
-        }
-        foreach ($eligible as $row) {
-            $inst = trim((string) ($row['institution'] ?? ''));
-            if ($inst !== '') {
-                $sourcesToTry[strtoupper($inst)] = $inst;
+            // 1A. Blind Index-matchning för clearing-strippat kontonummer (t.ex. 9553-6328575 -> 6328575)
+            $sourcesToTry = [];
+            if (trim($sourceName) !== '') {
+                $sourcesToTry[strtoupper(trim($sourceName))] = trim($sourceName);
             }
-        }
-        $candidateNumbers = array_values(array_unique([$strippedRawDigits, $rawDigits]));
-        $aliasStmt = $this->pdo->prepare(
-            'SELECT account_id FROM account_import_aliases WHERE family_id = :fid AND alias_bidx = :bidx LIMIT 1'
-        );
-        $acctBidxStmt = $this->pdo->prepare(
-            'SELECT id FROM accounts WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1 LIMIT 1'
-        );
+            foreach ($eligible as $row) {
+                $inst = trim((string) ($row['institution'] ?? ''));
+                if ($inst !== '') {
+                    $sourcesToTry[strtoupper($inst)] = $inst;
+                }
+            }
+            $candidateNumbers = array_values(array_unique([$strippedRawDigits, $rawDigits]));
+            $aliasStmt = $this->pdo->prepare(
+                'SELECT account_id FROM account_import_aliases WHERE family_id = :fid AND alias_bidx = :bidx LIMIT 1'
+            );
+            $acctBidxStmt = $this->pdo->prepare(
+                'SELECT id FROM accounts WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1 LIMIT 1'
+            );
 
-        foreach ($candidateNumbers as $num) {
-            if (strlen($num) < 5) {
-                continue;
+            foreach ($candidateNumbers as $num) {
+                if (strlen($num) < 5) {
+                    continue;
+                }
+                foreach ($sourcesToTry as $src) {
+                    try {
+                        $tryBidx = $this->crypto->computeBlindIndex($familyId, $src, $num);
+                    } catch (\Throwable) {
+                        continue;
+                    }
+                    $aliasStmt->execute([':fid' => $familyId, ':bidx' => $tryBidx]);
+                    $aid = $aliasStmt->fetchColumn();
+                    if ($aid !== false && isset($eligibleById[(int) $aid])) {
+                        $hit = $eligibleById[(int) $aid];
+                        return [
+                            'id'     => (int) $hit['id'],
+                            'label'  => $formatLabel($hit),
+                            'reason' => 'Exakt kontonummermatchning (med/utan clearingnummer)',
+                        ];
+                    }
+                    $acctBidxStmt->execute([':fid' => $familyId, ':bidx' => $tryBidx]);
+                    $aid2 = $acctBidxStmt->fetchColumn();
+                    if ($aid2 !== false && isset($eligibleById[(int) $aid2])) {
+                        $hit = $eligibleById[(int) $aid2];
+                        return [
+                            'id'     => (int) $hit['id'],
+                            'label'  => $formatLabel($hit),
+                            'reason' => 'Exakt kontonummermatchning (med/utan clearingnummer)',
+                        ];
+                    }
+                }
             }
-            foreach ($sourcesToTry as $src) {
+
+            // 1B. Omvänd matchning via lokal dekryptering av account_number_enc (t.ex. lagrat 9553-6328575 vs inkommande 6328575)
+            $decMatches = [];
+            foreach ($eligible as $row) {
+                $enc = (string) ($row['account_number_enc'] ?? '');
+                if ($enc === '') {
+                    continue;
+                }
                 try {
-                    $tryBidx = $this->crypto->computeBlindIndex($familyId, $src, $num);
+                    $decrypted = $this->crypto->decryptAccountNumber($familyId, $enc);
                 } catch (\Throwable) {
                     continue;
                 }
-                $aliasStmt->execute([':fid' => $familyId, ':bidx' => $tryBidx]);
-                $aid = $aliasStmt->fetchColumn();
-                if ($aid !== false && isset($eligibleById[(int) $aid])) {
-                    $hit = $eligibleById[(int) $aid];
-                    return [
-                        'id'     => (int) $hit['id'],
-                        'label'  => $formatLabel($hit),
-                        'reason' => 'Exakt kontonummermatchning (med/utan clearingnummer)',
-                    ];
+                $decDigits = preg_replace('/\D+/', '', $decrypted) ?? '';
+                if ($decDigits === '') {
+                    continue;
                 }
-                $acctBidxStmt->execute([':fid' => $familyId, ':bidx' => $tryBidx]);
-                $aid2 = $acctBidxStmt->fetchColumn();
-                if ($aid2 !== false && isset($eligibleById[(int) $aid2])) {
-                    $hit = $eligibleById[(int) $aid2];
-                    return [
-                        'id'     => (int) $hit['id'],
-                        'label'  => $formatLabel($hit),
-                        'reason' => 'Exakt kontonummermatchning (med/utan clearingnummer)',
-                    ];
+                $parsedDec = SwedishBankHintDetector::extractSwedishClearingAndAccount($decrypted);
+                $strippedDec = $parsedDec !== null ? $parsedDec['account_digits'] : $decDigits;
+
+                if ($strippedDec === $strippedRawDigits || $decDigits === $rawDigits || $decDigits === $strippedRawDigits || $strippedDec === $rawDigits) {
+                    $decMatches[] = $row;
                 }
+            }
+            if (count($decMatches) === 1) {
+                $hit = $decMatches[0];
+                return [
+                    'id'     => (int) $hit['id'],
+                    'label'  => $formatLabel($hit),
+                    'reason' => 'Matchade kontonummer (clearingnummer normaliserat)',
+                ];
+            }
+
+            // 2. Unik fallback på sista 4 siffrorna (t.ex. ****8575 / ****-8575)
+            $last4 = substr($rawDigits, -4);
+            $last4Matches = [];
+            $last4InvMatches = [];
+            foreach ($eligible as $row) {
+                $maskedDigits = preg_replace('/\D+/', '', (string) ($row['account_number_masked'] ?? '')) ?? '';
+                if (strlen($maskedDigits) >= 4 && substr($maskedDigits, -4) === $last4) {
+                    $last4Matches[] = $row;
+                    $cat = strtoupper((string) ($row['account_category'] ?? ''));
+                    if ($cat === 'INVESTMENT' || $cat === 'PENSION') {
+                        $last4InvMatches[] = $row;
+                    }
+                }
+            }
+            if ($isInvDomain && count($last4InvMatches) === 1) {
+                $hit = $last4InvMatches[0];
+                return [
+                    'id'     => (int) $hit['id'],
+                    'label'  => $formatLabel($hit),
+                    'reason' => 'Unik matchning på sista 4 siffrorna (****' . $last4 . ')',
+                ];
+            }
+            if (count($last4Matches) === 1) {
+                $hit = $last4Matches[0];
+                return [
+                    'id'     => (int) $hit['id'],
+                    'label'  => $formatLabel($hit),
+                    'reason' => 'Unik matchning på sista 4 siffrorna (****' . $last4 . ')',
+                ];
             }
         }
 
-        // 1B. Omvänd matchning via lokal dekryptering av account_number_enc (t.ex. lagrat 9553-6328575 vs inkommande 6328575)
-        $decMatches = [];
-        foreach ($eligible as $row) {
-            $enc = (string) ($row['account_number_enc'] ?? '');
-            if ($enc === '') {
-                continue;
-            }
-            try {
-                $decrypted = $this->crypto->decryptAccountNumber($familyId, $enc);
-            } catch (\Throwable) {
-                continue;
-            }
-            $decDigits = preg_replace('/\D+/', '', $decrypted) ?? '';
-            if ($decDigits === '') {
-                continue;
-            }
-            $parsedDec = SwedishBankHintDetector::extractSwedishClearingAndAccount($decrypted);
-            $strippedDec = $parsedDec !== null ? $parsedDec['account_digits'] : $decDigits;
+        // 3. Exakt normaliserad namnmatchning mot `display_name` (t.ex. "Bilspar" -> "Bilspar (****6216)")
+        $normalizeText = static function (string $s): string {
+            $collapsed = preg_replace('/\s+/u', ' ', trim($s)) ?? trim($s);
+            return mb_strtolower($collapsed, 'UTF-8');
+        };
+        $normRawName = $normalizeText($trimmedRaw);
+        $normSrcInst = $normalizeText($sourceName);
+        if ($normRawName !== '') {
+            $sameInstAndCatMatches = [];
+            $sameInstMatches = [];
+            $sameCatMatches = [];
+            $allNameMatches = [];
 
-            if ($strippedDec === $strippedRawDigits || $decDigits === $rawDigits || $decDigits === $strippedRawDigits || $strippedDec === $rawDigits) {
-                $decMatches[] = $row;
-            }
-        }
-        if (count($decMatches) === 1) {
-            $hit = $decMatches[0];
-            return [
-                'id'     => (int) $hit['id'],
-                'label'  => $formatLabel($hit),
-                'reason' => 'Matchade kontonummer (clearingnummer normaliserat)',
-            ];
-        }
+            foreach ($eligible as $row) {
+                $normDisp = $normalizeText((string) ($row['display_name'] ?? ''));
+                if ($normDisp === '' || $normDisp !== $normRawName) {
+                    continue;
+                }
+                $allNameMatches[] = $row;
+                $rowInst = $normalizeText((string) ($row['institution'] ?? ''));
+                $rowCat = strtoupper((string) ($row['account_category'] ?? ''));
+                $instMatch = ($normSrcInst !== '' && $rowInst !== '' && $rowInst === $normSrcInst);
+                $catMatch = $isInvDomain
+                    ? in_array($rowCat, ['INVESTMENT', 'PENSION'], true)
+                    : ($rowCat === $defaultCat);
 
-        // 2. Unik fallback på sista 4 siffrorna (t.ex. ****8575 / ****-8575)
-        $last4 = substr($rawDigits, -4);
-        $last4Matches = [];
-        $last4InvMatches = [];
-        foreach ($eligible as $row) {
-            $maskedDigits = preg_replace('/\D+/', '', (string) ($row['account_number_masked'] ?? '')) ?? '';
-            if (strlen($maskedDigits) >= 4 && substr($maskedDigits, -4) === $last4) {
-                $last4Matches[] = $row;
-                $cat = strtoupper((string) ($row['account_category'] ?? ''));
-                if ($cat === 'INVESTMENT' || $cat === 'PENSION') {
-                    $last4InvMatches[] = $row;
+                if ($instMatch && $catMatch) {
+                    $sameInstAndCatMatches[] = $row;
+                }
+                if ($instMatch) {
+                    $sameInstMatches[] = $row;
+                }
+                if ($catMatch) {
+                    $sameCatMatches[] = $row;
                 }
             }
-        }
-        if ($isInvDomain && count($last4InvMatches) === 1) {
-            $hit = $last4InvMatches[0];
-            return [
-                'id'     => (int) $hit['id'],
-                'label'  => $formatLabel($hit),
-                'reason' => 'Unik matchning på sista 4 siffrorna (****' . $last4 . ')',
-            ];
-        }
-        if (count($last4Matches) === 1) {
-            $hit = $last4Matches[0];
-            return [
-                'id'     => (int) $hit['id'],
-                'label'  => $formatLabel($hit),
-                'reason' => 'Unik matchning på sista 4 siffrorna (****' . $last4 . ')',
-            ];
+
+            $hit = null;
+            if (count($sameInstAndCatMatches) === 1) {
+                $hit = $sameInstAndCatMatches[0];
+            } elseif (count($sameInstMatches) === 1) {
+                $hit = $sameInstMatches[0];
+            } elseif (count($sameCatMatches) === 1) {
+                $hit = $sameCatMatches[0];
+            } elseif (count($allNameMatches) === 1) {
+                $hit = $allNameMatches[0];
+            }
+
+            if ($hit !== null) {
+                $lbl = $formatLabel($hit);
+                return [
+                    'id'     => (int) $hit['id'],
+                    'label'  => $lbl,
+                    'reason' => "Förslag: matchar befintligt kontonamn '{$lbl}'",
+                ];
+            }
         }
 
         return null;

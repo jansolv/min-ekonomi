@@ -1589,10 +1589,21 @@ window.MinEkonomiMobile = (function () {
         var targetAid = dec.target_account_id || dec.account_id || '';
         var newName = dec.display_name || dec.new_account_name || '';
 
+        var labelLine = da.display_label || da.label_masked || da.masked_label || key;
+        var matchBadgeHtml = (da.suggested_action === 'LINK_EXISTING' && da.suggested_target_account_id)
+          ? '<div class="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800">'
+            + esc(da.suggested_match_reason || ('Förslag: Koppla till ' + (da.suggested_match_label || '')))
+            + '</div>'
+          : '';
+        var dupWarnHtml = actCreate
+          ? '<div data-mgate-dup-host="' + esc(key) + '">' + renderMobileDupWarning(key, newName, accounts) + '</div>'
+          : '';
+
         accountsHtml += '<div class="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">'
           + '<div class="flex items-center justify-between gap-2">'
-          + '<span class="text-sm font-semibold text-slate-900">' + esc(da.display_label || da.label_masked || da.masked_label || key) + '</span>'
+          + '<span class="text-sm font-semibold text-slate-900">' + esc(labelLine) + '</span>'
           + '<span class="text-[11px] text-slate-500 tabular-nums">' + (da.row_count || 0) + ' rader</span></div>'
+          + matchBadgeHtml
           + '<select data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="action" class="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-xs">'
           + '<option value="LINK_EXISTING"' + (actLink ? ' selected' : '') + '>Koppla till befintligt konto</option>'
           + '<option value="CREATE_NEW"' + (actCreate ? ' selected' : '') + '>Skapa nytt konto</option>'
@@ -1605,6 +1616,7 @@ window.MinEkonomiMobile = (function () {
           + (actCreate
             ? '<div class="space-y-2">'
               + '<input type="text" data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="display_name" value="' + esc(newName) + '" placeholder="Kontonamn" class="w-full min-h-[44px] rounded-lg border border-slate-300 px-3 text-xs">'
+              + dupWarnHtml
               + '<select data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="account_category" class="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-xs">' + catOptions + '</select>'
               + (dec.account_category === 'PENSION'
                 ? '<select data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="owner_user_id" class="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-xs">' + memberOpts + '</select>'
@@ -1733,9 +1745,50 @@ window.MinEkonomiMobile = (function () {
     }
   }
 
+  function findDuplicateAccountByName(name, accounts) {
+    var norm = String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!norm) return null;
+    var list = Array.isArray(accounts) ? accounts : [];
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i];
+      var aNorm = String((a && a.display_name) || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (aNorm && aNorm === norm) {
+        return a;
+      }
+    }
+    return null;
+  }
+
+  function renderMobileDupWarning(key, name, accounts) {
+    var dup = findDuplicateAccountByName(name, accounts);
+    if (!dup) return '';
+    var lbl = (dup.display_name || '') + (dup.account_number_masked ? ' (' + dup.account_number_masked + ')' : '');
+    return '<div class="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-950 space-y-2">'
+      + '<div>Det finns redan ett konto som heter <strong>\'' + esc(lbl) + '\'</strong> — vill du koppla till det i stället?</div>'
+      + '<button type="button" data-mgate-switch-existing="' + esc(key) + '" data-target-id="' + esc(String(dup.id)) + '" class="min-h-[44px] w-full rounded-lg border border-amber-400 bg-white px-3 text-xs font-semibold text-amber-900">'
+      + 'Koppla till befintligt</button></div>';
+  }
+
   function bindMobileGateEvents(main) {
     var gs = state.gateSession;
     if (!gs) return;
+
+    function bindMobileDupButtons(scope) {
+      var btns = (scope || main).querySelectorAll('[data-mgate-switch-existing]');
+      for (var bi = 0; bi < btns.length; bi++) {
+        btns[bi].addEventListener('click', function () {
+          var k = this.getAttribute('data-mgate-switch-existing');
+          var tid = this.getAttribute('data-target-id') || '';
+          if (k && tid) {
+            if (!gs.accountDecisions[k]) gs.accountDecisions[k] = { account_key: k };
+            gs.accountDecisions[k].action = 'LINK_EXISTING';
+            gs.accountDecisions[k].target_account_id = String(tid);
+            renderUpload();
+          }
+        });
+      }
+    }
+    bindMobileDupButtons(main);
 
     var srcInp = document.getElementById('mgate-source-name');
     if (srcInp) srcInp.addEventListener('input', function () { gs.sourceName = this.value; });
@@ -1755,6 +1808,21 @@ window.MinEkonomiMobile = (function () {
         gs.accountDecisions[key][field] = this.value;
         if (field === 'action' || field === 'account_category') renderUpload();
       });
+      if (accInputs[ai].getAttribute('data-mgate-acc-field') === 'display_name') {
+        accInputs[ai].addEventListener('input', function () {
+          var key = this.getAttribute('data-mgate-acc-key');
+          if (!gs.accountDecisions[key]) gs.accountDecisions[key] = { account_key: key };
+          gs.accountDecisions[key].display_name = this.value;
+          var hosts = main.querySelectorAll('[data-mgate-dup-host]');
+          for (var hi = 0; hi < hosts.length; hi++) {
+            if (hosts[hi].getAttribute('data-mgate-dup-host') === key) {
+              hosts[hi].innerHTML = renderMobileDupWarning(key, this.value, state.uploadAccounts || (gs.data && gs.data.family_accounts) || []);
+              bindMobileDupButtons(hosts[hi]);
+              break;
+            }
+          }
+        });
+      }
     }
 
     var rowInputs = main.querySelectorAll('[data-mgate-row-idx]');

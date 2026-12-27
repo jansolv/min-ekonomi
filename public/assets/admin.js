@@ -674,7 +674,12 @@ window.MinEkonomiAdmin = (() => {
                           ? `
                         <button type="button" data-edit-account="${acc.id}" class="rounded-md border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-medium text-teal-800 hover:bg-teal-100">
                           Redigera
-                        </button>`
+                        </button>
+                        ${acc.can_delete
+                          ? `<button type="button" data-delete-account="${acc.id}" data-delete-account-name="${esc(acc.display_name)}" class="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100" title="Radera tomt konto permanent">
+                              Radera
+                            </button>`
+                          : ''}`
                           : ''
                       }
                     </td>
@@ -1645,6 +1650,24 @@ window.MinEkonomiAdmin = (() => {
         if (acc) {
           state.accountModal = { mode: 'edit', account: acc };
           render(container);
+        }
+      });
+    });
+
+    container.querySelectorAll('[data-delete-account]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number.parseInt(btn.getAttribute('data-delete-account') || '0', 10);
+        const name = btn.getAttribute('data-delete-account-name') || 'kontot';
+        if (!id || !window.confirm(`Vill du radera det tomma kontot "${name}" permanent?`)) return;
+        try {
+          await window.MinEkonomiApp.apiFetch('/api/accounts/index.php', {
+            method: 'DELETE',
+            body: { id },
+          });
+          window.MinEkonomiApp.toast(`Kontot "${name}" raderades.`, 'success');
+          await loadTabData(container);
+        } catch (err) {
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte radera kontot.', 'error');
         }
       });
     });

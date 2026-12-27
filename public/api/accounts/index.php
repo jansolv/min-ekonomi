@@ -9,7 +9,7 @@ use MinEkonomi\Core\TenantGuard;
 use MinEkonomi\Services\Accounts\AccountService;
 use MinEkonomi\Services\Accounts\AccountVisibilityService;
 
-$method = Response::requireMethod(['GET', 'POST', 'PATCH']);
+$method = Response::requireMethod(['GET', 'POST', 'PATCH', 'DELETE']);
 
 if ($method === 'GET') {
     $ctx = TenantGuard::requireFamilyContext(false);
@@ -41,6 +41,15 @@ try {
         Response::ok(['account' => $account], [], 201);
     }
 
+    if ($method === 'DELETE') {
+        $accountId = (int) ($body['id'] ?? $_GET['id'] ?? 0);
+        if ($accountId <= 0) {
+            Response::error('Ogiltigt konto-ID.', 400, 'INVALID_ACCOUNT_ID');
+        }
+        $result = $service->deleteEmptyAccount($ctx, $accountId);
+        Response::ok($result);
+    }
+
     // PATCH
     $accountId = (int) ($body['id'] ?? 0);
     if ($accountId <= 0) {
@@ -52,6 +61,8 @@ try {
 } catch (InvalidArgumentException $e) {
     Response::error($e->getMessage(), 400, 'VALIDATION_ERROR');
 } catch (RuntimeException $e) {
-    $status = $e->getCode() === 403 ? 403 : ($e->getCode() === 500 ? 500 : 404);
-    Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'ACCOUNT_ERROR');
+    $code = (int) $e->getCode();
+    $status = in_array($code, [403, 409, 500], true) ? $code : 404;
+    $errCode = $status === 403 ? 'FORBIDDEN' : ($status === 409 ? 'CONFLICT' : 'ACCOUNT_ERROR');
+    Response::error($e->getMessage(), $status, $errCode);
 }

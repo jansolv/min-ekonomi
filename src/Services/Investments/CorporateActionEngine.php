@@ -1080,7 +1080,7 @@ final class CorporateActionEngine
              ORDER BY transaction_date ASC,
                       CASE
                           WHEN canonical_behavior_code IN ('SUBSCRIPTION_PAYMENT_CASH', 'COST_ADJUST_ONLY') THEN 0
-                          WHEN canonical_behavior_code != 'SECURITY_QTY_ADJUST' AND (quantity + 0) > 0 THEN 1
+                          WHEN canonical_behavior_code NOT IN ('SELL', 'REDEMPTION', 'REDEMPTION_EXPIRATION', 'SECURITY_QTY_ADJUST') AND (quantity + 0) > 0 THEN 1
                           WHEN canonical_behavior_code = 'SECURITY_QTY_ADJUST' AND (quantity + 0) < 0 THEN 2
                           WHEN canonical_behavior_code = 'SECURITY_QTY_ADJUST' AND (quantity + 0) > 0 THEN 3
                           WHEN (quantity + 0) = 0 THEN 4

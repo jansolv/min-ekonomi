@@ -815,6 +815,7 @@ window.MinEkonomiImport = (() => {
                             `}
                           </select>
                         </div>
+                        <div data-ug-dup-host="${esc(u.bidx)}">${renderDuplicateAccountWarning(u.bidx, dec.display_name || '', familyAccounts, readOnly)}</div>
                         ${dec.account_category === 'PENSION' ? `
                           <div class="rounded border border-amber-200 bg-amber-50/70 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                             <span class="font-medium text-amber-950">Ägare (familjemedlem) * <span class="font-normal text-amber-800">— kontot blir privat tills fullmakt ges</span></span>
@@ -1164,7 +1165,7 @@ window.MinEkonomiImport = (() => {
                       <div class="flex items-center gap-2">
                         ${u.suggested_action === 'LINK_EXISTING' && u.suggested_target_account_id ? `
                           <span class="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800" title="${esc(u.suggested_match_reason || '')}">
-                            Förslag: Koppla till befintligt · ${esc(u.suggested_match_label || '')}
+                            ${esc(u.suggested_match_reason || `Förslag: Koppla till befintligt · ${u.suggested_match_label || ''}`)}
                           </span>
                         ` : ''}
                         <span class="text-slate-500 tabular-nums">${u.row_count} rader</span>
@@ -1206,6 +1207,7 @@ window.MinEkonomiImport = (() => {
                             `}
                           </select>
                         </div>
+                        <div data-ug-dup-host="${esc(acctKey)}">${renderDuplicateAccountWarning(acctKey, dec.display_name || '', familyAccounts, readOnly)}</div>
                         ${dec.account_category === 'PENSION' ? `
                           <div class="rounded border border-amber-200 bg-amber-50/70 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                             <span class="font-medium text-amber-950">Ägare (familjemedlem) * <span class="font-normal text-amber-800">— kontot blir privat tills fullmakt ges</span></span>
@@ -2468,10 +2470,35 @@ window.MinEkonomiImport = (() => {
         if (state.universalGateModal && bidx) state.universalGateModal.accountDecisions[bidx].target_account_id = sel.value;
       });
     });
+    const bindDupSwitchButtons = (scopeEl) => {
+      (scopeEl || c).querySelectorAll('[data-ug-switch-existing]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const acctKey = btn.getAttribute('data-ug-switch-existing');
+          const targetId = btn.getAttribute('data-target-id') || '';
+          if (state.universalGateModal && acctKey && targetId) {
+            state.universalGateModal.accountDecisions[acctKey].action = 'LINK_EXISTING';
+            state.universalGateModal.accountDecisions[acctKey].target_account_id = String(targetId);
+            render();
+          }
+        });
+      });
+    };
+    bindDupSwitchButtons(c);
+
     c.querySelectorAll('[data-ug-name]').forEach((inp) => {
       inp.addEventListener('input', () => {
         const bidx = inp.getAttribute('data-ug-name');
-        if (state.universalGateModal && bidx) state.universalGateModal.accountDecisions[bidx].display_name = inp.value;
+        const gm = state.universalGateModal;
+        if (gm && bidx && gm.accountDecisions[bidx]) {
+          gm.accountDecisions[bidx].display_name = inp.value;
+          const dupHost = c.querySelector(`[data-ug-dup-host="${CSS.escape ? CSS.escape(bidx) : bidx}"]`);
+          if (dupHost) {
+            const famAccts = gm.data?.family_accounts || [];
+            const readOnly = gm.data?.can_confirm === false;
+            dupHost.innerHTML = renderDuplicateAccountWarning(bidx, inp.value, famAccts, readOnly);
+            bindDupSwitchButtons(dupHost);
+          }
+        }
       });
     });
     c.querySelectorAll('[data-ug-inst]').forEach((inp) => {
@@ -2802,6 +2829,34 @@ window.MinEkonomiImport = (() => {
       return looksAvanza ? 'Avanza' : '';
     }
     return trimmed;
+  }
+
+  function findDuplicateAccountByName(name, familyAccounts) {
+    const norm = String(name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!norm) return null;
+    for (const a of (familyAccounts || [])) {
+      const aNorm = String(a?.display_name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (aNorm && aNorm === norm) {
+        return a;
+      }
+    }
+    return null;
+  }
+
+  function renderDuplicateAccountWarning(acctKey, displayName, familyAccounts, readOnly) {
+    const dup = findDuplicateAccountByName(displayName, familyAccounts);
+    if (!dup) return '';
+    const label = `${dup.display_name || ''}${dup.account_number_masked ? ` (${dup.account_number_masked})` : ''}`;
+    return `
+      <div data-ug-dup-wrap="${esc(acctKey)}" class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950">
+        <span>Det finns redan ett konto som heter <strong>'${esc(label)}'</strong> — vill du koppla till det i stället?</span>
+        ${!readOnly ? `
+          <button type="button" data-ug-switch-existing="${esc(acctKey)}" data-target-id="${esc(String(dup.id))}" class="shrink-0 rounded-md border border-amber-400 bg-white px-2.5 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100">
+            Koppla till befintligt
+          </button>
+        ` : ''}
+      </div>
+    `;
   }
 
   function syncAccountDecisionsForModal(gm, unknownAccounts) {

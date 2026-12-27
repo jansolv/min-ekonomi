@@ -687,6 +687,109 @@ $assert(
     json_encode($omega)
 );
 
+// =============================================================================
+// SCENARIO 6: Kontonamnmatchning (display_name), pensionssekretess,
+//             tom-kontoradering & intradagsordning (samma datum & ISIN)
+// =============================================================================
+echo "\n--- Scenario 6: Kontonamnmatchning, pensionssekretess, tom-kontoradering & intradagsordning ---\n";
+
+// 6a. Skapa konto från positionsfil (9553-2086216, display_name = 'Bilspar')
+$bilBidx = $crypto->computeBlindIndex(1, 'Avanza', '9553-2086216');
+$bilEnc = $crypto->encryptAccountNumber(1, '9553-2086216');
+$pdo->prepare(
+    "INSERT INTO accounts (family_id, account_category, institution, display_name, account_number_enc, account_number_bidx, account_number_masked, is_active)
+     VALUES (1, 'INVESTMENT', 'Avanza', 'Bilspar', :enc, :bidx, '****6216', 1)"
+)->execute([':enc' => $bilEnc, ':bidx' => $bilBidx]);
+$bilsparId = (int) $pdo->lastInsertId();
+
+// Skapa ett privat pensionskonto för en annan familjemedlem (user_id = 2)
+$secretPenBidx = $crypto->computeBlindIndex(1, 'Avanza', '9553-9999999');
+$pdo->prepare(
+    "INSERT INTO accounts (family_id, account_category, owner_user_id, institution, display_name, account_number_bidx, account_number_masked, is_active)
+     VALUES (1, 'PENSION', 2, 'Avanza', 'Hemlig Pension', :bidx, '****9999', 1)"
+)->execute([':bidx' => $secretPenBidx]);
+
+$bilCsv = $tmpDir . '/avanza_bilspar_textname.csv';
+file_put_contents(
+    $bilCsv,
+    "\xEF\xBB\xBFDatum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Courtage;Valuta;ISIN\n"
+    . "2024-06-15;Bilspar;Insättning;Månadsspar;;;1000,00;;SEK;\n"
+    . "2024-06-15;Hemlig Pension;Insättning;Privat;;;500,00;;SEK;\n"
+);
+$bilRes = $gate->processUpload($fam1AdminCtx, $bilCsv, 'avanza_bilspar.csv');
+$assert(($bilRes['status'] ?? '') === 'NEEDS_CONFIRMATION', 'CSV med Bilspar + Hemlig Pension pausar i Steg B');
+
+$uaByLabel = [];
+foreach (($bilRes['unknown_accounts'] ?? []) as $ua) {
+    $uaByLabel[(string) ($ua['display_label'] ?? $ua['label_masked'] ?? '')] = $ua;
+}
+
+$bilUa = $uaByLabel['Bilspar'] ?? null;
+$assert($bilUa !== null, 'Bilspar listades som okänt konto i Steg B');
+$assert(($bilUa['suggested_action'] ?? '') === 'LINK_EXISTING', 'Bilspar förväljs automatiskt som LINK_EXISTING');
+$assert((int) ($bilUa['suggested_target_account_id'] ?? 0) === $bilsparId, 'Bilspar matchade rätt konto-ID (9553-2086216)');
+$assert(str_contains((string) ($bilUa['suggested_match_reason'] ?? ''), 'Bilspar'), 'Bilspar har tydlig förklaring i suggested_match_reason');
+
+$penUa = $uaByLabel['Hemlig Pension'] ?? null;
+$assert($penUa !== null, 'Hemlig Pension listades utan att kopplas');
+$assert(($penUa['suggested_action'] ?? '') === 'CREATE_NEW', 'Annan medlems privata PENSION-konto föreslås ALDRIG som LINK_EXISTING');
+$assert(($penUa['suggested_target_account_id'] ?? null) === null, 'Annan medlems privata PENSION-konto läcker inget konto-ID');
+
+// 6b. Radering av helt tomt konto vs konto med transaktioner
+$acctSvc = new \MinEkonomi\Services\Accounts\AccountService($pdo, $crypto);
+$emptyDeleted = $acctSvc->deleteEmptyAccount($fam1AdminCtx, $bilsparId);
+$assert(!empty($emptyDeleted['deleted']) && (int) $emptyDeleted['account_id'] === $bilsparId, 'AccountService::deleteEmptyAccount raderade helt tomt konto');
+
+$avzAcctId = (int) $pdo->query("SELECT id FROM accounts WHERE family_id = 1 AND display_name = 'Avanza ISK' LIMIT 1")->fetchColumn();
+$blocked409 = false;
+try {
+    $acctSvc->deleteEmptyAccount($fam1AdminCtx, $avzAcctId);
+} catch (RuntimeException $e) {
+    $blocked409 = ($e->getCode() === 409);
+}
+$assert($blocked409, 'AccountService::deleteEmptyAccount blockerar radering av konto med transaktioner (409)');
+
+// 6c. Intradagsordning: Sälj (-69 st) insatt FÖRE Värdepappersinsättning (+69 st) samma datum & ISIN -> 0 st!
+$pdo->prepare(
+    "INSERT INTO family_assets (family_id, isin, name, asset_type, currency, is_active)
+     VALUES (1, 'ZZ0000190126', 'Fraktion Test AB', 'STOCK', 'SEK', 1)"
+)->execute();
+$fracAssetId = (int) $pdo->lastInsertId();
+
+// Lägg SÄLJ först (lägre id) med både negativt och positivt tecken för två olika datum
+$insTx = $pdo->prepare(
+    "INSERT INTO investment_transactions (
+        family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code,
+        quantity, price_native, amount_native, amount_sek, fee_sek, tax_sek, fx_rate, currency,
+        intra_day_seq, row_hash, is_quarantined
+     ) VALUES (
+        1, :aid, :faid, :dt, :btype, :code,
+        :qty, 10.000000, :amt, :amt2, 0.00, 0.00, 1.000000, 'SEK',
+        :seq, :hash, 0
+     )"
+);
+// Test 1: SELL (-69) före SECURITY_QTY_ADJUST (+69)
+$insTx->execute([':aid' => $avzAcctId, ':faid' => $fracAssetId, ':dt' => '2024-06-15', ':btype' => 'Sälj', ':code' => 'SELL', ':qty' => '-69.000000', ':amt' => '690.00', ':amt2' => '690.00', ':seq' => 1, ':hash' => hash('sha256', 'frac_sell_1')]);
+$insTx->execute([':aid' => $avzAcctId, ':faid' => $fracAssetId, ':dt' => '2024-06-15', ':btype' => 'Värdepappersinsättning', ':code' => 'SECURITY_QTY_ADJUST', ':qty' => '69.000000', ':amt' => '0.00', ':amt2' => '0.00', ':seq' => 2, ':hash' => hash('sha256', 'frac_in_1')]);
+// Test 2: SELL (+69 sign edge-case) före SECURITY_QTY_ADJUST (+69)
+$insTx->execute([':aid' => $avzAcctId, ':faid' => $fracAssetId, ':dt' => '2024-07-01', ':btype' => 'Sälj', ':code' => 'SELL', ':qty' => '69.000000', ':amt' => '690.00', ':amt2' => '690.00', ':seq' => 1, ':hash' => hash('sha256', 'frac_sell_2')]);
+$insTx->execute([':aid' => $avzAcctId, ':faid' => $fracAssetId, ':dt' => '2024-07-01', ':btype' => 'Värdepappersinsättning', ':code' => 'SECURITY_QTY_ADJUST', ':qty' => '69.000000', ':amt' => '0.00', ':amt2' => '0.00', ':seq' => 2, ':hash' => hash('sha256', 'frac_in_2')]);
+
+$recalc6 = $engine->recalculateForFamily(1, false);
+$posByRoot = $recalc6['positions_by_root_asset'] ?? [];
+$frac = $checkAssetQtyAndGav('ZZ0000190126');
+$assert(
+    bccomp((string) $frac['quantity'], '0.000000', 6) === 0,
+    'Intradagsordning: Värdepappersinsättning (+69) körs alltid före Sälj (-69/+69) samma dag -> exakt 0 st',
+    json_encode($frac)
+);
+
+// 6d. Statisk kontroll av UI-dubblettvarning & 1-klicksknapp i import.js & mobile.js
+$importJsSrc = (string) @file_get_contents($root . '/public/assets/import.js');
+$mobileJsSrc = (string) @file_get_contents($root . '/public/assets/mobile.js');
+$assert(str_contains($importJsSrc, 'data-ug-switch-existing') && str_contains($importJsSrc, 'renderDuplicateAccountWarning'), 'import.js har dubblettvarning & 1-klicksknapp i Steg B');
+$assert(str_contains($mobileJsSrc, 'data-mgate-switch-existing') && str_contains($mobileJsSrc, 'renderMobileDupWarning'), 'mobile.js har dubblettvarning & 1-klicksknapp i Steg B');
+
 // Städa tempkatalog
 array_map('unlink', glob($tmpDir . '/*') ?: []);
 @rmdir($tmpDir);

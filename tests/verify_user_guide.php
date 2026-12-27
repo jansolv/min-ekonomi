@@ -36,7 +36,7 @@ $service = new UserGuideService();
 $guide = $service->getGuide();
 
 assertTrue($guide['title'] !== '', 'Guide title is non-empty');
-assertTrue($guide['doc_version'] === 'v1.36', 'Guide doc_version is v1.36 (got: ' . $guide['doc_version'] . ')');
+assertTrue($guide['doc_version'] === 'v1.37', 'Guide doc_version is v1.37 (got: ' . $guide['doc_version'] . ')');
 assertTrue(preg_match('/^\d{4}-\d{2}-\d{2}$/', $guide['updated_at']) === 1, 'Guide updated_at has ISO date format');
 assertTrue(
     preg_match('/^[0-9]+\.[0-9]+\.[0-9]+/', $guide['app_version']) === 1,
@@ -176,8 +176,8 @@ $swJs = (string) @file_get_contents($root . '/public/sw.js');
 $deployYml = (string) @file_get_contents($root . '/.github/workflows/deploy-misshosting.yml');
 $versionTxt = trim((string) @file_get_contents($root . '/VERSION'));
 
-assertTrue($versionTxt === '2.5.0', 'VERSION bumped to 2.5.0');
-assertTrue(str_contains($indexHtml, '/assets/guide.js?v=2.5.0'), 'index.html loads guide.js?v=2.5.0');
+assertTrue($versionTxt === '2.5.2', 'VERSION bumped to 2.5.2');
+assertTrue(str_contains($indexHtml, '/assets/guide.js?v=' . $versionTxt), 'index.html loads guide.js with current VERSION');
 assertTrue(str_contains($appJs, "'/guide'"), 'app.js registers /guide route');
 assertTrue(str_contains($appJs, 'user-menu-guide-link') && str_contains($appJs, 'Användarhandledning'), 'app.js includes Användarhandledning in PC user menu dropdown');
 assertTrue(str_contains($appJs, 'MinEkonomiGuide.mount(pageContent'), 'app.js mounts MinEkonomiGuide');
@@ -187,7 +187,7 @@ assertTrue(str_contains($mobileJs, 'mobile-guide-back-btn'), 'mobile.js renders 
 assertTrue(str_contains($mobileJs, 'MinEkonomiGuide.mount(main'), 'mobile.js mounts MinEkonomiGuide');
 assertTrue(str_contains($guideJs, 'window.MinEkonomiGuide = (function ()'), 'guide.js uses Vanilla JS IIFE pattern');
 assertTrue(str_contains($stylesCss, '@media print') && str_contains($stylesCss, '.guide-table-wrap'), 'styles.css includes @media print and .guide-table-wrap');
-assertTrue(str_contains($swJs, 'min-ekonomi-static-v2.5.0') && str_contains($swJs, "pathname.indexOf('/api/') === 0"), 'sw.js bumped to v2.5.0 and keeps /api/ uncached');
+assertTrue(str_contains($swJs, 'min-ekonomi-static-v' . $versionTxt) && str_contains($swJs, "pathname.indexOf('/api/') === 0"), 'sw.js matches current VERSION and keeps /api/ uncached');
 assertTrue(
     str_contains($deployYml, "find docs -mindepth 1 ! -path 'docs/anvandarguide.md' -delete")
     && !preg_match('/^\s+docs\/\*\*\s*$/m', $deployYml),

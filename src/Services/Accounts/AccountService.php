@@ -10,6 +10,7 @@ use MinEkonomi\Core\CryptoService;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Investments\CorporateActionEngine;
 use MinEkonomi\Services\Investments\PortfolioOverviewService;
 use PDO;
 use RuntimeException;
@@ -104,6 +105,7 @@ final class AccountService
         $rows = $stmt->fetchAll();
 
         $txSums = $this->loadTransactionSumsByAccount($familyId);
+        $usedAccountIds = $this->loadNonEmptyAccountIdSet($familyId);
 
         // För INVESTMENT- och PENSION-konton med importerade transaktioner/positioner överskuggas manuella saldosnapshots av portföljvärdet
         $portfolioByAccount = [];
@@ -179,6 +181,7 @@ final class AccountService
                 'latest_checkpoint_date'     => $row['latest_checkpoint_date'] !== null ? (string) $row['latest_checkpoint_date'] : null,
                 'latest_checkpoint_status'   => $row['latest_checkpoint_status'] !== null ? (string) $row['latest_checkpoint_status'] : null,
                 'latest_checkpoint_diff_sek' => $row['latest_checkpoint_diff_sek'] !== null ? DecimalMath::normalize((string) $row['latest_checkpoint_diff_sek'], 2) : null,
+                'can_delete'                 => !isset($usedAccountIds[$accountId]),
             ];
         }
 
@@ -786,6 +789,104 @@ final class AccountService
         }
 
         return $row;
+    }
+
+    /**
+     * Raderar ett helt tomt familjekonto permanent (0 transaktioner, snapshots och avstämningar).
+     * Användbart t.ex. för att städa bort ett felaktigt skapat konto efter batch-rollback.
+     *
+     * @return array{deleted: bool, account_id: int, display_name: string}
+     */
+    public function deleteEmptyAccount(TenantContext $ctx, int $accountId): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        $existing = $this->findRawAccount($familyId, $accountId);
+
+        if (!$this->visibility->canManageAccount($familyId, $ctx->userId, $ctx->actorRole(), $accountId)) {
+            throw new RuntimeException('Åtkomst nekad. Du har inte behörighet att radera detta konto.', 403);
+        }
+
+        $displayName = (string) $existing['display_name'];
+
+        Database::transaction(function () use ($familyId, $accountId): void {
+            $nonEmptySet = $this->loadNonEmptyAccountIdSet($familyId, $accountId);
+            if (isset($nonEmptySet[$accountId])) {
+                throw new RuntimeException(
+                    'Kontot innehåller transaktioner eller saldosnapshots och kan inte raderas permanent. Arkivera det i stället.',
+                    409
+                );
+            }
+
+            if (CorporateActionEngine::hasTable($this->pdo, 'column_header_aliases')) {
+                $this->pdo->prepare(
+                    "DELETE FROM column_header_aliases
+                     WHERE family_id = :fid AND source_profile = 'AVANZA_ACCOUNT_ALIAS' AND canonical_field = :cf"
+                )->execute([':fid' => $familyId, ':cf' => 'account:' . $accountId]);
+            }
+
+            if (CorporateActionEngine::hasTable($this->pdo, 'account_import_aliases')) {
+                $this->pdo->prepare(
+                    'DELETE FROM account_import_aliases WHERE family_id = :fid AND account_id = :aid'
+                )->execute([':fid' => $familyId, ':aid' => $accountId]);
+            }
+
+            $this->pdo->prepare(
+                'DELETE FROM accounts WHERE id = :id AND family_id = :fid'
+            )->execute([':id' => $accountId, ':fid' => $familyId]);
+        });
+
+        Auth::auditLog(
+            $familyId,
+            $ctx->userId,
+            $ctx->actorRole(),
+            'ACCOUNT_DELETED',
+            'account',
+            (string) $accountId,
+            ['display_name' => $displayName]
+        );
+
+        return [
+            'deleted'      => true,
+            'account_id'   => $accountId,
+            'display_name' => $displayName,
+        ];
+    }
+
+    /**
+     * Returnerar mängden konto-ID:n som har minst en rad i transaktions-, snapshot- eller avstämningstabellerna.
+     *
+     * @return array<int, true>
+     */
+    private function loadNonEmptyAccountIdSet(int $familyId, ?int $onlyAccountId = null): array
+    {
+        $tables = [
+            'bank_transactions',
+            'investment_transactions',
+            'position_snapshots',
+            'account_balance_snapshots',
+            'reconciliation_checkpoints',
+        ];
+        $used = [];
+        foreach ($tables as $tbl) {
+            if (!CorporateActionEngine::hasTable($this->pdo, $tbl)) {
+                continue;
+            }
+            if ($onlyAccountId !== null) {
+                $stmt = $this->pdo->prepare("SELECT 1 FROM {$tbl} WHERE family_id = :fid AND account_id = :aid LIMIT 1");
+                $stmt->execute([':fid' => $familyId, ':aid' => $onlyAccountId]);
+                if ($stmt->fetchColumn() !== false) {
+                    $used[$onlyAccountId] = true;
+                    return $used;
+                }
+            } else {
+                $stmt = $this->pdo->prepare("SELECT DISTINCT account_id FROM {$tbl} WHERE family_id = :fid");
+                $stmt->execute([':fid' => $familyId]);
+                foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $aid) {
+                    $used[(int) $aid] = true;
+                }
+            }
+        }
+        return $used;
     }
 
     /**
