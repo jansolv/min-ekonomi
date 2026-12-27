@@ -81,14 +81,14 @@ final class UniversalImportGate
      */
     public static function deriveShortInstitutionName(?string $sourceName, array $headers = []): string
     {
-        $lowerHeaders = [];
+        $headerSet = [];
         foreach ($headers as $h) {
             $n = BankRowNormalizer::normalizeHeader((string) $h);
             if ($n !== '') {
-                $lowerHeaders[$n] = true;
+                $headerSet[$n] = true;
             }
         }
-        $looksAvanza = isset($lowerHeaders['värdepapper/beskrivning'], $lowerHeaders['typ av transaktion'], $lowerHeaders['courtage']);
+        $looksAvanza = SwedishBankHintDetector::headersLookLikeAvanza($headerSet);
 
         $trimmed = trim((string) ($sourceName ?? ''));
         $lower = mb_strtolower($trimmed, 'UTF-8');
@@ -175,7 +175,8 @@ final class UniversalImportGate
                 $gateReasons[] = 'Nytt filformat upptäckt (ingen tidigare sparad formatprofil matchade).';
             }
 
-            $analysis = $this->analyzer->analyze($ctx, $extracted, $existingHint);
+            $validityEvaluator = $this->buildValidityEvaluator($familyId, $extracted);
+            $analysis = $this->analyzer->analyze($ctx, $extracted, $existingHint, $validityEvaluator);
             if ($analysis['success'] && is_array($analysis['proposal'])) {
                 $prop = $analysis['proposal'];
                 $aiUsage = $analysis['usage'];
@@ -252,7 +253,7 @@ final class UniversalImportGate
             $fallbackAcctId = null;
         }
         $preParse = $this->dispatcher->parseWithProfile($familyId, $extracted, $profile, [], $fallbackAcctId);
-        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId, $ctx->userId, $targetDomain);
+        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId, $ctx->userId, $targetDomain, $ctx->isFamilyAdmin());
 
         if (!$requiresFormatConfirmation) {
             $suggestedAccountCategory = self::defaultCategoryForDomain($targetDomain);
@@ -471,7 +472,7 @@ final class UniversalImportGate
         $overrideSnapDate = isset($adjustedProfile['snapshot_date']) ? (string) $adjustedProfile['snapshot_date'] : null;
 
         $preParse = $this->dispatcher->parseWithProfile($familyId, $extracted, $mergedProfile, [], $fallbackAcctId, $overrideSnapDate);
-        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $mergedProfile, $fallbackAcctId, $ctx->userId, $targetDomain);
+        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $mergedProfile, $fallbackAcctId, $ctx->userId, $targetDomain, $ctx->isFamilyAdmin());
         $parsed = $this->dispatcher->parseWithProfile($familyId, $extracted, $mergedProfile, $acctEval['resolution_map'], $acctEval['default_account_id'], $overrideSnapDate);
 
         $headerIdx = (int) ($mergedProfile['profile_json']['header_row_index'] ?? 0);
@@ -584,7 +585,7 @@ final class UniversalImportGate
         }
 
         // Utvärdera slutlig kontoresolution och kör minnesparsning innan sparning/commit
-        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId, $ctx->userId, $targetDomain);
+        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId, $ctx->userId, $targetDomain, $ctx->isFamilyAdmin());
         $finalResMap = array_merge($acctEval['resolution_map'], $explicitResolutionMap);
 
         // För FAMILY_MEMBER: tillåt slutlig import enbart till egna PENSION-konton (eller ignorerade rader)
@@ -720,7 +721,8 @@ final class UniversalImportGate
         $extracted = is_array($payload['extracted'] ?? null) ? $payload['extracted'] : [];
         $existingHint = is_array($proposedMeta['profile'] ?? null) ? $proposedMeta['profile'] : null;
 
-        $analysis = $this->analyzer->analyze($ctx, $extracted, $existingHint);
+        $validityEvaluator = $this->buildValidityEvaluator($familyId, $extracted);
+        $analysis = $this->analyzer->analyze($ctx, $extracted, $existingHint, $validityEvaluator);
         $gateReasons = ['Manuell AI-formatanalys körd från Universal Pre-Import Gate.'];
         $aiError = null;
         $aiUsage = $analysis['usage'] ?? null;
@@ -763,7 +765,7 @@ final class UniversalImportGate
             : null;
 
         $preParse = $this->dispatcher->parseWithProfile($familyId, $extracted, $profile, [], $fallbackAcctId);
-        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId, $ctx->userId, $targetDomain);
+        $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId, $ctx->userId, $targetDomain, $ctx->isFamilyAdmin());
         $resolvedParse = $this->dispatcher->parseWithProfile(
             $familyId,
             $extracted,
@@ -812,6 +814,7 @@ final class UniversalImportGate
             'unknown_transaction_types' => $resolvedParse['unknown_transaction_types'],
             'unknown_accounts'          => $this->stripRawIdentifiers($acctEval['unknown_accounts'], $ctx->userId),
             'needs_default_account'     => $acctEval['needs_default_account'],
+            'snapshot_date_resolved'    => $resolvedParse['snapshot_date_resolved'],
             'ai_error'                  => $aiError,
             'ai_usage'                  => $aiUsage,
         ];
@@ -880,6 +883,37 @@ final class UniversalImportGate
      *   needs_default_account: bool
      * }
      */
+    /**
+     * Skapar en callback som utvärderar giltighetsgraden för ett AI-genererat profilförslag i minnet.
+     *
+     * @param array<string, mixed> $extracted
+     */
+    private function buildValidityEvaluator(int $familyId, array $extracted): callable
+    {
+        return function (array $proposal) use ($familyId, $extracted): array {
+            $candProfile = [
+                'source_name'   => (string) ($proposal['source_name'] ?? 'Okänd källa'),
+                'target_domain' => (string) ($proposal['target_domain'] ?? 'BANK_TRANSACTIONS'),
+                'profile_json'  => is_array($proposal['profile_json'] ?? null) ? $proposal['profile_json'] : [],
+            ];
+            $p = $this->dispatcher->parseWithProfile($familyId, $extracted, $candProfile, [], null);
+            $sampleErrors = [];
+            foreach ($p['rows'] as $pr) {
+                if (empty($pr['ignored']) && empty($pr['valid']) && !empty($pr['error_message'])) {
+                    $sampleErrors[] = (string) $pr['error_message'];
+                    if (count($sampleErrors) >= 5) {
+                        break;
+                    }
+                }
+            }
+            return [
+                'validity_pct'    => (int) $p['validity_pct'],
+                'total_data_rows' => (int) $p['total_data_rows'],
+                'sample_errors'   => $sampleErrors,
+            ];
+        };
+    }
+
     private function evaluateAccounts(
         int $familyId,
         string $sourceName,
@@ -887,7 +921,8 @@ final class UniversalImportGate
         array $profile,
         ?int $fallbackAcctId,
         ?int $currentUserId = null,
-        string $targetDomain = 'BANK_TRANSACTIONS'
+        string $targetDomain = 'BANK_TRANSACTIONS',
+        bool $isAdmin = true
     ): array {
         $resolutionMap = [];
         $known = [];
@@ -996,16 +1031,32 @@ final class UniversalImportGate
                     ? $profile['profile_json']['expected_headers']
                     : [];
                 $shortInst = self::deriveShortInstitutionName($sourceName, $expectedHeaders);
+                if ($shortInst === '' && $rawIdStr !== '') {
+                    $shortInst = SwedishBankHintDetector::detectBankFromClearingNumber($rawIdStr) ?? '';
+                }
                 $isMaskedNumeric = str_starts_with($lblStr, '****');
                 $suggestedName = $isMaskedNumeric && $shortInst !== ''
                     ? ($shortInst . ' ' . $lblStr)
                     : $lblStr;
+
+                $smartMatch = $this->findSuggestedExistingAccount(
+                    $familyId,
+                    $shortInst !== '' ? $shortInst : $sourceName,
+                    $rawIdStr,
+                    $targetDomain,
+                    $currentUserId,
+                    $isAdmin
+                );
 
                 $da['account_key'] = (string) ($da['account_key'] ?? CanonicalImportDispatcher::computeStableAccountKey($familyId, $rawIdStr));
                 $da['display_label'] = $lblStr;
                 $da['suggested_account_category'] = $isPensionHint ? 'PENSION' : $defaultCat;
                 $da['suggested_display_name'] = $suggestedName;
                 $da['suggested_institution'] = $shortInst;
+                $da['suggested_action'] = $smartMatch !== null ? 'LINK_EXISTING' : 'CREATE_NEW';
+                $da['suggested_target_account_id'] = $smartMatch !== null ? (int) $smartMatch['id'] : null;
+                $da['suggested_match_label'] = $smartMatch !== null ? (string) $smartMatch['label'] : null;
+                $da['suggested_match_reason'] = $smartMatch !== null ? (string) $smartMatch['reason'] : null;
                 $unknown[] = $da;
             }
         }
@@ -1096,12 +1147,8 @@ final class UniversalImportGate
                     $cleanMap[$keyStr] = trim(BankRowNormalizer::stripBom($v));
                 }
             }
-            // Normalisera kontokolumn-alias till kanoniska 'account'
-            foreach (['account_ref', 'account_name', 'external_account_ref', 'account_number'] as $acctAliasKey) {
-                if (isset($cleanMap[$acctAliasKey]) && !isset($cleanMap['account'])) {
-                    $cleanMap['account'] = $cleanMap[$acctAliasKey];
-                }
-            }
+            $effDomain = (string) ($profile['target_domain'] ?? 'BANK_TRANSACTIONS');
+            $cleanMap = ImportFormatAnalyzer::normalizeColumnMap($cleanMap, $effDomain);
             $pJson['column_map'] = $cleanMap;
         }
         if (isset($adjusted['parsing_rules']) && is_array($adjusted['parsing_rules'])) {
@@ -1242,16 +1289,206 @@ final class UniversalImportGate
     private function stripRawIdentifiers(array $accounts, ?int $defaultOwnerUserId = null): array
     {
         return array_map(static fn (array $a): array => [
-            'bidx'                       => (string) $a['bidx'],
-            'account_key'                => (string) ($a['account_key'] ?? ''),
-            'display_label'              => (string) ($a['display_label'] ?? $a['label_masked']),
-            'label_masked'               => (string) $a['label_masked'],
-            'row_count'                  => (int) $a['row_count'],
-            'suggested_account_category' => (string) ($a['suggested_account_category'] ?? 'LIQUID_BANK'),
-            'suggested_display_name'     => (string) ($a['suggested_display_name'] ?? $a['label_masked']),
-            'suggested_institution'      => (string) ($a['suggested_institution'] ?? ''),
-            'suggested_owner_user_id'    => $defaultOwnerUserId,
+            'bidx'                        => (string) $a['bidx'],
+            'account_key'                 => (string) ($a['account_key'] ?? ''),
+            'display_label'               => (string) ($a['display_label'] ?? $a['label_masked']),
+            'label_masked'                => (string) $a['label_masked'],
+            'row_count'                   => (int) $a['row_count'],
+            'suggested_account_category'  => (string) ($a['suggested_account_category'] ?? 'LIQUID_BANK'),
+            'suggested_display_name'      => (string) ($a['suggested_display_name'] ?? $a['label_masked']),
+            'suggested_institution'       => (string) ($a['suggested_institution'] ?? ''),
+            'suggested_owner_user_id'     => $defaultOwnerUserId,
+            'suggested_action'            => (string) ($a['suggested_action'] ?? 'CREATE_NEW'),
+            'suggested_target_account_id' => isset($a['suggested_target_account_id']) && $a['suggested_target_account_id'] !== null
+                ? (int) $a['suggested_target_account_id']
+                : null,
+            'suggested_match_label'       => isset($a['suggested_match_label']) ? (string) $a['suggested_match_label'] : null,
+            'suggested_match_reason'      => isset($a['suggested_match_reason']) ? (string) $a['suggested_match_reason'] : null,
         ], $accounts);
+    }
+
+    /**
+     * Dubbelriktad smart kontomatchning för Steg B (respekterar alltid AccountVisibilityService & pensions-RBAC):
+     *   1. Matchar fullt clearing+kontonummer (t.ex. 9553-6328575) <-> enbart kontonummer (6328575)
+     *      via Blind Index och lokal dekryptering av behöriga konton.
+     *   2. Fallback: unik träff (exakt 1 behörigt konto) på sista 4 siffrorna (****8575 / ****-8575).
+     *
+     * @return array{id: int, label: string, reason: string}|null
+     */
+    private function findSuggestedExistingAccount(
+        int $familyId,
+        string $sourceName,
+        string $rawIdentifier,
+        string $targetDomain,
+        ?int $currentUserId,
+        bool $isAdmin
+    ): ?array {
+        if (!$this->crypto->isNumericAccountIdentifier($rawIdentifier)) {
+            return null;
+        }
+        $rawDigits = preg_replace('/\D+/', '', $rawIdentifier) ?? '';
+        if (strlen($rawDigits) < 4) {
+            return null;
+        }
+
+        $visibleIds = $this->visibility->getVisibleAccountIds($familyId, $currentUserId, 'include', false);
+        if ($visibleIds === []) {
+            return null;
+        }
+
+        $hasOwner = $this->visibility->hasOwnerColumn();
+        $ownerSel = $hasOwner ? ', owner_user_id' : ', NULL AS owner_user_id';
+        $ph = implode(',', array_fill(0, count($visibleIds), '?'));
+        $stmt = $this->pdo->prepare(
+            "SELECT id, account_category, institution, display_name, account_number_enc, account_number_bidx, account_number_masked{$ownerSel}
+             FROM accounts
+             WHERE family_id = ? AND is_active = 1 AND id IN ({$ph})
+             ORDER BY id ASC"
+        );
+        $stmt->execute(array_merge([$familyId], $visibleIds));
+
+        $eligible = [];
+        $eligibleById = [];
+        foreach ($stmt->fetchAll() as $r) {
+            $cat = strtoupper((string) ($r['account_category'] ?? ''));
+            $ownerId = $r['owner_user_id'] !== null ? (int) $r['owner_user_id'] : null;
+            // Föreslå aldrig en annan medlems privata pensionskonto (inte ens vid fullmakt)
+            if ($cat === 'PENSION' && $currentUserId !== null && $ownerId !== $currentUserId) {
+                continue;
+            }
+            if (!$isAdmin && $cat !== 'PENSION') {
+                continue;
+            }
+            $eligible[] = $r;
+            $eligibleById[(int) $r['id']] = $r;
+        }
+        if ($eligible === []) {
+            return null;
+        }
+
+        $isInvDomain = in_array(strtoupper($targetDomain), ['INVESTMENT_TRANSACTIONS', 'INVESTMENT_POSITIONS'], true);
+        $formatLabel = static fn (array $row): string => trim((string) $row['display_name'])
+            . (!empty($row['account_number_masked']) ? ' (' . (string) $row['account_number_masked'] . ')' : '');
+
+        $parsedRaw = SwedishBankHintDetector::extractSwedishClearingAndAccount($rawIdentifier);
+        $strippedRawDigits = $parsedRaw !== null ? $parsedRaw['account_digits'] : $rawDigits;
+
+        // 1A. Blind Index-matchning för clearing-strippat kontonummer (t.ex. 9553-6328575 -> 6328575)
+        $sourcesToTry = [];
+        if (trim($sourceName) !== '') {
+            $sourcesToTry[strtoupper(trim($sourceName))] = trim($sourceName);
+        }
+        foreach ($eligible as $row) {
+            $inst = trim((string) ($row['institution'] ?? ''));
+            if ($inst !== '') {
+                $sourcesToTry[strtoupper($inst)] = $inst;
+            }
+        }
+        $candidateNumbers = array_values(array_unique([$strippedRawDigits, $rawDigits]));
+        $aliasStmt = $this->pdo->prepare(
+            'SELECT account_id FROM account_import_aliases WHERE family_id = :fid AND alias_bidx = :bidx LIMIT 1'
+        );
+        $acctBidxStmt = $this->pdo->prepare(
+            'SELECT id FROM accounts WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1 LIMIT 1'
+        );
+
+        foreach ($candidateNumbers as $num) {
+            if (strlen($num) < 5) {
+                continue;
+            }
+            foreach ($sourcesToTry as $src) {
+                try {
+                    $tryBidx = $this->crypto->computeBlindIndex($familyId, $src, $num);
+                } catch (\Throwable) {
+                    continue;
+                }
+                $aliasStmt->execute([':fid' => $familyId, ':bidx' => $tryBidx]);
+                $aid = $aliasStmt->fetchColumn();
+                if ($aid !== false && isset($eligibleById[(int) $aid])) {
+                    $hit = $eligibleById[(int) $aid];
+                    return [
+                        'id'     => (int) $hit['id'],
+                        'label'  => $formatLabel($hit),
+                        'reason' => 'Exakt kontonummermatchning (med/utan clearingnummer)',
+                    ];
+                }
+                $acctBidxStmt->execute([':fid' => $familyId, ':bidx' => $tryBidx]);
+                $aid2 = $acctBidxStmt->fetchColumn();
+                if ($aid2 !== false && isset($eligibleById[(int) $aid2])) {
+                    $hit = $eligibleById[(int) $aid2];
+                    return [
+                        'id'     => (int) $hit['id'],
+                        'label'  => $formatLabel($hit),
+                        'reason' => 'Exakt kontonummermatchning (med/utan clearingnummer)',
+                    ];
+                }
+            }
+        }
+
+        // 1B. Omvänd matchning via lokal dekryptering av account_number_enc (t.ex. lagrat 9553-6328575 vs inkommande 6328575)
+        $decMatches = [];
+        foreach ($eligible as $row) {
+            $enc = (string) ($row['account_number_enc'] ?? '');
+            if ($enc === '') {
+                continue;
+            }
+            try {
+                $decrypted = $this->crypto->decryptAccountNumber($familyId, $enc);
+            } catch (\Throwable) {
+                continue;
+            }
+            $decDigits = preg_replace('/\D+/', '', $decrypted) ?? '';
+            if ($decDigits === '') {
+                continue;
+            }
+            $parsedDec = SwedishBankHintDetector::extractSwedishClearingAndAccount($decrypted);
+            $strippedDec = $parsedDec !== null ? $parsedDec['account_digits'] : $decDigits;
+
+            if ($strippedDec === $strippedRawDigits || $decDigits === $rawDigits || $decDigits === $strippedRawDigits || $strippedDec === $rawDigits) {
+                $decMatches[] = $row;
+            }
+        }
+        if (count($decMatches) === 1) {
+            $hit = $decMatches[0];
+            return [
+                'id'     => (int) $hit['id'],
+                'label'  => $formatLabel($hit),
+                'reason' => 'Matchade kontonummer (clearingnummer normaliserat)',
+            ];
+        }
+
+        // 2. Unik fallback på sista 4 siffrorna (t.ex. ****8575 / ****-8575)
+        $last4 = substr($rawDigits, -4);
+        $last4Matches = [];
+        $last4InvMatches = [];
+        foreach ($eligible as $row) {
+            $maskedDigits = preg_replace('/\D+/', '', (string) ($row['account_number_masked'] ?? '')) ?? '';
+            if (strlen($maskedDigits) >= 4 && substr($maskedDigits, -4) === $last4) {
+                $last4Matches[] = $row;
+                $cat = strtoupper((string) ($row['account_category'] ?? ''));
+                if ($cat === 'INVESTMENT' || $cat === 'PENSION') {
+                    $last4InvMatches[] = $row;
+                }
+            }
+        }
+        if ($isInvDomain && count($last4InvMatches) === 1) {
+            $hit = $last4InvMatches[0];
+            return [
+                'id'     => (int) $hit['id'],
+                'label'  => $formatLabel($hit),
+                'reason' => 'Unik matchning på sista 4 siffrorna (****' . $last4 . ')',
+            ];
+        }
+        if (count($last4Matches) === 1) {
+            $hit = $last4Matches[0];
+            return [
+                'id'     => (int) $hit['id'],
+                'label'  => $formatLabel($hit),
+                'reason' => 'Unik matchning på sista 4 siffrorna (****' . $last4 . ')',
+            ];
+        }
+
+        return null;
     }
 
     /**

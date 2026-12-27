@@ -104,7 +104,9 @@ VALUES
 
     -- Avanza Positioner (positioner.csv)
     (NULL, 'global:AVANZA_POS:konto',                       'AVANZA_POSITIONS',          'Konto',                  'account_number',      1),
+    (NULL, 'global:AVANZA_POS:kontonummer',                 'AVANZA_POSITIONS',          'Kontonummer',            'account',             1),
     (NULL, 'global:AVANZA_POS:namn',                        'AVANZA_POSITIONS',          'Namn',                   'instrument_name',     1),
+    (NULL, 'global:AVANZA_POS:kortnamn',                    'AVANZA_POSITIONS',          'Kortnamn',               'ticker',              1),
     (NULL, 'global:AVANZA_POS:isin',                        'AVANZA_POSITIONS',          'ISIN',                   'isin',                1),
     (NULL, 'global:AVANZA_POS:antal',                       'AVANZA_POSITIONS',          'Antal',                  'quantity',            1),
     (NULL, 'global:AVANZA_POS:volym',                       'AVANZA_POSITIONS',          'Volym',                  'quantity',            1),
@@ -112,7 +114,10 @@ VALUES
     (NULL, 'global:AVANZA_POS:gav_sek',                     'AVANZA_POSITIONS',          'GAV (SEK)',              'avg_cost_sek',        1),
     (NULL, 'global:AVANZA_POS:senaste_kurs',                'AVANZA_POSITIONS',          'Senaste kurs',           'market_price_native', 1),
     (NULL, 'global:AVANZA_POS:marknadsvarde',               'AVANZA_POSITIONS',          'Marknadsvärde',          'market_value_sek',    1),
-    (NULL, 'global:AVANZA_POS:valuta',                      'AVANZA_POSITIONS',          'Valuta',                 'currency',            1)
+    (NULL, 'global:AVANZA_POS:valuta',                      'AVANZA_POSITIONS',          'Valuta',                 'currency',            1),
+    (NULL, 'global:AVANZA_POS:land',                        'AVANZA_POSITIONS',          'Land',                   'country',             1),
+    (NULL, 'global:AVANZA_POS:marknad',                     'AVANZA_POSITIONS',          'Marknad',                'market_mic',          1),
+    (NULL, 'global:AVANZA_POS:typ',                         'AVANZA_POSITIONS',          'Typ',                    'asset_type',          1)
 ON DUPLICATE KEY UPDATE
     `canonical_field` = VALUES(`canonical_field`),
     `is_active`       = VALUES(`is_active`);
@@ -209,6 +214,17 @@ SELECT NULL, 'Avanza', 'CSV', 'INVESTMENT_POSITIONS',
 WHERE NOT EXISTS (
     SELECT 1 FROM `import_profiles`
     WHERE `family_id` IS NULL AND `format_fingerprint` = 'be3c9a2adad2f66258aa6f155947521a665e26b95b6e75aeae6748ac12662e72'
+);
+
+INSERT INTO `import_profiles`
+    (`family_id`, `source_name`, `file_kind`, `target_domain`, `format_fingerprint`, `profile_json`, `is_verified`)
+SELECT NULL, 'Avanza', 'CSV', 'INVESTMENT_POSITIONS',
+       '9415f8faf8f7fd86532253b23029aa0bc29e00fba22d03ae1864024275c36f0b',
+       '{"adapter":"AVANZA","header_row_index":0,"expected_headers":["Kontonummer","Namn","Kortnamn","Volym","Marknadsvärde","GAV (SEK)","GAV","Valuta","Land","ISIN","Marknad","Typ"],"column_map":{"account":"Kontonummer","instrument_name":"Namn","ticker":"Kortnamn","quantity":"Volym","market_value_sek":"Marknadsvärde","avg_cost_sek":"GAV (SEK)","currency":"Valuta","country":"Land","isin":"ISIN","market_mic":"Marknad","asset_type":"Typ"},"parsing_rules":{"date_format":"YYYY-MM-DD","decimal_separator":",","invert_amount_sign":false},"account_source":{"mode":"COLUMN","column_name":"Kontonummer"},"value_mappings":[]}',
+       1
+WHERE NOT EXISTS (
+    SELECT 1 FROM `import_profiles`
+    WHERE `family_id` IS NULL AND `format_fingerprint` = '9415f8faf8f7fd86532253b23029aa0bc29e00fba22d03ae1864024275c36f0b'
 );
 
 -- -----------------------------------------------------------------------------

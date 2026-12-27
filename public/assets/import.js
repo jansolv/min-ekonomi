@@ -890,11 +890,13 @@ window.MinEkonomiImport = (() => {
         ['realized_result_sek', 'Resultat (SEK)'],
       ],
       INVESTMENT_POSITIONS: [
+        ['account', 'Kontonummer / Konto'],
         ['instrument_name', 'Namn *'],
+        ['ticker', 'Kortnamn / Ticker'],
         ['isin', 'ISIN'],
         ['quantity', 'Antal / Volym *'],
         ['avg_cost_sek', 'GAV'],
-        ['market_price_native', 'Senaste kurs'],
+        ['market_price_native', 'Senaste kurs (valfri)'],
         ['market_value_sek', 'Marknadsvärde (SEK)'],
         ['currency', 'Valuta'],
         ['asset_type', 'Typ'],
@@ -1086,9 +1088,16 @@ window.MinEkonomiImport = (() => {
                 const dec = gm.accountDecisions[acctKey] || gm.accountDecisions[u.bidx] || { action: 'CREATE_NEW', target_account_id: '', account_key: u.account_key || '', bidx: u.bidx || '', label_masked: u.label_masked || '', display_name: u.suggested_display_name || u.label_masked, account_category: u.suggested_account_category || d.suggested_account_category || 'LIQUID_BANK', institution: u.suggested_institution || '' };
                 return `
                   <div class="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2.5">
-                    <div class="flex items-center justify-between text-xs">
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span class="font-semibold text-slate-900">Konto: <span class="tabular-nums">${esc(u.display_label || u.label_masked)}</span></span>
-                      <span class="text-slate-500 tabular-nums">${u.row_count} rader</span>
+                      <div class="flex items-center gap-2">
+                        ${u.suggested_action === 'LINK_EXISTING' && u.suggested_target_account_id ? `
+                          <span class="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800" title="${esc(u.suggested_match_reason || '')}">
+                            Förslag: Koppla till befintligt · ${esc(u.suggested_match_label || '')}
+                          </span>
+                        ` : ''}
+                        <span class="text-slate-500 tabular-nums">${u.row_count} rader</span>
+                      </div>
                     </div>
                     <div class="grid grid-cols-3 gap-2 text-xs">
                       <label class="flex items-center gap-1.5 rounded border p-2 cursor-pointer ${dec.action === 'LINK_EXISTING' ? 'border-teal-600 bg-teal-50/50' : 'border-slate-200 bg-white'}">
@@ -2173,6 +2182,13 @@ window.MinEkonomiImport = (() => {
         }
         if (pd.profile?.profile_json) {
           gm.profileDraft.profile_json = pd.profile.profile_json;
+          gm.profileDraft.profile_json.column_map = normalizeColumnMapForUi(
+            gm.profileDraft.profile_json.column_map || {},
+            gm.profileDraft.target_domain
+          );
+        }
+        if (pd.snapshot_date_resolved) {
+          gm.snapshotDate = pd.snapshot_date_resolved;
         }
         syncAccountDecisionsForModal(gm, gm.unknownAccounts);
       } catch (err) {
@@ -2273,12 +2289,18 @@ window.MinEkonomiImport = (() => {
         if (rd.profile) {
           gm.profileDraft = JSON.parse(JSON.stringify(rd.profile));
           gm.profileDraft.profile_json = gm.profileDraft.profile_json || {};
-          gm.profileDraft.profile_json.column_map = gm.profileDraft.profile_json.column_map || {};
+          gm.profileDraft.profile_json.column_map = normalizeColumnMapForUi(
+            gm.profileDraft.profile_json.column_map || {},
+            gm.profileDraft.target_domain
+          );
           gm.profileDraft.profile_json.parsing_rules = gm.profileDraft.profile_json.parsing_rules || {
             date_format: 'YYYY-MM-DD',
             decimal_separator: ',',
             invert_amount_sign: false,
           };
+        }
+        if (rd.snapshot_date_resolved) {
+          gm.snapshotDate = rd.snapshot_date_resolved;
         }
         gm.availableHeaders = rd.available_headers || gm.availableHeaders;
         gm.previewRows = rd.preview_rows || [];
@@ -2612,9 +2634,58 @@ window.MinEkonomiImport = (() => {
     };
   }
 
+  function normalizeColumnMapForUi(colMap, domain) {
+    const out = {};
+    const dom = String(domain || '').toUpperCase();
+    const aliases = {
+      account_ref: dom === 'ACCOUNT_BALANCES' ? 'account_name' : 'account',
+      account_name: dom === 'ACCOUNT_BALANCES' ? 'account_name' : 'account',
+      external_account_ref: 'account',
+      account_number: 'account',
+      account_no: 'account',
+      kontonummer: 'account',
+      konto: 'account',
+      asset_name: dom === 'BANK_TRANSACTIONS' ? 'description' : 'instrument_name',
+      security_name: dom === 'BANK_TRANSACTIONS' ? 'description' : 'instrument_name',
+      instrument: dom === 'BANK_TRANSACTIONS' ? 'description' : 'instrument_name',
+      name: dom === 'BANK_TRANSACTIONS' ? 'description' : 'instrument_name',
+      short_name: 'ticker',
+      symbol: 'ticker',
+      kortnamn: 'ticker',
+      volume: 'quantity',
+      shares: 'quantity',
+      units: 'quantity',
+      market_value: 'market_value_sek',
+      value_sek: 'market_value_sek',
+      value: 'market_value_sek',
+      gav: 'avg_cost_sek',
+      gav_sek: 'avg_cost_sek',
+      avg_cost: 'avg_cost_sek',
+      average_price: 'avg_cost_sek',
+      avg_price: 'avg_cost_sek',
+      last_price: dom === 'INVESTMENT_POSITIONS' ? 'market_price_native' : 'price_native',
+      price: dom === 'INVESTMENT_POSITIONS' ? 'market_price_native' : 'price_native',
+      type: dom === 'INVESTMENT_POSITIONS' ? 'asset_type' : 'broker_type_raw',
+      market: 'market_mic',
+      exchange: 'market_mic',
+      land: 'country',
+    };
+    Object.entries(colMap || {}).forEach(([k, v]) => {
+      if (v === null || v === undefined || String(v).trim() === '') return;
+      const lower = String(k).trim().toLowerCase();
+      const target = aliases[lower] || k;
+      if (target === k || !out[target]) {
+        out[target] = v;
+      }
+    });
+    return out;
+  }
+
   function deriveShortInstitution(sourceName, headers) {
     const hdrs = (headers || []).map((h) => String(h || '').trim().toLowerCase());
-    const looksAvanza = hdrs.includes('värdepapper/beskrivning') && hdrs.includes('typ av transaktion') && hdrs.includes('courtage');
+    const looksAvanzaTx = hdrs.includes('värdepapper/beskrivning') && hdrs.includes('typ av transaktion') && hdrs.includes('courtage');
+    const looksAvanzaPos = hdrs.includes('kontonummer') && hdrs.includes('volym') && hdrs.includes('marknadsvärde') && hdrs.includes('gav (sek)') && hdrs.includes('isin');
+    const looksAvanza = looksAvanzaTx || looksAvanzaPos;
     const trimmed = String(sourceName || '').trim();
     const lower = trimmed.toLowerCase();
     const isGeneric = !trimmed
@@ -2664,9 +2735,12 @@ window.MinEkonomiImport = (() => {
         : (u.suggested_account_category || d.suggested_account_category || 'LIQUID_BANK');
       const isMaskedNumeric = lbl.startsWith('****');
       const fallbackDisplayName = (isMaskedNumeric && shortInst) ? `${shortInst} ${lbl}` : lbl;
+      const suggestedLinkId = (u.suggested_action === 'LINK_EXISTING' && u.suggested_target_account_id)
+        ? String(u.suggested_target_account_id)
+        : '';
       next[acctKey] = {
-        action: 'CREATE_NEW',
-        target_account_id: '',
+        action: suggestedLinkId ? 'LINK_EXISTING' : 'CREATE_NEW',
+        target_account_id: suggestedLinkId,
         account_key: u.account_key || '',
         bidx: u.bidx || '',
         label_masked: u.label_masked || '',
@@ -2723,7 +2797,10 @@ window.MinEkonomiImport = (() => {
 
     const profileCopy = JSON.parse(JSON.stringify(data.profile || {}));
     profileCopy.profile_json = profileCopy.profile_json || {};
-    profileCopy.profile_json.column_map = profileCopy.profile_json.column_map || {};
+    profileCopy.profile_json.column_map = normalizeColumnMapForUi(
+      profileCopy.profile_json.column_map || {},
+      profileCopy.target_domain
+    );
     if (!profileCopy.profile_json.column_map.account
       && profileCopy.profile_json.account_source?.mode === 'COLUMN'
       && profileCopy.profile_json.account_source?.column_name

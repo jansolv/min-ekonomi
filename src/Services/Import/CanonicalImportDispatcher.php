@@ -141,6 +141,7 @@ final class CanonicalImportDispatcher
         }
 
         $colMap = is_array($pJson['column_map'] ?? null) ? $pJson['column_map'] : [];
+        $colMap = ImportFormatAnalyzer::normalizeColumnMap($colMap, $targetDomain);
         $rules = is_array($pJson['parsing_rules'] ?? null) ? $pJson['parsing_rules'] : [];
         $accountSource = is_array($pJson['account_source'] ?? null) ? $pJson['account_source'] : ['mode' => 'NONE'];
         $valueMappings = is_array($pJson['value_mappings']['transaction_type'] ?? null)
@@ -151,7 +152,11 @@ final class CanonicalImportDispatcher
         $dateFormat = (string) ($rules['date_format'] ?? 'YYYY-MM-DD');
         $decimalSep = (($rules['decimal_separator'] ?? ',') === '.') ? '.' : ',';
 
-        $resolvedSnapshotDate = $this->resolveSnapshotDate($rows, $rules, $overrideSnapshotDate);
+        $filenameClean = (string) ($extracted['filename_clean'] ?? '');
+        $resolvedSnapshotDate = $this->resolveSnapshotDate($rows, $rules, $overrideSnapshotDate, $filenameClean);
+        if ($resolvedSnapshotDate === null && $targetDomain === 'INVESTMENT_POSITIONS') {
+            $resolvedSnapshotDate = date('Y-m-d');
+        }
         $typeLookup = $this->loadTypeMappings($familyId, $sourceName, $valueMappings);
 
         // Metadata-cell för konto om mode === 'METADATA_CELL'
@@ -174,11 +179,12 @@ final class CanonicalImportDispatcher
                 }
             }
         }
-        if ($acctColIdx === null
-            && in_array($targetDomain, ['INVESTMENT_TRANSACTIONS', 'INVESTMENT_POSITIONS'], true)
-            && isset($colIdxByName['__norm:konto'])
-        ) {
-            $acctColIdx = $colIdxByName['__norm:konto'];
+        if ($acctColIdx === null && in_array($targetDomain, ['INVESTMENT_TRANSACTIONS', 'INVESTMENT_POSITIONS'], true)) {
+            if (isset($colIdxByName['__norm:kontonummer'])) {
+                $acctColIdx = $colIdxByName['__norm:kontonummer'];
+            } elseif (isset($colIdxByName['__norm:konto'])) {
+                $acctColIdx = $colIdxByName['__norm:konto'];
+            }
         }
 
         $skipFooterPatterns = is_array($rules['skip_footer_patterns'] ?? null)
@@ -401,12 +407,15 @@ final class CanonicalImportDispatcher
                 ];
             } elseif ($targetDomain === 'INVESTMENT_POSITIONS') {
                 $rawName = BankRowNormalizer::cleanDescription($getCell('instrument_name', 'security_name', 'name', 'description'));
+                $rawTicker = mb_substr(trim($getCell('ticker', 'short_name', 'symbol')), 0, 32);
                 $rawIsin = strtoupper(trim($getCell('isin')));
-                $rawQty = $getCell('quantity', 'units');
-                $rawGav = $getCell('avg_cost_sek', 'gav', 'average_price');
+                $rawQty = $getCell('quantity', 'units', 'volume', 'shares');
+                $rawGav = $getCell('avg_cost_sek', 'gav', 'average_price', 'avg_price');
                 $rawPrice = $getCell('market_price_native', 'price', 'last_price');
                 $rawMkt = $getCell('market_value_sek', 'market_value', 'value');
                 $rawCurr = strtoupper(trim($getCell('currency'))) ?: 'SEK';
+                $rawCountry = strtoupper(mb_substr(trim($getCell('country')), 0, 64));
+                $rawMarketMic = strtoupper(mb_substr(trim($getCell('market_mic', 'market', 'exchange')), 0, 16));
                 $rawType = strtoupper(trim($getCell('asset_type', 'type')));
                 $rawDate = $getCell('snapshot_date', 'date');
 
@@ -418,16 +427,21 @@ final class CanonicalImportDispatcher
                 $price = $rawPrice !== '' ? $this->normalizeNumber($rawPrice, $decimalSep, 6) : null;
                 $mkt = $rawMkt !== '' ? $this->normalizeNumber($rawMkt, $decimalSep, 2) : null;
 
-                if ($price === null && $qty !== null && $mkt !== null && DecimalMath::compare($qty, '0', 6) > 0) {
-                    $price = DecimalMath::div($mkt, $qty, 6);
+                $lastPriceSek = null;
+                if ($qty !== null && $mkt !== null && DecimalMath::compare($qty, '0', 6) > 0) {
+                    $lastPriceSek = DecimalMath::div($mkt, $qty, 6);
+                }
+                if ($price === null && $lastPriceSek !== null) {
+                    $price = $lastPriceSek;
                 }
 
+                // Kontrollera EXCHANGE_TRADED_FUND / ETF FÖRE FUND / FOND!
                 $assetType = match (true) {
-                    str_contains($rawType, 'FUND') || str_contains($rawType, 'FOND') => 'FUND',
-                    str_contains($rawType, 'ETF')                                    => 'ETF',
-                    str_contains($rawType, 'BOND') || str_contains($rawType, 'OBLIG')=> 'BOND',
-                    str_contains($rawType, 'CERT')                                   => 'CERTIFICATE',
-                    default                                                          => 'STOCK',
+                    str_contains($rawType, 'EXCHANGE_TRADED_FUND') || str_contains($rawType, 'ETF') => 'ETF',
+                    str_contains($rawType, 'FUND') || str_contains($rawType, 'FOND')                 => 'FUND',
+                    str_contains($rawType, 'BOND') || str_contains($rawType, 'OBLIG')                => 'BOND',
+                    str_contains($rawType, 'CERT')                                                   => 'CERTIFICATE',
+                    default                                                                          => 'STOCK',
                 };
 
                 $isValid = $rawName !== '' && $qty !== null && ($mkt !== null || $price !== null);
@@ -441,13 +455,17 @@ final class CanonicalImportDispatcher
                     'account_label_masked'=> $acctLabelMasked,
                     'snapshot_date'       => $snapDate ?? date('Y-m-d'),
                     'instrument_name'     => $rawName,
+                    'ticker'              => $rawTicker !== '' ? $rawTicker : null,
                     'isin'                => $rawIsin !== '' ? $rawIsin : null,
                     'asset_type'          => $assetType,
                     'quantity'            => $qty,
                     'avg_cost_sek'        => $gav,
                     'market_price_native' => $price ?? '0.000000',
+                    'last_price_sek'      => $lastPriceSek ?? $price ?? '0.000000',
                     'market_value_sek'    => $mkt ?? '0.00',
                     'currency'            => substr($rawCurr, 0, 3),
+                    'country'             => $rawCountry !== '' ? $rawCountry : null,
+                    'market_mic'          => $rawMarketMic !== '' ? $rawMarketMic : null,
                     'error_message'       => $isValid ? null : 'Saknar värdepappersnamn, antal eller värde',
                     'raw_row'             => $assocRaw,
                 ];
@@ -1123,7 +1141,7 @@ final class CanonicalImportDispatcher
                 family_id, import_batch_id, row_index, row_type, status,
                 parsed_json, raw_row_json, error_message
              ) VALUES (
-                :fid, :bid, :ridx, 'INVESTMENT_POS', 'QUARANTINE',
+                :fid, :bid, :ridx, 'POSITION', 'QUARANTINE',
                 :parsed, :raw, :err
              )"
         );
@@ -1174,7 +1192,16 @@ final class CanonicalImportDispatcher
 
                 $assetType = (string) ($row['asset_type'] ?? 'STOCK');
                 $curr = strtoupper((string) ($row['currency'] ?? 'SEK'));
-                $faid = $this->upsertFamilyAsset($familyId, $row['isin'], (string) $row['instrument_name'], $curr, $assetType);
+                $faid = $this->upsertFamilyAsset(
+                    $familyId,
+                    $row['isin'],
+                    (string) $row['instrument_name'],
+                    $curr,
+                    $assetType,
+                    isset($row['ticker']) ? (string) $row['ticker'] : null,
+                    isset($row['country']) ? (string) $row['country'] : null,
+                    isset($row['market_mic']) ? (string) $row['market_mic'] : null
+                );
 
                 $snapDate = (string) ($row['snapshot_date'] ?? date('Y-m-d'));
                 $qty = DecimalMath::normalize((string) $row['quantity'], 6);
@@ -1315,24 +1342,39 @@ final class CanonicalImportDispatcher
         ]);
     }
 
-    private function upsertFamilyAsset(int $familyId, ?string $isin, string $name, string $currency, string $assetType): int
-    {
+    private function upsertFamilyAsset(
+        int $familyId,
+        ?string $isin,
+        string $name,
+        string $currency,
+        string $assetType,
+        ?string $ticker = null,
+        ?string $country = null,
+        ?string $marketMic = null
+    ): int {
         $cleanName = mb_substr(trim($name) !== '' ? trim($name) : 'Okänt värdepapper', 0, 160);
         $cleanIsin = $isin !== null && trim($isin) !== '' ? strtoupper(mb_substr(trim($isin), 0, 20)) : null;
+        $cleanTicker = $ticker !== null && trim($ticker) !== '' ? mb_substr(trim($ticker), 0, 32) : null;
+        $cleanCountry = $country !== null && trim($country) !== '' ? strtoupper(mb_substr(trim($country), 0, 64)) : null;
+        $cleanMic = $marketMic !== null && trim($marketMic) !== '' ? strtoupper(mb_substr(trim($marketMic), 0, 16)) : null;
 
         if ($cleanIsin !== null) {
             $stmt = $this->pdo->prepare('SELECT id FROM family_assets WHERE family_id = :fid AND isin = :isin LIMIT 1');
             $stmt->execute([':fid' => $familyId, ':isin' => $cleanIsin]);
             $id = $stmt->fetchColumn();
             if ($id !== false) {
-                return (int) $id;
+                $existingId = (int) $id;
+                $this->enrichExistingFamilyAsset($familyId, $existingId, $cleanTicker, $cleanCountry, $cleanMic, $assetType);
+                return $existingId;
             }
         } else {
             $stmt = $this->pdo->prepare('SELECT id FROM family_assets WHERE family_id = :fid AND isin IS NULL AND LOWER(name) = LOWER(:name) LIMIT 1');
             $stmt->execute([':fid' => $familyId, ':name' => $cleanName]);
             $id = $stmt->fetchColumn();
             if ($id !== false) {
-                return (int) $id;
+                $existingId = (int) $id;
+                $this->enrichExistingFamilyAsset($familyId, $existingId, $cleanTicker, $cleanCountry, $cleanMic, $assetType);
+                return $existingId;
             }
         }
 
@@ -1346,12 +1388,13 @@ final class CanonicalImportDispatcher
                     $globalAssetId = (int) $gId;
                 } else {
                     $this->pdo->prepare(
-                        'INSERT INTO global_assets (isin, name, asset_type, currency, is_active) VALUES (:isin, :name, :type, :curr, 1)'
+                        'INSERT INTO global_assets (isin, ticker, name, asset_type, currency, is_active) VALUES (:isin, :ticker, :name, :type, :curr, 1)'
                     )->execute([
-                        ':isin' => $cleanIsin,
-                        ':name' => $cleanName,
-                        ':type' => $assetType,
-                        ':curr' => substr($currency, 0, 3),
+                        ':isin'   => $cleanIsin,
+                        ':ticker' => $cleanTicker,
+                        ':name'   => $cleanName,
+                        ':type'   => $assetType,
+                        ':curr'   => substr($currency, 0, 3),
                     ]);
                     $globalAssetId = (int) $this->pdo->lastInsertId();
                 }
@@ -1360,25 +1403,100 @@ final class CanonicalImportDispatcher
             }
         }
 
-        $this->pdo->prepare(
-            'INSERT INTO family_assets (family_id, global_asset_id, isin, name, asset_type, currency, is_active)
-             VALUES (:fid, :gid, :isin, :name, :type, :curr, 1)'
-        )->execute([
-            ':fid'  => $familyId,
-            ':gid'  => $globalAssetId,
-            ':isin' => $cleanIsin,
-            ':name' => $cleanName,
-            ':type' => $assetType,
-            ':curr' => substr($currency, 0, 3),
-        ]);
+        if ($this->familyAssetsHasMetadataColumns()) {
+            $this->pdo->prepare(
+                'INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, country, market_mic, is_active)
+                 VALUES (:fid, :gid, :isin, :ticker, :name, :type, :curr, :country, :mic, 1)'
+            )->execute([
+                ':fid'     => $familyId,
+                ':gid'     => $globalAssetId,
+                ':isin'    => $cleanIsin,
+                ':ticker'  => $cleanTicker,
+                ':name'    => $cleanName,
+                ':type'    => $assetType,
+                ':curr'    => substr($currency, 0, 3),
+                ':country' => $cleanCountry,
+                ':mic'     => $cleanMic,
+            ]);
+        } else {
+            $this->pdo->prepare(
+                'INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active)
+                 VALUES (:fid, :gid, :isin, :ticker, :name, :type, :curr, 1)'
+            )->execute([
+                ':fid'    => $familyId,
+                ':gid'    => $globalAssetId,
+                ':isin'   => $cleanIsin,
+                ':ticker' => $cleanTicker,
+                ':name'   => $cleanName,
+                ':type'   => $assetType,
+                ':curr'   => substr($currency, 0, 3),
+            ]);
+        }
         return (int) $this->pdo->lastInsertId();
+    }
+
+    private ?bool $hasAssetMetaCols = null;
+
+    private function familyAssetsHasMetadataColumns(): bool
+    {
+        if ($this->hasAssetMetaCols !== null) {
+            return $this->hasAssetMetaCols;
+        }
+        try {
+            $driver = (string) $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+            if ($driver === 'sqlite') {
+                $cols = $this->pdo->query('PRAGMA table_info(family_assets)')->fetchAll(PDO::FETCH_COLUMN, 1);
+                $this->hasAssetMetaCols = in_array('country', $cols, true) && in_array('market_mic', $cols, true);
+            } else {
+                $stmt = $this->pdo->query("SHOW COLUMNS FROM family_assets LIKE 'market_mic'");
+                $this->hasAssetMetaCols = $stmt !== false && $stmt->fetch() !== false;
+            }
+        } catch (\Throwable) {
+            $this->hasAssetMetaCols = false;
+        }
+        return $this->hasAssetMetaCols;
+    }
+
+    private function enrichExistingFamilyAsset(
+        int $familyId,
+        int $assetId,
+        ?string $ticker,
+        ?string $country,
+        ?string $marketMic,
+        string $assetType
+    ): void {
+        if ($ticker === null && $country === null && $marketMic === null && $assetType === 'STOCK') {
+            return;
+        }
+        try {
+            if ($this->familyAssetsHasMetadataColumns()) {
+                $this->pdo->prepare(
+                    "UPDATE family_assets
+                     SET ticker = COALESCE(NULLIF(ticker, ''), :ticker),
+                         country = COALESCE(NULLIF(country, ''), :country),
+                         market_mic = COALESCE(NULLIF(market_mic, ''), :mic),
+                         asset_type = CASE WHEN :atype IN ('ETF','FUND','BOND','CERTIFICATE') AND asset_type = 'STOCK' THEN :atype_val ELSE asset_type END
+                     WHERE id = :id AND family_id = :fid"
+                )->execute([
+                    ':ticker'    => $ticker,
+                    ':country'   => $country,
+                    ':mic'       => $marketMic,
+                    ':atype'     => $assetType,
+                    ':atype_val' => $assetType,
+                    ':id'        => $assetId,
+                    ':fid'       => $familyId,
+                ]);
+            }
+        } catch (\Throwable) {
+            // Best-effort berikning
+        }
     }
 
     /**
      * @param list<array{row_index: int, cells: list<string>}> $rows
      * @param array<string, mixed> $rules
      */
-    private function resolveSnapshotDate(array $rows, array $rules, ?string $override): ?string
+    private function resolveSnapshotDate(array $rows, array $rules, ?string $override, string $filename = ''): ?string
     {
         if ($override !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($override)) === 1) {
             return trim($override);
@@ -1402,6 +1520,13 @@ final class CanonicalImportDispatcher
                         return $norm;
                     }
                 }
+            }
+        }
+
+        if ($filename !== '') {
+            $fromName = SwedishBankHintDetector::extractDateFromFilename($filename);
+            if ($fromName !== null) {
+                return $fromName;
             }
         }
 
