@@ -1071,6 +1071,104 @@ final class MindStudioClient
     }
 
     /**
+     * Klassificerar okända transaktionstyper mot de 10 fasta bokföringsprimitiverna.
+     * Skickar ENBART anonymiserade typprofiler (0 kontonummer, 0 personnamn, 0 fritext).
+     * Returnerar `null` om workflowet `classify_import_types` ännu inte är konfigurerat i `.env.php`
+     * (så ImportTypeClassifier sömlöst faller tillbaka till lokal PHP-heuristik utan fel).
+     *
+     * @param list<array<string, mixed>> $unknownTypeProfiles
+     * @param list<array<string, mixed>> $primitiveCatalog
+     * @return array{classifications: list<array<string, mixed>>, model_name: string, usage: array<string, mixed>}|null
+     */
+    public function classifyImportTypes(
+        TenantContext $ctx,
+        array $unknownTypeProfiles,
+        array $primitiveCatalog,
+        ?string $institutionHint = null
+    ): ?array {
+        $familyId = $ctx->requireFamilyId();
+        $configuredWf = Config::isLoaded()
+            ? trim((string) Config::get('mindstudio.workflows.classify_import_types', ''))
+            : '';
+
+        if ($this->transport === null && $configuredWf === '') {
+            return null;
+        }
+
+        $workflow = $configuredWf !== '' ? $configuredWf : 'classify_import_types';
+        $scrubbedProfiles = [];
+        foreach ($unknownTypeProfiles as $p) {
+            if (!is_array($p)) {
+                continue;
+            }
+            $scrubbedProfiles[] = [
+                'raw_type'         => mb_substr(PiiScrubber::scrubString((string) ($p['raw_type'] ?? '')), 0, 120),
+                'row_count'        => max(1, (int) ($p['row_count'] ?? 1)),
+                'has_amount_pct'   => max(0, min(100, (int) ($p['has_amount_pct'] ?? 0))),
+                'amount_sign'      => (string) ($p['amount_sign'] ?? 'none'),
+                'has_quantity_pct' => max(0, min(100, (int) ($p['has_quantity_pct'] ?? 0))),
+                'quantity_sign'    => (string) ($p['quantity_sign'] ?? 'none'),
+                'has_isin_pct'     => max(0, min(100, (int) ($p['has_isin_pct'] ?? 0))),
+                'has_price_pct'    => max(0, min(100, (int) ($p['has_price_pct'] ?? 0))),
+                'institution_hint' => isset($p['institution_hint']) && $p['institution_hint'] !== null
+                    ? mb_substr(PiiScrubber::scrubString((string) $p['institution_hint']), 0, 80)
+                    : null,
+            ];
+        }
+
+        $variables = [
+            'institution_hint'   => $institutionHint !== null ? mb_substr(PiiScrubber::scrubString($institutionHint), 0, 80) : '',
+            'unknown_types_json' => json_encode($scrubbedProfiles, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]',
+            'primitives_json'    => json_encode($primitiveCatalog, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]',
+        ];
+
+        $run = $this->runWorkflow(
+            $familyId,
+            $ctx->userId,
+            'default',
+            $workflow,
+            'IMPORT_TYPE_CLASSIFY',
+            $variables,
+            false,
+            true
+        );
+
+        $rawResult = $run['result'];
+        if (is_array($rawResult)) {
+            $rawList = $rawResult['classifications']
+                ?? $rawResult['type_classifications']
+                ?? $rawResult['Output']
+                ?? $rawResult['output']
+                ?? $rawResult;
+        } else {
+            $rawList = $rawResult;
+        }
+
+        if (is_string($rawList)) {
+            $clean = trim($rawList);
+            if (preg_match('/^```(?:json)?\s*(.*?)\s*```$/is', $clean, $m) === 1) {
+                $clean = trim($m[1]);
+            }
+            $decoded = json_decode($clean, true);
+            $rawList = is_array($decoded) ? ($decoded['classifications'] ?? $decoded) : [];
+        }
+
+        if (!is_array($rawList)) {
+            return ['classifications' => [], 'model_name' => $run['model_name'], 'usage' => $run['usage']];
+        }
+
+        if (isset($rawList['classifications']) && is_array($rawList['classifications'])) {
+            $rawList = $rawList['classifications'];
+        }
+
+        return [
+            'classifications' => array_values(array_filter($rawList, 'is_array')),
+            'model_name'      => $run['model_name'],
+            'usage'           => $run['usage'],
+        ];
+    }
+
+    /**
      * @param array<string, mixed> $payload
      * @return array<string, mixed>
      */

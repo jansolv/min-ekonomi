@@ -1,6 +1,6 @@
-# Kravspecifikation: Min Ekonomi (v1.6)
+# Kravspecifikation: Min Ekonomi (v1.7)
 
-> **Version:** v1.6 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.7 | **Senast uppdaterad:** 2026-12-27
 
 ## 1. Projektöversikt & Mål
 * **Syfte:** En webbapplikation för att budgetera, följa upp kassaflöde, hantera skulder/fordringar samt spåra familjens sparande och investeringar.
@@ -148,3 +148,4 @@
 | v1.4 | 2026-12-26 | **Fas 2.2 (v2.2.0):** Lade till `FR-6.4` (kontoklass `PENSION`, obligatorisk `owner_user_id`, strikt privata konton som standard, `READ_ONLY`-fullmakter i `account_access_grants`, dedikerad `/pension`-vy, 3-läges pensionsfilter och integritetsskydd i nyhetssvep/veckobrev/AI-chatt) samt uppdaterade `FR-4.3` (konsoliderad Avanza-import via `/import` → `UniversalImportGate` med 11-kol Avanza CSV-mall och `FAMILY_MEMBER`-stöd för egna `PENSION`-konton). |
 | v1.5 | 2026-12-26 | **Fas 2.2 (v2.3.0):** Uppdaterade `FR-1.4` till direktinloggning via Magic Link utan kontrollkod (anti-prefetch GET-inspektion, same-browser-cookie & rate-limiting) samt markerade `FR-7.3` (4-fliks PWA-mobilvy, manifest, säker Service Worker och ikoner) som levererad. |
 | v1.6 | 2026-12-26 | **v2.3.1:** Rättade `FR-1.4` till exakt Min Lista-paritet: 3-stegs Magic Link med visuell 2-siffrig kontrollkod på vänteskärmen och i mejlet, enhetsinfo, automatisk polling (`poll-login.php`) och `/login/verify?token=...` utan något fjärde steg för manuell kodinmatning. |
+| v1.7 | 2026-12-27 | **v2.4.0:** Utökade importkraven (`FR-4.6`–`FR-4.8`) med primitiv-baserad självlärande och bankoberoende typmappning (`ImportPrimitiveRegistry` med 10 fasta bokföringsprimitiver, `import_type_mappings` med 44 förseedade standardtermer och 4-nivås uppslagsordning), PII-fri hel-filsskanning och AI-/heuristikklassificering av okända transaktionstyper med användarkonfirmering i Universal Pre-Import Gate (Desktop & Mobil), generell deduplicering av parade nyemissions-/teckningsrader samt anonym global mallbefordran (inkl. typmappningar) för `SYSTEM_ADMIN`. |

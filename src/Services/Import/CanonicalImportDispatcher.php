@@ -28,14 +28,6 @@ use RuntimeException;
  */
 final class CanonicalImportDispatcher
 {
-    private const FX_SENSITIVE_BEHAVIORS = [
-        'BUY',
-        'SELL',
-        'REDEMPTION',
-        'SUBSCRIPTION',
-        'RIGHTS_ISSUE',
-    ];
-
     private const BUILTIN_TYPE_MAPPINGS = [
         'köp'                            => ['code' => 'BUY', 'qty' => 1, 'cost' => 1, 'cash' => 1],
         'buy'                            => ['code' => 'BUY', 'qty' => 1, 'cost' => 1, 'cash' => 1],
@@ -102,14 +94,17 @@ final class CanonicalImportDispatcher
      * @param array<string, mixed> $extracted
      * @param array<string, mixed> $profile
      * @param array<string, int> $accountResolutionMap bidx => account_id (0 = ignored)
+     * @param array<string, string> $overrideTypeMappings raw_type_normalized => primitive_code
      * @return array{
      *   rows: list<array<string, mixed>>,
      *   valid_count: int,
      *   invalid_count: int,
      *   ignored_count: int,
+     *   ignored_info_count: int,
      *   total_data_rows: int,
      *   validity_pct: int,
      *   unknown_transaction_types: list<string>,
+     *   paired_issue_duplicates: array{count: int, samples: list<array<string, mixed>>, deduplicate_active: bool},
      *   detected_accounts: list<array{bidx: string, label_masked: string, raw_identifier: string, row_count: int}>,
      *   snapshot_date_resolved: ?string
      * }
@@ -120,7 +115,9 @@ final class CanonicalImportDispatcher
         array $profile,
         array $accountResolutionMap = [],
         ?int $fallbackAccountId = null,
-        ?string $overrideSnapshotDate = null
+        ?string $overrideSnapshotDate = null,
+        array $overrideTypeMappings = [],
+        ?bool $deduplicatePairedIssueQty = null
     ): array {
         $rows = is_array($extracted['rows'] ?? null) ? $extracted['rows'] : [];
         $targetDomain = strtoupper(trim((string) ($profile['target_domain'] ?? 'BANK_TRANSACTIONS')));
@@ -156,6 +153,45 @@ final class CanonicalImportDispatcher
         $resolvedSnapshotDate = $this->resolveSnapshotDate($rows, $rules, $overrideSnapshotDate, $filenameClean);
         if ($resolvedSnapshotDate === null && $targetDomain === 'INVESTMENT_POSITIONS') {
             $resolvedSnapshotDate = date('Y-m-d');
+        }
+
+        $profileId = isset($profile['id']) && (int) $profile['id'] > 0 ? (int) $profile['id'] : null;
+        $dedupPairedActive = $deduplicatePairedIssueQty !== null
+            ? $deduplicatePairedIssueQty
+            : (isset($profile['deduplicate_paired_issue_qty'])
+                ? !empty($profile['deduplicate_paired_issue_qty'])
+                : (!isset($rules['deduplicate_paired_issue_qty']) || !empty($rules['deduplicate_paired_issue_qty'])));
+
+        // Primitiv-mappning (4-nivås DB-uppslag + ev. session-overrides)
+        $hasTypeTable = CorporateActionEngine::hasTable($this->pdo, 'import_type_mappings');
+        $primitiveLookup = ImportPrimitiveRegistry::loadResolvedMappings($this->pdo, $familyId, $profileId);
+        foreach ($valueMappings as $rawVmKey => $vmCode) {
+            $vmNorm = ImportPrimitiveRegistry::normalizeRawType((string) $rawVmKey);
+            $vmPrim = ImportPrimitiveRegistry::toPrimitive((string) $vmCode);
+            if ($vmNorm !== '' && $vmPrim !== null && !isset($primitiveLookup[$vmNorm])) {
+                $primitiveLookup[$vmNorm] = [
+                    'primitive_code'  => $vmPrim,
+                    'source'          => 'PROFILE',
+                    'priority'        => 3,
+                    'raw_type_sample' => (string) $rawVmKey,
+                    'confidence'      => 100,
+                    'ai_reason'       => null,
+                ];
+            }
+        }
+        foreach ($overrideTypeMappings as $ovKey => $ovVal) {
+            $ovNorm = ImportPrimitiveRegistry::normalizeRawType((string) $ovKey);
+            $ovPrim = ImportPrimitiveRegistry::toPrimitive((string) $ovVal);
+            if ($ovNorm !== '' && $ovPrim !== null) {
+                $primitiveLookup[$ovNorm] = [
+                    'primitive_code'  => $ovPrim,
+                    'source'          => 'OVERRIDE',
+                    'priority'        => 0,
+                    'raw_type_sample' => (string) $ovKey,
+                    'confidence'      => 100,
+                    'ai_reason'       => null,
+                ];
+            }
         }
         $typeLookup = $this->loadTypeMappings($familyId, $sourceName, $valueMappings);
 
@@ -201,6 +237,7 @@ final class CanonicalImportDispatcher
         $validCount = 0;
         $invalidCount = 0;
         $ignoredCount = 0;
+        $ignoredInfoCount = 0;
         $totalDataRows = 0;
 
         $dataStartIdx = isset($rules['data_start_row_index']) && is_numeric($rules['data_start_row_index'])
@@ -372,13 +409,62 @@ final class CanonicalImportDispatcher
                 $fx = $rawFx !== '' ? ($this->normalizeNumber($rawFx, $decimalSep, 6) ?? '1.000000') : '1.000000';
                 $realizedResult = $rawResult !== '' ? $this->normalizeNumber($rawResult, $decimalSep, 2) : null;
 
-                $lowerType = mb_strtolower($rawType, 'UTF-8');
-                $behaviorCode = $typeLookup[$lowerType]['code'] ?? null;
-                if ($rawType !== '' && $behaviorCode === null) {
+                $normType = ImportPrimitiveRegistry::normalizeRawType($rawType);
+                $resolvedPrimEntry = $primitiveLookup[$normType] ?? null;
+                $primitiveCode = $resolvedPrimEntry !== null ? (string) $resolvedPrimEntry['primitive_code'] : null;
+
+                // Bakåtkompatibilitet endast om import_type_mappings-tabellen saknas helt i äldre SQLite-test
+                if ($primitiveCode === null && !$hasTypeTable && isset($typeLookup[$normType]['code'])) {
+                    $primitiveCode = ImportPrimitiveRegistry::toPrimitive((string) $typeLookup[$normType]['code']);
+                }
+
+                if ($rawType !== '' && $primitiveCode === null) {
                     $unknownTxTypes[$rawType] = $rawType;
                 }
 
-                $isValid = $txDate !== null && $rawType !== '' && $amt !== null;
+                // IGNORE_INFO_ROW: hoppa över rent utan karantän och utan att sänka validity_pct
+                if ($primitiveCode === 'IGNORE_INFO_ROW') {
+                    $ignoredInfoCount++;
+                    $parsedRows[] = [
+                        'row_index'       => $i + 1,
+                        'valid'           => true,
+                        'ignored'         => true,
+                        'ignored_reason'  => 'IGNORE_INFO_ROW',
+                        'broker_type_raw' => $rawType,
+                        'primitive_code'  => 'IGNORE_INFO_ROW',
+                        'raw_row'         => $assocRaw,
+                    ];
+                    continue;
+                }
+
+                // SECURITY_QTY_ADJUST tillåter tomt Belopp -> '0.00'
+                if ($primitiveCode === 'SECURITY_QTY_ADJUST' && $amt === null) {
+                    $amt = '0.00';
+                }
+
+                $effectiveInstName = $rawName;
+                if ($effectiveInstName === '' && $primitiveCode !== null && ImportPrimitiveRegistry::allowsEmptyDescription($primitiveCode)) {
+                    $effectiveInstName = $rawType;
+                }
+
+                // Välj DB canonical_behavior_code (bevarar nyanser som WITHHOLDING_TAX, LENDING_INTEREST, SECURITY_TRANSFER)
+                $behaviorCode = $primitiveCode !== null
+                    ? ($hasTypeTable
+                        ? ImportPrimitiveRegistry::toDbBehaviorCode($primitiveCode, $rawType)
+                        : ($typeLookup[$normType]['code'] ?? ImportPrimitiveRegistry::toDbBehaviorCode($primitiveCode, $rawType)))
+                    : 'OTHER_FEE_OR_ADJUSTMENT';
+
+                // Primitiv-styrd radvalidering (samma sanningskälla i Gate och Commit!)
+                $validation = ImportPrimitiveRegistry::validateRow($primitiveCode ?? '', [
+                    'transaction_date' => $txDate,
+                    'broker_type_raw'  => $rawType,
+                    'instrument_name'  => $effectiveInstName,
+                    'isin'             => $rawIsin,
+                    'quantity'         => $qty,
+                    'amount_sek'       => $amt,
+                ]);
+                $isValid = (bool) $validation['valid'];
+
                 $parsedRows[] = [
                     'row_index'               => $i + 1,
                     'valid'                   => $isValid,
@@ -390,8 +476,9 @@ final class CanonicalImportDispatcher
                     'transaction_date'        => $txDate,
                     'settlement_date'         => $settleDate,
                     'broker_type_raw'         => $rawType,
-                    'canonical_behavior_code' => $behaviorCode ?? 'OTHER_FEE_OR_ADJUSTMENT',
-                    'instrument_name'         => $rawName !== '' ? $rawName : $rawType,
+                    'primitive_code'          => $primitiveCode,
+                    'canonical_behavior_code' => $behaviorCode,
+                    'instrument_name'         => $effectiveInstName !== '' ? $effectiveInstName : $rawType,
                     'isin'                    => $rawIsin !== '' ? $rawIsin : null,
                     'quantity'                => $qty,
                     'price_native'            => $price,
@@ -402,7 +489,7 @@ final class CanonicalImportDispatcher
                     'has_explicit_fx'         => ($rawFx !== ''),
                     'fx_rate'                 => $fx,
                     'realized_result_sek'     => $realizedResult,
-                    'error_message'           => $isValid ? null : $this->buildInvestmentValidationError($txDate === null, $rawType === '', $amt === null),
+                    'error_message'           => $validation['error'],
                     'raw_row'                 => $assocRaw,
                 ];
             } elseif ($targetDomain === 'INVESTMENT_POSITIONS') {
@@ -507,19 +594,31 @@ final class CanonicalImportDispatcher
             }
         }
 
+        // Generell sanitets-heuristik: detektera & deduplicera parade nyemissions-/teckningsrader
+        $pairedIssueDuplicates = [
+            'count'              => 0,
+            'samples'            => [],
+            'deduplicate_active' => $dedupPairedActive,
+        ];
+        if ($targetDomain === 'INVESTMENT_TRANSACTIONS') {
+            $pairedIssueDuplicates = $this->detectAndApplyPairedIssueDeduplication($parsedRows, $dedupPairedActive);
+        }
+
         $nonIgnoredTotal = $validCount + $invalidCount;
         $validityPct = $nonIgnoredTotal > 0
             ? (int) round(($validCount / $nonIgnoredTotal) * 100)
-            : 0;
+            : ($ignoredInfoCount > 0 ? 100 : 0);
 
         return [
             'rows'                      => $parsedRows,
             'valid_count'               => $validCount,
             'invalid_count'             => $invalidCount,
             'ignored_count'             => $ignoredCount,
+            'ignored_info_count'        => $ignoredInfoCount,
             'total_data_rows'           => $totalDataRows,
             'validity_pct'              => $validityPct,
             'unknown_transaction_types' => array_values($unknownTxTypes),
+            'paired_issue_duplicates'   => $pairedIssueDuplicates,
             'detected_accounts'         => array_values($detectedAccountsMap),
             'snapshot_date_resolved'    => $resolvedSnapshotDate,
         ];
@@ -810,6 +909,7 @@ final class CanonicalImportDispatcher
         $insertedNew = 0;
         $skippedDuplicates = 0;
         $skippedIgnored = (int) ($parsed['ignored_count'] ?? 0);
+        $ignoredInfoRows = (int) ($parsed['ignored_info_count'] ?? 0);
         $quarantinedRows = 0;
         $intraDayCounters = [];
 
@@ -924,15 +1024,16 @@ final class CanonicalImportDispatcher
                     $code = self::normalizeCanonicalBehaviorCode((string) ($row['canonical_behavior_code'] ?? 'OTHER_FEE_OR_ADJUSTMENT'));
                     $instName = (string) $row['instrument_name'];
                     $isin = $row['isin'] !== null ? (string) $row['isin'] : null;
-                    $qty = DecimalMath::normalize((string) $row['quantity'], 6);
+                    $qty = DecimalMath::normalize((string) ($row['quantity'] ?? '0.000000'), 6);
                     $price = $row['price_native'] !== null ? DecimalMath::normalize((string) $row['price_native'], 6) : null;
-                    $amtSek = DecimalMath::normalize((string) $row['amount_sek'], 2);
-                    $fee = DecimalMath::normalize((string) $row['fee_sek'], 2);
+                    $amtSek = DecimalMath::normalize((string) ($row['amount_sek'] ?? '0.00'), 2);
+                    $fee = DecimalMath::normalize((string) ($row['fee_sek'] ?? '0.00'), 2);
                     $curr = strtoupper((string) ($row['currency'] ?? 'SEK'));
                     $txCurr = strtoupper(trim((string) ($row['transaction_currency'] ?? '')));
                     $fx = DecimalMath::normalize((string) ($row['fx_rate'] ?? '1.000000'), 6);
                     $hasExplicitFx = !empty($row['has_explicit_fx']);
-                    $isFxSensitiveTrade = in_array($code, self::FX_SENSITIVE_BEHAVIORS, true);
+                    $primForFx = (string) ($row['primitive_code'] ?? $code);
+                    $isFxSensitiveTrade = ImportPrimitiveRegistry::requiresFxQuarantine($primForFx);
 
                     $isQuar = 0;
                     $qReason = null;
@@ -1054,13 +1155,17 @@ final class CanonicalImportDispatcher
         }
 
         $summary = [
-            'source_name'              => $sourceName,
-            'target_domain'            => 'INVESTMENT_TRANSACTIONS',
-            'total_rows'               => $totalRows,
-            'inserted_new'             => $insertedNew,
-            'skipped_duplicates'       => $skippedDuplicates,
-            'skipped_ignored_accounts' => $skippedIgnored,
-            'quarantined_rows'         => $quarantinedRows,
+            'source_name'                   => $sourceName,
+            'target_domain'                 => 'INVESTMENT_TRANSACTIONS',
+            'total_rows'                    => $totalRows,
+            'inserted_new'                  => $insertedNew,
+            'skipped_duplicates'            => $skippedDuplicates,
+            'skipped_ignored_accounts'      => $skippedIgnored,
+            'ignored_info_rows'             => $ignoredInfoRows,
+            'paired_issue_deduplicated'     => !empty($parsed['paired_issue_duplicates']['deduplicate_active'])
+                ? (int) ($parsed['paired_issue_duplicates']['count'] ?? 0)
+                : 0,
+            'quarantined_rows'              => $quarantinedRows,
         ];
 
         $this->finalizeBatch($batchId, $familyId, $summary);
@@ -1885,6 +1990,104 @@ final class CanonicalImportDispatcher
         }
 
         return $map;
+    }
+
+    /**
+     * Generell mäklaroberoende heuristik för dubbelbokad nyemission / teckning:
+     * Hittar datum där samma (konto, datum, ISIN) har både en betald rad (amount_sek < 0, qty > 0, ej TRADE_BUY)
+     * och en 0-kronors leveransrad (amount_sek == 0, exakt samma qty > 0).
+     * När `$deduplicateActive` är true sätts betalningsbenet till `COST_ADJUST_ONLY` (`SUBSCRIPTION_PAYMENT_CASH`)
+     * och leveransbenet till `SECURITY_QTY_ADJUST` så aktieantalet enbart adderas en gång.
+     *
+     * @param list<array<string, mixed>> $parsedRows
+     * @return array{count: int, samples: list<array<string, mixed>>, deduplicate_active: bool}
+     */
+    private function detectAndApplyPairedIssueDeduplication(array &$parsedRows, bool $deduplicateActive): array
+    {
+        $groups = [];
+        foreach ($parsedRows as $idx => $r) {
+            if (!empty($r['ignored']) || empty($r['valid'])) {
+                continue;
+            }
+            $date = (string) ($r['transaction_date'] ?? '');
+            $isin = strtoupper(trim((string) ($r['isin'] ?? '')));
+            if ($date === '' || $isin === '') {
+                continue;
+            }
+            $prim = (string) ($r['primitive_code'] ?? '');
+            if (in_array($prim, ['TRADE_BUY', 'TRADE_SELL', 'INCOME_CASH', 'EXPENSE_OR_TAX'], true)) {
+                continue;
+            }
+            $qty = DecimalMath::normalize((string) ($r['quantity'] ?? '0'), 6);
+            $amt = DecimalMath::normalize((string) ($r['amount_sek'] ?? '0'), 2);
+            if (DecimalMath::compare($qty, '0', 6) <= 0) {
+                continue;
+            }
+            $acctGroup = (string) ($r['account_key'] ?? $r['account_bidx'] ?? $r['account_id'] ?? '0');
+            $gKey = $acctGroup . '|' . $date . '|' . $isin;
+            $groups[$gKey][] = ['idx' => $idx, 'qty' => $qty, 'amt' => $amt];
+        }
+
+        $count = 0;
+        $samples = [];
+        foreach ($groups as $gKey => $items) {
+            if (count($items) < 2) {
+                continue;
+            }
+            $paidLegs = [];
+            $zeroLegs = [];
+            foreach ($items as $it) {
+                $amtCmp = DecimalMath::compare($it['amt'], '0.00', 2);
+                if ($amtCmp < 0) {
+                    $paidLegs[] = $it;
+                } elseif ($amtCmp === 0) {
+                    $zeroLegs[] = $it;
+                }
+            }
+            if ($paidLegs === [] || $zeroLegs === []) {
+                continue;
+            }
+            $usedZero = [];
+            foreach ($paidLegs as $paid) {
+                foreach ($zeroLegs as $zPos => $zero) {
+                    if (isset($usedZero[$zPos])) {
+                        continue;
+                    }
+                    if (DecimalMath::compare($paid['qty'], $zero['qty'], 6) !== 0) {
+                        continue;
+                    }
+                    $usedZero[$zPos] = true;
+                    $count++;
+                    $pIdx = $paid['idx'];
+                    $zIdx = $zero['idx'];
+                    if (count($samples) < 5) {
+                        $samples[] = [
+                            'transaction_date' => (string) ($parsedRows[$pIdx]['transaction_date'] ?? ''),
+                            'isin'             => (string) ($parsedRows[$pIdx]['isin'] ?? ''),
+                            'quantity'         => $paid['qty'],
+                            'paid_type'        => (string) ($parsedRows[$pIdx]['broker_type_raw'] ?? ''),
+                            'delivery_type'    => (string) ($parsedRows[$zIdx]['broker_type_raw'] ?? ''),
+                        ];
+                    }
+                    if ($deduplicateActive) {
+                        $parsedRows[$pIdx]['primitive_code'] = 'COST_ADJUST_ONLY';
+                        $parsedRows[$pIdx]['canonical_behavior_code'] = 'SUBSCRIPTION_PAYMENT_CASH';
+                        $parsedRows[$pIdx]['paired_dedup_role'] = 'COST_ONLY_LEG';
+
+                        $parsedRows[$zIdx]['primitive_code'] = 'SECURITY_QTY_ADJUST';
+                        $parsedRows[$zIdx]['canonical_behavior_code'] = 'SECURITY_QTY_ADJUST';
+                        $parsedRows[$zIdx]['paired_dedup_role'] = 'DELIVERY_QTY_LEG';
+                    }
+                    break;
+                }
+            }
+        }
+
+        return [
+            'count'              => $count,
+            'samples'            => $samples,
+            'deduplicate_active' => $deduplicateActive,
+        ];
     }
 
     /**

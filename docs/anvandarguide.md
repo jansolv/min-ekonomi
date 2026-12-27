@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.34)
+# Användarguide: Min Ekonomi (v1.35)
 
-> **Version:** v1.34 | **Senast uppdaterad:** 2026-12-27
+> **Version:** v1.35 | **Senast uppdaterad:** 2026-12-27
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -255,3 +255,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.32 | 2026-12-27 | Uppdaterade Avsnitt 1 (**v2.3.4**): rättade mobilens *Månadens kategoristatus* (`actual_period`/`budget_period`), visade fullständig transaktionsbeskrivning på granskningskortet (`description_clean`/`ai_suggestion`/`is_ambiguous`) samt mobilanpassade `/investments` och `/investments/asset/{id}` (plus `/news` veckobrevs-KPI). |
 | v1.33 | 2026-12-27 | Uppdaterade Avsnitt 1 (**v2.3.5**): **1-klicks cross-device-godkännande** fungerar nu även när mottagande enhet (t.ex. mobilen) redan är inloggad, med tydlig `Godkänn inloggning`-vy och diskret *Logga in på den här enheten istället*. |
 | v1.34 | 2026-12-27 | Uppdaterade Avsnitt 5 (**v2.3.7**): global 0-token-profil för Avanzas 12-kolumners positionsfil (`INVESTMENT_POSITIONS`, `GAV (SEK)`, `EXCHANGE_TRADED_FUND` → `ETF`, `snapshot_date` ur filnamn), smartare AI-formatanalys med lokal svensk bankdetektering och anti-hallucinationsspärr samt dubbelriktad smart kontomatchning i *Steg B* (`9553-6328575` ↔ `6328575`). |
+| v1.35 | 2026-12-27 | Uppdaterade Avsnitt 5 & 9 (**v2.4.0**): nytt villkorligt steg **`Transaktionstyper (N)`** i Universal Pre-Import Gate (både Desktop och Mobil) för okända banker/mäklare och transaktionstyper med svensk förklaring, säkerhetsbadge och live-förhandsvisning, förbockad deduplicering av dubbelbokade emissionsrader samt ny flik **`Globala importmallar & delning`** i `/admin` för `SYSTEM_ADMIN`. |

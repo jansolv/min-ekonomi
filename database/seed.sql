@@ -414,3 +414,64 @@ INSERT INTO `kpi_definitions` (`family_id`, `sector_id`, `name`, `unit`, `extrac
 SELECT NULL, s.`id`, 'Utdelning per aktie & Payout', 'kr / %', 'Föreslagen eller guidad utdelning per aktie samt utdelningsandel av vinst/FCF', 110, 1
 FROM `sectors` s WHERE s.`family_id` IS NULL AND s.`name` = 'Övrigt'
   AND NOT EXISTS (SELECT 1 FROM `kpi_definitions` k WHERE k.`family_id` IS NULL AND k.`sector_id` = s.`id` AND k.`name` = 'Utdelning per aktie & Payout');
+
+-- -----------------------------------------------------------------------------
+-- 6. Globala primitiv-typmappningar (44 standardtermer, idempotent)
+--    31 historiska Avanza-typer + 13 Nordnet/svenska/engelska standardtermer
+-- -----------------------------------------------------------------------------
+
+INSERT INTO `import_type_mappings`
+    (`family_id`, `profile_id`, `scope_key`, `raw_type_normalized`, `raw_type_sample`, `primitive_code`, `source`, `confidence`, `ai_reason`)
+VALUES
+    -- 31 historiska Avanza-typer
+    (NULL, NULL, 'global:any:köp',                              'köp',                              'Köp',                              'TRADE_BUY',           'GLOBAL_SEED', 100, 'Standardmappning (Avanza/svenska): köp av värdepapper'),
+    (NULL, NULL, 'global:any:sälj',                             'sälj',                             'Sälj',                             'TRADE_SELL',          'GLOBAL_SEED', 100, 'Standardmappning (Avanza/svenska): sälj av värdepapper'),
+    (NULL, NULL, 'global:any:insättning',                       'insättning',                       'Insättning',                       'CASH_DEPOSIT',        'GLOBAL_SEED', 100, 'Standardmappning: likvidinsättning till konto'),
+    (NULL, NULL, 'global:any:uttag',                            'uttag',                            'Uttag',                            'CASH_WITHDRAWAL',     'GLOBAL_SEED', 100, 'Standardmappning: likviduttag från konto'),
+    (NULL, NULL, 'global:any:utdelning',                        'utdelning',                        'Utdelning',                        'INCOME_CASH',         'GLOBAL_SEED', 100, 'Standardmappning: kontantutdelning (ändrar ej antal)'),
+    (NULL, NULL, 'global:any:utbetalning aktielån',             'utbetalning aktielån',             'Utbetalning aktielån',             'INCOME_CASH',         'GLOBAL_SEED', 100, 'Standardmappning: ersättning för aktieutlåning'),
+    (NULL, NULL, 'global:any:inlåningsränta',                   'inlåningsränta',                   'Inlåningsränta',                   'INCOME_CASH',         'GLOBAL_SEED', 100, 'Standardmappning: ränteintäkt på likvida medel'),
+    (NULL, NULL, 'global:any:utlåningsränta',                   'utlåningsränta',                   'Utlåningsränta',                   'EXPENSE_OR_TAX',      'GLOBAL_SEED', 100, 'Standardmappning: skuldränta / avgift'),
+    (NULL, NULL, 'global:any:ränta',                            'ränta',                            'Ränta',                            'INCOME_CASH',         'GLOBAL_SEED', 100, 'Standardmappning: ränteintäkt'),
+    (NULL, NULL, 'global:any:avkastningsskatt',                 'avkastningsskatt',                 'Avkastningsskatt',                 'EXPENSE_OR_TAX',      'GLOBAL_SEED', 100, 'Standardmappning: schablon-/avkastningsskatt'),
+    (NULL, NULL, 'global:any:utländsk källskatt',               'utländsk källskatt',               'Utländsk källskatt',               'EXPENSE_OR_TAX',      'GLOBAL_SEED', 100, 'Standardmappning: utländsk källskatt på utdelning'),
+    (NULL, NULL, 'global:any:preliminärskatt',                 'preliminärskatt',                 'Preliminärskatt',                 'EXPENSE_OR_TAX',      'GLOBAL_SEED', 100, 'Standardmappning: preliminärskatt'),
+    (NULL, NULL, 'global:any:preliminärskatt kapitalränta',    'preliminärskatt kapitalränta',    'Preliminärskatt kapitalränta',    'EXPENSE_OR_TAX',      'GLOBAL_SEED', 100, 'Standardmappning: preliminärskatt på kapitalränta'),
+    (NULL, NULL, 'global:any:preliminärskatt utdelning',       'preliminärskatt utdelning',       'Preliminärskatt utdelning',       'EXPENSE_OR_TAX',      'GLOBAL_SEED', 100, 'Standardmappning: preliminärskatt på utdelning (ändrar ej antal)'),
+    (NULL, NULL, 'global:any:prelskatt utdelning',              'prelskatt utdelning',              'Prelskatt utdelning',              'EXPENSE_OR_TAX',      'GLOBAL_SEED', 100, 'Standardmappning: preliminärskatt på utdelning (kortform)'),
+    (NULL, NULL, 'global:any:återbetalning utländsk källskatt', 'återbetalning utländsk källskatt', 'Återbetalning utländsk källskatt', 'INCOME_CASH',         'GLOBAL_SEED', 100, 'Standardmappning: återbetald källskatt'),
+    (NULL, NULL, 'global:any:flytt från annat pensionsbolag',   'flytt från annat pensionsbolag',   'Flytt från annat pensionsbolag',   'CASH_DEPOSIT',        'GLOBAL_SEED', 100, 'Standardmappning: kapitalflytt in'),
+    (NULL, NULL, 'global:any:överföring',                       'överföring',                       'Överföring',                       'INTERNAL_TRANSFER',   'GLOBAL_SEED', 100, 'Standardmappning: intern överföring'),
+    (NULL, NULL, 'global:any:byte',                             'byte',                             'Byte',                             'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: värdepappersbyte / ISIN-byte'),
+    (NULL, NULL, 'global:any:byte värdepapper',                 'byte värdepapper',                 'Byte värdepapper',                 'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: byte av värdepapper / ISIN'),
+    (NULL, NULL, 'global:any:inlösen',                          'inlösen',                          'Inlösen',                          'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: inlösen eller förfall'),
+    (NULL, NULL, 'global:any:nyemission',                       'nyemission',                       'Nyemission',                       'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: tilldelning/inlägg i nyemission'),
+    (NULL, NULL, 'global:any:teckning likvid',                  'teckning likvid',                  'Teckning likvid',                  'COST_ADJUST_ONLY',    'GLOBAL_SEED', 100, 'Standardmappning: betalningsben vid teckning (ej dubbelräknat antal)'),
+    (NULL, NULL, 'global:any:teckning inlägg',                  'teckning inlägg',                  'Teckning inlägg',                  'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: inläggning av tecknade andelar'),
+    (NULL, NULL, 'global:any:teckning rätter',                  'teckning rätter',                  'Teckning rätter',                  'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: teckning med teckningsrätter'),
+    (NULL, NULL, 'global:any:tilldelning nyemission',           'tilldelning nyemission',           'Tilldelning nyemission',           'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: tilldelning i nyemission'),
+    (NULL, NULL, 'global:any:utdelning värdepapper',            'utdelning värdepapper',            'Utdelning värdepapper',            'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: sakutdelning av värdepapper'),
+    (NULL, NULL, 'global:any:värdepappersinsättning',           'värdepappersinsättning',           'Värdepappersinsättning',           'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: inkommande värdepappersflytt'),
+    (NULL, NULL, 'global:any:värdepappersuttag',                'värdepappersuttag',                'Värdepappersuttag',                'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: utgående värdepappersflytt'),
+    (NULL, NULL, 'global:any:inbokning',                        'inbokning',                        'Inbokning',                        'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: inbokning av värdepapper'),
+    (NULL, NULL, 'global:any:övrigt',                           'övrigt',                           'Övrigt',                           'EXPENSE_OR_TAX',      'GLOBAL_SEED', 100, 'Standardmappning: övriga avgifter eller justeringar'),
+
+    -- 13 Nordnet / svenska / engelska standardtermer
+    (NULL, NULL, 'global:any:köpt',                             'köpt',                             'KÖPT',                             'TRADE_BUY',           'GLOBAL_SEED', 100, 'Standardmappning (Nordnet): köp av värdepapper'),
+    (NULL, NULL, 'global:any:sålt',                             'sålt',                             'SÅLT',                             'TRADE_SELL',          'GLOBAL_SEED', 100, 'Standardmappning (Nordnet): sälj av värdepapper'),
+    (NULL, NULL, 'global:any:omvandling inlägg',                'omvandling inlägg',                'OMVANDLING INLÄGG',                'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning (Nordnet): inlägg vid bolagshändelse'),
+    (NULL, NULL, 'global:any:omvandling uttag',                 'omvandling uttag',                 'OMVANDLING UTTAG',                 'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning (Nordnet): uttag vid bolagshändelse'),
+    (NULL, NULL, 'global:any:buy',                              'buy',                              'BUY',                              'TRADE_BUY',           'GLOBAL_SEED', 100, 'Standardmappning (EN): köp av värdepapper'),
+    (NULL, NULL, 'global:any:sell',                             'sell',                             'SELL',                             'TRADE_SELL',          'GLOBAL_SEED', 100, 'Standardmappning (EN): sälj av värdepapper'),
+    (NULL, NULL, 'global:any:dividend',                         'dividend',                         'DIVIDEND',                         'INCOME_CASH',         'GLOBAL_SEED', 100, 'Standardmappning (EN): kontantutdelning'),
+    (NULL, NULL, 'global:any:withholding tax',                  'withholding tax',                  'WITHHOLDING TAX',                  'EXPENSE_OR_TAX',      'GLOBAL_SEED', 100, 'Standardmappning (EN): källskatt'),
+    (NULL, NULL, 'global:any:deposit',                          'deposit',                          'DEPOSIT',                          'CASH_DEPOSIT',        'GLOBAL_SEED', 100, 'Standardmappning (EN): insättning'),
+    (NULL, NULL, 'global:any:withdrawal',                       'withdrawal',                       'WITHDRAWAL',                       'CASH_WITHDRAWAL',     'GLOBAL_SEED', 100, 'Standardmappning (EN): uttag'),
+    (NULL, NULL, 'global:any:interest',                         'interest',                         'INTEREST',                         'INCOME_CASH',         'GLOBAL_SEED', 100, 'Standardmappning (EN): ränteintäkt'),
+    (NULL, NULL, 'global:any:split',                            'split',                            'SPLIT',                            'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning (EN): aktiesplit'),
+    (NULL, NULL, 'global:any:transfer',                         'transfer',                         'TRANSFER',                         'INTERNAL_TRANSFER',   'GLOBAL_SEED', 100, 'Standardmappning (EN): intern överföring')
+ON DUPLICATE KEY UPDATE
+    `raw_type_sample` = IF(`source` = 'USER_MANUAL', `raw_type_sample`, VALUES(`raw_type_sample`)),
+    `primitive_code`  = IF(`source` = 'USER_MANUAL', `primitive_code`,  VALUES(`primitive_code`)),
+    `confidence`      = IF(`source` = 'USER_MANUAL', `confidence`,      VALUES(`confidence`)),
+    `ai_reason`       = IF(`source` = 'USER_MANUAL', `ai_reason`,       VALUES(`ai_reason`));

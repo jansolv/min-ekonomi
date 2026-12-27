@@ -25,7 +25,7 @@ $gate = new UniversalImportGate();
 try {
     if ($action === 'preview') {
         $adjustedProfile = is_array($body['profile'] ?? null) ? $body['profile'] : [];
-        foreach (['snapshot_date', 'rows', 'source_name', 'target_domain', 'invert_amount_sign'] as $passKey) {
+        foreach (['snapshot_date', 'rows', 'source_name', 'target_domain', 'invert_amount_sign', 'transaction_type_mappings', 'deduplicate_paired_issue_qty'] as $passKey) {
             if (array_key_exists($passKey, $body)) {
                 $adjustedProfile[$passKey] = $body[$passKey];
             }

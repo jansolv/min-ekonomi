@@ -22,6 +22,7 @@ final class AiUsageService
     public const WORKFLOW_LABELS = [
         'CATEGORIZE_BATCH'      => 'Kategorisering (batch)',
         'ANALYZE_IMPORT_FORMAT' => 'Formatanalys (Spår 1)',
+        'IMPORT_TYPE_CLASSIFY'  => 'Typklassificering (import)',
         'EXTRACT_DOCUMENT_ROWS' => 'PDF & skärmdump (Spår 2)',
         'FINANCE_CHAT'          => 'AI-Chatt',
         'VISION_OCR'            => 'Vision/OCR (äldre)',
@@ -40,6 +41,7 @@ final class AiUsageService
     public const WORKFLOW_COLORS = [
         'CATEGORIZE_BATCH'      => '#0F766E', // teal-700
         'ANALYZE_IMPORT_FORMAT' => '#0284C7', // sky-600
+        'IMPORT_TYPE_CLASSIFY'  => '#0D9488', // teal-600
         'EXTRACT_DOCUMENT_ROWS' => '#2563EB', // blue-600
         'FINANCE_CHAT'          => '#4F46E5', // indigo-600
         'QUARTERLY_REPORT'      => '#7C3AED', // violet-600

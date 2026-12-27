@@ -70,14 +70,6 @@ final class AvanzaCsvImporter
         'övrigt'                       => ['code' => 'OTHER_FEE_OR_ADJUSTMENT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
     ];
 
-    private const FX_SENSITIVE_BEHAVIORS = [
-        'BUY',
-        'SELL',
-        'REDEMPTION',
-        'SUBSCRIPTION',
-        'RIGHTS_ISSUE',
-    ];
-
     private PDO $pdo;
     private CryptoService $crypto;
     private AvanzaAccountGate $gate;
@@ -476,7 +468,7 @@ final class AvanzaCsvImporter
             return ['quarantine' => false, 'reason' => '', 'fx_rate' => '1.000000'];
         }
 
-        if (!in_array($behaviorCode, self::FX_SENSITIVE_BEHAVIORS, true)) {
+        if (!ImportPrimitiveRegistry::requiresFxQuarantine($behaviorCode)) {
             $absQty = DecimalMath::abs($qty, 6);
             $absAmt = DecimalMath::abs($amtSek, 2);
             if (DecimalMath::compare($absQty, '0', 6) > 0

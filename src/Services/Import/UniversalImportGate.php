@@ -252,36 +252,95 @@ final class UniversalImportGate
         if ($fallbackAcctId !== null && $this->isOtherMembersPensionAccount($familyId, $ctx->userId, $fallbackAcctId)) {
             $fallbackAcctId = null;
         }
-        $preParse = $this->dispatcher->parseWithProfile($familyId, $extracted, $profile, [], $fallbackAcctId);
+
+        // Hel-filsskanning av okända transaktionstyper -> PII-fri statistikprofil + AI/heuristik
+        $unknownTypeSuggestions = [];
+        $suggestedOverrideMap = [];
+        $dedupPairedDefault = isset($profile['deduplicate_paired_issue_qty'])
+            ? !empty($profile['deduplicate_paired_issue_qty'])
+            : (!isset($profile['profile_json']['parsing_rules']['deduplicate_paired_issue_qty'])
+                || !empty($profile['profile_json']['parsing_rules']['deduplicate_paired_issue_qty']));
+
+        if ($targetDomain === 'INVESTMENT_TRANSACTIONS') {
+            $knownMap = $this->buildKnownTypeLookupForScan($familyId, $profile);
+            $colMapForScan = ImportFormatAnalyzer::normalizeColumnMap(
+                is_array($profile['profile_json']['column_map'] ?? null) ? $profile['profile_json']['column_map'] : [],
+                $targetDomain
+            );
+            $rulesForScan = is_array($profile['profile_json']['parsing_rules'] ?? null) ? $profile['profile_json']['parsing_rules'] : [];
+            $hdrIdxForScan = (int) ($profile['profile_json']['header_row_index'] ?? 0);
+            $instHint = self::deriveShortInstitutionName($sourceName, $extracted['rows'][$hdrIdxForScan]['cells'] ?? []);
+            if ($instHint === '') {
+                $hints = SwedishBankHintDetector::detect($extracted['rows'], $extracted['filename_clean'] ?? '');
+                $instHint = $hints['detected_bank_hint'] ?? null;
+            }
+            $statProfiles = ImportTypeClassifier::buildStatisticalProfiles(
+                $extracted['rows'],
+                $colMapForScan,
+                $rulesForScan,
+                $knownMap,
+                $instHint,
+                $hdrIdxForScan
+            );
+            if ($statProfiles !== []) {
+                $unknownTypeSuggestions = ImportTypeClassifier::classifyUnknownTypes($ctx, $statProfiles, $this->aiClient);
+                foreach ($unknownTypeSuggestions as $sug) {
+                    $suggestedOverrideMap[(string) $sug['raw_type_normalized']] = (string) $sug['suggested_primitive'];
+                }
+            }
+        }
+
+        $preParse = $this->dispatcher->parseWithProfile(
+            $familyId,
+            $extracted,
+            $profile,
+            [],
+            $fallbackAcctId,
+            null,
+            $suggestedOverrideMap,
+            $dedupPairedDefault
+        );
         $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $profile, $fallbackAcctId, $ctx->userId, $targetDomain, $ctx->isFamilyAdmin());
 
         if (!$requiresFormatConfirmation) {
             $suggestedAccountCategory = self::defaultCategoryForDomain($targetDomain);
         }
 
-        // Parsa om med upplösta konton (inkl. ignorerade konton)
+        // Parsa om med upplösta konton (inkl. ignorerade konton) och ev. förslag på okända typer
         $resolvedParse = $this->dispatcher->parseWithProfile(
             $familyId,
             $extracted,
             $profile,
             $acctEval['resolution_map'],
-            $acctEval['default_account_id']
+            $acctEval['default_account_id'],
+            null,
+            $suggestedOverrideMap,
+            $dedupPairedDefault
         );
 
+        $unknownTypeNames = $unknownTypeSuggestions !== []
+            ? array_values(array_map(static fn (array $s): string => (string) $s['raw_type'], $unknownTypeSuggestions))
+            : $resolvedParse['unknown_transaction_types'];
+
         // Kontrollera samtliga Format-gate-villkor
-        if ($resolvedParse['unknown_transaction_types'] !== []) {
+        if ($unknownTypeNames !== []) {
             $requiresFormatConfirmation = true;
             $gateReasons[] = sprintf(
                 'Filen innehåller %d okända transaktionstyper: %s.',
-                count($resolvedParse['unknown_transaction_types']),
-                implode(', ', array_slice($resolvedParse['unknown_transaction_types'], 0, 5))
+                count($unknownTypeNames),
+                implode(', ', array_slice($unknownTypeNames, 0, 5))
             );
         }
+
+        $pairedIssueDuplicates = is_array($resolvedParse['paired_issue_duplicates'] ?? null)
+            ? $resolvedParse['paired_issue_duplicates']
+            : ['count' => 0, 'samples' => [], 'deduplicate_active' => $dedupPairedDefault];
+        $pairedIssueDuplicates['deduplicate_paired_issue_qty'] = $dedupPairedDefault;
 
         $nonIgnoredRows = $resolvedParse['valid_count'] + $resolvedParse['invalid_count'];
         $lowValidity = $resolvedParse['total_data_rows'] === 0
             || ($nonIgnoredRows > 0 && $resolvedParse['validity_pct'] < 95)
-            || ($resolvedParse['valid_count'] === 0 && $resolvedParse['ignored_count'] === 0);
+            || ($resolvedParse['valid_count'] === 0 && $resolvedParse['ignored_count'] === 0 && ($resolvedParse['ignored_info_count'] ?? 0) === 0);
 
         if ($lowValidity) {
             $requiresFormatConfirmation = true;
@@ -317,7 +376,7 @@ final class UniversalImportGate
             && !empty($profile['is_verified'])
             && $acctEval['unknown_accounts'] === []
             && !$acctEval['needs_default_account']
-            && $resolvedParse['unknown_transaction_types'] === []
+            && $unknownTypeNames === []
             && $resolvedParse['validity_pct'] >= 95
             && $resolvedParse['valid_count'] > 0
             && $resolvedParse['total_data_rows'] > 0;
@@ -350,16 +409,19 @@ final class UniversalImportGate
         $expiresAt = date('Y-m-d H:i:s', time() + (self::STAGING_TTL_HOURS * 3600));
 
         $proposedMeta = [
-            'profile'                    => $profile,
-            'match_type'                 => $match['match_type'],
-            'confidence_pct'             => $confidencePct,
-            'uncertainties'              => $uncertainties,
-            'suggested_account_category' => $suggestedAccountCategory,
-            'requires_format_step'       => $requiresFormatConfirmation,
-            'requires_account_step'      => ($acctEval['unknown_accounts'] !== [] || $acctEval['needs_default_account']),
-            'unknown_transaction_types'  => $resolvedParse['unknown_transaction_types'],
-            'ai_error'                   => $aiError,
-            'ai_usage'                   => $aiUsage,
+            'profile'                      => $profile,
+            'match_type'                   => $match['match_type'],
+            'confidence_pct'               => $confidencePct,
+            'uncertainties'                => $uncertainties,
+            'suggested_account_category'   => $suggestedAccountCategory,
+            'requires_format_step'         => $requiresFormatConfirmation,
+            'requires_account_step'        => ($acctEval['unknown_accounts'] !== [] || $acctEval['needs_default_account']),
+            'requires_type_step'           => ($unknownTypeSuggestions !== []),
+            'unknown_transaction_types'    => $unknownTypeNames,
+            'unknown_type_suggestions'     => $unknownTypeSuggestions,
+            'paired_issue_duplicates'      => $pairedIssueDuplicates,
+            'ai_error'                     => $aiError,
+            'ai_usage'                     => $aiUsage,
         ];
 
         $encryptedPayload = $this->crypto->encryptJsonPayload($familyId, [
@@ -423,13 +485,18 @@ final class UniversalImportGate
             'raw_header_candidates'      => $this->buildHeaderCandidates($extracted['rows']),
             'preview_rows'               => $this->buildPreviewRows($resolvedParse['rows']),
             'parse_stats'                => [
-                'valid_count'     => $resolvedParse['valid_count'],
-                'invalid_count'   => $resolvedParse['invalid_count'],
-                'ignored_count'   => $resolvedParse['ignored_count'],
-                'total_data_rows' => $resolvedParse['total_data_rows'],
-                'validity_pct'    => $resolvedParse['validity_pct'],
+                'valid_count'        => $resolvedParse['valid_count'],
+                'invalid_count'      => $resolvedParse['invalid_count'],
+                'ignored_count'      => $resolvedParse['ignored_count'],
+                'ignored_info_count' => (int) ($resolvedParse['ignored_info_count'] ?? 0),
+                'total_data_rows'    => $resolvedParse['total_data_rows'],
+                'validity_pct'       => $resolvedParse['validity_pct'],
             ],
-            'unknown_transaction_types'  => $resolvedParse['unknown_transaction_types'],
+            'unknown_transaction_types'  => $unknownTypeNames,
+            'unknown_type_suggestions'   => $unknownTypeSuggestions,
+            'primitive_options'          => ImportPrimitiveRegistry::getUiOptions(),
+            'paired_issue_duplicates'    => $pairedIssueDuplicates,
+            'requires_type_step'         => ($unknownTypeSuggestions !== []),
             'unknown_accounts'           => $this->stripRawIdentifiers($acctEval['unknown_accounts'], $ctx->userId),
             'known_accounts_count'       => count($acctEval['known_accounts']),
             'ignored_rows_count'         => $resolvedParse['ignored_count'],
@@ -470,25 +537,54 @@ final class UniversalImportGate
             ? (int) $mergedProfile['default_account_id']
             : null;
         $overrideSnapDate = isset($adjustedProfile['snapshot_date']) ? (string) $adjustedProfile['snapshot_date'] : null;
+        $overrideTypeMap = is_array($adjustedProfile['transaction_type_mappings'] ?? null)
+            ? $adjustedProfile['transaction_type_mappings']
+            : [];
+        // Inkludera sparade AI-förslag för ev. okända typer som användaren ännu inte ändrat
+        $aiSugMap = is_array($proposedMeta['unknown_type_suggestions'] ?? null)
+            ? $proposedMeta['unknown_type_suggestions']
+            : [];
+        $effectiveTypeOverrides = [];
+        foreach ($aiSugMap as $sug) {
+            if (is_array($sug) && isset($sug['raw_type_normalized'], $sug['suggested_primitive'])) {
+                $effectiveTypeOverrides[(string) $sug['raw_type_normalized']] = (string) $sug['suggested_primitive'];
+            }
+        }
+        foreach ($overrideTypeMap as $k => $v) {
+            if (is_string($k) && is_string($v) && trim($v) !== '') {
+                $effectiveTypeOverrides[ImportPrimitiveRegistry::normalizeRawType($k)] = $v;
+            }
+        }
+        $dedupPaired = array_key_exists('deduplicate_paired_issue_qty', $adjustedProfile)
+            ? !empty($adjustedProfile['deduplicate_paired_issue_qty'])
+            : null;
 
-        $preParse = $this->dispatcher->parseWithProfile($familyId, $extracted, $mergedProfile, [], $fallbackAcctId, $overrideSnapDate);
+        $preParse = $this->dispatcher->parseWithProfile($familyId, $extracted, $mergedProfile, [], $fallbackAcctId, $overrideSnapDate, $effectiveTypeOverrides, $dedupPaired);
         $acctEval = $this->evaluateAccounts($familyId, $sourceName, $preParse['detected_accounts'], $mergedProfile, $fallbackAcctId, $ctx->userId, $targetDomain, $ctx->isFamilyAdmin());
-        $parsed = $this->dispatcher->parseWithProfile($familyId, $extracted, $mergedProfile, $acctEval['resolution_map'], $acctEval['default_account_id'], $overrideSnapDate);
+        $parsed = $this->dispatcher->parseWithProfile($familyId, $extracted, $mergedProfile, $acctEval['resolution_map'], $acctEval['default_account_id'], $overrideSnapDate, $effectiveTypeOverrides, $dedupPaired);
 
         $headerIdx = (int) ($mergedProfile['profile_json']['header_row_index'] ?? 0);
+        $pairedInfo = is_array($parsed['paired_issue_duplicates'] ?? null)
+            ? $parsed['paired_issue_duplicates']
+            : ['count' => 0, 'samples' => [], 'deduplicate_active' => true];
+        $pairedInfo['deduplicate_paired_issue_qty'] = (bool) ($pairedInfo['deduplicate_active'] ?? true);
 
         return [
             'profile'                   => $mergedProfile,
             'available_headers'         => ImportProfileMatcher::extractHeadersAtRow($extracted['rows'], $headerIdx),
             'preview_rows'              => $this->buildPreviewRows($parsed['rows']),
             'parse_stats'               => [
-                'valid_count'     => $parsed['valid_count'],
-                'invalid_count'   => $parsed['invalid_count'],
-                'ignored_count'   => $parsed['ignored_count'],
-                'total_data_rows' => $parsed['total_data_rows'],
-                'validity_pct'    => $parsed['validity_pct'],
+                'valid_count'        => $parsed['valid_count'],
+                'invalid_count'      => $parsed['invalid_count'],
+                'ignored_count'      => $parsed['ignored_count'],
+                'ignored_info_count' => (int) ($parsed['ignored_info_count'] ?? 0),
+                'total_data_rows'    => $parsed['total_data_rows'],
+                'validity_pct'       => $parsed['validity_pct'],
             ],
             'unknown_transaction_types' => $parsed['unknown_transaction_types'],
+            'unknown_type_suggestions'  => $aiSugMap,
+            'primitive_options'         => ImportPrimitiveRegistry::getUiOptions(),
+            'paired_issue_duplicates'   => $pairedInfo,
             'unknown_accounts'          => $this->stripRawIdentifiers($acctEval['unknown_accounts'], $ctx->userId),
             'needs_default_account'     => $acctEval['needs_default_account'],
             'snapshot_date_resolved'    => $parsed['snapshot_date_resolved'],
@@ -533,16 +629,67 @@ final class UniversalImportGate
         $targetDomain = (string) ($profile['target_domain'] ?? 'BANK_TRANSACTIONS');
         $overrideSnapDate = isset($confirmPayload['snapshot_date']) ? (string) $confirmPayload['snapshot_date'] : null;
 
-        // Spara ev. transaktionstypsmappningar från UI (endast FAMILY_ADMIN)
+        // Spara & validera ev. transaktionstypsmappningar från UI (endast FAMILY_ADMIN)
         $txTypeMappings = $isAdmin && is_array($confirmPayload['transaction_type_mappings'] ?? null)
             ? $confirmPayload['transaction_type_mappings']
             : [];
+        $dedupPairedCommit = array_key_exists('deduplicate_paired_issue_qty', $confirmPayload)
+            ? !empty($confirmPayload['deduplicate_paired_issue_qty'])
+            : (isset($profile['deduplicate_paired_issue_qty']) ? !empty($profile['deduplicate_paired_issue_qty']) : true);
+        $profile['deduplicate_paired_issue_qty'] = $dedupPairedCommit;
+        $profile['profile_json']['parsing_rules']['deduplicate_paired_issue_qty'] = $dedupPairedCommit;
+
+        $normalizedOverrideMap = [];
+        $aiSugByNorm = [];
+        foreach (($proposedMeta['unknown_type_suggestions'] ?? []) as $sug) {
+            if (is_array($sug) && isset($sug['raw_type_normalized'])) {
+                $aiSugByNorm[(string) $sug['raw_type_normalized']] = $sug;
+            }
+        }
+        $mappingsToPersistInNewTable = [];
+        foreach ($txTypeMappings as $rawKey => $chosenVal) {
+            if (!is_string($rawKey) || !is_string($chosenVal)) {
+                continue;
+            }
+            $normKey = ImportPrimitiveRegistry::normalizeRawType($rawKey);
+            $prim = ImportPrimitiveRegistry::toPrimitive($chosenVal);
+            if ($normKey === '' || $prim === null) {
+                continue;
+            }
+            $normalizedOverrideMap[$normKey] = $prim;
+            $sugMeta = $aiSugByNorm[$normKey] ?? null;
+            $isAiConfirmed = $sugMeta !== null && strtoupper((string) ($sugMeta['suggested_primitive'] ?? '')) === $prim;
+            $mappingsToPersistInNewTable[] = [
+                'raw_type_sample' => $sugMeta !== null ? (string) ($sugMeta['raw_type'] ?? $rawKey) : $rawKey,
+                'primitive_code'  => $prim,
+                'source'          => $isAiConfirmed ? 'AI_CONFIRMED' : 'USER_MANUAL',
+                'confidence'      => $isAiConfirmed ? (int) ($sugMeta['confidence'] ?? 90) : 100,
+                'ai_reason'       => $isAiConfirmed ? (string) ($sugMeta['ai_reason'] ?? '') : 'Manuellt vald av användaren vid import',
+            ];
+        }
+
         if ($txTypeMappings !== []) {
             $this->persistTransactionTypeMappings($familyId, $sourceName, $txTypeMappings);
             $existingMap = is_array($profile['profile_json']['value_mappings']['transaction_type'] ?? null)
                 ? $profile['profile_json']['value_mappings']['transaction_type']
                 : [];
-            $profile['profile_json']['value_mappings']['transaction_type'] = array_merge($existingMap, $txTypeMappings);
+            $profile['profile_json']['value_mappings']['transaction_type'] = array_merge($existingMap, $normalizedOverrideMap);
+        }
+
+        // Kontrollera att inga okända transaktionstyper kvarstår oklassificerade
+        if ($targetDomain === 'INVESTMENT_TRANSACTIONS' && $aiSugByNorm !== []) {
+            $missingTypes = [];
+            foreach ($aiSugByNorm as $normK => $sugMeta) {
+                if (!isset($normalizedOverrideMap[$normK])) {
+                    $missingTypes[] = (string) ($sugMeta['raw_type'] ?? $normK);
+                }
+            }
+            if ($missingTypes !== []) {
+                throw new RuntimeException(
+                    'Importen stoppades: följande okända transaktionstyper saknar vald primitiv: ' . implode(', ', $missingTypes) . '.',
+                    422
+                );
+            }
         }
 
         $fallbackAcctId = isset($confirmPayload['default_account_id']) && (int) $confirmPayload['default_account_id'] > 0
@@ -554,7 +701,7 @@ final class UniversalImportGate
         }
 
         // Hämta råa kontoidentifierare från den krypterade staging-sessionen
-        $preParse = $this->dispatcher->parseWithProfile($familyId, $extracted, $profile, [], $fallbackAcctId, $overrideSnapDate);
+        $preParse = $this->dispatcher->parseWithProfile($familyId, $extracted, $profile, [], $fallbackAcctId, $overrideSnapDate, $normalizedOverrideMap, $dedupPairedCommit);
         $rawAcctByBidx = [];
         foreach ($preParse['detected_accounts'] as $da) {
             $rawAcctByBidx[$da['bidx']] = $da;
@@ -603,7 +750,9 @@ final class UniversalImportGate
             $profile,
             $finalResMap,
             $fallbackAcctId ?? $acctEval['default_account_id'],
-            $overrideSnapDate
+            $overrideSnapDate,
+            $normalizedOverrideMap,
+            $dedupPairedCommit
         );
 
         $finalNonIgnored = $finalParse['valid_count'] + $finalParse['invalid_count'];
@@ -659,9 +808,20 @@ final class UniversalImportGate
             ], false);
             if (!empty($saved['id'])) {
                 $profile['id'] = (int) $saved['id'];
+                if (\MinEkonomi\Services\Investments\CorporateActionEngine::hasColumn($this->pdo, 'import_profiles', 'deduplicate_paired_issue_qty')) {
+                    $this->pdo->prepare('UPDATE import_profiles SET deduplicate_paired_issue_qty = :d WHERE id = :id')
+                        ->execute([':d' => $dedupPairedCommit ? 1 : 0, ':id' => (int) $saved['id']]);
+                }
             }
         } else {
             $saveProfile = false;
+        }
+
+        // Spara bekräftade typmappningar i självlärande `import_type_mappings` (familj + profil)
+        if ($isAdmin && $mappingsToPersistInNewTable !== []) {
+            $targetProfileId = !empty($profile['id']) ? (int) $profile['id'] : null;
+            // Spara inte in i global profil om en familj bara använder den globala mallen — bind till familjen!
+            ImportPrimitiveRegistry::saveMappings($this->pdo, $familyId, $targetProfileId, $mappingsToPersistInNewTable);
         }
 
         $receipt = $this->dispatcher->dispatch($ctx, $finalParse, $profile, [
@@ -1211,6 +1371,32 @@ final class UniversalImportGate
     }
 
     /**
+     * Bygger uppslagstabell för redan kända transaktionstyper vid hel-filsskanning.
+     *
+     * @param array<string, mixed> $profile
+     * @return array<string, true>
+     */
+    private function buildKnownTypeLookupForScan(int $familyId, array $profile): array
+    {
+        $known = [];
+        $profileId = isset($profile['id']) && (int) $profile['id'] > 0 ? (int) $profile['id'] : null;
+        $resolved = ImportPrimitiveRegistry::loadResolvedMappings($this->pdo, $familyId, $profileId);
+        foreach ($resolved as $norm => $_meta) {
+            $known[$norm] = true;
+        }
+        $vm = is_array($profile['profile_json']['value_mappings']['transaction_type'] ?? null)
+            ? $profile['profile_json']['value_mappings']['transaction_type']
+            : [];
+        foreach ($vm as $rawK => $code) {
+            $norm = ImportPrimitiveRegistry::normalizeRawType((string) $rawK);
+            if ($norm !== '' && ImportPrimitiveRegistry::toPrimitive((string) $code) !== null) {
+                $known[$norm] = true;
+            }
+        }
+        return $known;
+    }
+
+    /**
      * @param array<string, string> $mappings
      */
     private function persistTransactionTypeMappings(int $familyId, string $sourceName, array $mappings): void
@@ -1218,8 +1404,11 @@ final class UniversalImportGate
         $inst = strtoupper(trim($sourceName));
         foreach ($mappings as $rawType => $code) {
             $rt = trim((string) $rawType);
-            $cc = strtoupper(trim((string) $code));
-            if ($rt === '' || !in_array($cc, ImportFormatAnalyzer::CANONICAL_BEHAVIOR_CODES, true)) {
+            $rawCode = strtoupper(trim((string) $code));
+            $cc = in_array($rawCode, ImportFormatAnalyzer::CANONICAL_BEHAVIOR_CODES, true)
+                ? $rawCode
+                : ImportPrimitiveRegistry::toDbBehaviorCode($rawCode, $rt);
+            if ($rt === '' || $cc === 'IGNORE_INFO_ROW' || !in_array($cc, ImportFormatAnalyzer::CANONICAL_BEHAVIOR_CODES, true)) {
                 continue;
             }
             $scopeKey = sprintf('family:%d:%s:%s', $familyId, $inst, mb_strtolower($rt, 'UTF-8'));

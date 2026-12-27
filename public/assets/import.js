@@ -541,6 +541,19 @@ window.MinEkonomiImport = (() => {
     const d = gm.data || {};
     const domain = gm.aiDomain || d.target_domain || 'BANK_TRANSACTIONS';
     const isStepA = gm.step === 'A';
+    const isStepT = gm.step === 'T';
+    const unknownTypes = gm.unknownTypes || [];
+    const hasTypeStep = unknownTypes.length > 0;
+    const pairedInfo = gm.pairedIssueDuplicates || { count: 0, samples: [] };
+    const primitiveOpts = gm.primitiveOptions || [];
+    const typeDecisions = gm.typeDecisions || {};
+
+    const renderTypeConfidenceBadge = (conf) => {
+      const n = Number(conf || 0);
+      if (n >= 90) return `<span class="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 tabular-nums">${n} % säkerhet</span>`;
+      if (n >= 70) return `<span class="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 tabular-nums">${n} % säkerhet</span>`;
+      return `<span class="rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums">${n} % säkerhet</span>`;
+    };
     const readOnly = !d.can_confirm;
     const rows = gm.aiRows || [];
     const bc = gm.balanceCheck || d.balance_check || { status: 'NOT_APPLICABLE', mismatches: [] };
@@ -833,6 +846,10 @@ window.MinEkonomiImport = (() => {
             <div class="flex gap-2">
               ${isStepA ? `
                 <button type="button" id="ugate-next-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
+                  ${hasTypeStep ? `Nästa: Transaktionstyper (${unknownTypes.length}) →` : 'Nästa: Konton &amp; källa →'}
+                </button>
+              ` : isStepT ? `
+                <button type="button" id="ugate-next-to-b-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
                   Nästa: Konton &amp; källa →
                 </button>
               ` : (!readOnly ? `
@@ -862,6 +879,19 @@ window.MinEkonomiImport = (() => {
     const headers = gm.availableHeaders || [];
     const domain = draft.target_domain || 'BANK_TRANSACTIONS';
     const isStepA = gm.step === 'A';
+    const isStepT = gm.step === 'T';
+    const unknownTypes = gm.unknownTypes || [];
+    const hasTypeStep = unknownTypes.length > 0;
+    const pairedInfo = gm.pairedIssueDuplicates || { count: 0, samples: [] };
+    const primitiveOpts = gm.primitiveOptions || [];
+    const typeDecisions = gm.typeDecisions || {};
+
+    const renderTypeConfidenceBadge = (conf) => {
+      const n = Number(conf || 0);
+      if (n >= 90) return `<span class="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 tabular-nums">${n} % säkerhet</span>`;
+      if (n >= 70) return `<span class="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 tabular-nums">${n} % säkerhet</span>`;
+      return `<span class="rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums">${n} % säkerhet</span>`;
+    };
     const readOnly = !d.can_confirm;
 
     const fieldOptions = {
@@ -949,14 +979,28 @@ window.MinEkonomiImport = (() => {
           ` : ''}
 
           <!-- Stegindikator -->
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <button type="button" data-ugate-step="A" class="rounded-lg px-3 py-1.5 text-xs font-semibold ${isStepA ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700'}">
               Steg A: Format &amp; förhandsvisning
             </button>
-            <button type="button" data-ugate-step="B" class="rounded-lg px-3 py-1.5 text-xs font-semibold ${!isStepA ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700'}">
+            ${hasTypeStep ? `
+              <button type="button" data-ugate-step="T" class="rounded-lg px-3 py-1.5 text-xs font-semibold ${isStepT ? 'bg-teal-700 text-white' : 'bg-amber-50 text-amber-900 border border-amber-200'}">
+                Transaktionstyper (${unknownTypes.length})
+              </button>
+            ` : ''}
+            <button type="button" data-ugate-step="B" class="rounded-lg px-3 py-1.5 text-xs font-semibold ${!isStepA && !isStepT ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700'}">
               Steg B: Konton &amp; källa ${unknownAccounts.length > 0 ? `(${unknownAccounts.length})` : ''}
             </button>
           </div>
+
+          ${pairedInfo.count > 0 ? `
+            <label class="flex items-start gap-2.5 rounded-lg border border-teal-200 bg-teal-50/60 p-3 text-xs text-teal-950 cursor-pointer">
+              <input type="checkbox" id="ugate-dedup-paired" ${gm.deduplicatePairedIssueQty !== false ? 'checked' : ''} ${readOnly ? 'disabled' : ''} class="mt-0.5 rounded border-teal-400 text-teal-700">
+              <span>
+                <strong>Dubbelbokade emissionsrader upptäckta:</strong> Hittade <span class="tabular-nums font-semibold">${pairedInfo.count}</span> tillfällen där samma aktieantal står på både betalningsraden och leveransraden samma dag — räkna antalet bara en gång (rekommenderas).
+              </span>
+            </label>
+          ` : ''}
 
           ${isStepA ? `
             <div class="space-y-4">
@@ -1067,6 +1111,33 @@ window.MinEkonomiImport = (() => {
                 </div>
               </div>
             </div>
+          ` : isStepT ? `
+            <div class="space-y-3 max-h-[55vh] overflow-y-auto pr-1">
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                <span>Bekräfta vad varje okänd transaktionstyp betyder. Ditt val sparas för framtida importer (0 AI-tokens nästa gång).</span>
+                <span class="tabular-nums font-semibold text-slate-800">${gm.previewLoading ? 'Uppdaterar…' : `${gm.parseStats?.valid_count ?? 0} giltiga · ${gm.parseStats?.validity_pct ?? 0} %`}</span>
+              </div>
+              ${unknownTypes.map((ut) => {
+                const norm = ut.raw_type_normalized;
+                const selectedPrim = typeDecisions[norm] || ut.suggested_primitive || '';
+                return `
+                  <div class="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="text-sm font-semibold text-slate-900">${esc(ut.raw_type)}</span>
+                        <span class="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 tabular-nums">${ut.row_count} rader</span>
+                        <span class="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600">${esc(ut.pattern_badge || '')}</span>
+                      </div>
+                      ${renderTypeConfidenceBadge(ut.confidence)}
+                    </div>
+                    <select data-ugate-type-norm="${esc(norm)}" ${readOnly ? 'disabled' : ''} class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-900">
+                      ${primitiveOpts.map((opt) => `<option value="${esc(opt.code)}" ${selectedPrim === opt.code ? 'selected' : ''}>${esc(opt.label)}</option>`).join('')}
+                    </select>
+                    <div class="text-[11px] text-slate-500">${esc(ut.ai_reason || '')}</div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
           ` : `
             <div class="space-y-3 max-h-[55vh] overflow-y-auto pr-1">
               ${unknownAccounts.length === 0 ? `
@@ -1166,6 +1237,10 @@ window.MinEkonomiImport = (() => {
             <div class="flex gap-2">
               ${isStepA ? `
                 <button type="button" id="ugate-next-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
+                  ${hasTypeStep ? `Nästa: Transaktionstyper (${unknownTypes.length}) →` : 'Nästa: Konton &amp; källa →'}
+                </button>
+              ` : isStepT ? `
+                <button type="button" id="ugate-next-to-b-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
                   Nästa: Konton &amp; källa →
                 </button>
               ` : (!readOnly ? `
@@ -2160,6 +2235,8 @@ window.MinEkonomiImport = (() => {
             action: 'preview',
             staging_token: gm.data.staging_token,
             snapshot_date: gm.snapshotDate || null,
+            transaction_type_mappings: gm.typeDecisions || {},
+            deduplicate_paired_issue_qty: gm.deduplicatePairedIssueQty !== false,
             profile: {
               source_name: gm.profileDraft.source_name,
               target_domain: gm.profileDraft.target_domain,
@@ -2176,6 +2253,12 @@ window.MinEkonomiImport = (() => {
         gm.previewRows = pd.preview_rows || [];
         gm.parseStats = pd.parse_stats || gm.parseStats;
         gm.unknownAccounts = pd.unknown_accounts || gm.unknownAccounts;
+        if (pd.paired_issue_duplicates) {
+          gm.pairedIssueDuplicates = pd.paired_issue_duplicates;
+        }
+        if (Array.isArray(pd.primitive_options) && pd.primitive_options.length > 0) {
+          gm.primitiveOptions = pd.primitive_options;
+        }
         if (typeof pd.needs_default_account === 'boolean') {
           gm.needsDefaultAccount = pd.needs_default_account;
           gm.data.needs_default_account = pd.needs_default_account;
@@ -2209,9 +2292,31 @@ window.MinEkonomiImport = (() => {
     });
     document.getElementById('ugate-next-btn')?.addEventListener('click', () => {
       if (state.universalGateModal) {
+        state.universalGateModal.step = (state.universalGateModal.unknownTypes || []).length > 0 ? 'T' : 'B';
+        render();
+      }
+    });
+    document.getElementById('ugate-next-to-b-btn')?.addEventListener('click', () => {
+      if (state.universalGateModal) {
         state.universalGateModal.step = 'B';
         render();
       }
+    });
+    document.getElementById('ugate-dedup-paired')?.addEventListener('change', (e) => {
+      if (state.universalGateModal) {
+        state.universalGateModal.deduplicatePairedIssueQty = e.target.checked;
+        triggerUniversalPreview();
+      }
+    });
+    c.querySelectorAll('[data-ugate-type-norm]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const norm = sel.getAttribute('data-ugate-type-norm');
+        if (state.universalGateModal && norm) {
+          state.universalGateModal.typeDecisions = state.universalGateModal.typeDecisions || {};
+          state.universalGateModal.typeDecisions[norm] = sel.value;
+          triggerUniversalPreview();
+        }
+      });
     });
     document.getElementById('ugate-close-x')?.addEventListener('click', () => {
       state.universalGateModal = null;
@@ -2433,6 +2538,8 @@ window.MinEkonomiImport = (() => {
               save_default_account: gm.saveDefaultAccount,
               default_account_id: gm.defaultAccountId ? Number(gm.defaultAccountId) : null,
               snapshot_date: gm.snapshotDate || null,
+              transaction_type_mappings: gm.typeDecisions || {},
+              deduplicate_paired_issue_qty: gm.deduplicatePairedIssueQty !== false,
               account_decisions: gm.accountDecisions,
               profile: {
                 source_name: gm.profileDraft.source_name,
@@ -2814,15 +2921,28 @@ window.MinEkonomiImport = (() => {
     };
 
     const decisions = {};
+    const unknownTypes = Array.isArray(data.unknown_type_suggestions) ? data.unknown_type_suggestions : [];
+    const typeDecisions = {};
+    unknownTypes.forEach((ut) => {
+      if (ut && ut.raw_type_normalized) {
+        typeDecisions[ut.raw_type_normalized] = ut.suggested_primitive || '';
+      }
+    });
+    const pairedDup = data.paired_issue_duplicates || { count: 0, samples: [], deduplicate_paired_issue_qty: true };
 
     state.universalGateModal = {
-      step: data.requires_format_step ? 'A' : 'B',
+      step: data.requires_format_step ? 'A' : (unknownTypes.length > 0 ? 'T' : 'B'),
       data,
       profileDraft: profileCopy,
       availableHeaders: data.available_headers || [],
       previewRows: data.preview_rows || [],
       parseStats: data.parse_stats || { valid_count: 0, validity_pct: 0 },
       unknownAccounts: data.unknown_accounts || [],
+      unknownTypes,
+      typeDecisions,
+      primitiveOptions: Array.isArray(data.primitive_options) ? data.primitive_options : [],
+      pairedIssueDuplicates: pairedDup,
+      deduplicatePairedIssueQty: pairedDup.deduplicate_paired_issue_qty !== false,
       defaultAccountId: profileCopy.default_account_id ? String(profileCopy.default_account_id) : '',
       saveProfile: true,
       saveDefaultAccount: Boolean(data.needs_default_account),

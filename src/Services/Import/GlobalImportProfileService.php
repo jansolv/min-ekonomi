@@ -84,12 +84,14 @@ final class GlobalImportProfileService
                 'target_domain'           => (string) $row['target_domain'],
                 'format_fingerprint'      => $fp,
                 'profile_json'            => $pJson,
+                'type_mappings'           => ImportPrimitiveRegistry::listForProfileAnonymized($this->pdo, (int) $row['id']),
                 'is_verified'             => (int) $row['is_verified'] === 1,
                 'matching_families_count' => (int) ($row['matching_families_count'] ?? 0),
                 'last_used_at'            => $row['last_used_at'] !== null ? (string) $row['last_used_at'] : null,
                 'created_at'              => (string) ($row['created_at'] ?? ''),
                 'updated_at'              => (string) ($row['updated_at'] ?? ''),
             ];
+            $item['type_mappings_count'] = count($item['type_mappings']);
             $globalProfiles[] = $item;
             $globalByFp[$fk . '|' . $fp] = $item;
         }
@@ -125,6 +127,7 @@ final class GlobalImportProfileService
                 );
             }
 
+            $typeMappings = ImportPrimitiveRegistry::listForProfileAnonymized($this->pdo, (int) $row['id']);
             $promotable[] = [
                 'id'                     => (int) $row['id'],
                 'source_name'            => $sanitized['source_name'],
@@ -132,6 +135,8 @@ final class GlobalImportProfileService
                 'target_domain'          => (string) $row['target_domain'],
                 'format_fingerprint'     => $fp,
                 'sanitized_profile_json' => $sanitized['profile_json'],
+                'type_mappings'          => $typeMappings,
+                'type_mappings_count'    => count($typeMappings),
                 'has_global_match'       => $existingGlobal !== null,
                 'global_profile_id'      => $existingGlobal !== null ? (int) $existingGlobal['id'] : null,
                 'global_source_name'     => $existingGlobal !== null ? (string) $existingGlobal['source_name'] : null,
@@ -210,7 +215,9 @@ final class GlobalImportProfileService
             : (string) $src['format_fingerprint'];
 
         $overwrite = !empty($options['overwrite']);
+        $mergeOnExists = !empty($options['merge_on_exists']);
         $deleteSource = !empty($options['delete_source_family_profile']);
+        $srcFamilyId = (int) $src['family_id'];
 
         $result = $this->upsertGlobalProfileTransactional(
             $ctx,
@@ -220,8 +227,76 @@ final class GlobalImportProfileService
             $fingerprint,
             $cleanJson,
             $overwrite,
-            $deleteSource ? $sourceProfileId : null
+            $deleteSource ? $sourceProfileId : null,
+            $mergeOnExists
         );
+
+        if (!empty($result['conflict'])) {
+            return $result;
+        }
+
+        // Befordra/slå ihop verifierade typmappningar (strippade från PII och family_id)
+        $globalProfileId = (int) ($result['profile']['id'] ?? 0);
+        $promotedMappingsCount = 0;
+        if ($globalProfileId > 0 && \MinEkonomi\Services\Investments\CorporateActionEngine::hasTable($this->pdo, 'import_type_mappings')) {
+            $mStmt = $this->pdo->prepare(
+                "SELECT raw_type_normalized, raw_type_sample, primitive_code, confidence, ai_reason
+                 FROM import_type_mappings
+                 WHERE family_id = :fid
+                   AND (profile_id = :pid OR profile_id IS NULL)
+                   AND source IN ('AI_CONFIRMED', 'USER_MANUAL')"
+            );
+            $mStmt->execute([
+                ':fid' => $srcFamilyId,
+                ':pid' => $sourceProfileId,
+            ]);
+            $toPromote = [];
+            foreach ($mStmt->fetchAll(PDO::FETCH_ASSOC) as $mr) {
+                $sample = mb_substr(trim(PiiScrubber::scrubString((string) ($mr['raw_type_sample'] ?? ''))), 0, 120);
+                if ($sample === '') {
+                    continue;
+                }
+                $toPromote[] = [
+                    'raw_type_sample' => $sample,
+                    'primitive_code'  => (string) ($mr['primitive_code'] ?? ''),
+                    'source'          => 'PROMOTED_GLOBAL',
+                    'confidence'      => (int) ($mr['confidence'] ?? 100),
+                    'ai_reason'       => $mr['ai_reason'] !== null
+                        ? mb_substr(PiiScrubber::scrubString((string) $mr['ai_reason']), 0, 255)
+                        : 'Befordrad från verifierad familjemall',
+                ];
+            }
+            if ($toPromote !== []) {
+                $promotedMappingsCount = ImportPrimitiveRegistry::saveMappings(
+                    $this->pdo,
+                    null,
+                    $globalProfileId,
+                    $toPromote
+                );
+            }
+            $result['profile']['type_mappings'] = ImportPrimitiveRegistry::listForProfileAnonymized($this->pdo, $globalProfileId);
+            $result['profile']['type_mappings_count'] = count($result['profile']['type_mappings']);
+        }
+
+        $result['promoted_type_mappings_count'] = $promotedMappingsCount;
+        $result['merged_into_existing'] = (($result['action'] ?? '') === 'MERGED');
+
+        if ($result['merged_into_existing']) {
+            Auth::auditLog(
+                null,
+                $ctx->userId,
+                TenantContext::ROLE_SYSTEM_ADMIN,
+                'GLOBAL_IMPORT_PROFILE_PROMOTED',
+                'import_profile',
+                (string) $globalProfileId,
+                [
+                    'source_name'                  => $cleanName,
+                    'format_fingerprint'           => $fingerprint,
+                    'merged_into_existing'         => true,
+                    'promoted_type_mappings_count' => $promotedMappingsCount,
+                ]
+            );
+        }
 
         return $result;
     }
@@ -543,6 +618,9 @@ final class GlobalImportProfileService
                 $rules['skip_footer_patterns'] = array_values(array_unique($cleanPatterns));
             }
         }
+        if (array_key_exists('deduplicate_paired_issue_qty', $rawRules)) {
+            $rules['deduplicate_paired_issue_qty'] = !empty($rawRules['deduplicate_paired_issue_qty']);
+        }
         $out['parsing_rules'] = $rules;
 
         $rawAcct = is_array($stripped['account_source'] ?? null) ? $stripped['account_source'] : [];
@@ -604,7 +682,8 @@ final class GlobalImportProfileService
         string $fingerprint,
         array $cleanJson,
         bool $overwrite,
-        ?int $deleteSourceProfileId
+        ?int $deleteSourceProfileId,
+        bool $mergeOnExists = false
     ): array {
         $encoded = json_encode($cleanJson, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         if ($encoded === false) {
@@ -619,7 +698,8 @@ final class GlobalImportProfileService
             $fingerprint,
             $encoded,
             $overwrite,
-            $deleteSourceProfileId
+            $deleteSourceProfileId,
+            $mergeOnExists
         ): array {
             $findStmt = $this->pdo->prepare(
                 'SELECT id, source_name FROM import_profiles
@@ -631,6 +711,13 @@ final class GlobalImportProfileService
 
             if (is_array($existing)) {
                 $existingId = (int) $existing['id'];
+                if (!$overwrite && $mergeOnExists) {
+                    return [
+                        'conflict'   => false,
+                        'action'     => 'MERGED',
+                        'profile_id' => $existingId,
+                    ];
+                }
                 if (!$overwrite) {
                     return [
                         'conflict'             => true,
@@ -706,24 +793,26 @@ final class GlobalImportProfileService
         }
 
         $profileId = (int) $outcome['profile_id'];
-        $auditAction = $outcome['action'] === 'UPDATED'
-            ? 'GLOBAL_IMPORT_PROFILE_UPDATED'
-            : 'GLOBAL_IMPORT_PROFILE_PUBLISHED';
+        if ($outcome['action'] !== 'MERGED') {
+            $auditAction = $outcome['action'] === 'UPDATED'
+                ? 'GLOBAL_IMPORT_PROFILE_UPDATED'
+                : 'GLOBAL_IMPORT_PROFILE_PUBLISHED';
 
-        Auth::auditLog(
-            null,
-            $ctx->userId,
-            TenantContext::ROLE_SYSTEM_ADMIN,
-            $auditAction,
-            'import_profile',
-            (string) $profileId,
-            [
-                'source_name'        => $cleanName,
-                'file_kind'          => $fileKind,
-                'target_domain'      => $targetDomain,
-                'format_fingerprint' => $fingerprint,
-            ]
-        );
+            Auth::auditLog(
+                null,
+                $ctx->userId,
+                TenantContext::ROLE_SYSTEM_ADMIN,
+                $auditAction,
+                'import_profile',
+                (string) $profileId,
+                [
+                    'source_name'        => $cleanName,
+                    'file_kind'          => $fileKind,
+                    'target_domain'      => $targetDomain,
+                    'format_fingerprint' => $fingerprint,
+                ]
+            );
+        }
 
         return [
             'conflict' => false,

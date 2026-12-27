@@ -1374,31 +1374,48 @@ window.MinEkonomiMobile = (function () {
         for (var i = 0; i < previewRows.length; i++) {
           clonedRows.push(Object.assign({}, previewRows[i]));
         }
-        var detected = Array.isArray(data.detected_accounts) ? data.detected_accounts : [];
+        var detected = Array.isArray(data.unknown_accounts) ? data.unknown_accounts : (Array.isArray(data.detected_accounts) ? data.detected_accounts : []);
         var decisions = {};
         for (var j = 0; j < detected.length; j++) {
           var da = detected[j];
-          var key = da.account_key || da.external_ref || da.masked_label || String(j);
+          var key = da.account_key || da.bidx || da.external_ref || da.masked_label || String(j);
+          var isSuggestedLink = (da.suggested_action === 'LINK_EXISTING' && da.suggested_target_account_id) || da.matched_account_id;
           decisions[key] = {
-            account_key: key,
-            action: da.matched_account_id ? 'LINK' : 'CREATE',
-            account_id: da.matched_account_id || '',
-            new_account_name: da.suggested_name || da.display_label || '',
+            account_key: da.account_key || key,
+            bidx: da.bidx || '',
+            label_masked: da.label_masked || da.display_label || '',
+            action: isSuggestedLink ? 'LINK_EXISTING' : 'CREATE_NEW',
+            target_account_id: da.suggested_target_account_id || da.matched_account_id || '',
+            display_name: da.suggested_display_name || da.suggested_name || da.display_label || da.label_masked || '',
             institution: da.suggested_institution || '',
-            account_category: da.suggested_category || 'LIQUID_BANK',
+            account_category: da.suggested_account_category || da.suggested_category || 'LIQUID_BANK',
             owner_user_id: currentUser().id || ''
           };
         }
+        var unknownTypes = Array.isArray(data.unknown_type_suggestions) ? data.unknown_type_suggestions : [];
+        var typeDecisions = {};
+        for (var ti = 0; ti < unknownTypes.length; ti++) {
+          var ut = unknownTypes[ti];
+          if (ut && ut.raw_type_normalized) {
+            typeDecisions[ut.raw_type_normalized] = ut.suggested_primitive || '';
+          }
+        }
+        var pairedDup = data.paired_issue_duplicates || { count: 0, samples: [], deduplicate_paired_issue_qty: true };
         state.gateSession = {
           staging_token: data.staging_token,
           data: data,
           rows: clonedRows,
           accountDecisions: decisions,
+          unknownTypes: unknownTypes,
+          typeDecisions: typeDecisions,
+          primitiveOptions: Array.isArray(data.primitive_options) ? data.primitive_options : [],
+          pairedIssueDuplicates: pairedDup,
+          deduplicatePairedIssueQty: pairedDup.deduplicate_paired_issue_qty !== false,
           defaultAccountId: data.default_account_id || '',
           invertSign: Boolean(data.invert_amount_sign),
-          snapshotDate: data.snapshot_date || new Date().toISOString().slice(0, 10),
-          sourceName: data.source_name || '',
-          targetDomain: data.target_domain || 'BANK_TRANSACTIONS'
+          snapshotDate: data.snapshot_date_resolved || data.snapshot_date || new Date().toISOString().slice(0, 10),
+          sourceName: (data.profile && data.profile.source_name) || data.source_name || '',
+          targetDomain: (data.profile && data.profile.target_domain) || data.target_domain || 'BANK_TRANSACTIONS'
         };
         app().toast('Granska underlaget innan import.', 'info');
       } else {
@@ -1430,7 +1447,9 @@ window.MinEkonomiMobile = (function () {
     if (!gs) return '';
     var d = gs.data || {};
     var isDoc = d.extraction_mode === 'AI_DOCUMENT';
-    var detected = Array.isArray(d.detected_accounts) ? d.detected_accounts : [];
+    var detected = Array.isArray(d.unknown_accounts) ? d.unknown_accounts : (Array.isArray(d.detected_accounts) ? d.detected_accounts : []);
+    var unknownTypes = Array.isArray(gs.unknownTypes) ? gs.unknownTypes : [];
+    var pairedDup = gs.pairedIssueDuplicates || { count: 0 };
 
     var domainOpts = '';
     var domKeys = Object.keys(DOMAIN_LABELS);
@@ -1476,12 +1495,49 @@ window.MinEkonomiMobile = (function () {
       }
     }
 
+    var unknownTypesHtml = '';
+    if (unknownTypes.length > 0) {
+      var primOpts = Array.isArray(gs.primitiveOptions) ? gs.primitiveOptions : [];
+      var utCards = '';
+      for (var uti = 0; uti < unknownTypes.length; uti++) {
+        var utItem = unknownTypes[uti];
+        var utNorm = utItem.raw_type_normalized || '';
+        var utSel = (gs.typeDecisions && gs.typeDecisions[utNorm]) || utItem.suggested_primitive || '';
+        var utConf = Number(utItem.confidence || 0);
+        var utBadgeCls = utConf >= 90 ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : (utConf >= 70 ? 'border-amber-200 bg-amber-50 text-amber-800' : 'border-rose-200 bg-rose-50 text-rose-800');
+        var selOpts = '';
+        for (var poi = 0; poi < primOpts.length; poi++) {
+          var po = primOpts[poi];
+          selOpts += '<option value="' + esc(po.code) + '"' + (utSel === po.code ? ' selected' : '') + '>' + esc(po.label) + '</option>';
+        }
+        utCards += '<div class="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2">'
+          + '<div class="flex flex-wrap items-center justify-between gap-2">'
+          + '<span class="text-sm font-semibold text-slate-900">' + esc(utItem.raw_type || utNorm) + ' <span class="text-[11px] font-normal text-slate-500 tabular-nums">(' + (utItem.row_count || 0) + ' rader)</span></span>'
+          + '<span class="rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ' + utBadgeCls + '">' + utConf + ' %</span></div>'
+          + '<div class="text-[11px] text-slate-500">' + esc(utItem.pattern_badge || '') + '</div>'
+          + '<select data-mgate-type-norm="' + esc(utNorm) + '" class="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-900">' + selOpts + '</select>'
+          + '<div class="text-[11px] text-slate-500">' + esc(utItem.ai_reason || '') + '</div>'
+          + '</div>';
+      }
+      unknownTypesHtml = '<div class="space-y-2">'
+        + '<div class="text-xs font-semibold uppercase tracking-wider text-amber-800">Transaktionstyper (' + unknownTypes.length + ')</div>'
+        + utCards
+        + '</div>';
+    }
+
+    var pairedDupHtml = '';
+    if (pairedDup && Number(pairedDup.count || 0) > 0) {
+      pairedDupHtml = '<label class="flex items-start gap-2.5 rounded-xl border border-teal-200 bg-teal-50/70 p-3 text-xs text-teal-950 min-h-[44px]">'
+        + '<input type="checkbox" id="mgate-dedup-paired" ' + (gs.deduplicatePairedIssueQty !== false ? 'checked' : '') + ' class="mt-0.5 h-5 w-5 rounded border-teal-400 text-teal-700">'
+        + '<span>Hittade ' + Number(pairedDup.count) + ' dubbelbokade emissionsrader — räkna antalet bara en gång (rekommenderas).</span></label>';
+    }
+
     var accountsHtml = '';
     if (detected.length > 0) {
       for (var dai = 0; dai < detected.length; dai++) {
         var da = detected[dai];
-        var key = da.account_key || da.external_ref || da.masked_label || String(dai);
-        var dec = gs.accountDecisions[key] || { action: 'CREATE', account_category: 'LIQUID_BANK', owner_user_id: currentUser().id || '' };
+        var key = da.account_key || da.bidx || da.external_ref || da.masked_label || String(dai);
+        var dec = gs.accountDecisions[key] || { action: 'CREATE_NEW', account_category: 'LIQUID_BANK', owner_user_id: currentUser().id || '' };
         var isMember = !isFamilyAdmin();
 
         var catOptions = '';
@@ -1492,25 +1548,31 @@ window.MinEkonomiMobile = (function () {
           catOptions += '<option value="' + ck + '"' + (dec.account_category === ck ? ' selected' : '') + '>' + esc(ACCOUNT_CATEGORY_LABELS[ck]) + '</option>';
         }
 
+        var actLink = dec.action === 'LINK_EXISTING' || dec.action === 'LINK';
+        var actCreate = dec.action === 'CREATE_NEW' || dec.action === 'CREATE';
+        var actIgnore = dec.action === 'IGNORE_PERMANENT' || dec.action === 'IGNORE';
+        var targetAid = dec.target_account_id || dec.account_id || '';
+        var newName = dec.display_name || dec.new_account_name || '';
+
         accountsHtml += '<div class="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5">'
           + '<div class="flex items-center justify-between gap-2">'
-          + '<span class="text-sm font-semibold text-slate-900">' + esc(da.display_label || da.masked_label || key) + '</span>'
+          + '<span class="text-sm font-semibold text-slate-900">' + esc(da.display_label || da.label_masked || da.masked_label || key) + '</span>'
           + '<span class="text-[11px] text-slate-500 tabular-nums">' + (da.row_count || 0) + ' rader</span></div>'
-          + '<select data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="action" class="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-xs">'
-          + '<option value="LINK"' + (dec.action === 'LINK' ? ' selected' : '') + '>Koppla till befintligt konto</option>'
-          + '<option value="CREATE"' + (dec.action === 'CREATE' ? ' selected' : '') + '>Skapa nytt konto</option>'
-          + (!isMember ? '<option value="IGNORE"' + (dec.action === 'IGNORE' ? ' selected' : '') + '>Ignorera permanent</option>' : '')
+          + '<select data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="action" class="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-xs">'
+          + '<option value="LINK_EXISTING"' + (actLink ? ' selected' : '') + '>Koppla till befintligt konto</option>'
+          + '<option value="CREATE_NEW"' + (actCreate ? ' selected' : '') + '>Skapa nytt konto</option>'
+          + (!isMember ? '<option value="IGNORE_PERMANENT"' + (actIgnore ? ' selected' : '') + '>Ignorera permanent</option>' : '')
           + '</select>'
-          + (dec.action === 'LINK'
-            ? '<select data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="account_id" class="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-xs">'
-              + accOpts.replace('value="' + dec.account_id + '"', 'value="' + dec.account_id + '" selected') + '</select>'
+          + (actLink
+            ? '<select data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="target_account_id" class="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-xs">'
+              + accOpts.replace('value="' + targetAid + '"', 'value="' + targetAid + '" selected') + '</select>'
             : '')
-          + (dec.action === 'CREATE'
+          + (actCreate
             ? '<div class="space-y-2">'
-              + '<input type="text" data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="new_account_name" value="' + esc(dec.new_account_name || '') + '" placeholder="Kontonamn" class="w-full min-h-[42px] rounded-lg border border-slate-300 px-3 text-xs">'
-              + '<select data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="account_category" class="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-xs">' + catOptions + '</select>'
+              + '<input type="text" data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="display_name" value="' + esc(newName) + '" placeholder="Kontonamn" class="w-full min-h-[44px] rounded-lg border border-slate-300 px-3 text-xs">'
+              + '<select data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="account_category" class="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-xs">' + catOptions + '</select>'
               + (dec.account_category === 'PENSION'
-                ? '<select data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="owner_user_id" class="w-full min-h-[42px] rounded-lg border border-slate-300 bg-white px-3 text-xs">' + memberOpts + '</select>'
+                ? '<select data-mgate-acc-key="' + esc(key) + '" data-mgate-acc-field="owner_user_id" class="w-full min-h-[44px] rounded-lg border border-slate-300 bg-white px-3 text-xs">' + memberOpts + '</select>'
                 : '')
               + '</div>'
             : '')
@@ -1538,6 +1600,8 @@ window.MinEkonomiMobile = (function () {
       + (state.uploadPreviewBusy ? 'Kontrollerar…' : 'Räkna om & kontrollera saldo') + '</button>'
       + '</div></div>'
 
+      + pairedDupHtml
+      + unknownTypesHtml
       + '<div class="space-y-2">'
       + '<div class="text-xs font-semibold uppercase tracking-wider text-slate-400">Konton &amp; källa</div>'
       + accountsHtml
@@ -1691,6 +1755,25 @@ window.MinEkonomiMobile = (function () {
       });
     }
 
+    var dedupChk = document.getElementById('mgate-dedup-paired');
+    if (dedupChk) {
+      dedupChk.addEventListener('change', function () {
+        gs.deduplicatePairedIssueQty = this.checked;
+        var pBtn = document.getElementById('mgate-preview-btn');
+        if (pBtn) pBtn.click();
+      });
+    }
+    var typeSelects = main.querySelectorAll('[data-mgate-type-norm]');
+    for (var tsi = 0; tsi < typeSelects.length; tsi++) {
+      typeSelects[tsi].addEventListener('change', function () {
+        var norm = this.getAttribute('data-mgate-type-norm');
+        if (!gs.typeDecisions) gs.typeDecisions = {};
+        if (norm) gs.typeDecisions[norm] = this.value;
+        var pBtn = document.getElementById('mgate-preview-btn');
+        if (pBtn) pBtn.click();
+      });
+    }
+
     var previewBtn = document.getElementById('mgate-preview-btn');
     if (previewBtn) {
       previewBtn.addEventListener('click', function () {
@@ -1705,11 +1788,19 @@ window.MinEkonomiMobile = (function () {
             target_domain: gs.targetDomain,
             invert_amount_sign: gs.invertSign,
             snapshot_date: gs.snapshotDate,
+            transaction_type_mappings: gs.typeDecisions || {},
+            deduplicate_paired_issue_qty: gs.deduplicatePairedIssueQty !== false,
             rows: gs.rows
           }
         }).then(function (res) {
           gs.data = Object.assign({}, gs.data, res.data || {});
-          app().toast('Saldokontroll uppdaterad.', 'info');
+          if (res.data && res.data.paired_issue_duplicates) {
+            gs.pairedIssueDuplicates = res.data.paired_issue_duplicates;
+          }
+          if (res.data && Array.isArray(res.data.preview_rows)) {
+            gs.rows = res.data.preview_rows;
+          }
+          app().toast('Förhandsvisning uppdaterad.', 'info');
         }).catch(function (err) {
           app().toast(err.message || 'Kunde inte räkna om.', 'error');
         }).then(function () {
@@ -1754,6 +1845,8 @@ window.MinEkonomiMobile = (function () {
             invert_amount_sign: gs.invertSign,
             snapshot_date: gs.snapshotDate,
             default_account_id: gs.defaultAccountId ? Number(gs.defaultAccountId) : null,
+            transaction_type_mappings: gs.typeDecisions || {},
+            deduplicate_paired_issue_qty: gs.deduplicatePairedIssueQty !== false,
             account_decisions: decArr,
             rows: gs.rows
           }

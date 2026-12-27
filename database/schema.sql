@@ -1,5 +1,5 @@
 -- =============================================================================
--- Min Ekonomi — Komplett Multi-Tenant Databasschema (Fas 1 + Fas 2.1 + Fas 2.2, 48 tabeller)
+-- Min Ekonomi — Komplett Multi-Tenant Databasschema (Fas 1 + Fas 2.1 + Fas 2.2, 49 tabeller)
 -- Kompatibel med MySQL 8.0+ och MariaDB 10.6+ (InnoDB, utf8mb4_unicode_ci)
 --
 -- Kör denna fil i phpMyAdmin på Miss Hosting följt av database/seed.sql.
@@ -241,6 +241,7 @@ CREATE TABLE IF NOT EXISTS `import_profiles` (
     `profile_json` JSON NOT NULL,
     `default_account_id` INT UNSIGNED NULL,
     `is_verified` TINYINT(1) NOT NULL DEFAULT 0,
+    `deduplicate_paired_issue_qty` TINYINT(1) NOT NULL DEFAULT 1,
     `created_by_user_id` INT UNSIGNED NULL,
     `last_used_at` DATETIME NULL,
     `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -251,6 +252,27 @@ CREATE TABLE IF NOT EXISTS `import_profiles` (
     CONSTRAINT `fk_import_profiles_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_import_profiles_default_acct` FOREIGN KEY (`default_account_id`) REFERENCES `accounts` (`id`) ON DELETE SET NULL,
     CONSTRAINT `fk_import_profiles_user` FOREIGN KEY (`created_by_user_id`) REFERENCES `users` (`id`) ON DELETE SET NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `import_type_mappings` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NULL COMMENT 'NULL = global standardmappning, satt = familjespecifik',
+    `profile_id` INT UNSIGNED NULL COMMENT 'NULL = generell för familj/globalt, satt = bunden till specifik formatprofil',
+    `scope_key` VARCHAR(191) NOT NULL COMMENT 'Deterministisk nyckel som förhindrar MySQL NULL-dubbletter',
+    `raw_type_normalized` VARCHAR(120) NOT NULL,
+    `raw_type_sample` VARCHAR(120) NOT NULL,
+    `primitive_code` VARCHAR(40) NOT NULL,
+    `source` ENUM('GLOBAL_SEED', 'AI_CONFIRMED', 'USER_MANUAL', 'PROMOTED_GLOBAL') NOT NULL DEFAULT 'GLOBAL_SEED',
+    `confidence` TINYINT UNSIGNED NOT NULL DEFAULT 100,
+    `ai_reason` VARCHAR(255) NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_import_type_mappings_scope_key` (`scope_key`),
+    KEY `idx_import_type_mappings_lookup` (`family_id`, `profile_id`, `raw_type_normalized`),
+    KEY `idx_import_type_mappings_norm` (`raw_type_normalized`),
+    CONSTRAINT `fk_import_type_mappings_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_import_type_mappings_profile` FOREIGN KEY (`profile_id`) REFERENCES `import_profiles` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `import_batches` (
@@ -951,7 +973,7 @@ CREATE TABLE IF NOT EXISTS `ai_usage_logs` (
     `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     `family_id` INT UNSIGNED NOT NULL,
     `user_id` INT UNSIGNED NULL,
-    `workflow_type` ENUM('CATEGORIZE_BATCH', 'ANALYZE_IMPORT_FORMAT', 'EXTRACT_DOCUMENT_ROWS', 'FINANCE_CHAT', 'VISION_OCR', 'CHAT_SIMPLE', 'CHAT_DEEP', 'REPORT_ANALYSIS', 'NEWS_SWEEP', 'QUARTERLY_REPORT', 'REPORT_REWRITE', 'ENTITY_DISCOVERY', 'DAILY_NEWS_SWEEP', 'WEEKLY_NEWSLETTER', 'SINGLE_ASSET_ANALYSIS') NOT NULL,
+    `workflow_type` ENUM('CATEGORIZE_BATCH', 'ANALYZE_IMPORT_FORMAT', 'IMPORT_TYPE_CLASSIFY', 'EXTRACT_DOCUMENT_ROWS', 'FINANCE_CHAT', 'VISION_OCR', 'CHAT_SIMPLE', 'CHAT_DEEP', 'REPORT_ANALYSIS', 'NEWS_SWEEP', 'QUARTERLY_REPORT', 'REPORT_REWRITE', 'ENTITY_DISCOVERY', 'DAILY_NEWS_SWEEP', 'WEEKLY_NEWSLETTER', 'SINGLE_ASSET_ANALYSIS') NOT NULL,
     `model_name` VARCHAR(80) NULL,
     `model_mode` VARCHAR(20) NULL,
     `tokens_in` INT UNSIGNED NOT NULL DEFAULT 0,

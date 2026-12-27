@@ -83,6 +83,11 @@ window.MinEkonomiAdmin = (() => {
     newsSweepLookback: 48,
     newsSweepAssetId: '',
     newsSweepAssets: [],
+    globalImportData: null,
+    globalImportError: null,
+    globalImportBusy: false,
+    globalImportExpanded: {},
+    globalPromoteModal: null, // { profile: obj }
   };
 
   function esc(val) {
@@ -114,10 +119,13 @@ window.MinEkonomiAdmin = (() => {
   }
 
   async function loadTabData(container) {
-    if (!hasActiveFamily()) {
-      state.activeTab = 'session';
-      render(container);
-      return;
+    const isSysAdmin = Boolean(currentUser()?.is_system_admin);
+    if (!hasActiveFamily() && !(isSysAdmin && state.activeTab === 'global-import-profiles')) {
+      state.activeTab = isSysAdmin ? 'global-import-profiles' : 'session';
+      if (!isSysAdmin) {
+        render(container);
+        return;
+      }
     }
 
     state.loading = true;
@@ -273,6 +281,17 @@ window.MinEkonomiAdmin = (() => {
         } else {
           state.newsSweepAssets = [];
         }
+      } else if (state.activeTab === 'global-import-profiles' && isSysAdmin) {
+        try {
+          const res = await window.MinEkonomiApp.apiFetch('/api/admin/import-profiles.php');
+          state.globalImportData = res?.data || { global_profiles: [], promotable_family_profiles: [] };
+          state.globalImportError = null;
+        } catch (err) {
+          state.globalImportError = {
+            message: err?.message || 'Kunde inte ladda globala importmallar.',
+            errorId: err?.errorId || null,
+          };
+        }
       }
     } catch (err) {
       window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda inställningsdata.', 'error');
@@ -296,6 +315,7 @@ window.MinEkonomiAdmin = (() => {
       { id: 'excel-seed', label: 'Excel Seed-import', show: hasFam && admin },
       { id: 'members', label: 'Familjemedlemmar', show: hasFam },
       { id: 'ai-usage', label: admin ? 'AI-användning & Kostnad' : 'Min AI-användning', show: hasFam },
+      { id: 'global-import-profiles', label: 'Globala importmallar & delning', show: Boolean(user?.is_system_admin) },
       { id: 'session', label: 'Session & Säkerhet', show: true },
     ].filter((t) => t.show);
 
@@ -337,6 +357,8 @@ window.MinEkonomiAdmin = (() => {
       bodyHtml = renderMembersTab(admin);
     } else if (state.activeTab === 'ai-usage') {
       bodyHtml = renderAiUsageTab(admin);
+    } else if (state.activeTab === 'global-import-profiles') {
+      bodyHtml = renderGlobalImportProfilesTab();
     } else {
       bodyHtml = renderSessionTab(user);
     }
@@ -354,6 +376,7 @@ window.MinEkonomiAdmin = (() => {
       ${renderCategoryConfirmModal()}
       ${renderRuleModal()}
       ${renderInvRegistryModals()}
+      ${renderGlobalPromoteModal()}
     `;
 
     bindEvents(container);
@@ -3298,6 +3321,59 @@ window.MinEkonomiAdmin = (() => {
       if (!window.confirm('Skicka veckobrevet via e-post till familjens valda mottagare?')) return;
       runNewsletterAction('nl-send', { send_email: true, force_extra: true });
     });
+
+    // Globala importmallar & delning (SYSTEM_ADMIN)
+    container.querySelectorAll('[data-gip-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.getAttribute('data-gip-toggle') || '';
+        if (!key) return;
+        state.globalImportExpanded[key] = !state.globalImportExpanded[key];
+        render(container);
+      });
+    });
+    container.querySelectorAll('[data-gip-promote]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number(btn.getAttribute('data-gip-promote') || 0);
+        const list = state.globalImportData?.promotable_family_profiles || [];
+        const profile = list.find((p) => Number(p.id) === id);
+        if (profile) {
+          state.globalPromoteModal = { profile };
+          render(container);
+        }
+      });
+    });
+    container.querySelector('#gip-modal-cancel')?.addEventListener('click', () => {
+      state.globalPromoteModal = null;
+      render(container);
+    });
+    container.querySelector('#gip-modal-confirm')?.addEventListener('click', async () => {
+      const m = state.globalPromoteModal;
+      if (!m || state.globalImportBusy) return;
+      state.globalImportBusy = true;
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/admin/import-profiles.php', {
+          method: 'POST',
+          body: {
+            action: 'promote_to_global',
+            source_profile_id: Number(m.profile.id),
+          },
+        });
+        const rd = res?.data || {};
+        const nMaps = Number(rd.promoted_type_mappings_count || 0);
+        const msg = rd.merged_into_existing
+          ? `Typmappningar slogs ihop med befintlig global mall (${nMaps} uppdaterade).`
+          : `Mallen befordrades till global systemmall (${nMaps} typmappningar delade).`;
+        window.MinEkonomiApp.toast(msg, 'success');
+        state.globalPromoteModal = null;
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte befordra importmallen.', 'error');
+      } finally {
+        state.globalImportBusy = false;
+        render(container);
+      }
+    });
     container.querySelector('#news-preview-close-btn')?.addEventListener('click', () => {
       state.newsPreviewHtml = null;
       render(container);
@@ -3709,6 +3785,157 @@ window.MinEkonomiAdmin = (() => {
               <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">Spara regel</button>
             </div>
           </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderGlobalImportProfilesTab() {
+    if (state.globalImportError) {
+      return `<div class="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+        <strong>Kunde inte ladda globala importmallar:</strong> ${esc(state.globalImportError.message)}
+        ${state.globalImportError.errorId ? `<div class="mt-1 text-xs font-mono text-rose-600">Fel-ID: ${esc(state.globalImportError.errorId)}</div>` : ''}
+      </div>`;
+    }
+    const data = state.globalImportData || { global_profiles: [], promotable_family_profiles: [] };
+    const globals = data.global_profiles || [];
+    const candidates = data.promotable_family_profiles || [];
+
+    const renderProfileDetails = (p, isGlobal) => {
+      const pJson = isGlobal ? (p.profile_json || {}) : (p.sanitized_profile_json || {});
+      const colMap = pJson.column_map || {};
+      const colEntries = Object.entries(colMap);
+      const tMaps = p.type_mappings || [];
+      return `
+        <div class="mt-3 border-t border-slate-200 pt-3 grid grid-cols-2 gap-4 text-xs">
+          <div>
+            <div class="font-semibold text-slate-700 mb-1.5">Kolumnmappning (${colEntries.length})</div>
+            ${colEntries.length === 0 ? '<div class="text-slate-400">Ingen kolumnmappning.</div>' : `
+              <div class="space-y-1">
+                ${colEntries.map(([k, v]) => `
+                  <div class="flex justify-between gap-2 rounded bg-slate-50 px-2 py-1">
+                    <span class="font-mono text-[11px] text-slate-600">${esc(k)}</span>
+                    <span class="font-medium text-slate-900">${esc(String(v))}</span>
+                  </div>
+                `).join('')}
+              </div>
+            `}
+          </div>
+          <div>
+            <div class="font-semibold text-slate-700 mb-1.5">Kopplade typmappningar (${tMaps.length})</div>
+            ${tMaps.length === 0 ? '<div class="text-slate-400">Använder enbart global grundordlista.</div>' : `
+              <div class="space-y-1 max-h-48 overflow-y-auto">
+                ${tMaps.map((tm) => `
+                  <div class="flex items-center justify-between gap-2 rounded bg-slate-50 px-2 py-1">
+                    <span class="font-medium text-slate-900">${esc(tm.raw_type_sample)}</span>
+                    <span class="text-[11px] text-teal-800 font-semibold">${esc(tm.primitive_code)}</span>
+                  </div>
+                `).join('')}
+              </div>
+            `}
+          </div>
+        </div>
+      `;
+    };
+
+    return `
+      <div class="space-y-6">
+        <div class="rounded-xl border border-teal-200 bg-teal-50/50 p-4 text-xs text-teal-900">
+          <strong>Globala importmallar &amp; delning (SYSTEM_ADMIN)</strong> — Delar enbart anonymiserad filstruktur (rubriker, delimiter, decimaltecken, kolumnmappning och transaktionstypsmappningar) mellan familjer. Kontonummer, kontoalias, familjenamn och transaktioner kopieras aldrig.
+        </div>
+
+        <section class="space-y-3">
+          <div class="flex items-center justify-between">
+            <h3 class="text-sm font-semibold text-slate-900">Globala systemmallar (${globals.length})</h3>
+          </div>
+          <div class="space-y-2.5">
+            ${globals.length === 0 ? '<div class="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">Inga globala mallar ännu.</div>' : globals.map((p) => {
+              const expKey = 'g_' + p.id;
+              const isOpen = Boolean(state.globalImportExpanded[expKey]);
+              const rules = p.profile_json?.parsing_rules || {};
+              return `
+                <div class="rounded-xl border border-slate-200 bg-white p-4">
+                  <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="space-y-0.5">
+                      <div class="flex items-center gap-2">
+                        <span class="text-sm font-semibold text-slate-900">${esc(p.source_name)}</span>
+                        <span class="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">Global · Verifierad</span>
+                        <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">${esc(p.file_kind)} · ${esc(p.target_domain)}</span>
+                      </div>
+                      <div class="text-[11px] text-slate-500 tabular-nums">
+                        Fingerprint: <span class="font-mono">${esc(String(p.format_fingerprint || '').slice(0, 12))}…</span> · Decimal: ${esc(rules.decimal_separator || ',')} · ${Number(p.type_mappings_count || 0)} typmappningar · ${Number(p.matching_families_count || 0)} matchande familjer
+                      </div>
+                    </div>
+                    <button type="button" data-gip-toggle="${expKey}" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                      ${isOpen ? 'Dölj detaljer' : 'Visa kolumner & typer'}
+                    </button>
+                  </div>
+                  ${isOpen ? renderProfileDetails(p, true) : ''}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </section>
+
+        <section class="space-y-3">
+          <h3 class="text-sm font-semibold text-slate-900">Kandidater från verifierade familjeprofiler — anonymiserade (${candidates.length})</h3>
+          <div class="space-y-2.5">
+            ${candidates.length === 0 ? '<div class="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">Inga verifierade familjeprofiler tillgängliga för delning.</div>' : candidates.map((p) => {
+              const expKey = 'c_' + p.id;
+              const isOpen = Boolean(state.globalImportExpanded[expKey]);
+              const rules = p.sanitized_profile_json?.parsing_rules || {};
+              return `
+                <div class="rounded-xl border border-slate-200 bg-white p-4">
+                  <div class="flex flex-wrap items-center justify-between gap-3">
+                    <div class="space-y-0.5">
+                      <div class="flex items-center gap-2">
+                        <span class="text-sm font-semibold text-slate-900">${esc(p.source_name)}</span>
+                        <span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">${esc(p.file_kind)} · ${esc(p.target_domain)}</span>
+                        ${p.has_global_match ? '<span class="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800">Finns globalt (slår ihop nya typer)</span>' : '<span class="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-800">Ny global kandidat</span>'}
+                      </div>
+                      <div class="text-[11px] text-slate-500 tabular-nums">
+                        Fingerprint: <span class="font-mono">${esc(String(p.format_fingerprint || '').slice(0, 12))}…</span> · Decimal: ${esc(rules.decimal_separator || ',')} · ${Number(p.type_mappings_count || 0)} typmappningar
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <button type="button" data-gip-toggle="${expKey}" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                        ${isOpen ? 'Dölj' : 'Förhandsgranska'}
+                      </button>
+                      <button type="button" data-gip-promote="${p.id}" class="rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">
+                        Befordra till global mall
+                      </button>
+                    </div>
+                  </div>
+                  ${isOpen ? renderProfileDetails(p, false) : ''}
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </section>
+      </div>
+    `;
+  }
+
+  function renderGlobalPromoteModal() {
+    const m = state.globalPromoteModal;
+    if (!m) return '';
+    const p = m.profile;
+    return `
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+        <div class="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl space-y-4">
+          <h3 class="text-base font-semibold text-slate-900">Befordra till global importmall</h3>
+          <p class="text-xs text-slate-600 leading-relaxed">
+            Vill du publicera den anonymiserade formatmallen för <strong>${esc(p.source_name)}</strong> (${esc(p.file_kind)} · ${esc(p.target_domain)}) tillsammans med <strong>${Number(p.type_mappings_count || 0)}</strong> verifierade typmappningar så att alla familjer får omedelbar matchning med 0 AI-tokens?
+          </p>
+          <div class="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
+            Inga kontonummer, kontoalias, familje-ID:n eller transaktioner delas. Manuellt verifierade globala regler skrivs aldrig över.
+          </div>
+          <div class="flex justify-end gap-2 pt-2">
+            <button type="button" id="gip-modal-cancel" class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
+            <button type="button" id="gip-modal-confirm" ${state.globalImportBusy ? 'disabled' : ''} class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+              ${state.globalImportBusy ? 'Publicerar…' : 'Bekräfta & dela globalt'}
+            </button>
+          </div>
         </div>
       </div>
     `;

@@ -265,8 +265,9 @@ $assert(str_contains($indexHtml, 'viewport-fit=cover'), 'index.html innehåller 
 $assert(str_contains($indexHtml, 'rel="manifest" href="/manifest.webmanifest"'), 'index.html länkar manifest.webmanifest');
 $assert(str_contains($indexHtml, 'apple-touch-icon.png'), 'index.html länkar apple-touch-icon.png');
 $assert(str_contains($indexHtml, 'favicon.ico') && str_contains($indexHtml, 'favicon-32x32.png') && str_contains($indexHtml, 'favicon-16x16.png'), 'index.html länkar alla favikoner');
-$assert(str_contains($indexHtml, '/assets/mobile.js?v=2.3.5'), 'index.html laddar mobile.js?v=2.3.5');
-$assert(str_contains($indexHtml, '/assets/app.js?v=2.3.5'), 'index.html laddar app.js?v=2.3.5');
+$currentVer = \MinEkonomi\Core\AppVersion::current();
+$assert(str_contains($indexHtml, '/assets/mobile.js?v=' . $currentVer), "index.html laddar mobile.js?v={$currentVer}");
+$assert(str_contains($indexHtml, '/assets/app.js?v=' . $currentVer), "index.html laddar app.js?v={$currentVer}");
 
 // -----------------------------------------------------------------------------
 // 3. Service Worker & Säkerhetsskydd
@@ -274,7 +275,7 @@ $assert(str_contains($indexHtml, '/assets/app.js?v=2.3.5'), 'index.html laddar a
 $swPath = $root . '/public/sw.js';
 $assert(is_file($swPath), 'public/sw.js existerar');
 $swSrc = (string) file_get_contents($swPath);
-$assert(str_contains($swSrc, "min-ekonomi-static-v2.3.5"), 'sw.js cache-namn är kopplat till v2.3.5');
+$assert(str_contains($swSrc, 'min-ekonomi-static-v' . $currentVer), "sw.js cache-namn är kopplat till v{$currentVer}");
 $assert(str_contains($swSrc, "'/api/'"), 'sw.js blockerar /api/*');
 $assert(str_contains($swSrc, 'login|invite|auth'), 'sw.js blockerar /login, /invite och /auth');
 $assert(str_contains($swSrc, "req.method !== 'GET'"), 'sw.js släpper förbi icke-GET-anrop');

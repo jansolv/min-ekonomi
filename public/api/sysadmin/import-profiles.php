@@ -24,12 +24,16 @@ try {
     if ($method === 'POST') {
         $action = strtolower(trim((string) ($body['action'] ?? 'promote')));
 
-        if ($action === 'promote') {
+        if ($action === 'promote' || $action === 'promote_to_global') {
             $sourceProfileId = (int) ($body['source_profile_id'] ?? $body['id'] ?? 0);
             if ($sourceProfileId <= 0) {
                 Response::error('Ogiltigt source_profile_id.', 400, 'INVALID_SOURCE_PROFILE_ID');
             }
-            $result = $service->promoteFamilyProfile($ctx, $sourceProfileId, $body);
+            $options = $body;
+            if ($action === 'promote_to_global' && !array_key_exists('merge_on_exists', $options)) {
+                $options['merge_on_exists'] = true;
+            }
+            $result = $service->promoteFamilyProfile($ctx, $sourceProfileId, $options);
             if (!empty($result['conflict'])) {
                 Response::error(
                     sprintf('En global mall ("%s") finns redan för detta formatfingeravtryck. Bekräfta överskrivning för att uppdatera den.', (string) ($result['existing_source_name'] ?? '')),
@@ -38,7 +42,7 @@ try {
                     $result
                 );
             }
-            $status = ($result['action'] ?? '') === 'UPDATED' ? 200 : 201;
+            $status = in_array((string) ($result['action'] ?? ''), ['UPDATED', 'MERGED'], true) ? 200 : 201;
             Response::ok($result, [], $status);
         }
 

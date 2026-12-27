@@ -286,6 +286,9 @@ final class CorporateActionEngine
         $subCostByKey = [];
         /** @var array<string, string> $exercisedSubCostPool */
         $exercisedSubCostPool = [];
+        // Pool för anskaffningsvärde (SEK) vid ISIN-byte samma dag/konto (negativ -> positiv SECURITY_QTY_ADJUST)
+        /** @var array<string, list<array{from_root_id: int, cost_sek: string}>> $pendingSwapCostByAccDate */
+        $pendingSwapCostByAccDate = [];
 
         $adjustSubQty = static function (array &$bucket, string $k, int $aid, string $delta) : void {
             $cur = (string) ($bucket[$k][$aid] ?? '0.000000');
@@ -394,7 +397,11 @@ final class CorporateActionEngine
             $txRealized = '0.00';
 
             switch ($code) {
+                case 'IGNORE_INFO_ROW':
+                    break;
+
                 case 'SUBSCRIPTION_PAYMENT_CASH':
+                case 'COST_ADJUST_ONLY':
                     // Teckning likvid (-Amount_SEK): ökar ALDRIG volym, även om Avanza fyller Antal (t.ex. 200 BTU)
                     if ($key !== null && DecimalMath::compare($absAmt, '0', 2) > 0) {
                         if ($isSubAsset && $rawAssetId !== null) {
@@ -628,6 +635,102 @@ final class CorporateActionEngine
                     $accountSummaries[$accountId]['fees_sek'] = DecimalMath::add($accountSummaries[$accountId]['fees_sek'], $absFee, 2);
                     break;
 
+                case 'SECURITY_QTY_ADJUST':
+                    // Generell värdepappershändelse (Byte, Split, Inlösen, Sakutdelning, Inbokning, Nyemission-leverans).
+                    // Hanterar negativt antal säkert (aldrig division med 0 eller negativt GAV) och överför
+                    // anskaffningsvärde i SEK vid ISIN-byte samma (konto, datum).
+                    $txDateStr = (string) ($tx['transaction_date'] ?? '');
+                    $swapPoolKey = $accountId . '|' . $txDateStr;
+
+                    if ($key !== null && $isSubAsset && $rawAssetId !== null) {
+                        if (DecimalMath::compare($qty, '0', 6) >= 0) {
+                            $adjustSubQty($subQtyByKey, $key, $rawAssetId, $absQty);
+                        } else {
+                            $adjustSubQty($subQtyByKey, $key, $rawAssetId, DecimalMath::negate($absQty, 6));
+                            $movedCost = (string) ($subCostByKey[$key][$rawAssetId] ?? '0.000000');
+                            if (DecimalMath::compare($movedCost, '0', 6) > 0) {
+                                $exercisedSubCostPool[$key] = DecimalMath::add(
+                                    (string) ($exercisedSubCostPool[$key] ?? '0.000000'),
+                                    $movedCost,
+                                    6
+                                );
+                                $subCostByKey[$key][$rawAssetId] = '0.000000';
+                            }
+                        }
+                        break;
+                    }
+
+                    if ($key !== null && DecimalMath::compare($absQty, '0', 6) > 0) {
+                        $curQty = (string) $accAssetState[$key]['quantity'];
+                        $curCost = (string) $accAssetState[$key]['cost_basis_sek'];
+
+                        if (DecimalMath::compare($qty, '0', 6) < 0) {
+                            // Utgående ben (Byte ut, Inlösen/förfall, OMVANDLING UTTAG)
+                            $costRemoved = '0.000000';
+                            if (DecimalMath::compare($curQty, self::DUST_THRESHOLD, 6) > 0) {
+                                $removedQty = DecimalMath::compare($absQty, $curQty, 6) > 0 ? $curQty : $absQty;
+                                $costRemoved = DecimalMath::compare($removedQty, $curQty, 6) === 0
+                                    ? $curCost
+                                    : DecimalMath::mul($curCost, DecimalMath::div($removedQty, $curQty, 6), 6);
+                                if (DecimalMath::compare($costRemoved, $curCost, 6) > 0) {
+                                    $costRemoved = $curCost;
+                                }
+                                $newQty = DecimalMath::sub($curQty, $removedQty, 6);
+                                $newCost = DecimalMath::sub($curCost, $costRemoved, 6);
+                                if (DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) <= 0) {
+                                    $newQty = '0.000000';
+                                    $newCost = '0.000000';
+                                } elseif (DecimalMath::compare($newCost, '0', 6) < 0) {
+                                    $newCost = '0.000000';
+                                }
+                            } else {
+                                $newQty = '0.000000';
+                                $newCost = '0.000000';
+                            }
+
+                            $accAssetState[$key]['quantity'] = $newQty;
+                            $accAssetState[$key]['cost_basis_sek'] = $newCost;
+                            $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) > 0
+                                ? DecimalMath::div($newCost, $newQty, 6)
+                                : '0.000000';
+
+                            // Om kontantbeloppet är 0, parkera borttaget anskaffningsvärde i dagens bytespool
+                            if (DecimalMath::compare($absAmt, '0', 2) === 0 && DecimalMath::compare($costRemoved, '0', 6) > 0 && $rootAssetId !== null) {
+                                $pendingSwapCostByAccDate[$swapPoolKey][] = [
+                                    'from_root_id' => $rootAssetId,
+                                    'cost_sek'     => $costRemoved,
+                                ];
+                            }
+                        } else {
+                            // Inkommande ben (Byte in, Nyemission-leverans, Teckning inlägg, OMVANDLING INLÄGG, Inbokning)
+                            $newQty = DecimalMath::add($curQty, $absQty, 6);
+                            $costAdd = DecimalMath::compare($absAmt, '0', 2) > 0 ? $absAmt : '0.000000';
+
+                            if (DecimalMath::compare($absAmt, '0', 2) === 0 && !empty($pendingSwapCostByAccDate[$swapPoolKey]) && $rootAssetId !== null) {
+                                foreach ($pendingSwapCostByAccDate[$swapPoolKey] as $pIdx => $swapItem) {
+                                    if ((int) $swapItem['from_root_id'] !== $rootAssetId) {
+                                        $costAdd = DecimalMath::add($costAdd, (string) $swapItem['cost_sek'], 6);
+                                        unset($pendingSwapCostByAccDate[$swapPoolKey][$pIdx]);
+                                        break;
+                                    }
+                                }
+                            }
+
+                            $newCost = DecimalMath::add($curCost, $costAdd, 6);
+                            $accAssetState[$key]['quantity'] = $newQty;
+                            $accAssetState[$key]['cost_basis_sek'] = $newCost;
+                            $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) > 0
+                                ? DecimalMath::div($newCost, $newQty, 6)
+                                : '0.000000';
+
+                            $flushSubCostToMother($accAssetState[$key], $key);
+                        }
+                    }
+                    if (DecimalMath::compare($absAmt, '0', 2) > 0) {
+                        $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
+                    }
+                    break;
+
                 case 'SPLIT':
                 case 'SPLIT_ISIN_CHANGE':
                 case 'REVERSE_SPLIT':
@@ -682,6 +785,8 @@ final class CorporateActionEngine
                 case 'WITHHOLDING_TAX_REFUND':
                 case 'PRELIMINARY_TAX':
                 case 'ACCOUNT_TAX':
+                case 'TAX':
+                case 'FEE':
                     $isTaxRefund = in_array($code, ['FOREIGN_TAX_REFUND', 'TAX_REFUND', 'WITHHOLDING_TAX_REFUND'], true);
                     $taxVal = DecimalMath::compare($absTax, '0', 2) > 0 ? $absTax : $absAmt;
                     if ($key !== null) {
@@ -710,9 +815,28 @@ final class CorporateActionEngine
 
                 case 'CASH_DEPOSIT':
                 case 'CASH_WITHDRAWAL':
+                    $accountSummaries[$accountId]['net_deposits_sek'] = DecimalMath::add($accountSummaries[$accountId]['net_deposits_sek'], $amtSek, 2);
+                    $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
+                    break;
+
                 case 'INTERNAL_TRANSFER':
                     $accountSummaries[$accountId]['net_deposits_sek'] = DecimalMath::add($accountSummaries[$accountId]['net_deposits_sek'], $amtSek, 2);
                     $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
+                    if ($key !== null && DecimalMath::compare($absQty, '0', 6) > 0) {
+                        $curQty = (string) $accAssetState[$key]['quantity'];
+                        if (DecimalMath::compare($qty, '0', 6) > 0) {
+                            $newQty = DecimalMath::add($curQty, $absQty, 6);
+                        } else {
+                            $newQty = DecimalMath::sub($curQty, $absQty, 6);
+                            if (DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) <= 0) {
+                                $newQty = '0.000000';
+                            }
+                        }
+                        $accAssetState[$key]['quantity'] = $newQty;
+                        $accAssetState[$key]['avg_cost_sek'] = DecimalMath::compare($newQty, self::DUST_THRESHOLD, 6) > 0
+                            ? DecimalMath::div((string) $accAssetState[$key]['cost_basis_sek'], $newQty, 6)
+                            : '0.000000';
+                    }
                     break;
 
                 case 'LENDING_INTEREST':
@@ -955,9 +1079,12 @@ final class CorporateActionEngine
              WHERE family_id = :fid AND is_quarantined = 0
              ORDER BY transaction_date ASC,
                       CASE
-                          WHEN (quantity + 0) > 0 THEN 0
-                          WHEN (quantity + 0) = 0 THEN 1
-                          ELSE 2
+                          WHEN canonical_behavior_code IN ('SUBSCRIPTION_PAYMENT_CASH', 'COST_ADJUST_ONLY') THEN 0
+                          WHEN canonical_behavior_code != 'SECURITY_QTY_ADJUST' AND (quantity + 0) > 0 THEN 1
+                          WHEN canonical_behavior_code = 'SECURITY_QTY_ADJUST' AND (quantity + 0) < 0 THEN 2
+                          WHEN canonical_behavior_code = 'SECURITY_QTY_ADJUST' AND (quantity + 0) > 0 THEN 3
+                          WHEN (quantity + 0) = 0 THEN 4
+                          ELSE 5
                       END ASC,
                       intra_day_seq ASC,
                       id ASC"
