@@ -77,8 +77,40 @@ final class TransactionService
             && in_array(strtolower((string) $filters['include_extraordinary']), ['0', 'false', 'no'], true);
         $source = strtoupper(trim((string) ($filters['source'] ?? '')));
 
+        $minAmount = $this->parseOptionalAmount($filters['min_amount'] ?? null);
+        $maxAmount = $this->parseOptionalAmount($filters['max_amount'] ?? null);
+        $absAmount = isset($filters['abs_amount']) && in_array(strtolower(trim((string) $filters['abs_amount'])), ['1', 'true', 'yes', 'on'], true);
+        if ($absAmount) {
+            if ($minAmount !== null) {
+                $minAmount = DecimalMath::abs($minAmount, 2);
+            }
+            if ($maxAmount !== null) {
+                $maxAmount = DecimalMath::abs($maxAmount, 2);
+            }
+        }
+        if ($minAmount !== null && $maxAmount !== null && DecimalMath::compare($minAmount, $maxAmount, 2) > 0) {
+            [$minAmount, $maxAmount] = [$maxAmount, $minAmount];
+        }
+
+        $rawSortBy = strtolower(trim((string) ($filters['sort_by'] ?? 'date')));
+        $rawSortDir = strtolower(trim((string) ($filters['sort_dir'] ?? 'desc')));
+        $sortDir = $rawSortDir === 'asc' ? 'asc' : 'desc';
+        $sqlDir = $sortDir === 'asc' ? 'ASC' : 'DESC';
+
+        $bankSortMap = [
+            'date'        => "bt.booking_date {$sqlDir}, bt.id {$sqlDir}",
+            'description' => "LOWER(bt.description_clean) {$sqlDir}, bt.booking_date DESC, bt.id DESC",
+            'account'     => "LOWER(a.display_name) {$sqlDir}, bt.booking_date DESC, bt.id DESC",
+            'category'    => "LOWER(COALESCE(c.name, CASE WHEN bt.is_split = 1 THEN 'Splittad' ELSE '' END)) {$sqlDir}, bt.booking_date DESC, bt.id DESC",
+            'amount'      => "(bt.amount_sek + 0) {$sqlDir}, bt.booking_date DESC, bt.id {$sqlDir}",
+            'status'      => "bt.review_status {$sqlDir}, bt.categorization_source {$sqlDir}, bt.booking_date DESC, bt.id DESC",
+        ];
+        $sortBy = array_key_exists($rawSortBy, $bankSortMap) ? $rawSortBy : 'date';
+        $orderBySql = $bankSortMap[$sortBy];
+
         $page = max(1, (int) ($filters['page'] ?? 1));
-        $perPage = max(10, min(200, (int) ($filters['per_page'] ?? 50)));
+        $perPageRaw = $filters['per_page'] ?? $filters['limit'] ?? 50;
+        $perPage = max(1, min(200, (int) $perPageRaw));
         $offset = ($page - 1) * $perPage;
 
         $counts = $this->loadTabCounts($familyId, $visibleAccountIds);
@@ -113,7 +145,12 @@ final class TransactionService
                         $dateTo,
                         $page,
                         $perPage,
-                        $counts
+                        $counts,
+                        $minAmount,
+                        $maxAmount,
+                        $absAmount,
+                        $rawSortBy,
+                        $sortDir
                     );
                 }
             }
@@ -125,6 +162,8 @@ final class TransactionService
                 'selected_account' => $selectedAccount,
                 'transactions'     => [],
                 'counts'           => $counts,
+                'sort_by'          => $sortBy,
+                'sort_dir'         => $sortDir,
                 'pagination'       => [
                     'total'    => 0,
                     'page'     => $page,
@@ -204,6 +243,19 @@ final class TransactionService
             $where[] = 'bt.is_extraordinary = 0';
         }
 
+        if ($minAmount !== null) {
+            $where[] = $absAmount
+                ? 'ABS(bt.amount_sek) >= (:min_amt + 0)'
+                : '(bt.amount_sek + 0) >= (:min_amt + 0)';
+            $params[':min_amt'] = $minAmount;
+        }
+        if ($maxAmount !== null) {
+            $where[] = $absAmount
+                ? 'ABS(bt.amount_sek) <= (:max_amt + 0)'
+                : '(bt.amount_sek + 0) <= (:max_amt + 0)';
+            $params[':max_amt'] = $maxAmount;
+        }
+
         $whereSql = implode(' AND ', $where);
 
         $countStmt = $this->pdo->prepare(
@@ -225,7 +277,7 @@ final class TransactionService
                 LEFT JOIN categories c ON c.id = bt.category_id AND c.family_id = bt.family_id
                 LEFT JOIN category_groups g ON g.id = c.category_group_id AND g.family_id = bt.family_id
                 WHERE {$whereSql}
-                ORDER BY bt.booking_date DESC, bt.id DESC
+                ORDER BY {$orderBySql}
                 LIMIT {$perPage} OFFSET {$offset}";
 
         $stmt = $this->pdo->prepare($sql);
@@ -288,6 +340,8 @@ final class TransactionService
             'selected_account' => $selectedAccount,
             'transactions'     => $items,
             'counts'           => $counts,
+            'sort_by'          => $sortBy,
+            'sort_dir'         => $sortDir,
             'pagination'       => [
                 'total'    => $total,
                 'page'     => $page,
@@ -313,8 +367,25 @@ final class TransactionService
         ?string $dateTo,
         int $page,
         int $perPage,
-        array $counts
+        array $counts,
+        ?string $minAmount = null,
+        ?string $maxAmount = null,
+        bool $absAmount = false,
+        string $rawSortBy = 'date',
+        string $sortDir = 'desc'
     ): array {
+        $sqlDir = $sortDir === 'asc' ? 'ASC' : 'DESC';
+        $invSortMap = [
+            'date'        => "it.transaction_date {$sqlDir}, it.id {$sqlDir}",
+            'description' => "LOWER(COALESCE(fa.name, it.broker_type_raw)) {$sqlDir}, it.transaction_date DESC, it.id DESC",
+            'status'      => "LOWER(it.broker_type_raw) {$sqlDir}, it.transaction_date DESC, it.id DESC",
+            'quantity'    => "(it.quantity + 0) {$sqlDir}, it.transaction_date DESC, it.id DESC",
+            'price'       => "(COALESCE(it.price_native, 0) + 0) {$sqlDir}, it.transaction_date DESC, it.id DESC",
+            'amount'      => "(it.amount_sek + 0) {$sqlDir}, it.transaction_date DESC, it.id {$sqlDir}",
+        ];
+        $sortBy = array_key_exists($rawSortBy, $invSortMap) ? $rawSortBy : 'date';
+        $orderBySql = $invSortMap[$sortBy];
+
         $offset = ($page - 1) * $perPage;
         $where = ['it.family_id = :fid', 'it.account_id = :aid', 'it.is_quarantined = 0'];
         $params = [
@@ -338,6 +409,18 @@ final class TransactionService
             $where[] = 'it.transaction_date <= :dto';
             $params[':dto'] = $dateTo;
         }
+        if ($minAmount !== null) {
+            $where[] = $absAmount
+                ? 'ABS(it.amount_sek) >= (:min_amt + 0)'
+                : '(it.amount_sek + 0) >= (:min_amt + 0)';
+            $params[':min_amt'] = $minAmount;
+        }
+        if ($maxAmount !== null) {
+            $where[] = $absAmount
+                ? 'ABS(it.amount_sek) <= (:max_amt + 0)'
+                : '(it.amount_sek + 0) <= (:max_amt + 0)';
+            $params[':max_amt'] = $maxAmount;
+        }
 
         $whereSql = implode(' AND ', $where);
 
@@ -359,7 +442,7 @@ final class TransactionService
                 FROM investment_transactions it
                 LEFT JOIN family_assets fa ON fa.id = it.family_asset_id AND fa.family_id = it.family_id
                 WHERE {$whereSql}
-                ORDER BY it.transaction_date DESC, it.id DESC
+                ORDER BY {$orderBySql}
                 LIMIT {$perPage} OFFSET {$offset}";
 
         $stmt = $this->pdo->prepare($sql);
@@ -404,6 +487,8 @@ final class TransactionService
             'selected_account' => $account,
             'transactions'     => $items,
             'counts'           => $counts,
+            'sort_by'          => $sortBy,
+            'sort_dir'         => $sortDir,
             'pagination'       => [
                 'total'    => $total,
                 'page'     => $page,
@@ -755,5 +840,36 @@ final class TransactionService
             return null;
         }
         return preg_match('/^\d{4}-\d{2}-\d{2}$/', $str) === 1 ? $str : null;
+    }
+
+    private function parseOptionalAmount(mixed $val): ?string
+    {
+        if ($val === null) {
+            return null;
+        }
+        $str = trim((string) $val);
+        if ($str === '') {
+            return null;
+        }
+        $str = str_replace(["\u{2212}", "\u{2013}"], '-', $str);
+        $str = preg_replace('/[\s\x{00A0}\x{202F}]+/u', '', $str) ?? $str;
+        $str = preg_replace('/(?:kr|sek)$/iu', '', $str) ?? $str;
+        if ($str === '' || $str === '-' || $str === '+') {
+            return null;
+        }
+        if (str_contains($str, ',') && str_contains($str, '.')) {
+            $str = str_replace('.', '', $str);
+            $str = str_replace(',', '.', $str);
+        } elseif (str_contains($str, ',')) {
+            $str = str_replace(',', '.', $str);
+        }
+        if (preg_match('/^[+-]?\d+(?:\.\d+)?$/', $str) !== 1) {
+            return null;
+        }
+        try {
+            return DecimalMath::normalize($str, 2);
+        } catch (\Throwable) {
+            return null;
+        }
     }
 }

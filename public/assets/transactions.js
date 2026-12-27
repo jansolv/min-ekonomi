@@ -20,6 +20,13 @@ window.MinEkonomiTransactions = (() => {
       include_extraordinary: '',
       needs_review: '',
       source: '',
+      min_amount: '',
+      max_amount: '',
+      abs_amount: false,
+    },
+    sort: {
+      sort_by: 'date',
+      sort_dir: 'desc',
     },
     drilldownContext: null, // { from: 'dashboard' }
     mode: 'BANK', // BANK | INVESTMENT
@@ -116,6 +123,66 @@ window.MinEkonomiTransactions = (() => {
     return list;
   }
 
+  function defaultFilters() {
+    return {
+      q: '',
+      account_id: '',
+      category_id: '',
+      category_group_id: '',
+      date_from: '',
+      date_to: '',
+      year: '',
+      month: '',
+      include_extraordinary: '',
+      needs_review: '',
+      source: '',
+      min_amount: '',
+      max_amount: '',
+      abs_amount: false,
+    };
+  }
+
+  function hasActiveFilters() {
+    const f = state.filters;
+    return Boolean(
+      f.q || f.account_id || f.category_id || f.category_group_id
+      || f.date_from || f.date_to || f.year || f.month
+      || f.include_extraordinary || f.needs_review || f.source
+      || f.min_amount || f.max_amount || f.abs_amount
+      || state.sort.sort_by !== 'date' || state.sort.sort_dir !== 'desc'
+    );
+  }
+
+  function defaultDirForColumn(colKey) {
+    return ['date', 'amount', 'quantity', 'price'].includes(colKey) ? 'desc' : 'asc';
+  }
+
+  function renderSortableTh(colKey, label, align = 'left', extraClass = '') {
+    const isActive = state.sort.sort_by === colKey;
+    const ariaSort = isActive ? (state.sort.sort_dir === 'asc' ? 'ascending' : 'descending') : 'none';
+    const icon = isActive ? (state.sort.sort_dir === 'asc' ? '↑' : '↓') : '↕';
+    const alignCls = align === 'right' ? 'text-right' : 'text-left';
+    const btnJustify = align === 'right' ? 'justify-end ml-auto' : 'justify-start';
+    const iconCls = isActive ? 'text-teal-700 font-bold' : 'text-slate-400';
+    return `<th class="px-3 py-3 ${alignCls} ${extraClass}" aria-sort="${ariaSort}">
+      <button type="button" data-sort-col="${esc(colKey)}" class="th-sort-btn ${btnJustify} ${isActive ? 'text-teal-800' : ''}">
+        <span>${esc(label)}</span>
+        <span class="th-sort-icon ${iconCls}" aria-hidden="true">${icon}</span>
+      </button>
+    </th>`;
+  }
+
+  function resetFiltersAndReload() {
+    state.drilldownContext = null;
+    state.filters = defaultFilters();
+    state.sort = { sort_by: 'date', sort_dir: 'desc' };
+    state.page = 1;
+    if (window.location.search) {
+      window.history.replaceState({}, '', '/transactions');
+    }
+    loadData(false);
+  }
+
   async function loadData(includeMeta = false) {
     if (!state.container) return;
     state.loading = true;
@@ -126,11 +193,17 @@ window.MinEkonomiTransactions = (() => {
       qs.set('tab', state.tab);
       qs.set('page', String(state.page));
       qs.set('per_page', '50');
+      qs.set('sort_by', state.sort.sort_by || 'date');
+      qs.set('sort_dir', state.sort.sort_dir || 'desc');
       if (includeMeta || state.categoryTree.length === 0) {
         qs.set('include_meta', '1');
       }
       for (const [k, v] of Object.entries(state.filters)) {
-        if (v) qs.set(k, v);
+        if (k === 'abs_amount') {
+          if (v) qs.set('abs_amount', '1');
+        } else if (v) {
+          qs.set(k, String(v));
+        }
       }
 
       const res = await window.MinEkonomiApp.apiFetch(`/api/transactions/index.php?${qs.toString()}`);
@@ -140,6 +213,8 @@ window.MinEkonomiTransactions = (() => {
       state.transactions = d.transactions || [];
       state.counts = d.counts || { all: 0, review: 0, extraordinary: 0, transfers: 0 };
       state.pagination = d.pagination || { total: 0, page: 1, per_page: 50, pages: 1 };
+      if (d.sort_by) state.sort.sort_by = d.sort_by;
+      if (d.sort_dir) state.sort.sort_dir = d.sort_dir;
 
       if (d.accounts) state.accounts = d.accounts;
       if (d.category_tree) {
@@ -307,51 +382,77 @@ window.MinEkonomiTransactions = (() => {
           </div>
         ` : ''}
 
-        <!-- Sök- och filterrad -->
-        <form id="tx-filter-form" class="grid grid-cols-12 gap-2.5 rounded-xl border border-slate-200 bg-white p-3.5">
-          <div class="col-span-3">
-            <input type="text" id="filter-q" value="${esc(state.filters.q)}" placeholder="${isInvestmentMode ? 'Sök värdepapper, ISIN, typ…' : 'Sök beskrivning, kategori, anteckning…'}"
-              class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none">
+        <!-- Sök- och filterrad (2-rads layout, Nordisk Fintech) -->
+        <form id="tx-filter-form" class="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3.5">
+          <div class="grid grid-cols-12 gap-2.5">
+            <div class="col-span-5">
+              <input type="text" id="filter-q" value="${esc(state.filters.q)}" placeholder="${isInvestmentMode ? 'Sök värdepapper, ISIN, typ…' : 'Sök beskrivning, kategori, anteckning…'}"
+                class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:outline-none">
+            </div>
+            <div class="col-span-3">
+              <select id="filter-account" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none">
+                <option value="">Alla konton</option>
+                ${state.accounts.map((a) => `
+                  <option value="${a.id}" ${String(state.filters.account_id) === String(a.id) ? 'selected' : ''}>
+                    ${esc(a.display_name)}${a.account_number_masked ? ' (' + esc(a.account_number_masked) + ')' : ''}
+                  </option>
+                `).join('')}
+              </select>
+            </div>
+            <div class="col-span-2">
+              <select id="filter-category" ${isInvestmentMode ? 'disabled' : ''} class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm focus:border-teal-600 focus:outline-none ${isInvestmentMode ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-white text-slate-900'}">
+                <option value="">${isInvestmentMode ? 'Ej tillgängligt (Avanza)' : 'Alla kategorier'}</option>
+                ${state.categoryTree.map((g) => `
+                  <optgroup label="${esc(g.name)}">
+                    ${(g.categories || []).map((c) => `
+                      <option value="${c.id}" ${String(state.filters.category_id) === String(c.id) ? 'selected' : ''}>${esc(c.name)}</option>
+                    `).join('')}
+                  </optgroup>
+                `).join('')}
+              </select>
+            </div>
+            <div class="col-span-2">
+              <select id="filter-source" ${isInvestmentMode ? 'disabled' : ''} class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm focus:border-teal-600 focus:outline-none ${isInvestmentMode ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-white text-slate-900'}">
+                <option value="">${isInvestmentMode ? 'Investering (skrivskyddad)' : 'Alla statusar'}</option>
+                <option value="UNASSIGNED" ${state.filters.source === 'UNASSIGNED' ? 'selected' : ''}>Okategoriserad</option>
+                <option value="AI_PENDING" ${state.filters.source === 'AI_PENDING' ? 'selected' : ''}>AI / Tvetydig</option>
+                <option value="AUTO_RULE" ${state.filters.source === 'AUTO_RULE' ? 'selected' : ''}>Regel</option>
+                <option value="MANUAL" ${state.filters.source === 'MANUAL' ? 'selected' : ''}>Manuell</option>
+              </select>
+            </div>
           </div>
-          <div class="col-span-2">
-            <select id="filter-account" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none">
-              <option value="">Alla konton</option>
-              ${state.accounts.map((a) => `
-                <option value="${a.id}" ${String(state.filters.account_id) === String(a.id) ? 'selected' : ''}>
-                  ${esc(a.display_name)}${a.account_number_masked ? ' (' + esc(a.account_number_masked) + ')' : ''}
-                </option>
-              `).join('')}
-            </select>
-          </div>
-          <div class="col-span-2">
-            <select id="filter-category" ${isInvestmentMode ? 'disabled' : ''} class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm focus:border-teal-600 focus:outline-none ${isInvestmentMode ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-white text-slate-900'}">
-              <option value="">${isInvestmentMode ? 'Ej tillgängligt (Avanza)' : 'Alla kategorier'}</option>
-              ${state.categoryTree.map((g) => `
-                <optgroup label="${esc(g.name)}">
-                  ${(g.categories || []).map((c) => `
-                    <option value="${c.id}" ${String(state.filters.category_id) === String(c.id) ? 'selected' : ''}>${esc(c.name)}</option>
-                  `).join('')}
-                </optgroup>
-              `).join('')}
-            </select>
-          </div>
-          <div class="col-span-2 flex gap-1.5">
-            <input type="date" id="filter-from" value="${esc(state.filters.date_from)}" title="Från datum"
-              class="w-1/2 rounded-lg border border-slate-300 px-2 py-1.5 text-xs tabular-nums text-slate-900 focus:border-teal-600 focus:outline-none">
-            <input type="date" id="filter-to" value="${esc(state.filters.date_to)}" title="Till datum"
-              class="w-1/2 rounded-lg border border-slate-300 px-2 py-1.5 text-xs tabular-nums text-slate-900 focus:border-teal-600 focus:outline-none">
-          </div>
-          <div class="col-span-2">
-            <select id="filter-source" ${isInvestmentMode ? 'disabled' : ''} class="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm focus:border-teal-600 focus:outline-none ${isInvestmentMode ? 'bg-slate-100 text-slate-400 cursor-not-allowed' : 'bg-white text-slate-900'}">
-              <option value="">${isInvestmentMode ? 'Investering (skrivskyddad)' : 'Alla statusar'}</option>
-              <option value="UNASSIGNED" ${state.filters.source === 'UNASSIGNED' ? 'selected' : ''}>Okategoriserad</option>
-              <option value="AI_PENDING" ${state.filters.source === 'AI_PENDING' ? 'selected' : ''}>AI / Tvetydig</option>
-              <option value="AUTO_RULE" ${state.filters.source === 'AUTO_RULE' ? 'selected' : ''}>Regel</option>
-              <option value="MANUAL" ${state.filters.source === 'MANUAL' ? 'selected' : ''}>Manuell</option>
-            </select>
-          </div>
-          <div class="col-span-1 flex gap-1">
-            <button type="submit" class="flex-1 rounded-lg bg-teal-700 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">Filtrera</button>
+          <div class="grid grid-cols-12 items-center gap-2.5">
+            <div class="col-span-4 flex gap-1.5">
+              <input type="date" id="filter-from" value="${esc(state.filters.date_from)}" title="Från datum" aria-label="Från datum"
+                class="w-1/2 rounded-lg border border-slate-300 px-2 py-1.5 text-xs tabular-nums text-slate-900 focus:border-teal-600 focus:outline-none">
+              <input type="date" id="filter-to" value="${esc(state.filters.date_to)}" title="Till datum" aria-label="Till datum"
+                class="w-1/2 rounded-lg border border-slate-300 px-2 py-1.5 text-xs tabular-nums text-slate-900 focus:border-teal-600 focus:outline-none">
+            </div>
+            <div class="col-span-3 flex gap-1.5">
+              <input type="text" id="filter-min-amount" inputmode="decimal" value="${esc(state.filters.min_amount)}" placeholder="Min kr" title="Min belopp (SEK)" aria-label="Min belopp"
+                class="w-1/2 rounded-lg border border-slate-300 px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 placeholder:text-left placeholder:text-slate-400 focus:border-teal-600 focus:outline-none">
+              <input type="text" id="filter-max-amount" inputmode="decimal" value="${esc(state.filters.max_amount)}" placeholder="Max kr" title="Max belopp (SEK)" aria-label="Max belopp"
+                class="w-1/2 rounded-lg border border-slate-300 px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 placeholder:text-left placeholder:text-slate-400 focus:border-teal-600 focus:outline-none">
+            </div>
+            <div class="col-span-2">
+              <label title="Filtrera oavsett plus/minus" class="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer select-none whitespace-nowrap">
+                <input type="checkbox" id="filter-abs-amount" ${state.filters.abs_amount ? 'checked' : ''} class="rounded border-slate-300 text-teal-700 focus:ring-teal-600">
+                <span>Absolutbelopp (±)</span>
+              </label>
+            </div>
+            <div class="col-span-3 flex items-center justify-end gap-2">
+              <button type="button" id="filter-reset-btn" ${hasActiveFilters() ? '' : 'disabled'}
+                class="rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                  hasActiveFilters()
+                    ? 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                    : 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed'
+                }">
+                Nollställ
+              </button>
+              <button type="submit" class="rounded-lg bg-teal-700 px-4 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">
+                Filtrera
+              </button>
+            </div>
           </div>
         </form>
 
@@ -372,12 +473,12 @@ window.MinEkonomiTransactions = (() => {
             <table class="min-w-full divide-y divide-slate-200 text-sm">
               <thead class="bg-slate-50 text-xs font-medium uppercase tracking-wider text-slate-500">
                 <tr>
-                  <th class="px-3 py-3 text-left">Datum</th>
-                  <th class="px-3 py-3 text-left">Värdepapper / Beskrivning</th>
-                  <th class="px-3 py-3 text-left">Transaktionstyp</th>
-                  <th class="px-3 py-3 text-right">Antal</th>
-                  <th class="px-3 py-3 text-right">Kurs</th>
-                  <th class="px-3 py-3 text-right">Belopp (SEK)</th>
+                  ${renderSortableTh('date', 'Datum', 'left')}
+                  ${renderSortableTh('description', 'Värdepapper / Beskrivning', 'left')}
+                  ${renderSortableTh('status', 'Transaktionstyp', 'left')}
+                  ${renderSortableTh('quantity', 'Antal', 'right', 'tabular-nums')}
+                  ${renderSortableTh('price', 'Kurs', 'right', 'tabular-nums')}
+                  ${renderSortableTh('amount', 'Belopp (SEK)', 'right', 'tabular-nums')}
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-100 bg-white">
@@ -391,12 +492,12 @@ window.MinEkonomiTransactions = (() => {
                   <th class="w-9 px-3 py-3 text-left">
                     <input type="checkbox" id="tx-select-all" class="rounded border-slate-300 text-teal-700 focus:ring-teal-600">
                   </th>
-                  <th class="px-3 py-3 text-left">Datum</th>
-                  <th class="px-3 py-3 text-left">Konto</th>
-                  <th class="px-3 py-3 text-left">Beskrivning</th>
-                  <th class="px-3 py-3 text-left">Kategori</th>
-                  <th class="px-3 py-3 text-left">Status</th>
-                  <th class="px-3 py-3 text-right">Belopp</th>
+                  ${renderSortableTh('date', 'Datum', 'left')}
+                  ${renderSortableTh('account', 'Konto', 'left')}
+                  ${renderSortableTh('description', 'Beskrivning', 'left')}
+                  ${renderSortableTh('category', 'Kategori', 'left')}
+                  ${renderSortableTh('status', 'Status', 'left')}
+                  ${renderSortableTh('amount', 'Belopp', 'right', 'tabular-nums')}
                   <th class="px-3 py-3 text-right">Åtgärder</th>
                 </tr>
               </thead>
@@ -791,7 +892,6 @@ window.MinEkonomiTransactions = (() => {
       loadData();
     });
 
-    c.getElementById?.('tx-filter-form');
     document.getElementById('tx-filter-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
       state.filters.q = document.getElementById('filter-q')?.value || '';
@@ -800,8 +900,41 @@ window.MinEkonomiTransactions = (() => {
       state.filters.date_from = document.getElementById('filter-from')?.value || '';
       state.filters.date_to = document.getElementById('filter-to')?.value || '';
       state.filters.source = document.getElementById('filter-source')?.value || '';
+      state.filters.min_amount = (document.getElementById('filter-min-amount')?.value || '').trim();
+      state.filters.max_amount = (document.getElementById('filter-max-amount')?.value || '').trim();
+      state.filters.abs_amount = Boolean(document.getElementById('filter-abs-amount')?.checked);
       state.page = 1;
       loadData();
+    });
+
+    document.getElementById('filter-abs-amount')?.addEventListener('change', (e) => {
+      state.filters.abs_amount = Boolean(e.target.checked);
+      state.filters.min_amount = (document.getElementById('filter-min-amount')?.value || '').trim();
+      state.filters.max_amount = (document.getElementById('filter-max-amount')?.value || '').trim();
+      if (state.filters.min_amount || state.filters.max_amount) {
+        state.page = 1;
+        loadData();
+      } else {
+        render();
+      }
+    });
+
+    document.getElementById('filter-reset-btn')?.addEventListener('click', () => {
+      resetFiltersAndReload();
+    });
+
+    c.querySelectorAll('[data-sort-col]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const col = btn.getAttribute('data-sort-col') || 'date';
+        if (state.sort.sort_by === col) {
+          state.sort.sort_dir = state.sort.sort_dir === 'asc' ? 'desc' : 'asc';
+        } else {
+          state.sort.sort_by = col;
+          state.sort.sort_dir = defaultDirForColumn(col);
+        }
+        state.page = 1;
+        loadData(false);
+      });
     });
 
     c.querySelectorAll('[data-page]').forEach((btn) => {
@@ -1156,24 +1289,8 @@ window.MinEkonomiTransactions = (() => {
     });
 
     document.getElementById('clear-drilldown-btn')?.addEventListener('click', () => {
-      state.drilldownContext = null;
       state.tab = 'all';
-      state.filters = {
-        q: '',
-        account_id: '',
-        category_id: '',
-        category_group_id: '',
-        date_from: '',
-        date_to: '',
-        year: '',
-        month: '',
-        include_extraordinary: '',
-        needs_review: '',
-        source: '',
-      };
-      state.page = 1;
-      window.history.replaceState({}, '', '/transactions');
-      loadData(false);
+      resetFiltersAndReload();
     });
   }
 
@@ -1226,6 +1343,15 @@ window.MinEkonomiTransactions = (() => {
       include_extraordinary: qs.get('include_extraordinary') ?? '',
       needs_review: qs.get('needs_review') || '',
       source: qs.get('source') || '',
+      min_amount: qs.get('min_amount') || '',
+      max_amount: qs.get('max_amount') || '',
+      abs_amount: ['1', 'true', 'yes'].includes(String(qs.get('abs_amount') || '').toLowerCase()),
+    };
+    const qsSortBy = (qs.get('sort_by') || '').toLowerCase();
+    const qsSortDir = (qs.get('sort_dir') || '').toLowerCase();
+    state.sort = {
+      sort_by: ['date', 'account', 'description', 'category', 'status', 'amount', 'quantity', 'price'].includes(qsSortBy) ? qsSortBy : 'date',
+      sort_dir: qsSortDir === 'asc' ? 'asc' : 'desc',
     };
     state.page = 1;
     loadData(true);

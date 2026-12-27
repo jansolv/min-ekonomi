@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.37)
+# Användarguide: Min Ekonomi (v1.38)
 
-> **Version:** v1.37 | **Senast uppdaterad:** 2026-12-27
+> **Version:** v1.38 | **Senast uppdaterad:** 2026-12-27
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -105,7 +105,7 @@
 ## 6. Transaktioner, Granskningskö, Splittar & Extraordinära poster (`/transactions` & `/admin`)
 - **Flikar & Filter (`/transactions` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Växla mellan flikarna **Alla transaktioner**, **Att granska** (med röd/amber antal-badge), **Extraordinära** och **Interna överföringar**.
-  - Filtrera på fritext, konto, kategori, datumintervall och kategoriseringsstatus.
+  - Filtrera på fritext, konto, kategori, datumintervall, kategoriseringsstatus samt **Min/Max belopp (SEK)** (med svenskt decimalkomma och kryssrutan **Absolutbelopp (±)** för att matcha både utgifter och inkomster i samma intervall). Klicka på **Nollställ** för att rensa alla filter och återställa sorteringen till *Datum ↓*. Klicka på valfri kolumnrubrik (**Datum**, **Konto**, **Beskrivning**, **Kategori**, **Status**, **Belopp**) för serverside-sortering stigande eller fallande över hela resultatet.
   - **Värdepapperskonton (`INVESTMENT` / Avanza) i `/transactions`:** Om du väljer ett Avanza-konto i kontofiltert växlar tabellen automatiskt till skrivskyddat investeringsläge och visar kontots `Investering`-märkta värdepapperstransaktioner (datum, värdepapper, typ, antal, kurs och belopp i SEK) med länk till `/investments`. Dessa poster räknas **aldrig** in i månadsbudgetens utfall.
 - **4-stegs Hybrid Kategorisering & Tvetydiga leverantörer (t.ex. Ellevio/Fortum):**
   1. **Interna överföringar (`⇄`):** Överföringar mellan familjens egna konton och kreditkortsbetalningar inom ±3 bankdagar kopplas automatiskt och exkluderas från budgetutfallet.
@@ -260,3 +260,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.35 | 2026-12-27 | Uppdaterade Avsnitt 5 & 9 (**v2.4.0**): nytt villkorligt steg **`Transaktionstyper (N)`** i Universal Pre-Import Gate (både Desktop och Mobil) för okända banker/mäklare och transaktionstyper med svensk förklaring, säkerhetsbadge och live-förhandsvisning, förbockad deduplicering av dubbelbokade emissionsrader samt ny flik **`Globala importmallar & delning`** i `/admin` för `SYSTEM_ADMIN`. |
 | v1.36 | 2026-12-27 | Uppdaterade Avsnitt 1 (**v2.5.0**): dokumenterade den inbyggda **Användarhandledningen** (`/guide`) som nu nås direkt via profil-/användarmenyn på både PC och mobil (PWA) med snabbsökning, innehållsförteckning, klickbara interna länkar och utskriftsstöd. |
 | v1.37 | 2026-12-27 | Uppdaterade Avsnitt 3 & 5 (**v2.5.2**): automatisk kontomatchning på befintligt kontonamn (`display_name`) och gul dubblettvarning med 1-klicksväxling i *Steg B* (PC och mobil), samt möjlighet att permanent radera helt tomma konton (**Radera**) under *Konton & Saldon* (t.ex. efter batch-rollback). |
+| v1.38 | 2026-12-27 | Uppdaterade Avsnitt 6 (**v2.6.0**): ny 2-rads filterrad i `/transactions` med **Min/Max belopp (SEK)**, **Absolutbelopp (±)**, knappen **Nollställ** samt klickbar serverside-sortering på samtliga tabellkolumner (inkl. investeringsläge). |

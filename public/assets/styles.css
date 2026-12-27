@@ -525,3 +525,36 @@ mark.guide-mark-active {
     break-inside: avoid;
   }
 }
+
+/* Sorterbara tabellrubriker (/transactions m.fl.) */
+.th-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 120ms ease;
+}
+
+.th-sort-btn:hover {
+  color: #0F766E;
+}
+
+.th-sort-btn:focus-visible {
+  outline: 2px solid #0F766E;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.th-sort-icon {
+  display: inline-block;
+  font-size: 0.75rem;
+  line-height: 1;
+}

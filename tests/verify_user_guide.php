@@ -36,7 +36,7 @@ $service = new UserGuideService();
 $guide = $service->getGuide();
 
 assertTrue($guide['title'] !== '', 'Guide title is non-empty');
-assertTrue($guide['doc_version'] === 'v1.37', 'Guide doc_version is v1.37 (got: ' . $guide['doc_version'] . ')');
+assertTrue($guide['doc_version'] === 'v1.38', 'Guide doc_version is v1.38 (got: ' . $guide['doc_version'] . ')');
 assertTrue(preg_match('/^\d{4}-\d{2}-\d{2}$/', $guide['updated_at']) === 1, 'Guide updated_at has ISO date format');
 assertTrue(
     preg_match('/^[0-9]+\.[0-9]+\.[0-9]+/', $guide['app_version']) === 1,
@@ -176,7 +176,7 @@ $swJs = (string) @file_get_contents($root . '/public/sw.js');
 $deployYml = (string) @file_get_contents($root . '/.github/workflows/deploy-misshosting.yml');
 $versionTxt = trim((string) @file_get_contents($root . '/VERSION'));
 
-assertTrue($versionTxt === '2.5.2', 'VERSION bumped to 2.5.2');
+assertTrue($versionTxt === '2.6.0', 'VERSION bumped to 2.6.0');
 assertTrue(str_contains($indexHtml, '/assets/guide.js?v=' . $versionTxt), 'index.html loads guide.js with current VERSION');
 assertTrue(str_contains($appJs, "'/guide'"), 'app.js registers /guide route');
 assertTrue(str_contains($appJs, 'user-menu-guide-link') && str_contains($appJs, 'Användarhandledning'), 'app.js includes Användarhandledning in PC user menu dropdown');
