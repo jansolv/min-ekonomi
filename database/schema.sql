@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS `login_tokens` (
     `control_code` CHAR(2) NOT NULL,
     `challenge_id` CHAR(32) NOT NULL,
     `device_name` VARCHAR(120) NOT NULL DEFAULT '',
+    `requested_from_pwa` TINYINT(1) NOT NULL DEFAULT 0,
     `status` ENUM('pending', 'approved', 'consumed', 'expired', 'revoked') NOT NULL DEFAULT 'pending',
     `request_ip` VARCHAR(45) NULL,
     `user_agent` VARCHAR(255) NULL,

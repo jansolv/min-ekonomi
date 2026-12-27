@@ -18,32 +18,39 @@ if ($method === 'GET') {
     } elseif (isset($_GET['client_mode']) && is_string($_GET['client_mode'])) {
         $viewerIsStandalone = strtolower(trim($_GET['client_mode'])) === 'pwa';
     }
-    Response::ok(Auth::inspectMagicLink($rawToken, $viewerIsStandalone));
+    try {
+        Response::ok(Auth::inspectMagicLink($rawToken, $viewerIsStandalone));
+    } catch (Throwable $e) {
+        Response::handleException($e);
+    }
 }
 
 $body = Response::readJsonBody();
 $token = trim((string) ($body['token'] ?? ''));
-$action = trim((string) ($body['action'] ?? 'login_here'));
+$rawMode = trim((string) ($body['mode'] ?? $body['action'] ?? 'login_here'));
 
 if ($token === '') {
     Response::error('Ogiltig inloggningslänk.', 400, 'INVALID_CREDENTIALS');
 }
 
-if (!in_array($action, ['approve', 'login_here'], true)) {
-    Response::error('Ogiltig åtgärd. Använd approve eller login_here.', 400, 'INVALID_ACTION');
+if (!in_array($rawMode, ['approve_remote', 'approve', 'login_here'], true)) {
+    Response::error('Ogiltig åtgärd. Använd approve_remote eller login_here.', 400, 'INVALID_ACTION');
 }
 
 try {
-    if ($action === 'approve') {
+    if ($rawMode === 'approve_remote' || $rawMode === 'approve') {
         Response::ok(Auth::approveMagicLink($token));
     }
 
     $ctx = Auth::verifyMagicLink($token);
 } catch (RuntimeException $e) {
     Response::error($e->getMessage(), 401, 'MAGIC_LINK_VERIFICATION_FAILED');
+} catch (Throwable $e) {
+    Response::handleException($e);
 }
 
 Response::ok([
+    'mode'          => 'login_here',
     'action'        => 'login_here',
     'status'        => 'consumed',
     'authenticated' => true,

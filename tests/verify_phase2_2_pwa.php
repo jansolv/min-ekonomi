@@ -222,7 +222,7 @@ $mailerMethod = new ReflectionMethod(Mailer::class, 'sendMagicLink');
 $assert($mailerMethod->getNumberOfParameters() === 6, 'Mailer::sendMagicLink tar 6 parametrar (to, displayName, url, code, device, ttl)');
 $mailerSource = (string) file_get_contents($root . '/src/Core/Mailer.php');
 $assert(str_contains($mailerSource, 'Kontrollkod') && str_contains($mailerSource, 'Jämför koden med den som visas på din andra enhet'), 'Mailer.php har visuell kontrollkod utan kodinmatning');
-$assert(is_file($root . '/public/api/auth/verify-link.php') && is_file($root . '/public/api/auth/poll-login.php'), 'verify-link.php och poll-login.php existerar');
+$assert(is_file($root . '/public/api/auth/verify-link.php') && is_file($root . '/public/api/auth/verify-inspect.php') && is_file($root . '/public/api/auth/poll-login.php'), 'verify-link.php, verify-inspect.php och poll-login.php existerar');
 
 // -----------------------------------------------------------------------------
 // 2. PWA Manifest & Ikoner
@@ -265,8 +265,8 @@ $assert(str_contains($indexHtml, 'viewport-fit=cover'), 'index.html innehåller 
 $assert(str_contains($indexHtml, 'rel="manifest" href="/manifest.webmanifest"'), 'index.html länkar manifest.webmanifest');
 $assert(str_contains($indexHtml, 'apple-touch-icon.png'), 'index.html länkar apple-touch-icon.png');
 $assert(str_contains($indexHtml, 'favicon.ico') && str_contains($indexHtml, 'favicon-32x32.png') && str_contains($indexHtml, 'favicon-16x16.png'), 'index.html länkar alla favikoner');
-$assert(str_contains($indexHtml, '/assets/mobile.js?v=2.3.4'), 'index.html laddar mobile.js?v=2.3.4');
-$assert(str_contains($indexHtml, '/assets/app.js?v=2.3.4'), 'index.html laddar app.js?v=2.3.4');
+$assert(str_contains($indexHtml, '/assets/mobile.js?v=2.3.5'), 'index.html laddar mobile.js?v=2.3.5');
+$assert(str_contains($indexHtml, '/assets/app.js?v=2.3.5'), 'index.html laddar app.js?v=2.3.5');
 
 // -----------------------------------------------------------------------------
 // 3. Service Worker & Säkerhetsskydd
@@ -274,7 +274,7 @@ $assert(str_contains($indexHtml, '/assets/app.js?v=2.3.4'), 'index.html laddar a
 $swPath = $root . '/public/sw.js';
 $assert(is_file($swPath), 'public/sw.js existerar');
 $swSrc = (string) file_get_contents($swPath);
-$assert(str_contains($swSrc, "min-ekonomi-static-v2.3.4"), 'sw.js cache-namn är kopplat till v2.3.4');
+$assert(str_contains($swSrc, "min-ekonomi-static-v2.3.5"), 'sw.js cache-namn är kopplat till v2.3.5');
 $assert(str_contains($swSrc, "'/api/'"), 'sw.js blockerar /api/*');
 $assert(str_contains($swSrc, 'login|invite|auth'), 'sw.js blockerar /login, /invite och /auth');
 $assert(str_contains($swSrc, "req.method !== 'GET'"), 'sw.js släpper förbi icke-GET-anrop');
@@ -297,7 +297,15 @@ foreach (['Översikt', 'Granska', 'Ladda upp', 'Chatt', 'include_pension', 'clea
 $appSrc = (string) file_get_contents($root . '/public/assets/app.js');
 $assert(str_contains($appSrc, 'logo-mark.png'), 'app.js använder logo-mark.png');
 $assert(str_contains($appSrc, 'CLEAR_CACHES'), 'app.js skickar CLEAR_CACHES vid utloggning');
-$assert(!str_contains($appSrc, 'control_code') && str_contains($appSrc, 'poll-login.php') && str_contains($appSrc, 'verify-link.php'), 'app.js använder Min Listas 3-stegs polling utan manuell kodinmatning');
+$assert(!str_contains($appSrc, 'control_code') || str_contains($appSrc, 'verify-inspect.php'), 'app.js använder verify-inspect.php och poll-login.php utan manuell kodinmatning');
+$assert(
+    str_contains($appSrc, 'verify-inspect.php')
+        && str_contains($appSrc, 'approve_remote')
+        && str_contains($appSrc, 'completed_elsewhere')
+        && str_contains($appSrc, 'Logga in på den här enheten istället')
+        && str_contains($appSrc, "path === '/login/verify' && new URLSearchParams"),
+    'app.js stöder 1-klicks cross-device-godkännande även när Enhet B redan är inloggad'
+);
 $assert(str_contains($appSrc, 'view=mobile'), 'app.js stöder ?view=mobile för mobiltest');
 $assert(
     str_contains($appSrc, 'display-mode: standalone')

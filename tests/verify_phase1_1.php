@@ -203,6 +203,7 @@ $pdo->exec('
         control_code TEXT NOT NULL,
         challenge_id TEXT NOT NULL,
         device_name TEXT NOT NULL DEFAULT "",
+        requested_from_pwa INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT "pending",
         request_ip TEXT NULL,
         user_agent TEXT NULL,
@@ -286,10 +287,10 @@ $assert(
     'Delad cookie-burk: pollMagicLinkLogin returnerar authenticated när samma användare redan har aktiv session'
 );
 
-// Helt annan oautentiserad enhet/session nekas fortfarande
+// Helt annan oautentiserad enhet/session efter direktinloggning (approved_at IS NULL) -> completed_elsewhere
 Auth::logout($ctxDirect);
 $pollOtherDevice = Auth::pollMagicLinkLogin($req1['poll_token']);
-$assert($pollOtherDevice['status'] === 'consumed', 'Cross-device: oautentiserad polling efter direktinloggning returnerar consumed');
+$assert($pollOtherDevice['status'] === 'completed_elsewhere', 'Cross-device: oautentiserad polling efter direktinloggning returnerar completed_elsewhere');
 
 // Annan inloggad användare (user_id = 2) får ALDRIG user_id = 1:s session via poll
 Auth::establishSessionForUser([
@@ -299,22 +300,63 @@ Auth::establishSessionForUser([
     'is_system_admin'              => 0,
     'session_idle_timeout_minutes' => 120,
 ]);
-$assert(Auth::pollMagicLinkLogin($req1['poll_token'])['status'] === 'consumed', 'Annan användares aktiva session matchar inte poll_token (strikt user_id-kontroll)');
+$assert(Auth::pollMagicLinkLogin($req1['poll_token'])['status'] === 'completed_elsewhere', 'Annan användares aktiva session matchar inte poll_token (strikt user_id-kontroll)');
 Auth::logout();
 $assertThrows(static fn () => Auth::verifyMagicLink($tok1), 'Återanvändning av förbrukad token nekas');
 
-// 6c. Cross-Device: approveMagicLink -> pollMagicLinkLogin ger aktiv session på originalenheten
+// 6c. Cross-Device: PC begär -> Mobil (utan initiator-cookie) godkänner -> PC pollar -> authenticated & atomisk engångsförbrukning
+$pdo->exec('DELETE FROM login_tokens');
+$_COOKIE = [];
 $mailCapture2 = [];
 $req2 = Auth::requestMagicLink('janne@example.se', static function (string $to, string $name, string $url, string $code, string $dev, int $ttl) use (&$mailCapture2): void {
     $mailCapture2 = compact('to', 'name', 'url', 'code', 'dev', 'ttl');
 });
 parse_str((string) parse_url((string) $mailCapture2['url'], PHP_URL_QUERY), $q2);
 $tok2 = (string) ($q2['token'] ?? '');
+
+// Sätt känd initiator-cookie på PC (Enhet A)
+$pcCookie = 'browser:' . bin2hex(random_bytes(32));
+$pdo->prepare('UPDATE login_tokens SET browser_cookie_hash = :ch WHERE token_hash = :th')
+    ->execute([':ch' => hash('sha256', $pcCookie), ':th' => hash('sha256', $tok2)]);
+
+// Enhet A (samma vanliga webbläsare): matchande initiator-cookie -> requires_approval = false
+$_COOKIE[Auth::LOGIN_CTX_COOKIE] = $pcCookie;
+$insSameBrowser = Auth::inspectMagicLink($tok2, false);
+$assert(
+    $insSameBrowser['valid'] === true
+        && $insSameBrowser['requires_approval'] === false
+        && $insSameBrowser['same_browser'] === true,
+    'Samma vanliga webbläsare med matchande initiator-cookie får requires_approval=false'
+);
+
+// Enhet B (mobilen): saknar initiator-cookie -> requires_approval = true, länkskanner förbrukar aldrig
+$_COOKIE = [];
+$insMobile = Auth::inspectMagicLink($tok2, false);
+$insMobile2 = Auth::inspectMagicLink($tok2, false);
+$assert(
+    $insMobile['valid'] === true
+        && $insMobile['requires_approval'] === true
+        && $insMobile['same_browser'] === false
+        && $insMobile['request_device_label'] === 'Edge på Windows'
+        && $insMobile['control_code'] === $req2['verification_code']
+        && $insMobile2['status'] === 'pending',
+    'Cross-device: mobil utan initiator-cookie får requires_approval=true med enhetsnamn och kod utan att förbruka token'
+);
+
 $approveRes = Auth::approveMagicLink($tok2);
-$assert($approveRes['status'] === 'approved', 'approveMagicLink godkänner länk för originalenheten');
+$assert($approveRes['status'] === 'approved' && $approveRes['mode'] === 'approve_remote', 'approveMagicLink godkänner länk (mode=approve_remote) utan att starta session på mobilen');
+$assert(Auth::currentContext() === null, 'approveMagicLink skapar aldrig PHP-session på Enhet B (mobilen)');
+
+// Säkerhet: fel initiator-cookie avvisas vid polling
+$_COOKIE[Auth::LOGIN_CTX_COOKIE] = 'browser:' . bin2hex(random_bytes(32));
+$assertThrows(static fn () => Auth::pollMagicLinkLogin($req2['poll_token']), 'pollMagicLinkLogin nekar felaktig initiator-cookie (401)');
+
+// PC (Enhet A) pollar med rätt initiator-cookie -> authenticated
+$_COOKIE[Auth::LOGIN_CTX_COOKIE] = $pcCookie;
 $pollAuth = Auth::pollMagicLinkLogin($req2['poll_token']);
-$assert($pollAuth['status'] === 'authenticated' && ($pollAuth['user']['user_id'] ?? 0) === 1 && strlen((string) ($pollAuth['csrf_token'] ?? '')) === 64, 'pollMagicLinkLogin startar aktiv session på originalenheten efter godkännande');
+$assert($pollAuth['status'] === 'authenticated' && ($pollAuth['user']['user_id'] ?? 0) === 1 && strlen((string) ($pollAuth['csrf_token'] ?? '')) === 64, 'pollMagicLinkLogin startar aktiv session på Enhet A efter godkännande');
 Auth::logout();
+$_COOKIE = [];
 $assert(Auth::pollMagicLinkLogin($req2['poll_token'])['status'] === 'consumed', 'Samma poll_token kan inte logga in två gånger från annan session');
 
 // 6d. Desktop PWA (isStandalone = true) öppnad i vanlig webbläsarflik (viewerIsStandalone = false)
@@ -323,7 +365,10 @@ $mailCapturePwa = [];
 $reqPwa = Auth::requestMagicLink('janne@example.se', static function (string $to, string $name, string $url, string $code, string $dev, int $ttl) use (&$mailCapturePwa): void {
     $mailCapturePwa = compact('to', 'name', 'url', 'code', 'dev', 'ttl');
 }, true);
-$assert($reqPwa['requested_from_pwa'] === true && str_ends_with($reqPwa['device_name'], ' (app)'), 'requestMagicLink(isStandalone=true) märker begäran med requested_from_pwa och (app)');
+$assert(
+    $reqPwa['requested_from_pwa'] === true && $reqPwa['request_device_label'] === 'Min Ekonomi-appen på Windows',
+    'requestMagicLink(isStandalone=true) märker begäran med requested_from_pwa och Min Ekonomi-appen på Windows'
+);
 parse_str((string) parse_url((string) $mailCapturePwa['url'], PHP_URL_QUERY), $qPwa);
 $tokPwa = (string) ($qPwa['token'] ?? '');
 
@@ -337,15 +382,17 @@ $insBrowserTab = Auth::inspectMagicLink($tokPwa, false);
 $assert(
     $insBrowserTab['valid'] === true
         && $insBrowserTab['requested_from_pwa'] === true
+        && $insBrowserTab['requires_approval'] === true
         && ($insBrowserTab['same_browser_cookie'] ?? false) === true
         && $insBrowserTab['same_browser'] === false,
-    'Desktop PWA-länk öppnad i vanlig webbläsarflik stjäls inte automatiskt (same_browser=false trots delad cookie)'
+    'Desktop PWA-länk öppnad i vanlig webbläsarflik kräver 1-klicks godkännande (requires_approval=true trots delad cookie)'
 );
 
 $insInsidePwa = Auth::inspectMagicLink($tokPwa, true);
 $assert(
     $insInsidePwa['valid'] === true
         && $insInsidePwa['requested_from_pwa'] === true
+        && $insInsidePwa['requires_approval'] === false
         && $insInsidePwa['same_browser'] === true,
     'Desktop PWA-länk öppnad inne i PWA-appen får same_browser=true för direktinloggning'
 );
@@ -357,7 +404,8 @@ $assert($pollPwa['status'] === 'authenticated' && ($pollPwa['user']['user_id'] ?
 Auth::logout();
 $_COOKIE = [];
 
-// 6e. Utgången token nekas
+// 6e. Ogiltig poll_token & utgången token nekas
+$assertThrows(static fn () => Auth::pollMagicLinkLogin('invalid'), 'Ogiltig poll_token nekas');
 $expiredTok = bin2hex(random_bytes(32));
 $expiredPoll = bin2hex(random_bytes(32));
 $pdo->prepare("INSERT INTO login_tokens (user_id, email, token_hash, poll_token_hash, browser_cookie_hash, control_code, challenge_id, device_name, status, expires_at, created_at) VALUES (1, 'janne@example.se', :th, :ph, :ch, '42', 'cid_exp', 'Safari på iPhone', 'pending', :exp, :now)")

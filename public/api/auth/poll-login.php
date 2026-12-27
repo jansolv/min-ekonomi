@@ -24,7 +24,10 @@ if (!preg_match('/^[a-f0-9]{64}$/i', $rawPollToken)) {
 try {
     $result = Auth::pollMagicLinkLogin($rawPollToken);
 } catch (RuntimeException $e) {
-    Response::error($e->getMessage(), 400, 'POLL_FAILED');
+    $status = $e->getCode() === 401 ? 401 : 400;
+    Response::error($e->getMessage(), $status, $status === 401 ? 'POLL_UNAUTHORIZED' : 'POLL_FAILED');
+} catch (Throwable $e) {
+    Response::handleException($e);
 }
 
 Response::ok($result);

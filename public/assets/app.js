@@ -393,7 +393,7 @@ window.MinEkonomiApp = (() => {
         <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
           <div class="w-full max-w-md">
             <div class="mb-6 text-center">
-              <img src="/assets/icons/logo-mark.png?v=2.3.4" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
+              <img src="/assets/icons/logo-mark.png?v=2.3.5" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
               <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Min Ekonomi</h1>
             </div>
             <div class="rounded-xl border border-slate-200 bg-white p-7">
@@ -592,8 +592,8 @@ window.MinEkonomiApp = (() => {
             finishAuthenticatedLogin(d.user, d.csrf_token);
             return;
           }
-          if (d.status === 'consumed') {
-            showPollMessage('Inloggningen slutfördes på den andra enheten. Begär en ny länk för att logga in här.');
+          if (d.status === 'completed_elsewhere' || d.status === 'consumed') {
+            showPollMessage(d.message || 'Inloggningen slutfördes på den andra enheten. Begär en ny länk för att logga in här.');
             return;
           }
           if (d.status === 'expired') {
@@ -673,8 +673,15 @@ window.MinEkonomiApp = (() => {
 
       let check;
       try {
-        const viewerStandalone = isStandalonePwa() ? '1' : '0';
-        const res = await apiFetch(`/api/auth/verify-link.php?token=${encodeURIComponent(token)}&is_standalone=${viewerStandalone}`);
+        const viewerStandalone = isStandalonePwa();
+        const res = await apiFetch('/api/auth/verify-inspect.php', {
+          method: 'POST',
+          body: {
+            token,
+            is_standalone: viewerStandalone,
+            client_mode: viewerStandalone ? 'pwa' : 'browser',
+          },
+        });
         check = res.data || {};
       } catch (err) {
         renderFrame(`
@@ -712,9 +719,9 @@ window.MinEkonomiApp = (() => {
           </div>
         `);
         try {
-          const res = await apiFetch('/api/auth/verify-link.php', {
+          const res = await apiFetch('/api/auth/verify.php', {
             method: 'POST',
-            body: { token, action: 'login_here' },
+            body: { token, mode: 'login_here' },
           });
           state.authenticated = true;
           state.user = res.data.user;
@@ -738,53 +745,44 @@ window.MinEkonomiApp = (() => {
         }
       };
 
-      // Samma webbläsare (HttpOnly-cookie matchar) -> logga in automatiskt via POST (inget kodsteg)
-      if (check.same_browser) {
+      // Samma webbläsare (initiator-cookie matchar och inte PWA öppnad i vanlig flik) -> logga in direkt
+      if (!check.requires_approval && check.same_browser) {
         await completeHere();
         return;
       }
 
-      // Annan enhet (Cross-Device) eller Desktop PWA öppnad i vanlig webbläsarflik
-      const deviceName = check.device_name || 'Okänd enhet';
-      const verificationCode = String(check.verification_code || '');
+      // Annan enhet (Cross-Device) eller Desktop PWA öppnad i vanlig webbläsarflik -> 1-klicks godkännande
+      const deviceName = check.request_device_label || check.device_name || 'Okänd enhet';
+      const verificationCode = String(check.control_code || check.verification_code || '');
       const requestedFromPwa = Boolean(check.requested_from_pwa);
-      const approveTitle = requestedFromPwa
-        ? 'Godkänn inloggning i Min Ekonomi-appen'
-        : `Godkänn inloggning för ${deviceName}`;
-      const approveDesc = requestedFromPwa
-        ? `Stämmer kontrollkoden ${verificationCode} med koden som visas i Min Ekonomi-appen?`
-        : `Stämmer kontrollkoden ${verificationCode} med koden som visas på den andra enheten?`;
-      const hereBtnLabel = requestedFromPwa
-        ? 'Öppna i webbläsaren istället'
-        : 'Öppna Min Ekonomi här istället';
 
       renderFrame(`
         <div class="space-y-5">
           <div>
-            <h2 class="text-lg font-semibold text-slate-900">${escapeHtml(approveTitle)}</h2>
-            <p class="mt-1 text-sm text-slate-600">${escapeHtml(approveDesc)}</p>
+            <h2 class="text-lg font-semibold text-slate-900">Godkänn inloggning</h2>
+            <p class="mt-1 text-sm text-slate-600">En inloggning begärdes från <strong>${escapeHtml(deviceName)}</strong>.</p>
           </div>
 
           <div class="rounded-xl border border-teal-200 bg-teal-50/70 p-4 text-center" aria-label="Kontrollkod ${escapeHtml(verificationCode)}">
             <div class="text-xs font-semibold uppercase tracking-wider text-teal-700">KONTROLLKOD</div>
             <div class="mt-1 text-4xl font-bold tracking-[0.16em] text-slate-900 tabular-nums">${escapeHtml(verificationCode)}</div>
-            <p class="mt-1.5 text-xs text-slate-600">Begärd från: <strong>${escapeHtml(deviceName)}</strong></p>
+            <p class="mt-1.5 text-xs text-slate-600">Kontrollera att koden stämmer med skärmen där du loggar in.</p>
           </div>
 
           <div class="space-y-2.5">
             <button
               type="button"
               id="approve-cross-device-btn"
-              class="min-h-[44px] w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800"
+              class="min-h-[48px] w-full rounded-lg bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800"
             >
               Godkänn inloggning
             </button>
             <button
               type="button"
               id="login-here-instead-btn"
-              class="min-h-[44px] w-full rounded-lg px-4 py-2 text-sm font-medium text-teal-700 hover:bg-teal-50"
+              class="min-h-[44px] w-full rounded-lg px-4 py-2 text-xs font-medium text-slate-500 hover:bg-slate-50 hover:text-teal-700"
             >
-              ${escapeHtml(hereBtnLabel)}
+              Logga in på den här enheten istället
             </button>
           </div>
         </div>
@@ -798,19 +796,20 @@ window.MinEkonomiApp = (() => {
         if (hereBtn) hereBtn.disabled = true;
         approveBtn.textContent = 'Godkänner…';
         try {
-          const res = await apiFetch('/api/auth/verify-link.php', {
+          const res = await apiFetch('/api/auth/verify.php', {
             method: 'POST',
-            body: { token, action: 'approve' },
+            body: { token, mode: 'approve_remote' },
           });
           notifyAuthSync('magic_link_approved');
 
+          const alreadyAuthHere = Boolean(state.authenticated);
           if (requestedFromPwa) {
             renderFrame(`
               <div class="space-y-4 text-center py-2">
                 <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50 text-xl font-bold text-emerald-700 border border-emerald-200">✓</div>
-                <h2 class="text-lg font-semibold text-slate-900">Inloggningen är godkänd!</h2>
-                <p class="text-sm text-slate-600">Inloggningen är godkänd! Du kan stänga denna flik och återgå till Min Ekonomi-appen.</p>
-                <div class="pt-1">
+                <h2 class="text-lg font-semibold text-slate-900">✓ Inloggningen är godkänd!</h2>
+                <p class="text-sm text-slate-600">Du kan nu stänga det här fönstret och återgå till Min Ekonomi-appen.</p>
+                <div class="pt-1 space-y-1.5">
                   <button
                     type="button"
                     id="open-in-browser-after-approve-btn"
@@ -851,10 +850,11 @@ window.MinEkonomiApp = (() => {
             });
           } else {
             renderFrame(`
-              <div class="space-y-3 text-center py-2">
+              <div class="space-y-4 text-center py-2">
                 <div class="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-emerald-50 text-xl font-bold text-emerald-700 border border-emerald-200">✓</div>
-                <h2 class="text-lg font-semibold text-slate-900">Inloggning godkänd</h2>
-                <p class="text-sm text-slate-600">${escapeHtml(res.data?.message || `Inloggningen på ${deviceName} har godkänts. Du kan nu stänga denna flik.`)}</p>
+                <h2 class="text-lg font-semibold text-slate-900">✓ Inloggningen är godkänd!</h2>
+                <p class="text-sm text-slate-600">${escapeHtml(res.data?.message || 'Du kan nu stänga det här fönstret och återgå till den andra enheten.')}</p>
+                ${alreadyAuthHere ? '<a href="/" data-spa-link class="mt-2 inline-flex min-h-[42px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-4 text-xs font-semibold text-teal-800 hover:bg-slate-100">Tillbaka till Min Ekonomi</a>' : ''}
               </div>
             `);
           }
@@ -889,7 +889,7 @@ window.MinEkonomiApp = (() => {
       <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
         <div class="w-full max-w-md">
           <div class="mb-6 text-center">
-            <img src="/assets/icons/logo-mark.png?v=2.3.4" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
+            <img src="/assets/icons/logo-mark.png?v=2.3.5" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
             <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Min Ekonomi</h1>
             <p class="mt-1 text-sm text-slate-600">Familjeinbjudan</p>
           </div>
@@ -1130,7 +1130,7 @@ window.MinEkonomiApp = (() => {
         }">
           <div class="flex h-14 items-center justify-between border-b border-slate-200 px-3.5">
             <a href="/" data-spa-link class="flex items-center gap-2.5 overflow-hidden">
-              <img src="/assets/icons/logo-mark.png?v=2.3.4" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">
+              <img src="/assets/icons/logo-mark.png?v=2.3.5" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">
               <span class="brand-text truncate text-sm font-semibold tracking-tight text-slate-900">Min Ekonomi</span>
             </a>
             <button
@@ -1418,6 +1418,12 @@ window.MinEkonomiApp = (() => {
 
     if (path === '/invite') {
       renderInviteView();
+      return;
+    }
+
+    // Tillåt alltid 1-klicks cross-device-godkännande även om Enhet B (t.ex. mobilen) redan är inloggad
+    if (path === '/login/verify' && new URLSearchParams(window.location.search).get('token')) {
+      renderLoginView();
       return;
     }
 

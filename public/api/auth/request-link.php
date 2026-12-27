@@ -28,14 +28,18 @@ try {
 } catch (RuntimeException $e) {
     $status = $e->getCode() === 429 ? 429 : 400;
     Response::error($e->getMessage(), $status, $status === 429 ? 'RATE_LIMITED' : 'MAGIC_LINK_ERROR');
+} catch (Throwable $e) {
+    Response::handleException($e);
 }
 
 Response::ok([
-    'message'            => 'Om e-postadressen är registrerad har vi skickat en inloggningslänk. Kontrollera din inkorg.',
-    'poll_token'         => $result['poll_token'],
-    'verification_code'  => $result['verification_code'],
-    'device_name'        => $result['device_name'],
-    'requested_from_pwa' => $result['requested_from_pwa'],
-    'expires_in'         => $result['expires_in'],
-    'ttl_minutes'        => $result['ttl_minutes'],
+    'message'              => 'Om e-postadressen är registrerad har vi skickat en inloggningslänk. Kontrollera din inkorg.',
+    'poll_token'           => $result['poll_token'],
+    'control_code'         => $result['control_code'],
+    'verification_code'    => $result['verification_code'],
+    'request_device_label' => $result['request_device_label'],
+    'device_name'          => $result['device_name'],
+    'requested_from_pwa'   => $result['requested_from_pwa'],
+    'expires_in'           => $result['expires_in'],
+    'ttl_minutes'          => $result['ttl_minutes'],
 ]);
