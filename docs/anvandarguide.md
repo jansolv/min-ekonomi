@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.31)
+# Användarguide: Min Ekonomi (v1.32)
 
-> **Version:** v1.31 | **Senast uppdaterad:** 2026-12-27
+> **Version:** v1.32 | **Senast uppdaterad:** 2026-12-27
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -19,7 +19,7 @@
      - **Annan enhet eller installerad Desktop PWA:** Jämför att den 2-siffriga koden stämmer och tryck på **Godkänn inloggning** — originalenheten eller app-fönstret loggas då in automatiskt utan att du behöver skriva in någon kod. (Vill du istället fortsätta i den webbläsare där länken öppnades väljer du *Öppna i webbläsaren istället* / *Öppna Min Ekonomi här istället*.)
 - **Mobilvy & installera som app (PWA — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - På skärmar under 768 px (eller via `?view=mobile` på PC) visas automatiskt mobilvyn med 4 bottenflikar: **Översikt** (månadsstatus, `Inkl. bostad/lån`, `Inkl. pension` & kontosaldon), **Granska** (svep höger för godkänn, vänster för byt kategori), **Ladda upp** (välj skärmdump/fil eller fota kvitto direkt med kameran) och **Chatt** (fullhöjd AI-chatt med historik).
-  - Öppna toppmenyn (☰) för att nå **Investeringar**, **Pensionssparande**, **Nyheter & Veckobrev**, **Sessionstimeout** och **Logga ut**.
+  - Öppna toppmenyn (☰) för att nå **Investeringar** (mobilanpassad med 2×2 nyckeltal, periodfilter `1V`/`1M`/`YTD`/`1Å`/`Alla`, kortbaserad innehavslista med värderingsmätare och bolagsvy med *Fråga AI om detta bolag*), **Pensionssparande**, **Nyheter & Veckobrev**, **Sessionstimeout** och **Logga ut**.
   - På **iPhone (Safari):** tryck på *Dela* → *Lägg till på hemskärmen*. På **Android (Chrome):** välj *Installera app* / *Lägg till på startskärmen*.
 - **Sessionstimeout & Utloggning (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Klicka på ditt namn uppe till höger i toppbaren (eller gå till **Inställningar** `/admin`) för att ställa in din personliga **inaktivitetstimeout** mellan **15 och 480 minuter** (standard: 120 minuter).
@@ -252,3 +252,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.29 | 2026-12-26 | Uppdaterade Avsnitt 1 (**v2.3.1**): 3-stegs Magic Link-flöde som matchar Min Lista med visuell 2-siffrig kontrollkod, polling-vänteskärm och godkännande från annan enhet (utan manuell kodinmatning). |
 | v1.30 | 2026-12-26 | Dokumenterade fristående SQL-seedning (`database/seed_demo_family.sql`) och rensning (`database/cleanup_demo_family.sql`) av **Familjen Demo** för phpMyAdmin i Avsnitt 9 (**v2.3.2**). |
 | v1.31 | 2026-12-27 | Uppdaterade Avsnitt 1 (**v2.3.3**): inloggning från installerad **Desktop PWA** godkänns nu säkert när mejllänken öppnas i en vanlig webbläsarflik och synkar automatiskt in app-fönstret. |
+| v1.32 | 2026-12-27 | Uppdaterade Avsnitt 1 (**v2.3.4**): rättade mobilens *Månadens kategoristatus* (`actual_period`/`budget_period`), visade fullständig transaktionsbeskrivning på granskningskortet (`description_clean`/`ai_suggestion`/`is_ambiguous`) samt mobilanpassade `/investments` och `/investments/asset/{id}` (plus `/news` veckobrevs-KPI). |

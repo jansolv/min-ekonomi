@@ -265,8 +265,8 @@ $assert(str_contains($indexHtml, 'viewport-fit=cover'), 'index.html innehåller 
 $assert(str_contains($indexHtml, 'rel="manifest" href="/manifest.webmanifest"'), 'index.html länkar manifest.webmanifest');
 $assert(str_contains($indexHtml, 'apple-touch-icon.png'), 'index.html länkar apple-touch-icon.png');
 $assert(str_contains($indexHtml, 'favicon.ico') && str_contains($indexHtml, 'favicon-32x32.png') && str_contains($indexHtml, 'favicon-16x16.png'), 'index.html länkar alla favikoner');
-$assert(str_contains($indexHtml, '/assets/mobile.js?v=2.3.3'), 'index.html laddar mobile.js?v=2.3.3');
-$assert(str_contains($indexHtml, '/assets/app.js?v=2.3.3'), 'index.html laddar app.js?v=2.3.3');
+$assert(str_contains($indexHtml, '/assets/mobile.js?v=2.3.4'), 'index.html laddar mobile.js?v=2.3.4');
+$assert(str_contains($indexHtml, '/assets/app.js?v=2.3.4'), 'index.html laddar app.js?v=2.3.4');
 
 // -----------------------------------------------------------------------------
 // 3. Service Worker & Säkerhetsskydd
@@ -274,7 +274,7 @@ $assert(str_contains($indexHtml, '/assets/app.js?v=2.3.3'), 'index.html laddar a
 $swPath = $root . '/public/sw.js';
 $assert(is_file($swPath), 'public/sw.js existerar');
 $swSrc = (string) file_get_contents($swPath);
-$assert(str_contains($swSrc, "min-ekonomi-static-v2.3.3"), 'sw.js cache-namn är kopplat till v2.3.3');
+$assert(str_contains($swSrc, "min-ekonomi-static-v2.3.4"), 'sw.js cache-namn är kopplat till v2.3.4');
 $assert(str_contains($swSrc, "'/api/'"), 'sw.js blockerar /api/*');
 $assert(str_contains($swSrc, 'login|invite|auth'), 'sw.js blockerar /login, /invite och /auth');
 $assert(str_contains($swSrc, "req.method !== 'GET'"), 'sw.js släpper förbi icke-GET-anrop');
@@ -311,8 +311,38 @@ $assert(
 $chatSrc = (string) file_get_contents($root . '/public/assets/chat.js');
 $assert(str_contains($chatSrc, 'mountMobile') && str_contains($chatSrc, 'clearState'), 'chat.js exponerar mountMobile och clearState');
 
+$dashSvcSrc = (string) file_get_contents($root . '/src/Services/Dashboard/DashboardAnalyticsService.php');
+$assert(
+    str_contains($dashSvcSrc, "'actual_period'") && str_contains($dashSvcSrc, "'budget_period'") && str_contains($dashSvcSrc, "'subcategories'")
+        && str_contains($mobileSrc, 'g.actual_period') && str_contains($mobileSrc, 'g.budget_period')
+        && str_contains($mobileSrc, 'g.status_tone') && str_contains($mobileSrc, 'g.subcategories'),
+    'mobile.js läser exakt samma kategoristatus-nycklar som DashboardAnalyticsService returnerar'
+);
+
+$txSvcSrc = (string) file_get_contents($root . '/src/Services/Transactions/TransactionService.php');
+$assert(
+    str_contains($txSvcSrc, "'description_clean'") && str_contains($txSvcSrc, "'ai_suggestion'")
+        && str_contains($txSvcSrc, "'is_ambiguous'") && str_contains($txSvcSrc, "'categorization_source'")
+        && str_contains($mobileSrc, 'description_clean') && str_contains($mobileSrc, 'ai_suggestion')
+        && str_contains($mobileSrc, 'is_ambiguous') && str_contains($mobileSrc, 'categorization_source'),
+    'mobile.js läser exakt beskrivning och AI-metadata från TransactionService på granskningskortet'
+);
+
+$invSrc = (string) file_get_contents($root . '/public/assets/investments.js');
+$assert(
+    str_contains($invSrc, 'renderMobileOverview') && str_contains($invSrc, 'renderMobileAssetDetail')
+        && str_contains($invSrc, 'isMobileMode') && str_contains($invSrc, 'data-inv-period')
+        && str_contains($invSrc, 'slicePerformanceSeries'),
+    'investments.js har mobilanpassad kortlayout för både /investments och /investments/asset/{id}'
+);
+
+$assert(
+    str_contains($appSrc, 'openChatWithContext') && str_contains($mobileSrc, 'openChatWithContext'),
+    'app.js och mobile.js överlämnar bolagsfokus till mobilchatten på < 768px'
+);
+
 $stylesSrc = (string) file_get_contents($root . '/public/assets/styles.css');
-$assert(str_contains($stylesSrc, 'safe-area-inset-bottom') && str_contains($stylesSrc, 'font-size: 16px'), 'styles.css har safe-area-insets och 16px input-skydd mot iOS-zoom');
+$assert(str_contains($stylesSrc, 'safe-area-inset-bottom') && str_contains($stylesSrc, 'font-size: 16px') && str_contains($stylesSrc, '.no-scrollbar'), 'styles.css har safe-area-insets, 16px input-skydd och .no-scrollbar');
 
 echo "\nResultat: {$passed} godkända, {$failed} misslyckade.\n";
 exit($failed > 0 ? 1 : 0);

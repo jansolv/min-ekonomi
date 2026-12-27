@@ -393,7 +393,7 @@ window.MinEkonomiApp = (() => {
         <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
           <div class="w-full max-w-md">
             <div class="mb-6 text-center">
-              <img src="/assets/icons/logo-mark.png?v=2.3.3" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
+              <img src="/assets/icons/logo-mark.png?v=2.3.4" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
               <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Min Ekonomi</h1>
             </div>
             <div class="rounded-xl border border-slate-200 bg-white p-7">
@@ -889,7 +889,7 @@ window.MinEkonomiApp = (() => {
       <div class="flex min-h-screen flex-col items-center justify-center bg-slate-50 px-4 py-12">
         <div class="w-full max-w-md">
           <div class="mb-6 text-center">
-            <img src="/assets/icons/logo-mark.png?v=2.3.3" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
+            <img src="/assets/icons/logo-mark.png?v=2.3.4" alt="Min Ekonomi" class="mx-auto mb-3 h-14 w-14 rounded-2xl object-contain">
             <h1 class="text-2xl font-semibold tracking-tight text-slate-900">Min Ekonomi</h1>
             <p class="mt-1 text-sm text-slate-600">Familjeinbjudan</p>
           </div>
@@ -1130,7 +1130,7 @@ window.MinEkonomiApp = (() => {
         }">
           <div class="flex h-14 items-center justify-between border-b border-slate-200 px-3.5">
             <a href="/" data-spa-link class="flex items-center gap-2.5 overflow-hidden">
-              <img src="/assets/icons/logo-mark.png?v=2.3.3" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">
+              <img src="/assets/icons/logo-mark.png?v=2.3.4" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">
               <span class="brand-text truncate text-sm font-semibold tracking-tight text-slate-900">Min Ekonomi</span>
             </a>
             <button
@@ -1524,6 +1524,10 @@ window.MinEkonomiApp = (() => {
   function openChatDrawer(options = {}) {
     if (!state.user?.active_family_id) {
       toast('Välj en aktiv familj för att använda AI-chatten.', 'info');
+      return;
+    }
+    if (isMobileMode() && window.MinEkonomiMobile?.openChatWithContext) {
+      window.MinEkonomiMobile.openChatWithContext(options || {});
       return;
     }
     const overlay = document.getElementById('chat-drawer-overlay');

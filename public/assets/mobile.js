@@ -65,7 +65,10 @@ window.MinEkonomiMobile = (function () {
     uploadMembers: [],
     gateSession: null, // { staging_token, data, rows, accountDecisions, defaultAccountId, invertSign, snapshotDate, sourceName, targetDomain }
     uploadPreviewBusy: false,
-    uploadCommitBusy: false
+    uploadCommitBusy: false,
+
+    // Kontextöverlämning till mobilchatten (t.ex. från "Fråga AI om detta bolag")
+    pendingChatContext: null
   };
 
   function app() {
@@ -111,6 +114,69 @@ window.MinEkonomiMobile = (function () {
   function numVal(v) {
     var n = Number.parseFloat(String(v === null || v === undefined ? '0' : v));
     return Number.isFinite(n) ? n : 0;
+  }
+
+  function txDescription(tx) {
+    if (!tx) return 'Transaktion';
+    var keys = ['description_clean', 'description', 'clean_description', 'merchant_name', 'raw_description', 'bank_text'];
+    for (var i = 0; i < keys.length; i++) {
+      var val = tx[keys[i]];
+      if (val !== null && val !== undefined && String(val).trim() !== '') {
+        return String(val).trim();
+      }
+    }
+    return 'Transaktion';
+  }
+
+  function txSecondaryRaw(tx, primary) {
+    if (!tx) return '';
+    var p = String(primary || '').trim().toLowerCase();
+    var keys = ['raw_description', 'bank_text', 'memo', 'extraordinary_note'];
+    for (var i = 0; i < keys.length; i++) {
+      var val = tx[keys[i]];
+      if (val !== null && val !== undefined) {
+        var s = String(val).trim();
+        if (s !== '' && s.toLowerCase() !== p) {
+          return s;
+        }
+      }
+    }
+    return '';
+  }
+
+  function txCategoryLabel(tx) {
+    if (!tx) return 'Okategoriserad';
+    if (tx.category_name) {
+      var grp = tx.group_name || tx.category_group_name || '';
+      return (grp ? grp + ' › ' : '') + tx.category_name;
+    }
+    if (tx.ai_suggestion && tx.ai_suggestion.category_name) {
+      return tx.ai_suggestion.category_name;
+    }
+    return 'Okategoriserad';
+  }
+
+  function txEffectiveCategoryId(tx) {
+    if (!tx) return null;
+    if (tx.category_id) return Number(tx.category_id);
+    if (tx.ai_suggestion && tx.ai_suggestion.suggested_category_id) {
+      return Number(tx.ai_suggestion.suggested_category_id);
+    }
+    return null;
+  }
+
+  function statusToneBarClass(tone, role, overBudget, pct) {
+    if (tone === 'unfavorable' || overBudget) return 'bg-rose-500';
+    if (tone === 'warning') return 'bg-amber-500';
+    if (tone === 'favorable') return role === 'INCOME' ? 'bg-teal-600' : 'bg-emerald-500';
+    if (role === 'INCOME') return 'bg-teal-600';
+    return pct >= 90 ? 'bg-amber-500' : 'bg-emerald-500';
+  }
+
+  function formatSignedKr(value, decimals) {
+    var n = numVal(value);
+    if (n === 0) return formatKr(0, decimals);
+    return (n > 0 ? '+' : '') + formatKr(n, decimals);
   }
 
   function activeTabKey(path) {
@@ -291,7 +357,7 @@ window.MinEkonomiMobile = (function () {
       + '<header class="mobile-topbar sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur">'
       + '<div class="flex h-14 items-center justify-between px-3.5">'
       + '<a href="/" data-spa-link class="flex items-center gap-2.5 min-w-0">'
-      + '<img src="/assets/icons/logo-mark.png?v=2.3.1" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">'
+      + '<img src="/assets/icons/logo-mark.png?v=2.3.4" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">'
       + '<span class="truncate text-base font-semibold tracking-tight text-slate-900">' + esc(title) + '</span>'
       + '</a>'
       + '<button type="button" id="mobile-menu-btn" aria-label="Meny" class="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700">'
@@ -426,7 +492,7 @@ window.MinEkonomiMobile = (function () {
   }
 
   function openSubcatTransactions(catId, title) {
-    state.subcatSheet = { title: title, loading: true, transactions: [] };
+    state.subcatSheet = { catId: Number(catId), title: title, loading: true, transactions: [] };
     renderOverview();
 
     var qs = new URLSearchParams({
@@ -434,11 +500,12 @@ window.MinEkonomiMobile = (function () {
       year: String(state.overviewYear),
       month: String(state.overviewMonth),
       category_id: String(catId),
+      include_extraordinary: '0',
       per_page: '50'
     });
     app().apiFetch('/api/transactions/index.php?' + qs.toString()).then(function (res) {
       var list = (res.data && Array.isArray(res.data.transactions)) ? res.data.transactions : [];
-      state.subcatSheet = { title: title, loading: false, transactions: list };
+      state.subcatSheet = { catId: Number(catId), title: title, loading: false, transactions: list };
       if (state.activePath === '/') renderOverview();
     }).catch(function (err) {
       state.subcatSheet = null;
@@ -458,14 +525,30 @@ window.MinEkonomiMobile = (function () {
     } else {
       for (var i = 0; i < s.transactions.length; i++) {
         var tx = s.transactions[i];
-        var amt = numVal(tx.amount_sek);
+        var displayAmt = numVal(tx.amount_sek);
+        var splitNote = '';
+        if (tx.is_split && Array.isArray(tx.splits) && tx.splits.length > 0 && s.catId) {
+          var splitSum = 0;
+          var matchedSplit = false;
+          for (var sp = 0; sp < tx.splits.length; sp++) {
+            if (Number(tx.splits[sp].category_id) === Number(s.catId)) {
+              splitSum += numVal(tx.splits[sp].amount_sek);
+              matchedSplit = true;
+            }
+          }
+          if (matchedSplit) {
+            splitNote = '<div class="text-[11px] text-teal-700 tabular-nums">✂ Del av splitt (totalt ' + formatKr(tx.amount_sek, 2) + ')</div>';
+            displayAmt = splitSum;
+          }
+        }
         content += '<div class="flex items-center justify-between gap-3 px-4 py-3">'
           + '<div class="min-w-0">'
-          + '<div class="truncate text-sm font-medium text-slate-900">' + esc(tx.description || tx.merchant_name || 'Transaktion') + '</div>'
+          + '<div class="break-words text-sm font-medium text-slate-900">' + esc(txDescription(tx)) + '</div>'
           + '<div class="text-xs text-slate-500 tabular-nums">' + esc(tx.booking_date || '') + (tx.account_display_name ? ' · ' + esc(tx.account_display_name) : '') + '</div>'
+          + splitNote
           + '</div>'
-          + '<div class="shrink-0 text-right text-sm font-semibold tabular-nums ' + (amt < 0 ? 'text-rose-700' : 'text-emerald-700') + '">'
-          + formatKr(tx.amount_sek, 2) + '</div></div>';
+          + '<div class="shrink-0 text-right text-sm font-semibold tabular-nums ' + (displayAmt < 0 ? 'text-rose-700' : 'text-emerald-700') + '">'
+          + formatKr(displayAmt, 2) + '</div></div>';
       }
     }
 
@@ -510,12 +593,15 @@ window.MinEkonomiMobile = (function () {
     var kpis = d.kpis || {};
     var inc = kpis.income || {};
     var exp = kpis.expenses || {};
+    var sav = kpis.savings_rate || {};
     var nw = kpis.net_worth || {};
-    var resultSek = numVal(inc.actual_sek) - numVal(exp.actual_sek);
+    var resultSek = sav.net_result_period_sek !== undefined
+      ? numVal(sav.net_result_period_sek)
+      : (numVal(inc.actual_sek) - numVal(exp.actual_sek));
     var expBud = numVal(exp.budget_sek);
     var expAct = numVal(exp.actual_sek);
     var expPct = expBud > 0 ? Math.min(100, Math.round((Math.abs(expAct) / Math.abs(expBud)) * 100)) : 0;
-    var expBarCls = expPct > 100 || !exp.favorable ? (expBud > 0 && Math.abs(expAct) > Math.abs(expBud) ? 'bg-rose-500' : 'bg-emerald-500') : (expPct >= 90 ? 'bg-amber-500' : 'bg-emerald-500');
+    var expBarCls = (expBud > 0 && Math.abs(expAct) > Math.abs(expBud)) ? 'bg-rose-500' : (expPct >= 90 ? 'bg-amber-500' : 'bg-emerald-500');
 
     // Att göra-remsa
     var actionItems = Array.isArray(d.action_items) ? d.action_items : [];
@@ -545,31 +631,47 @@ window.MinEkonomiMobile = (function () {
         var g = groups[gi];
         var gId = Number(g.group_id || g.id || 0);
         var expanded = Boolean(state.expandedGroupIds[gId]);
-        var gAct = numVal(g.actual_period_sek !== undefined ? g.actual_period_sek : g.actual_sek);
-        var gBud = numVal(g.budget_period_sek !== undefined ? g.budget_period_sek : g.budget_sek);
-        var gPct = gBud !== 0 ? Math.min(100, Math.round((Math.abs(gAct) / Math.abs(gBud)) * 100)) : 0;
-        var isInc = String(g.flow_type || '') === 'INCOME';
+        var gAct = numVal(g.actual_period !== undefined ? g.actual_period : (g.actual_period_sek !== undefined ? g.actual_period_sek : g.actual_sek));
+        var gBud = numVal(g.budget_period !== undefined ? g.budget_period : (g.budget_period_sek !== undefined ? g.budget_period_sek : g.budget_sek));
+        var gRole = String(g.role || g.flow_type || 'EXPENSE');
+        var isInc = gRole === 'INCOME';
         var overBud = !isInc && gBud > 0 && Math.abs(gAct) > Math.abs(gBud);
-        var gBar = overBud ? 'bg-rose-500' : (isInc ? 'bg-teal-600' : (gPct >= 90 ? 'bg-amber-500' : 'bg-emerald-500'));
+        var gUtilRaw = g.utilization_pct;
+        var gPct = (gUtilRaw !== null && gUtilRaw !== undefined && gUtilRaw !== '')
+          ? Math.max(0, Math.min(100, Math.round(numVal(gUtilRaw))))
+          : (gBud !== 0 ? Math.min(100, Math.round((Math.abs(gAct) / Math.abs(gBud)) * 100)) : 0);
+        var gPctLabel = (gUtilRaw !== null && gUtilRaw !== undefined && gUtilRaw !== '')
+          ? (Math.round(numVal(gUtilRaw)) + ' %')
+          : (gBud !== 0 ? (gPct + ' %') : '—');
+        var gTone = String(g.status_tone || '');
+        var gBar = statusToneBarClass(gTone, gRole, overBud, gPct);
+        var gVarHtml = (g.variance_kr !== null && g.variance_kr !== undefined && gBud !== 0)
+          ? ' · Avv. ' + formatSignedKr(g.variance_kr, 0)
+          : '';
 
         var subHtml = '';
         if (expanded) {
-          var subs = Array.isArray(g.categories) ? g.categories : (Array.isArray(g.subcategories) ? g.subcategories : []);
+          var subs = Array.isArray(g.subcategories) ? g.subcategories : (Array.isArray(g.categories) ? g.categories : []);
           for (var si = 0; si < subs.length; si++) {
             var sc = subs[si];
             var scId = Number(sc.category_id || sc.id || 0);
-            var scAct = numVal(sc.actual_period_sek !== undefined ? sc.actual_period_sek : sc.actual_sek);
-            var scBud = numVal(sc.budget_period_sek !== undefined ? sc.budget_period_sek : sc.budget_sek);
-            var scPct = scBud !== 0 ? Math.min(100, Math.round((Math.abs(scAct) / Math.abs(scBud)) * 100)) : 0;
+            var scAct = numVal(sc.actual_period !== undefined ? sc.actual_period : (sc.actual_period_sek !== undefined ? sc.actual_period_sek : sc.actual_sek));
+            var scBud = numVal(sc.budget_period !== undefined ? sc.budget_period : (sc.budget_period_sek !== undefined ? sc.budget_period_sek : sc.budget_sek));
             var scOver = !isInc && scBud > 0 && Math.abs(scAct) > Math.abs(scBud);
+            var scUtilRaw = sc.utilization_pct;
+            var scPct = (scUtilRaw !== null && scUtilRaw !== undefined && scUtilRaw !== '')
+              ? Math.max(0, Math.min(100, Math.round(numVal(scUtilRaw))))
+              : (scBud !== 0 ? Math.min(100, Math.round((Math.abs(scAct) / Math.abs(scBud)) * 100)) : 0);
+            var scTone = String(sc.status_tone || '');
+            var scBar = statusToneBarClass(scTone, gRole, scOver, scPct);
             subHtml += '<button type="button" data-mobile-subcat="' + scId + '" data-mobile-subcat-name="' + esc(sc.name || '') + '" '
               + 'class="w-full min-h-[48px] border-t border-slate-100 bg-slate-50/70 px-4 py-2.5 text-left">'
               + '<div class="flex items-center justify-between gap-2 text-xs">'
               + '<span class="truncate font-medium text-slate-700">' + esc(sc.name || '') + '</span>'
-              + '<span class="shrink-0 tabular-nums font-semibold ' + (scOver ? 'text-rose-700' : 'text-slate-800') + '">'
+              + '<span class="shrink-0 tabular-nums font-semibold ' + (scTone === 'unfavorable' || scOver ? 'text-rose-700' : 'text-slate-800') + '">'
               + formatKr(scAct, 0) + ' <span class="font-normal text-slate-400">/ ' + formatKr(scBud, 0) + '</span></span></div>'
               + '<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">'
-              + '<div class="h-full rounded-full ' + (scOver ? 'bg-rose-500' : 'bg-teal-600') + '" style="width:' + scPct + '%"></div></div>'
+              + '<div class="h-full rounded-full ' + scBar + '" style="width:' + scPct + '%"></div></div>'
               + '</button>';
           }
         }
@@ -580,11 +682,11 @@ window.MinEkonomiMobile = (function () {
           + '<span class="flex items-center gap-1.5 min-w-0 text-sm font-semibold text-slate-900">'
           + '<span class="text-slate-400 text-xs">' + (expanded ? '▾' : '▸') + '</span>'
           + '<span class="truncate">' + esc(g.name || g.group_name || '') + '</span></span>'
-          + '<span class="shrink-0 text-right text-sm font-semibold tabular-nums ' + (overBud ? 'text-rose-700' : 'text-slate-900') + '">'
+          + '<span class="shrink-0 text-right text-sm font-semibold tabular-nums ' + (gTone === 'unfavorable' || overBud ? 'text-rose-700' : 'text-slate-900') + '">'
           + formatKr(gAct, 0) + '</span></div>'
-          + '<div class="mt-1 flex items-center justify-between text-[11px] text-slate-500 tabular-nums">'
-          + '<span>Budget: ' + formatKr(gBud, 0) + '</span>'
-          + '<span>' + (gBud !== 0 ? (gPct + ' %') : '—') + '</span></div>'
+          + '<div class="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500 tabular-nums">'
+          + '<span class="truncate">Budget: ' + formatKr(gBud, 0) + gVarHtml + '</span>'
+          + '<span class="shrink-0">' + gPctLabel + '</span></div>'
           + '<div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">'
           + '<div class="h-full rounded-full ' + gBar + '" style="width:' + gPct + '%"></div></div>'
           + '</button>'
@@ -668,7 +770,8 @@ window.MinEkonomiMobile = (function () {
       + '<div class="rounded-2xl border border-slate-200 bg-white p-3.5">'
       + '<div class="text-[11px] font-medium text-slate-500">Nettoförmögenhet</div>'
       + '<div class="mt-1 text-lg font-bold tabular-nums text-slate-900">' + formatKr(nw.net_worth_sek, 0) + '</div>'
-      + '<div class="mt-0.5 text-[11px] text-slate-500 tabular-nums">Inv: ' + formatKr(nw.investments_sek, 0) + '</div></div>'
+      + '<div class="mt-0.5 text-[11px] text-slate-500 tabular-nums">Inv: ' + formatKr(nw.investments_sek, 0)
+      + (state.includePension && numVal(nw.pension_sek) > 0 ? ' · Pen: ' + formatKr(nw.pension_sek, 0) : '') + '</div></div>'
       + '</div>'
 
       // Att göra-remsa
@@ -794,13 +897,13 @@ window.MinEkonomiMobile = (function () {
     var list = state.reviewItems || [];
     if (state.reviewFilter === 'ai') {
       return list.filter(function (tx) {
-        var st = String(tx.category_status || '').toUpperCase();
-        return st === 'AI_PENDING' || st === 'AI_AUTO' || (tx.category_id && tx.ai_confidence_pct !== null);
+        var src = String(tx.categorization_source || tx.category_status || '').toUpperCase();
+        return src === 'AI_PENDING' || src === 'AI_AUTO' || Boolean(tx.ai_suggestion);
       });
     }
     if (state.reviewFilter === 'uncategorized') {
       return list.filter(function (tx) {
-        return !tx.category_id;
+        return !txEffectiveCategoryId(tx);
       });
     }
     return list;
@@ -808,12 +911,20 @@ window.MinEkonomiMobile = (function () {
 
   function approveReviewTx(tx) {
     if (!tx) return;
+    var catId = txEffectiveCategoryId(tx);
+    if (!catId) {
+      state.categorySheetTx = tx;
+      state.categorySearch = '';
+      renderReview();
+      app().toast('Välj en kategori för transaktionen.', 'info');
+      return;
+    }
     app().apiFetch('/api/transactions/review.php', {
       method: 'POST',
       body: {
         transaction_id: tx.id,
         action: 'VERIFIED',
-        category_id: tx.category_id || null
+        category_id: Number(catId)
       }
     }).then(function () {
       state.reviewItems = state.reviewItems.filter(function (item) { return Number(item.id) !== Number(tx.id); });
@@ -886,7 +997,7 @@ window.MinEkonomiMobile = (function () {
       + '<div class="w-full max-h-[82vh] flex flex-col rounded-t-2xl border-t border-slate-200 bg-white shadow-xl">'
       + '<div class="flex items-center justify-between border-b border-slate-200 px-4 py-3">'
       + '<div class="min-w-0"><div class="text-sm font-semibold text-slate-900">Välj kategori</div>'
-      + '<div class="truncate text-xs text-slate-500">' + esc(tx.description || '') + '</div></div>'
+      + '<div class="truncate text-xs text-slate-500">' + esc(txDescription(tx)) + '</div></div>'
       + '<button type="button" data-mobile-close-cat class="min-h-[44px] min-w-[44px] rounded-lg text-slate-500" aria-label="Stäng">✕</button>'
       + '</div>'
       + '<div class="p-3 border-b border-slate-100">'
@@ -911,7 +1022,7 @@ window.MinEkonomiMobile = (function () {
       + '<button type="button" data-mobile-close-rule class="min-h-[44px] min-w-[44px] rounded-lg text-slate-500">✕</button>'
       + '</div>'
       + '<div><label class="block text-xs font-medium text-slate-600 mb-1">Textmönster (innehåller)</label>'
-      + '<input type="text" id="mobile-rule-pattern" required value="' + esc(tx.merchant_name || tx.description || '') + '" class="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 text-sm"></div>'
+      + '<input type="text" id="mobile-rule-pattern" required value="' + esc(txDescription(tx)) + '" class="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 text-sm"></div>'
       + '<div><label class="block text-xs font-medium text-slate-600 mb-1">Målkategori</label>'
       + '<select id="mobile-rule-category" required class="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-sm">' + catOpts + '</select></div>'
       + '<label class="flex items-center gap-2 text-xs text-slate-700 min-h-[36px]">'
@@ -963,31 +1074,49 @@ window.MinEkonomiMobile = (function () {
     } else {
       var tx = items[0];
       var amt = numVal(tx.amount_sek);
-      var catName = tx.category_name ? ((tx.category_group_name ? tx.category_group_name + ' › ' : '') + tx.category_name) : 'Okategoriserad';
+      var primaryDesc = txDescription(tx);
+      var secondaryRaw = txSecondaryRaw(tx, primaryDesc);
+      var catName = txCategoryLabel(tx);
+      var aiSug = tx.ai_suggestion || null;
+      var aiConf = (aiSug && aiSug.confidence_pct !== null && aiSug.confidence_pct !== undefined)
+        ? aiSug.confidence_pct
+        : (tx.ai_confidence_pct !== null && tx.ai_confidence_pct !== undefined ? tx.ai_confidence_pct : null);
+      var aiReason = (aiSug && aiSug.reason) ? String(aiSug.reason) : (tx.ai_reason ? String(tx.ai_reason) : '');
+      var isAmbiguous = Boolean(tx.is_ambiguous || tx.always_review);
+
       var badgeHtml = '';
-      if (tx.ai_confidence_pct !== null && tx.ai_confidence_pct !== undefined) {
-        badgeHtml += '<span class="rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 text-xs font-semibold text-indigo-700 tabular-nums">AI ' + Math.round(numVal(tx.ai_confidence_pct)) + ' %</span>';
+      if (aiConf !== null && Number(aiConf) > 0) {
+        badgeHtml += '<span class="rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 text-xs font-semibold text-indigo-700 tabular-nums">AI ' + Math.round(numVal(aiConf)) + ' %</span>';
+      } else if (String(tx.categorization_source || '').toUpperCase() === 'AI_PENDING' || aiSug) {
+        badgeHtml += '<span class="rounded-full bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 text-xs font-semibold text-indigo-700">AI-förslag</span>';
       }
-      if (tx.always_review || String(tx.category_status || '') === 'NEEDS_REVIEW') {
+      if (isAmbiguous) {
         badgeHtml += '<span class="rounded-full bg-amber-50 border border-amber-200 px-2.5 py-0.5 text-xs font-semibold text-amber-800">Tvetydig</span>';
       }
       if (tx.is_extraordinary) {
         badgeHtml += '<span class="rounded-full bg-violet-50 border border-violet-200 px-2.5 py-0.5 text-xs font-semibold text-violet-700">⚡ Extraordinär</span>';
       }
 
+      var acctMeta = esc(tx.account_display_name || '') + (tx.account_number_masked ? ' (' + esc(tx.account_number_masked) + ')' : '');
+
       bodyHtml = '<div id="mobile-swipe-card" class="mobile-swipe-card rounded-2xl border border-slate-200 bg-white p-5 shadow-sm space-y-4">'
-        + '<div class="flex items-start justify-between gap-2">'
-        + '<div class="text-xs font-medium text-slate-500 tabular-nums">' + esc(tx.booking_date || '') + ' · ' + esc(tx.account_display_name || '') + (tx.account_number_masked ? ' (' + esc(tx.account_number_masked) + ')' : '') + '</div>'
-        + '</div>'
         + '<div>'
-        + '<div class="text-base font-semibold text-slate-900 break-words">' + esc(tx.description || tx.merchant_name || 'Transaktion') + '</div>'
-        + '<div class="mt-2 text-2xl font-bold tabular-nums ' + (amt < 0 ? 'text-rose-700' : 'text-emerald-700') + '">' + formatKr(tx.amount_sek, 2) + '</div>'
+        + '<div class="text-base font-bold leading-snug text-slate-900 break-words">' + esc(primaryDesc) + '</div>'
+        + (secondaryRaw ? '<div class="mt-1 text-xs text-slate-500 break-words">' + esc(secondaryRaw) + '</div>' : '')
+        + '<div class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs font-medium text-slate-500 tabular-nums">'
+        + '<span>' + esc(tx.booking_date || '') + '</span>'
+        + (acctMeta ? '<span>·</span><span>' + acctMeta + '</span>' : '')
         + '</div>'
+        + '<div class="mt-2.5 text-2xl font-bold tabular-nums ' + (amt < 0 ? 'text-rose-700' : 'text-emerald-700') + '">' + formatKr(tx.amount_sek, 2) + '</div>'
+        + '</div>'
+        + (isAmbiguous
+          ? '<div class="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">⚠ Tvetydig leverantör (t.ex. Ellevio/Fortum) — kontrollera belopp/bostad före godkännande.</div>'
+          : '')
         + '<div class="rounded-xl bg-slate-50 border border-slate-100 p-3 space-y-1.5">'
         + '<div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Föreslagen kategori</div>'
         + '<div class="text-sm font-semibold text-slate-900">' + esc(catName) + '</div>'
         + (badgeHtml ? '<div class="flex flex-wrap gap-1.5 pt-1">' + badgeHtml + '</div>' : '')
-        + (tx.ai_reason ? '<div class="text-xs text-slate-500">' + esc(tx.ai_reason) + '</div>' : '')
+        + (aiReason ? '<div class="text-xs text-slate-600 leading-relaxed">' + esc(aiReason) + '</div>' : '')
         + '</div>'
         + '<div class="text-center text-[11px] text-slate-400">Svep höger för godkänn · Svep vänster för byt kategori</div>'
         + '<div class="grid grid-cols-2 gap-2.5">'
@@ -1007,8 +1136,8 @@ window.MinEkonomiMobile = (function () {
           + '<div class="text-xs font-semibold uppercase tracking-wider text-slate-400 px-1">Nästa i kön (' + (items.length - 1) + ')</div>';
         for (var qi = 1; qi < Math.min(items.length, 4); qi++) {
           var nextTx = items[qi];
-          bodyHtml += '<div class="flex items-center justify-between rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs">'
-            + '<div class="min-w-0 pr-2"><div class="truncate font-medium text-slate-800">' + esc(nextTx.description || '') + '</div>'
+          bodyHtml += '<div class="flex items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs">'
+            + '<div class="min-w-0 pr-2"><div class="truncate font-medium text-slate-800">' + esc(txDescription(nextTx)) + '</div>'
             + '<div class="text-[11px] text-slate-400 tabular-nums">' + esc(nextTx.booking_date || '') + '</div></div>'
             + '<div class="shrink-0 font-semibold tabular-nums ' + (numVal(nextTx.amount_sek) < 0 ? 'text-rose-700' : 'text-emerald-700') + '">' + formatKr(nextTx.amount_sek, 2) + '</div></div>';
         }
@@ -1695,9 +1824,9 @@ window.MinEkonomiMobile = (function () {
         main.innerHTML = '<div class="m-4 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">Välj en aktiv familj för att använda AI-chatten.</div>';
         return;
       }
-      window.MinEkonomiChat.mountMobile(main, {
-        include_pension: state.includePension
-      });
+      var chatOpts = Object.assign({ include_pension: state.includePension }, state.pendingChatContext || {});
+      state.pendingChatContext = null;
+      window.MinEkonomiChat.mountMobile(main, chatOpts);
       return;
     }
 
@@ -1717,15 +1846,27 @@ window.MinEkonomiMobile = (function () {
 
     // Sekundära vyer från toppmenyn (/investments, /pension, /news)
     var assetMatch = path.match(/^\/investments\/asset\/(\d+)$/);
-    main.innerHTML = '<div class="mb-3"><a href="/" data-spa-link class="inline-flex min-h-[38px] items-center rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700">← Tillbaka till Översikt</a></div><div id="mobile-secondary-host" class="mobile-secondary-wrap"></div>';
+    if (path === '/investments' || assetMatch) {
+      var backBar = assetMatch ? '' : '<div class="mb-3"><a href="/" data-spa-link class="inline-flex min-h-[40px] items-center rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700">← Tillbaka till Översikt</a></div>';
+      main.innerHTML = backBar + '<div id="mobile-secondary-host" class="w-full max-w-full min-w-0"></div>';
+      var invHost = document.getElementById('mobile-secondary-host');
+      if (window.MinEkonomiInvestments) {
+        window.MinEkonomiInvestments.mount(invHost, assetMatch ? Number(assetMatch[1]) : null);
+      }
+      return;
+    }
+    main.innerHTML = '<div class="mb-3"><a href="/" data-spa-link class="inline-flex min-h-[40px] items-center rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700">← Tillbaka till Översikt</a></div><div id="mobile-secondary-host" class="w-full max-w-full min-w-0"></div>';
     var host = document.getElementById('mobile-secondary-host');
-    if ((path === '/investments' || assetMatch) && window.MinEkonomiInvestments) {
-      window.MinEkonomiInvestments.mount(host, assetMatch ? Number(assetMatch[1]) : null);
-    } else if (path === '/pension' && window.MinEkonomiPension) {
+    if (path === '/pension' && window.MinEkonomiPension) {
       window.MinEkonomiPension.mount(host);
     } else if (path === '/news' && window.MinEkonomiNews) {
       window.MinEkonomiNews.mount(host);
     }
+  }
+
+  function openChatWithContext(opts) {
+    state.pendingChatContext = opts || null;
+    app().navigate('/chat');
   }
 
   function mount(path) {
@@ -1755,11 +1896,13 @@ window.MinEkonomiMobile = (function () {
     state.uploadAccounts = [];
     state.uploadMembers = [];
     state.gateSession = null;
+    state.pendingChatContext = null;
   }
 
   return {
     mount: mount,
     clearState: clearState,
-    refreshReviewBadge: refreshReviewBadge
+    refreshReviewBadge: refreshReviewBadge,
+    openChatWithContext: openChatWithContext
   };
 })();

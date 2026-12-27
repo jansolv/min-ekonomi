@@ -181,6 +181,15 @@ body {
   -webkit-overflow-scrolling: touch;
 }
 
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 @media (max-width: 767px) {
   input,
   select,

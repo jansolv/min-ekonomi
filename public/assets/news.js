@@ -311,7 +311,7 @@ window.MinEkonomiNews = (() => {
               </span>
             </div>
 
-            <div class="grid grid-cols-3 gap-3">
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <div class="rounded-lg border border-slate-200 bg-slate-50 p-3">
                 <div class="text-[11px] font-medium uppercase tracking-wider text-slate-500">Portföljvärde</div>
                 <div class="mt-1 text-lg font-bold tabular-nums text-slate-900">${formatKr(ps.total_value_sek)}</div>
