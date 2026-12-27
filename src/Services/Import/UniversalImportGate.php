@@ -1384,6 +1384,10 @@ final class UniversalImportGate
         foreach ($resolved as $norm => $_meta) {
             $known[$norm] = true;
         }
+        // Polymorfa slasktyper hanteras automatiskt av ImportPrimitiveRegistry::resolveRowPrimitive().
+        foreach (ImportPrimitiveRegistry::POLYMORPHIC_RAW_TYPES as $polyNorm) {
+            $known[$polyNorm] = true;
+        }
         $vm = is_array($profile['profile_json']['value_mappings']['transaction_type'] ?? null)
             ? $profile['profile_json']['value_mappings']['transaction_type']
             : [];

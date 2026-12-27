@@ -250,7 +250,7 @@ final class ImportPrimitiveRegistry
         'värdepappersinsättning'           => ['sample' => 'Värdepappersinsättning',           'primitive' => 'SECURITY_QTY_ADJUST', 'reason' => 'Standardmappning: inkommande värdepappersflytt'],
         'värdepappersuttag'                => ['sample' => 'Värdepappersuttag',                'primitive' => 'SECURITY_QTY_ADJUST', 'reason' => 'Standardmappning: utgående värdepappersflytt'],
         'inbokning'                        => ['sample' => 'Inbokning',                        'primitive' => 'SECURITY_QTY_ADJUST', 'reason' => 'Standardmappning: inbokning av värdepapper'],
-        'övrigt'                           => ['sample' => 'Övrigt',                           'primitive' => 'EXPENSE_OR_TAX',      'reason' => 'Standardmappning: övriga avgifter eller justeringar'],
+        'övrigt'                           => ['sample' => 'Övrigt',                           'primitive' => 'SECURITY_QTY_ADJUST', 'reason' => 'Standardmappning (polymorf): värdepappershändelse eller kassaflöde beroende på radens belopp/antal'],
         // 13 Nordnet / svenska / engelska standardtermer
         'köpt'                             => ['sample' => 'KÖPT',                             'primitive' => 'TRADE_BUY',           'reason' => 'Standardmappning (Nordnet): köp av värdepapper'],
         'sålt'                             => ['sample' => 'SÅLT',                             'primitive' => 'TRADE_SELL',          'reason' => 'Standardmappning (Nordnet): sälj av värdepapper'],
@@ -267,11 +267,114 @@ final class ImportPrimitiveRegistry
         'transfer'                         => ['sample' => 'TRANSFER',                         'primitive' => 'INTERNAL_TRANSFER',   'reason' => 'Standardmappning (EN): intern överföring'],
     ];
 
+    /** @var list<string> Slasktyper vars innebörd avgörs per rad av belopp, antal och ISIN */
+    public const POLYMORPHIC_RAW_TYPES = [
+        'övrigt',
+        'other',
+        'diverse',
+        'misc',
+        'övrig transaktion',
+    ];
+
     public static function normalizeRawType(string $rawType): string
     {
         $clean = trim($rawType);
         $clean = preg_replace('/\s+/u', ' ', $clean) ?? $clean;
         return mb_substr(mb_strtolower($clean, 'UTF-8'), 0, 120);
+    }
+
+    public static function isPolymorphicRawType(string $rawType): bool
+    {
+        $norm = self::normalizeRawType($rawType);
+        return $norm !== '' && in_array($norm, self::POLYMORPHIC_RAW_TYPES, true);
+    }
+
+    /**
+     * Rad-smart (polymorf) resolver för slasktyper (`övrigt`, `other`, `diverse`, `misc`,
+     * `övrig transaktion`) samt för kända typer där belopp saknas men giltigt Antal + ISIN finns.
+     *
+     * @param array<string, mixed> $row
+     */
+    public static function resolveRowPrimitive(
+        ?string $basePrimitive,
+        string $rawType,
+        array $row,
+        bool $hasPairedZeroDelivery = false,
+        bool $deduplicatePairedActive = true
+    ): ?string {
+        $amtRaw = $row['amount_sek'] ?? null;
+        $hasAmount = false;
+        $amtCmp = 0;
+        if ($amtRaw !== null && trim((string) $amtRaw) !== '') {
+            try {
+                $amtNorm = DecimalMath::normalize((string) $amtRaw, 2);
+                $hasAmount = true;
+                $amtCmp = DecimalMath::compare($amtNorm, '0.00', 2);
+            } catch (\Throwable) {
+                $hasAmount = false;
+                $amtCmp = 0;
+            }
+        }
+
+        $qtyRaw = $row['quantity'] ?? null;
+        $qtyCmp = 0;
+        if ($qtyRaw !== null && trim((string) $qtyRaw) !== '') {
+            try {
+                $qtyNorm = DecimalMath::normalize((string) $qtyRaw, 6);
+                $qtyCmp = DecimalMath::compare($qtyNorm, '0.000000', 6);
+            } catch (\Throwable) {
+                $qtyCmp = 0;
+            }
+        }
+
+        $isin = trim((string) ($row['isin'] ?? ''));
+
+        // Fall A: Polymorfa slasktyper (övrigt, other, diverse, misc, övrig transaktion)
+        if (self::isPolymorphicRawType($rawType)) {
+            if ($basePrimitive === 'IGNORE_INFO_ROW') {
+                return 'IGNORE_INFO_ROW';
+            }
+
+            // 1. Har Antal != 0 och tomt/0 Belopp -> SECURITY_QTY_ADJUST
+            if ($qtyCmp !== 0 && (!$hasAmount || $amtCmp === 0)) {
+                return 'SECURITY_QTY_ADJUST';
+            }
+
+            // 2. Har Antal != 0 och Belopp != 0
+            if ($qtyCmp !== 0 && $hasAmount && $amtCmp !== 0) {
+                if ($qtyCmp > 0 && $amtCmp < 0) {
+                    if ($hasPairedZeroDelivery && $deduplicatePairedActive) {
+                        return 'COST_ADJUST_ONLY';
+                    }
+                    return 'TRADE_BUY';
+                }
+                if ($qtyCmp < 0 && $amtCmp > 0) {
+                    return 'TRADE_SELL';
+                }
+                return 'SECURITY_QTY_ADJUST';
+            }
+
+            // 3. Har Belopp != 0 och tomt/0 Antal -> INCOME_CASH (+) / EXPENSE_OR_TAX (−)
+            if ($hasAmount && $amtCmp !== 0) {
+                return $amtCmp > 0 ? 'INCOME_CASH' : 'EXPENSE_OR_TAX';
+            }
+
+            return $basePrimitive ?? 'SECURITY_QTY_ADJUST';
+        }
+
+        // Fall B: Icke-polymorf känd typ som saknar belopp men har giltigt Antal != 0 + ISIN
+        // (Rör aldrig okända typer där $basePrimitive === null så Transaktionstyper-steget triggas.)
+        if (
+            $basePrimitive !== null
+            && !in_array($basePrimitive, ['IGNORE_INFO_ROW', 'INTERNAL_TRANSFER', 'SECURITY_QTY_ADJUST'], true)
+            && (!$hasAmount || $amtCmp === 0)
+            && $qtyCmp !== 0
+            && $isin !== ''
+        ) {
+            return 'SECURITY_QTY_ADJUST';
+        }
+
+        return $basePrimitive;
     }
 
     public static function isValidPrimitive(string $code): bool

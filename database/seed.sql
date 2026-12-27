@@ -454,7 +454,7 @@ VALUES
     (NULL, NULL, 'global:any:värdepappersinsättning',           'värdepappersinsättning',           'Värdepappersinsättning',           'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: inkommande värdepappersflytt'),
     (NULL, NULL, 'global:any:värdepappersuttag',                'värdepappersuttag',                'Värdepappersuttag',                'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: utgående värdepappersflytt'),
     (NULL, NULL, 'global:any:inbokning',                        'inbokning',                        'Inbokning',                        'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning: inbokning av värdepapper'),
-    (NULL, NULL, 'global:any:övrigt',                           'övrigt',                           'Övrigt',                           'EXPENSE_OR_TAX',      'GLOBAL_SEED', 100, 'Standardmappning: övriga avgifter eller justeringar'),
+    (NULL, NULL, 'global:any:övrigt',                           'övrigt',                           'Övrigt',                           'SECURITY_QTY_ADJUST', 'GLOBAL_SEED', 100, 'Standardmappning (polymorf): värdepappershändelse eller kassaflöde beroende på radens belopp/antal'),
 
     -- 13 Nordnet / svenska / engelska standardtermer
     (NULL, NULL, 'global:any:köpt',                             'köpt',                             'KÖPT',                             'TRADE_BUY',           'GLOBAL_SEED', 100, 'Standardmappning (Nordnet): köp av värdepapper'),

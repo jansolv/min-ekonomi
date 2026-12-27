@@ -76,7 +76,7 @@ final class CanonicalImportDispatcher
         'namnbyte'                       => ['code' => 'NAME_OR_ISIN_CHANGE', 'qty' => 1, 'cost' => 0, 'cash' => 0],
         'fondbyte'                       => ['code' => 'FUND_SWITCH', 'qty' => 1, 'cost' => 1, 'cash' => 0],
         'kontoavgift'                    => ['code' => 'OTHER_FEE_OR_ADJUSTMENT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
-        'övrigt'                         => ['code' => 'OTHER_FEE_OR_ADJUSTMENT', 'qty' => 0, 'cost' => 0, 'cash' => 1],
+        'övrigt'                         => ['code' => 'SECURITY_QTY_ADJUST', 'qty' => 1, 'cost' => 0, 'cash' => 0],
     ];
 
     private PDO $pdo;
@@ -410,6 +410,7 @@ final class CanonicalImportDispatcher
                 $realizedResult = $rawResult !== '' ? $this->normalizeNumber($rawResult, $decimalSep, 2) : null;
 
                 $normType = ImportPrimitiveRegistry::normalizeRawType($rawType);
+                $isPolymorphicType = ImportPrimitiveRegistry::isPolymorphicRawType($rawType);
                 $resolvedPrimEntry = $primitiveLookup[$normType] ?? null;
                 $primitiveCode = $resolvedPrimEntry !== null ? (string) $resolvedPrimEntry['primitive_code'] : null;
 
@@ -417,6 +418,21 @@ final class CanonicalImportDispatcher
                 if ($primitiveCode === null && !$hasTypeTable && isset($typeLookup[$normType]['code'])) {
                     $primitiveCode = ImportPrimitiveRegistry::toPrimitive((string) $typeLookup[$normType]['code']);
                 }
+
+                // Rad-smart (polymorf) tolkning för slasktyper (övrigt, other, diverse, misc, övrig transaktion)
+                // samt för kända typer som saknar belopp men har giltigt Antal + ISIN.
+                $primitiveCode = ImportPrimitiveRegistry::resolveRowPrimitive(
+                    $primitiveCode,
+                    $rawType,
+                    [
+                        'quantity'        => $qty,
+                        'amount_sek'      => $amt,
+                        'isin'            => $rawIsin,
+                        'instrument_name' => $rawName,
+                    ],
+                    false,
+                    $dedupPairedActive
+                );
 
                 if ($rawType !== '' && $primitiveCode === null) {
                     $unknownTxTypes[$rawType] = $rawType;
@@ -447,9 +463,9 @@ final class CanonicalImportDispatcher
                     $effectiveInstName = $rawType;
                 }
 
-                // Välj DB canonical_behavior_code (bevarar nyanser som WITHHOLDING_TAX, LENDING_INTEREST, SECURITY_TRANSFER)
+                // Välj DB canonical_behavior_code (för polymorfa typer härleds den alltid ur den upplösta primitivkoden)
                 $behaviorCode = $primitiveCode !== null
-                    ? ($hasTypeTable
+                    ? (($hasTypeTable || $isPolymorphicType)
                         ? ImportPrimitiveRegistry::toDbBehaviorCode($primitiveCode, $rawType)
                         : ($typeLookup[$normType]['code'] ?? ImportPrimitiveRegistry::toDbBehaviorCode($primitiveCode, $rawType)))
                     : 'OTHER_FEE_OR_ADJUSTMENT';
@@ -477,6 +493,7 @@ final class CanonicalImportDispatcher
                     'settlement_date'         => $settleDate,
                     'broker_type_raw'         => $rawType,
                     'primitive_code'          => $primitiveCode,
+                    'is_polymorphic_type'     => $isPolymorphicType,
                     'canonical_behavior_code' => $behaviorCode,
                     'instrument_name'         => $effectiveInstName !== '' ? $effectiveInstName : $rawType,
                     'isin'                    => $rawIsin !== '' ? $rawIsin : null,
@@ -1076,7 +1093,7 @@ final class CanonicalImportDispatcher
                         : $amtSek;
 
                     $familyAssetId = null;
-                    if ($isin !== null || ($instName !== '' && !in_array($code, ['CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'INTERNAL_TRANSFER', 'ACCOUNT_TAX', 'MARGIN_INTEREST', 'INTEREST_INCOME'], true))) {
+                    if ($isin !== null || ($instName !== '' && !in_array($code, ['CASH_DEPOSIT', 'CASH_WITHDRAWAL', 'INTERNAL_TRANSFER', 'ACCOUNT_TAX', 'MARGIN_INTEREST', 'INTEREST_INCOME', 'OTHER_FEE_OR_ADJUSTMENT'], true))) {
                         $familyAssetId = $this->upsertFamilyAsset($familyId, $isin, $instName, $curr, 'STOCK');
                     }
 
@@ -2015,7 +2032,10 @@ final class CanonicalImportDispatcher
                 continue;
             }
             $prim = (string) ($r['primitive_code'] ?? '');
-            if (in_array($prim, ['TRADE_BUY', 'TRADE_SELL', 'INCOME_CASH', 'EXPENSE_OR_TAX'], true)) {
+            $isPolymorphic = !empty($r['is_polymorphic_type']);
+            if (in_array($prim, ['TRADE_SELL', 'INCOME_CASH', 'EXPENSE_OR_TAX'], true)
+                || ($prim === 'TRADE_BUY' && !$isPolymorphic)
+            ) {
                 continue;
             }
             $qty = DecimalMath::normalize((string) ($r['quantity'] ?? '0'), 6);
@@ -2070,7 +2090,18 @@ final class CanonicalImportDispatcher
                         ];
                     }
                     if ($deduplicateActive) {
-                        $parsedRows[$pIdx]['primitive_code'] = 'COST_ADJUST_ONLY';
+                        $paidPrim = ImportPrimitiveRegistry::resolveRowPrimitive(
+                            (string) ($parsedRows[$pIdx]['primitive_code'] ?? 'COST_ADJUST_ONLY'),
+                            (string) ($parsedRows[$pIdx]['broker_type_raw'] ?? ''),
+                            [
+                                'quantity'   => $paid['qty'],
+                                'amount_sek' => $paid['amt'],
+                                'isin'       => $parsedRows[$pIdx]['isin'] ?? '',
+                            ],
+                            true,
+                            true
+                        );
+                        $parsedRows[$pIdx]['primitive_code'] = $paidPrim ?? 'COST_ADJUST_ONLY';
                         $parsedRows[$pIdx]['canonical_behavior_code'] = 'SUBSCRIPTION_PAYMENT_CASH';
                         $parsedRows[$pIdx]['paired_dedup_role'] = 'COST_ONLY_LEG';
 

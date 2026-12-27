@@ -475,7 +475,7 @@ $assert(($avzRes['paired_issue_deduplicated'] ?? 0) === 1, 'Detekterade & dedupl
 
 $recalc3 = $engine->recalculateForFamily(1, false);
 $posByRoot = $recalc3['positions_by_root_asset'] ?? [];
-$checkAssetQtyAndGav = static function (string $isin) use ($pdo, $posByRoot): array {
+$checkAssetQtyAndGav = static function (string $isin) use ($pdo, &$posByRoot): array {
     $s = $pdo->prepare('SELECT id FROM family_assets WHERE family_id = 1 AND isin = :isin LIMIT 1');
     $s->execute([':isin' => $isin]);
     $aid = (int) ($s->fetchColumn() ?: 0);
@@ -572,6 +572,120 @@ $assert(($fam2Up['match_type'] ?? '') === 'EXACT', 'Familj 2 fick omedelbar EXAC
 $assert(empty($fam2Up['requires_format_step']), 'Familj 2 behöver inte Steg A (format)');
 $assert(empty($fam2Up['requires_type_step']), 'Familj 2 har 0 okända transaktionstyper');
 $assert(count($aiCalls) === 0, 'Familj 2 gjorde 0 AI-anrop (0 tokens)');
+
+// =============================================================================
+// SCENARIO 5: Polymorf Övrigt (och Other/Diverse/Misc) — rad-smart tolkning
+// =============================================================================
+echo "\n--- Scenario 5: Polymorf Övrigt & övriga slasktyper ---\n";
+
+// Testa även mot gammal seed (övrigt -> EXPENSE_OR_TAX) för att bevisa att den rad-smarta
+// resolvern skyddar både före och efter databasmigreringen!
+$pdo->exec("UPDATE import_type_mappings SET primitive_code = 'EXPENSE_OR_TAX', source = 'GLOBAL_SEED' WHERE raw_type_normalized = 'övrigt' AND family_id IS NULL");
+
+// Enhetskontroller på ImportPrimitiveRegistry::resolveRowPrimitive()
+$assert(
+    ImportPrimitiveRegistry::resolveRowPrimitive('EXPENSE_OR_TAX', 'Other', ['quantity' => '100', 'amount_sek' => '', 'isin' => 'SE0000108656']) === 'SECURITY_QTY_ADJUST',
+    'Resolver: Other med Antal!=0 & tomt Belopp -> SECURITY_QTY_ADJUST'
+);
+$assert(
+    ImportPrimitiveRegistry::resolveRowPrimitive('EXPENSE_OR_TAX', 'Diverse', ['quantity' => '6', 'amount_sek' => '-312.00', 'isin' => 'SE0009408520'], true, true) === 'COST_ADJUST_ONLY',
+    'Resolver: Diverse parad nyemission (Antal>0, Belopp<0) -> COST_ADJUST_ONLY'
+);
+$assert(
+    ImportPrimitiveRegistry::resolveRowPrimitive('EXPENSE_OR_TAX', 'Misc', ['quantity' => '10', 'amount_sek' => '-500.00', 'isin' => 'SE0000001111'], false, true) === 'TRADE_BUY',
+    'Resolver: Misc fristående (Antal>0, Belopp<0) -> TRADE_BUY'
+);
+$assert(
+    ImportPrimitiveRegistry::resolveRowPrimitive('EXPENSE_OR_TAX', 'Övrig transaktion', ['quantity' => '-10', 'amount_sek' => '600.00', 'isin' => 'SE0000001111']) === 'TRADE_SELL',
+    'Resolver: Övrig transaktion (Antal<0, Belopp>0) -> TRADE_SELL'
+);
+$assert(
+    ImportPrimitiveRegistry::resolveRowPrimitive('EXPENSE_OR_TAX', 'Övrigt', ['quantity' => '', 'amount_sek' => '-50.00', 'isin' => '']) === 'EXPENSE_OR_TAX',
+    'Resolver: Övrigt utan Antal & Belopp=-50 -> EXPENSE_OR_TAX'
+);
+$assert(
+    ImportPrimitiveRegistry::resolveRowPrimitive('EXPENSE_OR_TAX', 'Övrigt', ['quantity' => '', 'amount_sek' => '50.00', 'isin' => '']) === 'INCOME_CASH',
+    'Resolver: Övrigt utan Antal & Belopp=+50 -> INCOME_CASH'
+);
+$assert(
+    ImportPrimitiveRegistry::resolveRowPrimitive(null, 'OKÄND MÄKLARTYP', ['quantity' => '50', 'amount_sek' => '', 'isin' => 'SE0000108656']) === null,
+    'Resolver: Genuint okänd typ ($basePrimitive=null) lämnas null så Transaktionstyper-steget triggas'
+);
+$assert(
+    ImportPrimitiveRegistry::resolveRowPrimitive('INCOME_CASH', 'Känd utdelning', ['quantity' => '50', 'amount_sek' => '', 'isin' => 'SE0000108656']) === 'SECURITY_QTY_ADJUST',
+    'Resolver: Känd typ utan belopp med Antal!=0 & ISIN -> SECURITY_QTY_ADJUST'
+);
+
+// End-to-end Avanza CSV med alla tre polymorfa Övrigt-fallen i samma fil
+$ovrigtCsv = $tmpDir . '/avanza_ovrigt_polymorphic.csv';
+file_put_contents(
+    $ovrigtCsv,
+    "\xEF\xBB\xBFDatum;Konto;Typ av transaktion;Värdepapper/beskrivning;Antal;Kurs;Belopp;Courtage;Valuta;ISIN\n"
+    // Fall 1: Historiskt inlägg utan belopp (Ericsson B, 530 st)
+    . "2015-05-10;6328575;Övrigt;Ericsson B;530;;;;SEK;SE0000108656\n"
+    // Fall 2: Parad Övrigt-nyemission samma dag & ISIN (Tobii-emission 2016: 6 st för 312 kr)
+    . "2016-12-22;6328575;Övrigt;Tobii Emission;6;52,00;-312,00;;SEK;SE0009408520\n"
+    . "2016-12-22;6328575;Övrigt;Tobii Emission;6;;;;SEK;SE0009408520\n"
+    // Fall 3a: Fristående Övrigt med Antal > 0 och Belopp < 0 -> TRADE_BUY
+    . "2017-01-15;6328575;Övrigt;Omega AB;10;50,00;-500,00;;SEK;SE0000007777\n"
+    // Fall 3b & 3c: Kontant Övrigt utan Antal -> EXPENSE_OR_TAX (-50) & INCOME_CASH (+50)
+    . "2017-02-01;6328575;Övrigt;Övrig avgift;;;-50,00;;SEK;\n"
+    . "2017-02-02;6328575;Övrigt;Övrig ersättning;;;50,00;;SEK;\n"
+);
+
+$aiCalls = [];
+$ovrRes = $gate->processUpload($fam1AdminCtx, $ovrigtCsv, 'avanza_ovrigt_polymorphic.csv');
+$assert(($ovrRes['status'] ?? '') === 'COMMITTED', 'Polymorf Övrigt-fil auto-committar direkt', 'Fick ' . ($ovrRes['status'] ?? '') . ' ' . json_encode($ovrRes['gate_reasons'] ?? []));
+$assert(($ovrRes['quarantined_rows'] ?? -1) === 0, 'Polymorf Övrigt-fil: 0 karantänrader', 'Fick ' . ($ovrRes['quarantined_rows'] ?? -1));
+$assert(($ovrRes['inserted_new'] ?? 0) === 6, 'Polymorf Övrigt-fil: alla 6 rader importerades rent', 'Fick ' . ($ovrRes['inserted_new'] ?? 0));
+$assert(($ovrRes['paired_issue_deduplicated'] ?? 0) === 1, 'Parad Övrigt-emission deduplicerades (1 par)', 'Fick ' . ($ovrRes['paired_issue_deduplicated'] ?? 0));
+$assert(count($aiCalls) === 0, 'Polymorf Övrigt-fil gjorde 0 AI-anrop');
+
+// Kontrollera DB-beteendekoder för samtliga 6 rader
+$codeRows = $pdo->query(
+    "SELECT transaction_date, amount_sek, quantity, canonical_behavior_code
+     FROM investment_transactions
+     WHERE family_id = 1 AND broker_type_raw = 'Övrigt'
+     ORDER BY transaction_date ASC, amount_sek ASC"
+)->fetchAll(PDO::FETCH_ASSOC);
+$assert(count($codeRows) === 6, '6 Övrigt-rader sparades i investment_transactions');
+
+$byDateAmt = [];
+foreach ($codeRows as $cr) {
+    $byDateAmt[$cr['transaction_date'] . '|' . number_format((float) $cr['amount_sek'], 2, '.', '')] = $cr['canonical_behavior_code'];
+}
+$assert(($byDateAmt['2015-05-10|0.00'] ?? '') === 'SECURITY_QTY_ADJUST', 'Ericsson B (530 st, 0 kr) sparad som SECURITY_QTY_ADJUST');
+$assert(($byDateAmt['2016-12-22|-312.00'] ?? '') === 'SUBSCRIPTION_PAYMENT_CASH', 'Tobii betald rad (-312 kr) sparad som SUBSCRIPTION_PAYMENT_CASH');
+$assert(($byDateAmt['2016-12-22|0.00'] ?? '') === 'SECURITY_QTY_ADJUST', 'Tobii 0-kr-rad sparad som SECURITY_QTY_ADJUST');
+$assert(($byDateAmt['2017-01-15|-500.00'] ?? '') === 'BUY', 'Fristående Övrigt (10 st, -500 kr) sparad som BUY');
+$assert(($byDateAmt['2017-02-01|-50.00'] ?? '') === 'OTHER_FEE_OR_ADJUSTMENT', 'Kontant Övrigt (-50 kr, inget antal) sparad som OTHER_FEE_OR_ADJUSTMENT');
+$assert(($byDateAmt['2017-02-02|50.00'] ?? '') === 'DIVIDEND', 'Kontant Övrigt (+50 kr, inget antal) sparad som DIVIDEND');
+
+// Kontrollera att inget falskt family_asset skapades för "Övrig avgift"
+$fakeFeeAssetCount = (int) $pdo->query("SELECT COUNT(*) FROM family_assets WHERE family_id = 1 AND name = 'Övrig avgift'")->fetchColumn();
+$assert($fakeFeeAssetCount === 0, 'Inget falskt värdepapper skapades för kontant Övrig avgift (OTHER_FEE_OR_ADJUSTMENT)');
+
+// Kontrollera innehav & GAV efter recalculation
+$recalc5 = $engine->recalculateForFamily(1, false);
+$posByRoot = $recalc5['positions_by_root_asset'] ?? [];
+$eric = $checkAssetQtyAndGav('SE0000108656');
+$assert(bccomp((string) $eric['quantity'], '530.000000', 6) === 0, 'Ericsson B har exakt 530 st', json_encode($eric));
+
+$tobii = $checkAssetQtyAndGav('SE0009408520');
+$assert(
+    bccomp((string) $tobii['quantity'], '6.000000', 6) === 0
+    && bccomp((string) $tobii['avg_cost_sek'], '52.000000', 2) === 0,
+    'Tobii parad Övrigt-emission: exakt 6 st (inte 12 st) och GAV 52,00 kr (312 kr totalt)',
+    json_encode($tobii)
+);
+
+$omega = $checkAssetQtyAndGav('SE0000007777');
+$assert(
+    bccomp((string) $omega['quantity'], '10.000000', 6) === 0
+    && bccomp((string) $omega['avg_cost_sek'], '50.000000', 2) === 0,
+    'Omega AB fristående Övrigt: exakt 10 st & GAV 50,00 kr',
+    json_encode($omega)
+);
 
 // Städa tempkatalog
 array_map('unlink', glob($tmpDir . '/*') ?: []);
