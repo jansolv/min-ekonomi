@@ -198,6 +198,7 @@ window.MinEkonomiMobile = (function () {
     if (path === '/budget') return 'Budget';
     if (path === '/admin') return 'Inställningar';
     if (path === '/sysadmin') return 'Systemadmin';
+    if (path === '/guide') return 'Användarhandledning';
     return 'Min Ekonomi';
   }
 
@@ -332,6 +333,18 @@ window.MinEkonomiMobile = (function () {
       + '<div class="text-xs font-semibold uppercase tracking-wider text-slate-400">Fler vyer</div>'
       + linkHtml
       + '</div>'
+      + '<div class="border-t border-slate-100 pt-3 space-y-2">'
+      + '<div class="text-xs font-semibold uppercase tracking-wider text-slate-400">Hjälp</div>'
+      + '<a href="/guide" data-spa-link data-mobile-close-menu '
+      + 'class="flex min-h-[48px] items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2.5 text-left">'
+      + '<div class="flex items-center gap-3 min-w-0">'
+      + '<svg class="h-5 w-5 shrink-0 text-teal-700" fill="none" viewBox="0 0 24 24" stroke="currentColor">'
+      + '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" />'
+      + '</svg>'
+      + '<div class="min-w-0"><div class="text-sm font-semibold text-teal-900">Användarhandledning</div>'
+      + '<div class="text-xs text-teal-700/80">Guide för alla funktioner</div></div>'
+      + '</div><span class="text-teal-600">›</span></a>'
+      + '</div>'
       + '<form id="mobile-timeout-form" class="border-t border-slate-100 pt-3 space-y-2">'
       + '<label for="mobile-timeout-select" class="block text-xs font-semibold uppercase tracking-wider text-slate-400">Sessionstimeout</label>'
       + '<div class="flex gap-2">'
@@ -353,13 +366,24 @@ window.MinEkonomiMobile = (function () {
 
     var bodyPad = tabKey === 'chat' ? '' : 'mobile-content-pad px-3.5 py-3.5';
 
+    var isGuidePage = state.activePath === '/guide';
+    var topbarLeftHtml = isGuidePage
+      ? '<div class="flex items-center gap-1.5 min-w-0">'
+        + '<button type="button" id="mobile-guide-back-btn" aria-label="Tillbaka" class="flex min-h-[44px] min-w-[44px] -ml-1.5 items-center justify-center rounded-xl text-slate-700 hover:bg-slate-100">'
+        + '<svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">'
+        + '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 19l-7-7 7-7" />'
+        + '</svg></button>'
+        + '<span class="truncate text-base font-semibold tracking-tight text-slate-900">' + esc(title) + '</span>'
+        + '</div>'
+      : '<a href="/" data-spa-link class="flex items-center gap-2.5 min-w-0">'
+        + '<img src="/assets/icons/logo-mark.png?v=2.3.5" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">'
+        + '<span class="truncate text-base font-semibold tracking-tight text-slate-900">' + esc(title) + '</span>'
+        + '</a>';
+
     root.innerHTML = '<div class="flex min-h-screen flex-col bg-slate-50 max-w-full overflow-x-hidden">'
       + '<header class="mobile-topbar sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur">'
       + '<div class="flex h-14 items-center justify-between px-3.5">'
-      + '<a href="/" data-spa-link class="flex items-center gap-2.5 min-w-0">'
-      + '<img src="/assets/icons/logo-mark.png?v=2.3.5" alt="Min Ekonomi" class="h-8 w-8 shrink-0 rounded-lg object-contain">'
-      + '<span class="truncate text-base font-semibold tracking-tight text-slate-900">' + esc(title) + '</span>'
-      + '</a>'
+      + topbarLeftHtml
       + '<button type="button" id="mobile-menu-btn" aria-label="Meny" class="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700">'
       + '<svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">'
       + '<path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.85" d="M4 6h16M4 12h16M4 18h16" />'
@@ -375,6 +399,17 @@ window.MinEkonomiMobile = (function () {
   }
 
   function bindShellEvents() {
+    var guideBackBtn = document.getElementById('mobile-guide-back-btn');
+    if (guideBackBtn) {
+      guideBackBtn.addEventListener('click', function () {
+        if (window.history.length > 1) {
+          window.history.back();
+        } else {
+          app().navigate('/');
+        }
+      });
+    }
+
     var menuBtn = document.getElementById('mobile-menu-btn');
     if (menuBtn) {
       menuBtn.addEventListener('click', function () {
@@ -1934,6 +1969,14 @@ window.MinEkonomiMobile = (function () {
       if (path === '/budget' && window.MinEkonomiBudget) window.MinEkonomiBudget.mount(pcHost);
       else if (path === '/admin' && window.MinEkonomiAdmin) window.MinEkonomiAdmin.mount(pcHost);
       else if (path === '/sysadmin' && u.is_system_admin && window.MinEkonomiSysadmin) window.MinEkonomiSysadmin.mount(pcHost);
+      return;
+    }
+
+    // Användarhandledning (/guide)
+    if (path === '/guide') {
+      if (window.MinEkonomiGuide) {
+        window.MinEkonomiGuide.mount(main, { isMobile: true });
+      }
       return;
     }
 

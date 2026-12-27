@@ -208,3 +208,320 @@ body {
     min-width: 560px;
   }
 }
+
+/* ============================================================================
+   Inbyggd Användarhandledning (/guide) — Nordisk Fintech & @media print
+   ============================================================================ */
+.guide-heading {
+  scroll-margin-top: 84px;
+  color: #0F172A;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.guide-h2 {
+  font-size: 1.25rem;
+  line-height: 1.35;
+  margin-top: 2rem;
+  margin-bottom: 0.75rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid #E2E8F0;
+}
+
+.guide-article > .guide-h2:first-child {
+  margin-top: 0;
+}
+
+.guide-h3 {
+  font-size: 1.05rem;
+  line-height: 1.4;
+  margin-top: 1.35rem;
+  margin-bottom: 0.5rem;
+}
+
+.guide-h4 {
+  font-size: 0.95rem;
+  line-height: 1.45;
+  margin-top: 1rem;
+  margin-bottom: 0.35rem;
+}
+
+.guide-article {
+  color: #334155;
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.guide-article p {
+  margin: 0 0 0.85rem;
+}
+
+.guide-article ul,
+.guide-article ol {
+  margin: 0.35rem 0 0.95rem;
+  padding-left: 1.35rem;
+}
+
+.guide-article ul {
+  list-style-type: disc;
+}
+
+.guide-article ol {
+  list-style-type: decimal;
+}
+
+.guide-article li {
+  margin-bottom: 0.35rem;
+}
+
+.guide-article li > ul,
+.guide-article li > ol {
+  margin-top: 0.35rem;
+  margin-bottom: 0.35rem;
+}
+
+.guide-article strong {
+  color: #0F172A;
+  font-weight: 600;
+}
+
+.guide-article code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.84em;
+  background-color: #F1F5F9;
+  color: #0F172A;
+  border: 1px solid #E2E8F0;
+  border-radius: 5px;
+  padding: 0.1em 0.35em;
+  word-break: break-word;
+}
+
+.guide-code-block {
+  margin: 0.85rem 0 1rem;
+  padding: 0.9rem 1rem;
+  border-radius: 12px;
+  background-color: #0F172A;
+  color: #F8FAFC;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.guide-code-block code {
+  background: transparent;
+  color: inherit;
+  border: 0;
+  padding: 0;
+  font-size: inherit;
+}
+
+.guide-callout {
+  margin: 1rem 0;
+  padding: 0.85rem 1rem;
+  border-left: 4px solid #0F766E;
+  border-radius: 0 10px 10px 0;
+  background-color: #F0FDFA;
+  color: #134E4A;
+  font-size: 0.9rem;
+}
+
+.guide-callout p:last-child {
+  margin-bottom: 0;
+}
+
+.guide-hr {
+  margin: 1.5rem 0;
+  border: 0;
+  border-top: 1px solid #E2E8F0;
+}
+
+.guide-route-chip {
+  display: inline-block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.82em;
+  font-weight: 600;
+  color: #0F766E;
+  background-color: #F0FDFA;
+  border: 1px solid #99F6E4;
+  border-radius: 6px;
+  padding: 0.05em 0.4em;
+  text-decoration: none;
+  transition: background-color 120ms ease;
+}
+
+.guide-route-chip:hover {
+  background-color: #CCFBF1;
+}
+
+.guide-spa-link,
+.guide-ext-link,
+.guide-anchor-link {
+  color: #0F766E;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.guide-role-badge {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  margin-left: 0.4rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 9999px;
+  background-color: #FEF3C7;
+  border: 1px solid #FDE68A;
+  color: #92400E;
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.guide-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  margin: 0.9rem 0 1.15rem;
+  border: 1px solid #E2E8F0;
+  border-radius: 12px;
+}
+
+.guide-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.guide-table th {
+  background-color: #F8FAFC;
+  color: #0F172A;
+  font-weight: 600;
+  padding: 0.65rem 0.8rem;
+  border-bottom: 1px solid #E2E8F0;
+  white-space: nowrap;
+}
+
+.guide-table td {
+  padding: 0.55rem 0.8rem;
+  border-bottom: 1px solid #F1F5F9;
+  color: #334155;
+  vertical-align: top;
+}
+
+.guide-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.guide-changelog {
+  margin-top: 2rem;
+  border: 1px solid #E2E8F0;
+  border-radius: 12px;
+  background-color: #F8FAFC;
+  overflow: hidden;
+}
+
+.guide-changelog-summary {
+  cursor: pointer;
+  padding: 0.85rem 1rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: #334155;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.guide-changelog-summary:hover {
+  background-color: #F1F5F9;
+}
+
+.guide-changelog-body {
+  padding: 0 1rem 1rem;
+  background-color: #FFFFFF;
+  border-top: 1px solid #E2E8F0;
+}
+
+.guide-toc-mobile summary::-webkit-details-marker {
+  display: none;
+}
+
+.guide-toc-mobile[open] .guide-toc-chevron {
+  transform: rotate(180deg);
+}
+
+.guide-toc-chevron {
+  transition: transform 150ms ease;
+}
+
+mark.guide-mark {
+  background-color: #FEF08A;
+  color: #0F172A;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+mark.guide-mark-active {
+  background-color: #F59E0B;
+  color: #FFFFFF;
+}
+
+@media (max-width: 767px) {
+  .guide-heading {
+    scroll-margin-top: 72px;
+  }
+
+  .guide-article {
+    font-size: 0.9rem;
+  }
+
+  .guide-table {
+    min-width: 480px;
+  }
+}
+
+@media print {
+  #sidebar,
+  header,
+  .mobile-topbar,
+  .mobile-bottom-nav,
+  .guide-toc-desktop,
+  .guide-toc-mobile,
+  .guide-search-bar,
+  #guide-print-btn,
+  .guide-print-hide,
+  #toast-container,
+  #chat-drawer-overlay {
+    display: none !important;
+  }
+
+  body,
+  #app,
+  #page-content,
+  #mobile-main {
+    background: #FFFFFF !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: none !important;
+  }
+
+  .guide-article {
+    max-width: none !important;
+    color: #000000 !important;
+  }
+
+  .guide-table-wrap {
+    overflow: visible !important;
+    border-color: #CBD5E1 !important;
+  }
+
+  .guide-changelog {
+    break-inside: avoid;
+  }
+}

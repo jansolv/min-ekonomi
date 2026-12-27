@@ -28,6 +28,11 @@ jobs:
         run: |
           find . -path './.git' -prune -o -name '*.php' -print0 | xargs -0 -r -n1 php -l
 
+      - name: Behåll endast docs/anvandarguide.md inför deploy
+        run: |
+          test -f docs/anvandarguide.md
+          find docs -mindepth 1 ! -path 'docs/anvandarguide.md' -delete
+
       - name: Synka till Miss Hosting via FTPS
         uses: SamKirkland/FTP-Deploy-Action@v4.3.5
         with:
@@ -43,7 +48,6 @@ jobs:
             **/.git*/**
             .agents/**
             .github/**
-            docs/**
             GEMINI.md
             AGENTS.md
             README.md

@@ -346,6 +346,7 @@ window.MinEkonomiApp = (() => {
     state.chatDrawerOpen = false;
     window.MinEkonomiMobile?.clearState?.();
     window.MinEkonomiChat?.clearState?.();
+    window.MinEkonomiGuide?.clearState?.();
     clearClientCaches();
   }
 
@@ -1067,12 +1068,13 @@ window.MinEkonomiApp = (() => {
   function renderShell(activePath) {
     const user = state.user;
     const isSysadminActive = activePath === '/sysadmin';
+    const isGuideActive = activePath === '/guide';
     const assetDetailMatch = activePath.match(/^\/investments\/asset\/(\d+)$/);
-    const navMatchPath = assetDetailMatch ? '/investments' : activePath;
+    const navMatchPath = isGuideActive ? '' : (assetDetailMatch ? '/investments' : activePath);
     const currentNav = NAV_ITEMS.find((item) => item.path === navMatchPath) || NAV_ITEMS[0];
     const pageTitle = isSysadminActive
       ? 'Systemadministration'
-      : (assetDetailMatch ? 'Värdepappersdetalj' : currentNav.title);
+      : (isGuideActive ? 'Användarhandledning' : (assetDetailMatch ? 'Värdepappersdetalj' : currentNav.title));
 
     document.title = `${pageTitle} – Min Ekonomi`;
 
@@ -1251,6 +1253,20 @@ window.MinEkonomiApp = (() => {
                     </div>
                   </form>
 
+                  <div class="border-b border-slate-100 py-2">
+                    <a
+                      href="/guide"
+                      data-spa-link
+                      id="user-menu-guide-link"
+                      class="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 hover:text-teal-800 transition-colors"
+                    >
+                      <svg class="h-4 w-4 shrink-0 text-teal-700" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.75" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" />
+                      </svg>
+                      <span>Användarhandledning</span>
+                    </a>
+                  </div>
+
                   <div class="pt-3">
                     <button
                       type="button"
@@ -1346,6 +1362,10 @@ window.MinEkonomiApp = (() => {
         const dashFilters = window.MinEkonomiDashboard?.getFilters ? window.MinEkonomiDashboard.getFilters() : {};
         window.MinEkonomiChat.mountFullPage(pageContent, dashFilters);
       }
+    } else if (activePath === '/guide') {
+      if (window.MinEkonomiGuide) {
+        window.MinEkonomiGuide.mount(pageContent, { isMobile: false });
+      }
     } else if (activePath === '/admin') {
       window.MinEkonomiAdmin.mount(pageContent);
     } else {
@@ -1407,6 +1427,12 @@ window.MinEkonomiApp = (() => {
       }
     });
 
+    document.getElementById('user-menu-guide-link')?.addEventListener('click', () => {
+      state.userMenuOpen = false;
+      dropdown?.classList.add('hidden');
+      userBtn?.setAttribute('aria-expanded', 'false');
+    });
+
     document.getElementById('logout-btn')?.addEventListener('click', () => {
       logout();
     });
@@ -1447,7 +1473,7 @@ window.MinEkonomiApp = (() => {
       return;
     }
 
-    const allowedPaths = ['/', '/transactions', '/budget', '/investments', '/pension', '/news', '/import', '/chat', '/admin', '/sysadmin', '/mobile/review', '/mobile/upload'];
+    const allowedPaths = ['/', '/transactions', '/budget', '/investments', '/pension', '/news', '/import', '/chat', '/admin', '/sysadmin', '/guide', '/mobile/review', '/mobile/upload'];
     const isAssetDetail = /^\/investments\/asset\/\d+$/.test(path);
     const normalized = (allowedPaths.includes(path) || isAssetDetail) ? path : '/';
 

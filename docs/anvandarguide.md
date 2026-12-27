@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.35)
+# Användarguide: Min Ekonomi (v1.36)
 
-> **Version:** v1.35 | **Senast uppdaterad:** 2026-12-27
+> **Version:** v1.36 | **Senast uppdaterad:** 2026-12-27
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -19,12 +19,14 @@
      - **Annan enhet (t.ex. mobilen — även om du redan är inloggad där) eller installerad Desktop PWA:** Du ser en ren **Godkänn inloggning**-sida med enhetsnamn och den 2-siffriga kontrollkoden. Jämför att koden stämmer och tryck på **Godkänn inloggning** — originalenheten eller app-fönstret loggas då in automatiskt utan manuell kodinmatning. (Vill du istället fortsätta i den webbläsare där länken öppnades väljer du *Logga in på den här enheten istället*.)
 - **Mobilvy & installera som app (PWA — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - På skärmar under 768 px (eller via `?view=mobile` på PC) visas automatiskt mobilvyn med 4 bottenflikar: **Översikt** (månadsstatus, `Inkl. bostad/lån`, `Inkl. pension` & kontosaldon), **Granska** (svep höger för godkänn, vänster för byt kategori), **Ladda upp** (välj skärmdump/fil eller fota kvitto direkt med kameran) och **Chatt** (fullhöjd AI-chatt med historik).
-  - Öppna toppmenyn (☰) för att nå **Investeringar** (mobilanpassad med 2×2 nyckeltal, periodfilter `1V`/`1M`/`YTD`/`1Å`/`Alla`, kortbaserad innehavslista med värderingsmätare och bolagsvy med *Fråga AI om detta bolag*), **Pensionssparande**, **Nyheter & Veckobrev**, **Sessionstimeout** och **Logga ut**.
+  - Öppna toppmenyn (☰) för att nå **Investeringar** (mobilanpassad med 2×2 nyckeltal, periodfilter `1V`/`1M`/`YTD`/`1Å`/`Alla`, kortbaserad innehavslista med värderingsmätare och bolagsvy med *Fråga AI om detta bolag*), **Pensionssparande**, **Nyheter & Veckobrev**, **Användarhandledning** (`/guide`), **Sessionstimeout** och **Logga ut**.
   - På **iPhone (Safari):** tryck på *Dela* → *Lägg till på hemskärmen*. På **Android (Chrome):** välj *Installera app* / *Lägg till på startskärmen*.
 - **Sessionstimeout & Utloggning (`SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Klicka på ditt namn uppe till höger i toppbaren (eller gå till **Inställningar** `/admin`) för att ställa in din personliga **inaktivitetstimeout** mellan **15 och 480 minuter** (standard: 120 minuter).
   - Klicka på **Logga ut** i användarmenyn för att avsluta sessionen omedelbart på både klient och server.
-- **Navigering på PC:**
+- **Inbyggd Användarhandledning (`/guide` — `SYSTEM_ADMIN`, `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - Öppna profil-/användarmenyn (namnet uppe till höger på PC eller menyknappen ☰ på mobil/PWA) och välj **Användarhandledning** för att läsa denna guide direkt inne i appen.
+  - Vyn har snabbsökning med träffmarkering, automatisk innehållsförteckning (fast sidokolumn på PC, hopfällbar meny på mobil), klickbara länkar till appens vyer (t.ex. `/budget`, `/import`, `/investments`), hopfällbar ändringshistorik samt **Skriv ut**-knapp på PC.
   - Sidomenyn till vänster (224 px) kan fällas ihop till kompakt ikonläge (64 px) med menyknappen högst upp till vänster.
   - Tangentbordet `Esc` stänger öppna menyer och sidopaneler.
 
@@ -256,3 +258,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.33 | 2026-12-27 | Uppdaterade Avsnitt 1 (**v2.3.5**): **1-klicks cross-device-godkännande** fungerar nu även när mottagande enhet (t.ex. mobilen) redan är inloggad, med tydlig `Godkänn inloggning`-vy och diskret *Logga in på den här enheten istället*. |
 | v1.34 | 2026-12-27 | Uppdaterade Avsnitt 5 (**v2.3.7**): global 0-token-profil för Avanzas 12-kolumners positionsfil (`INVESTMENT_POSITIONS`, `GAV (SEK)`, `EXCHANGE_TRADED_FUND` → `ETF`, `snapshot_date` ur filnamn), smartare AI-formatanalys med lokal svensk bankdetektering och anti-hallucinationsspärr samt dubbelriktad smart kontomatchning i *Steg B* (`9553-6328575` ↔ `6328575`). |
 | v1.35 | 2026-12-27 | Uppdaterade Avsnitt 5 & 9 (**v2.4.0**): nytt villkorligt steg **`Transaktionstyper (N)`** i Universal Pre-Import Gate (både Desktop och Mobil) för okända banker/mäklare och transaktionstyper med svensk förklaring, säkerhetsbadge och live-förhandsvisning, förbockad deduplicering av dubbelbokade emissionsrader samt ny flik **`Globala importmallar & delning`** i `/admin` för `SYSTEM_ADMIN`. |
+| v1.36 | 2026-12-27 | Uppdaterade Avsnitt 1 (**v2.5.0**): dokumenterade den inbyggda **Användarhandledningen** (`/guide`) som nu nås direkt via profil-/användarmenyn på både PC och mobil (PWA) med snabbsökning, innehållsförteckning, klickbara interna länkar och utskriftsstöd. |
