@@ -25,6 +25,9 @@ use PDOStatement;
 final class CategorizationPipeline
 {
     public const AI_AUTO_CONFIDENCE_THRESHOLD = 90;
+    public const MAX_AI_EXAMPLES = 30;
+    public const MAX_DIRECT_MERCHANT_EXAMPLES = 18;
+    public const MAX_AMBIGUOUS_RANGE_EXAMPLES = 6;
 
     private PDO $pdo;
     private ?MindStudioClient $aiClient;
@@ -652,7 +655,153 @@ final class CategorizationPipeline
     }
 
     /**
-     * Delat steg 3: Batchad AI-kategorisering med MindStudioClient, PiiScrubber och AiUsageLogger.
+     * Skapar en deterministisk, normaliserad handlarsignatur för gruppering och historikmatchning.
+     * Exempel: "2025-10-18 MIO BARKARBY 25, JARFALLA" -> "MIO BARKARBY".
+     */
+    public static function buildMerchantKey(string $descriptionClean): string
+    {
+        $normalized = preg_replace('/[\s\x{00A0}]+/u', ' ', trim($descriptionClean)) ?? trim($descriptionClean);
+        $fallback = mb_strtoupper(trim($normalized), 'UTF-8');
+        if ($fallback === '') {
+            return '';
+        }
+
+        $s = $fallback;
+        $maxIterations = 8;
+        $i = 0;
+        do {
+            $prev = $s;
+            $s = ltrim($s, " \t-*\/.,_:");
+            // Skala bort inledande transaktionsdatum (YYYY-MM-DD, YY-MM-DD, YYYY/MM/DD, YYYY.MM.DD m.fl.)
+            $s = preg_replace('/^(?:\d{4}[-\/\.]\d{2}[-\/\.]\d{2}|\d{2}[-\/\.]\d{2}[-\/\.]\d{2})\s+/u', '', $s) ?? $s;
+            // Skala bort vanliga kort- och betalprefix
+            $s = preg_replace('/^KORTK[ÖO]P\s+/u', '', $s) ?? $s;
+            $s = preg_replace('/^(?:KLARNA|IZ|SUMUP|PAYPAL)\s*\*\s*/u', '', $s) ?? $s;
+            $s = preg_replace('/^ZETTLE[_\s]*(?:\*\s*)?/u', '', $s) ?? $s;
+            $s = preg_replace('/^SWISH\s+/u', '', $s) ?? $s;
+            $i++;
+        } while ($s !== $prev && $i < $maxIterations);
+
+        // Skala bort ort/tillägg efter första kommat om det finns text före kommat
+        $commaPos = mb_strpos($s, ',', 0, 'UTF-8');
+        if ($commaPos !== false) {
+            $beforeComma = trim(mb_substr($s, 0, $commaPos, 'UTF-8'));
+            if ($beforeComma !== '') {
+                $s = $beforeComma;
+            }
+        }
+
+        // Skala bort efterföljande butiks-/löpnummer och avslutande skiljetecken
+        $s = preg_replace('/(?:\s+(?:#?\d+|NR\.?\s*\d+))+\s*$/u', '', $s) ?? $s;
+        $s = rtrim($s, " \t-*\/.,_:");
+        $s = preg_replace('/\s+/u', ' ', trim($s)) ?? trim($s);
+
+        if (mb_strlen($s, 'UTF-8') < 3) {
+            return $fallback;
+        }
+
+        return $s;
+    }
+
+    /**
+     * Konsistensvakt efter AI-körning: om två transaktioner med samma merchant_key
+     * (och samma beloppstecken, ej always_review_hint) fått olika category_id
+     * vinner förslaget med högst confidence_pct för hela gruppen.
+     *
+     * @param array<int, array{
+     *   tx_id: int,
+     *   tx_row: array<string, mixed>,
+     *   merchant_key: string,
+     *   amount_sign: string,
+     *   abs_amount: string,
+     *   always_review_hint: bool,
+     *   category_id: int,
+     *   confidence_pct: int,
+     *   reason: string,
+     *   model_name: string
+     * }> $resolvedByTxId
+     * @return array<int, array{
+     *   tx_id: int,
+     *   tx_row: array<string, mixed>,
+     *   merchant_key: string,
+     *   amount_sign: string,
+     *   abs_amount: string,
+     *   always_review_hint: bool,
+     *   category_id: int,
+     *   confidence_pct: int,
+     *   reason: string,
+     *   model_name: string
+     * }>
+     */
+    public static function enforceMerchantConsistency(array $resolvedByTxId): array
+    {
+        $groups = [];
+        foreach ($resolvedByTxId as $txId => $entry) {
+            if (!empty($entry['always_review_hint'])) {
+                continue;
+            }
+            $mKey = (string) ($entry['merchant_key'] ?? '');
+            if ($mKey === '') {
+                continue;
+            }
+            $groupKey = $mKey . '|' . (string) ($entry['amount_sign'] ?? 'NEG');
+            $groups[$groupKey][] = (int) $txId;
+        }
+
+        foreach ($groups as $memberIds) {
+            if (count($memberIds) < 2) {
+                continue;
+            }
+
+            $uniqueCats = [];
+            foreach ($memberIds as $mid) {
+                $uniqueCats[(int) $resolvedByTxId[$mid]['category_id']] = true;
+            }
+            if (count($uniqueCats) <= 1) {
+                continue;
+            }
+
+            $winner = null;
+            foreach ($memberIds as $mid) {
+                $cand = $resolvedByTxId[$mid];
+                if ($winner === null) {
+                    $winner = $cand;
+                    continue;
+                }
+                if ((int) $cand['confidence_pct'] > (int) $winner['confidence_pct']) {
+                    $winner = $cand;
+                    continue;
+                }
+                if ((int) $cand['confidence_pct'] === (int) $winner['confidence_pct']) {
+                    $cmpAmt = DecimalMath::compare(
+                        DecimalMath::normalize((string) ($cand['abs_amount'] ?? '0.00'), 2),
+                        DecimalMath::normalize((string) ($winner['abs_amount'] ?? '0.00'), 2),
+                        2
+                    );
+                    if ($cmpAmt > 0 || ($cmpAmt === 0 && (int) $cand['tx_id'] < (int) $winner['tx_id'])) {
+                        $winner = $cand;
+                    }
+                }
+            }
+
+            if ($winner === null) {
+                continue;
+            }
+
+            foreach ($memberIds as $mid) {
+                $resolvedByTxId[$mid]['category_id'] = (int) $winner['category_id'];
+                $resolvedByTxId[$mid]['confidence_pct'] = (int) $winner['confidence_pct'];
+                $resolvedByTxId[$mid]['reason'] = (string) $winner['reason'];
+                $resolvedByTxId[$mid]['model_name'] = (string) $winner['model_name'];
+            }
+        }
+
+        return $resolvedByTxId;
+    }
+
+    /**
+     * Delat steg 3: Batchad AI-kategorisering med handlargruppering, konsistensvakt,
+     * dynamiska familjeexempel, MindStudioClient, PiiScrubber och AiUsageLogger.
      *
      * @param list<array<string, mixed>> $aiCandidates
      * @param list<array<string, mixed>> $alwaysReviewPatterns
@@ -694,7 +843,6 @@ final class CategorizationPipeline
         }
 
         $categories = $this->loadCategoriesForAi($familyId);
-        $examples = $this->loadAnonymizedExamples($familyId);
         $batchSize = Config::isLoaded()
             ? max(1, min(50, (int) Config::get('mindstudio.categorize_batch_size', 30)))
             : 30;
@@ -720,19 +868,65 @@ final class CategorizationPipeline
              )'
         );
 
-        $preparedCandidates = [];
+        // Förbered & gruppera kandidater (sparar tokens och garanterar identisk kategori per handlare)
+        $dispatchItems = [];
+        $membersByRepTxId = [];
+        $groupedPool = [];
+        $groupOrder = [];
+
         foreach ($aiCandidates as $cand) {
             $hasAlwaysReview = !empty($cand['always_review_hint'])
                 || $this->findFirstMatchingRule($cand, $alwaysReviewPatterns) !== null;
             $cand['always_review_hint'] = $hasAlwaysReview;
-            $preparedCandidates[] = $cand;
+
+            $amtNorm = DecimalMath::normalize((string) ($cand['amount_sek'] ?? '0.00'), 2);
+            $absAmt = DecimalMath::abs($amtNorm, 2);
+            $sign = DecimalMath::compare($amtNorm, '0.00', 2) < 0 ? 'NEG' : 'POS';
+            $merchantKey = self::buildMerchantKey((string) ($cand['description_clean'] ?? ''));
+
+            $cand['_merchant_key'] = $merchantKey;
+            $cand['_amount_sign'] = $sign;
+            $cand['_abs_amount'] = $absAmt;
+
+            if ($hasAlwaysReview || $merchantKey === '') {
+                // Tvetydiga rader (t.ex. Ellevio/Fortum) skickas alltid individuellt
+                $txId = (int) $cand['id'];
+                $dispatchItems[] = $cand;
+                $membersByRepTxId[$txId] = [$cand];
+                continue;
+            }
+
+            $groupKey = $merchantKey . '|' . $sign;
+            if (!isset($groupedPool[$groupKey])) {
+                $groupedPool[$groupKey] = [];
+                $groupOrder[] = $groupKey;
+            }
+            $groupedPool[$groupKey][] = $cand;
         }
 
-        foreach (array_chunk($preparedCandidates, $batchSize) as $chunk) {
+        foreach ($groupOrder as $groupKey) {
+            $members = $groupedPool[$groupKey];
+            // Välj representant med störst absolutbelopp (tie-break: första raden i gruppen)
+            $rep = $members[0];
+            foreach ($members as $m) {
+                if (DecimalMath::compare((string) $m['_abs_amount'], (string) $rep['_abs_amount'], 2) > 0) {
+                    $rep = $m;
+                }
+            }
+            $repId = (int) $rep['id'];
+            $dispatchItems[] = $rep;
+            $membersByRepTxId[$repId] = $members;
+        }
+
+        $resolvedByTxId = [];
+
+        foreach (array_chunk($dispatchItems, $batchSize) as $chunk) {
             $chunkTxById = [];
             foreach ($chunk as $cand) {
                 $chunkTxById[(int) $cand['id']] = $cand;
             }
+
+            $examples = $this->loadAnonymizedExamples($familyId, $chunk, $alwaysReviewPatterns);
 
             try {
                 $aiRes = $client->categorizeBatch($ctx, $chunk, $categories, $examples);
@@ -746,51 +940,78 @@ final class CategorizationPipeline
             $modelName = (string) ($aiRes['model_name'] ?? 'mindstudio');
 
             foreach ($aiRes['suggestions'] as $sugg) {
-                $txId = (int) ($sugg['tx_id'] ?? $sugg['bank_transaction_id'] ?? 0);
+                $repId = (int) ($sugg['tx_id'] ?? $sugg['bank_transaction_id'] ?? 0);
                 $catId = (int) $sugg['category_id'];
                 $conf = (int) $sugg['confidence_pct'];
                 $reason = (string) $sugg['reason'];
 
-                if (!isset($chunkTxById[$txId], $validCatIds[$catId])) {
+                if (!isset($chunkTxById[$repId], $validCatIds[$catId])) {
                     continue;
                 }
 
-                $txRow = $chunkTxById[$txId];
-                $matchesAlwaysReview = !empty($txRow['always_review_hint'])
-                    || $this->findFirstMatchingRule($txRow, $alwaysReviewPatterns) !== null;
-                $isAutoApproved = $conf >= $autoApproveThreshold && !$matchesAlwaysReview;
-
-                $deleteSuggestion->execute([
-                    ':fid'   => $familyId,
-                    ':tx_id' => $txId,
-                ]);
-
-                $insertSuggestion->execute([
-                    ':fid'     => $familyId,
-                    ':tx_id'   => $txId,
-                    ':cat_id'  => $catId,
-                    ':conf'    => $conf,
-                    ':reason'  => $reason !== '' ? $reason : null,
-                    ':model'   => $modelName,
-                    ':status'  => $isAutoApproved ? 'ACCEPTED' : 'PENDING',
-                    ':dec_uid' => $isAutoApproved ? $ctx->userId : null,
-                    ':dec_at'  => $isAutoApproved ? date('Y-m-d H:i:s') : null,
-                ]);
-
-                $updateTx->execute([
-                    ':cid' => $catId,
-                    ':src' => $isAutoApproved ? 'AI_AUTO' : 'AI_PENDING',
-                    ':rev' => $isAutoApproved ? 'APPROVED' : 'NEEDS_REVIEW',
-                    ':id'  => $txId,
-                    ':fid' => $familyId,
-                ]);
-
-                $matchedIds[$txId] = true;
-                if ($isAutoApproved) {
-                    $aiAuto++;
-                } else {
-                    $aiPending++;
+                $groupMembers = $membersByRepTxId[$repId] ?? [$chunkTxById[$repId]];
+                foreach ($groupMembers as $memberRow) {
+                    $mId = (int) $memberRow['id'];
+                    $resolvedByTxId[$mId] = [
+                        'tx_id'              => $mId,
+                        'tx_row'             => $memberRow,
+                        'merchant_key'       => (string) ($memberRow['_merchant_key'] ?? ''),
+                        'amount_sign'        => (string) ($memberRow['_amount_sign'] ?? 'NEG'),
+                        'abs_amount'         => (string) ($memberRow['_abs_amount'] ?? '0.00'),
+                        'always_review_hint' => !empty($memberRow['always_review_hint']),
+                        'category_id'        => $catId,
+                        'confidence_pct'     => $conf,
+                        'reason'             => $reason,
+                        'model_name'         => $modelName,
+                    ];
                 }
+            }
+        }
+
+        // Konsistensvakt (säkerhetsnät om olika batchar gav skilda kategorier för samma handlare)
+        $resolvedByTxId = self::enforceMerchantConsistency($resolvedByTxId);
+
+        foreach ($resolvedByTxId as $txId => $resolved) {
+            $catId = (int) $resolved['category_id'];
+            $conf = (int) $resolved['confidence_pct'];
+            $reason = (string) $resolved['reason'];
+            $modelName = (string) $resolved['model_name'];
+            $txRow = $resolved['tx_row'];
+
+            $matchesAlwaysReview = !empty($resolved['always_review_hint'])
+                || $this->findFirstMatchingRule($txRow, $alwaysReviewPatterns) !== null;
+            $isAutoApproved = $conf >= $autoApproveThreshold && !$matchesAlwaysReview;
+
+            $deleteSuggestion->execute([
+                ':fid'   => $familyId,
+                ':tx_id' => $txId,
+            ]);
+
+            $insertSuggestion->execute([
+                ':fid'     => $familyId,
+                ':tx_id'   => $txId,
+                ':cat_id'  => $catId,
+                ':conf'    => $conf,
+                ':reason'  => $reason !== '' ? $reason : null,
+                ':model'   => $modelName,
+                ':status'  => $isAutoApproved ? 'ACCEPTED' : 'PENDING',
+                ':dec_uid' => $isAutoApproved ? $ctx->userId : null,
+                ':dec_at'  => $isAutoApproved ? date('Y-m-d H:i:s') : null,
+            ]);
+
+            $updateTx->execute([
+                ':cid' => $catId,
+                ':src' => $isAutoApproved ? 'AI_AUTO' : 'AI_PENDING',
+                ':rev' => $isAutoApproved ? 'APPROVED' : 'NEEDS_REVIEW',
+                ':id'  => $txId,
+                ':fid' => $familyId,
+            ]);
+
+            $matchedIds[$txId] = true;
+            if ($isAutoApproved) {
+                $aiAuto++;
+            } else {
+                $aiPending++;
             }
         }
 
@@ -1420,28 +1641,220 @@ final class CategorizationPipeline
     }
 
     /**
+     * Hämtar dynamiska, familjespecifika och PII-tvättade exempel för examples_json (max 30 st):
+     *   Prioritet 1: Direkta handlarträffar (exakt merchant_key eller första ord/prefix >= 4 tecken)
+     *   Prioritet 2: Beloppsspann för always_review-leverantörer samt 1–2 nyligen godkända exempel
+     *                per aktiv utgiftskategori.
+     *
+     * @param list<array<string, mixed>> $batchCandidates
+     * @param list<array<string, mixed>> $alwaysReviewPatterns
      * @return list<array<string, mixed>>
      */
-    private function loadAnonymizedExamples(int $familyId): array
-    {
+    private function loadAnonymizedExamples(
+        int $familyId,
+        array $batchCandidates = [],
+        array $alwaysReviewPatterns = []
+    ): array {
         $stmt = $this->pdo->prepare(
-            "SELECT bt.description_clean, bt.amount_sek, c.id AS category_id, c.name AS category_name
+            "SELECT bt.description_clean, bt.amount_sek, bt.booking_date,
+                    bt.categorization_source, bt.review_status,
+                    c.id AS category_id, c.name AS category_name, g.flow_type
              FROM bank_transactions bt
              INNER JOIN categories c ON c.id = bt.category_id AND c.family_id = bt.family_id
+             INNER JOIN category_groups g ON g.id = c.category_group_id AND g.family_id = bt.family_id
              WHERE bt.family_id = :fid
-               AND bt.review_status = 'APPROVED'
+               AND bt.review_status IN ('APPROVED', 'VERIFIED', 'MANUAL')
                AND bt.is_internal_transfer = 0
+               AND bt.is_split = 0
                AND bt.category_id IS NOT NULL
-             ORDER BY bt.booking_date DESC, bt.id DESC
-             LIMIT 15"
+               AND c.is_active = 1
+               AND g.is_active = 1
+             ORDER BY CASE
+                        WHEN bt.categorization_source = 'MANUAL' OR bt.review_status IN ('VERIFIED', 'MANUAL') THEN 0
+                        ELSE 1
+                      END,
+                      bt.booking_date DESC,
+                      bt.id DESC
+             LIMIT 600"
         );
         $stmt->execute([':fid' => $familyId]);
+        $rows = $stmt->fetchAll();
+        if ($rows === []) {
+            return [];
+        }
 
-        return array_map(static fn (array $r): array => [
-            'description'   => PiiScrubber::scrubString((string) $r['description_clean']),
-            'amount_sek'    => (string) $r['amount_sek'],
-            'category_id'   => (int) $r['category_id'],
-            'category_name' => (string) $r['category_name'],
-        ], $stmt->fetchAll());
+        // Aggregera historik per (merchant_key, category_id)
+        $aggregated = [];
+        foreach ($rows as $r) {
+            $desc = (string) ($r['description_clean'] ?? '');
+            $mKey = self::buildMerchantKey($desc);
+            $catId = (int) $r['category_id'];
+            $aggKey = $mKey . '|' . $catId;
+
+            $amtNorm = DecimalMath::normalize((string) ($r['amount_sek'] ?? '0.00'), 2);
+            $absAmt = DecimalMath::abs($amtNorm, 2);
+            $bookingDate = (string) ($r['booking_date'] ?? '');
+
+            if (!isset($aggregated[$aggKey])) {
+                $parts = preg_split('/\s+/u', $mKey) ?: [];
+                $firstWord = (string) ($parts[0] ?? '');
+                $isAmbiguous = $alwaysReviewPatterns !== []
+                    && $this->findFirstMatchingRule($r, $alwaysReviewPatterns) !== null;
+
+                $aggregated[$aggKey] = [
+                    'agg_key'       => $aggKey,
+                    'merchant_key'  => $mKey,
+                    'first_word'    => mb_strlen($firstWord, 'UTF-8') >= 4 ? $firstWord : '',
+                    'description'   => $desc,
+                    'amount_sek'    => $amtNorm,
+                    'min_abs_sek'   => $absAmt,
+                    'max_abs_sek'   => $absAmt,
+                    'category_id'   => $catId,
+                    'category_name' => (string) $r['category_name'],
+                    'flow_type'     => (string) ($r['flow_type'] ?? 'EXPENSE'),
+                    'times_chosen'  => 1,
+                    'latest_date'   => $bookingDate,
+                    'is_ambiguous'  => $isAmbiguous,
+                ];
+            } else {
+                $aggregated[$aggKey]['times_chosen']++;
+                if (DecimalMath::compare($absAmt, $aggregated[$aggKey]['min_abs_sek'], 2) < 0) {
+                    $aggregated[$aggKey]['min_abs_sek'] = $absAmt;
+                }
+                if (DecimalMath::compare($absAmt, $aggregated[$aggKey]['max_abs_sek'], 2) > 0) {
+                    $aggregated[$aggKey]['max_abs_sek'] = $absAmt;
+                }
+                if ($bookingDate > $aggregated[$aggKey]['latest_date']) {
+                    $aggregated[$aggKey]['latest_date'] = $bookingDate;
+                    $aggregated[$aggKey]['description'] = $desc;
+                    $aggregated[$aggKey]['amount_sek'] = $amtNorm;
+                }
+            }
+        }
+
+        // Samla handlarsignaturer & första ord (>= 4 tecken) från aktuell AI-batch
+        $batchExactKeys = [];
+        $batchFirstWords = [];
+        foreach ($batchCandidates as $cand) {
+            $mKey = (string) ($cand['_merchant_key'] ?? self::buildMerchantKey((string) ($cand['description_clean'] ?? '')));
+            if ($mKey === '') {
+                continue;
+            }
+            $batchExactKeys[$mKey] = true;
+            $parts = preg_split('/\s+/u', $mKey) ?: [];
+            $fw = (string) ($parts[0] ?? '');
+            if (mb_strlen($fw, 'UTF-8') >= 4) {
+                $batchFirstWords[$fw] = true;
+            }
+        }
+
+        $formatExample = static function (array $item): array {
+            $ex = [
+                'description'   => PiiScrubber::scrubString((string) $item['description']),
+                'amount_sek'    => (string) $item['amount_sek'],
+                'category_id'   => (int) $item['category_id'],
+                'category_name' => PiiScrubber::scrubString((string) $item['category_name']),
+                'times_chosen'  => (int) $item['times_chosen'],
+            ];
+            if ((int) $item['times_chosen'] > 1 && DecimalMath::compare($item['min_abs_sek'], $item['max_abs_sek'], 2) !== 0) {
+                $ex['amount_range_sek'] = $item['min_abs_sek'] . '-' . $item['max_abs_sek'];
+            }
+            return $ex;
+        };
+
+        $selected = [];
+        $selectedKeys = [];
+
+        // Prioritet 1: Direkta handlarträffar (exakt match före prefix/första ord >= 4 tecken)
+        $directMatches = [];
+        foreach ($aggregated as $item) {
+            $mKey = $item['merchant_key'];
+            $fw = $item['first_word'];
+            $matchRank = 0;
+            if ($mKey !== '' && isset($batchExactKeys[$mKey])) {
+                $matchRank = 2; // exakt
+            } elseif ($fw !== '' && isset($batchFirstWords[$fw])) {
+                $matchRank = 1; // prefix / första ord
+            } else {
+                foreach (array_keys($batchFirstWords) as $bFw) {
+                    if ($mKey !== '' && str_starts_with($mKey, $bFw)) {
+                        $matchRank = 1;
+                        break;
+                    }
+                }
+            }
+            if ($matchRank > 0) {
+                $item['_match_rank'] = $matchRank;
+                $directMatches[] = $item;
+            }
+        }
+
+        usort($directMatches, static function (array $a, array $b): int {
+            if ($a['_match_rank'] !== $b['_match_rank']) {
+                return $b['_match_rank'] <=> $a['_match_rank'];
+            }
+            if ($a['times_chosen'] !== $b['times_chosen']) {
+                return $b['times_chosen'] <=> $a['times_chosen'];
+            }
+            return strcmp((string) $b['latest_date'], (string) $a['latest_date']);
+        });
+
+        foreach ($directMatches as $item) {
+            if (count($selected) >= self::MAX_DIRECT_MERCHANT_EXAMPLES) {
+                break;
+            }
+            $selected[] = $formatExample($item);
+            $selectedKeys[$item['agg_key']] = true;
+        }
+
+        // Prioritet 2a: Typiska beloppsspann för tvetydiga leverantörer (always_review = 1)
+        $ambiguousAdded = 0;
+        foreach ($aggregated as $item) {
+            if (count($selected) >= self::MAX_AI_EXAMPLES || $ambiguousAdded >= self::MAX_AMBIGUOUS_RANGE_EXAMPLES) {
+                break;
+            }
+            if (!$item['is_ambiguous'] || isset($selectedKeys[$item['agg_key']])) {
+                continue;
+            }
+            $selected[] = $formatExample($item);
+            $selectedKeys[$item['agg_key']] = true;
+            $ambiguousAdded++;
+        }
+
+        // Prioritet 2b: Bredd per aktiv utgiftskategori (round-robin: 1 per kategori först, sedan 2:a per kategori)
+        $expenseByCat = [];
+        $otherByCat = [];
+        foreach ($aggregated as $item) {
+            if (isset($selectedKeys[$item['agg_key']])) {
+                continue;
+            }
+            $cid = (int) $item['category_id'];
+            if (strtoupper((string) $item['flow_type']) === 'EXPENSE') {
+                $expenseByCat[$cid][] = $item;
+            } else {
+                $otherByCat[$cid][] = $item;
+            }
+        }
+
+        foreach ([$expenseByCat, $otherByCat] as $poolByCat) {
+            for ($round = 0; $round < 2 && count($selected) < self::MAX_AI_EXAMPLES; $round++) {
+                foreach ($poolByCat as $items) {
+                    if (count($selected) >= self::MAX_AI_EXAMPLES) {
+                        break;
+                    }
+                    if (!isset($items[$round])) {
+                        continue;
+                    }
+                    $it = $items[$round];
+                    if (isset($selectedKeys[$it['agg_key']])) {
+                        continue;
+                    }
+                    $selected[] = $formatExample($it);
+                    $selectedKeys[$it['agg_key']] = true;
+                }
+            }
+        }
+
+        return $selected;
     }
 }

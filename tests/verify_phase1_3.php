@@ -762,6 +762,123 @@ $assert(
     'MindStudio success=false kraschade inte pipelinen, returnerade ai_error och loggade status=ERROR'
 );
 
+// =============================================================================
+// 8. Handlargruppering, Konsistensvakt & Dynamiska familjeexempel (v2.7.1)
+// =============================================================================
+$assert(
+    CategorizationPipeline::buildMerchantKey('2025-10-18 MIO BARKARBY 25, JARFALLA') === 'MIO BARKARBY'
+    && CategorizationPipeline::buildMerchantKey('2025-10-19 MIO BARKARBY 25, JARFALLA') === 'MIO BARKARBY',
+    'buildMerchantKey ger identisk nyckel (MIO BARKARBY) för båda MIO-raderna'
+);
+$assert(
+    CategorizationPipeline::buildMerchantKey('KORTKÖP 25-10-18 KLARNA*MIO BARKARBY 25, JARFALLA') === 'MIO BARKARBY'
+    && CategorizationPipeline::buildMerchantKey('IZ *CAFE LILLA 12, STOCKHOLM') === 'CAFE LILLA'
+    && CategorizationPipeline::buildMerchantKey('ZETTLE_*BAGERI 4') === 'BAGERI'
+    && CategorizationPipeline::buildMerchantKey('SUMUP *FISKBILEN 99') === 'FISKBILEN'
+    && CategorizationPipeline::buildMerchantKey('PAYPAL *SPOTIFY 12345') === 'SPOTIFY'
+    && CategorizationPipeline::buildMerchantKey('SWISH ICA KVANTUM') === 'ICA KVANTUM'
+    && CategorizationPipeline::buildMerchantKey('AB') === 'AB',
+    'buildMerchantKey skalar bort datum, betalprefix, butiksnummer/ort och faller tillbaka vid < 3 tecken'
+);
+
+// Lägg till egen möbelkategori i Familj 1 + historik för MIO BARKARBY + hemlig historik i Familj 2
+$pdoV2->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, is_active)
+              VALUES (2, 2, 'LIQUID_BANK', 'Skandiabanken', 'Allkonto F2', '****-9', 1)");
+$pdoV2->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order) VALUES (14, 1, 2, 'Möbler & Inredning', 2)");
+$pdoV2->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, intra_day_seq, row_hash, category_id, categorization_source, review_status)
+              VALUES
+              (200, 1, 1, '2025-09-01', '2025-09-01 MIO BARKARBY 25, JARFALLA', '-4500.00', 1, 's8_hist_1', 14, 'MANUAL', 'APPROVED'),
+              (201, 1, 1, '2025-09-15', '2025-09-15 MIO BARKARBY 25, JARFALLA 19800101-1234', '-2100.00', 1, 's8_hist_2', 14, 'MANUAL', 'APPROVED'),
+              (202, 2, 2, '2025-10-01', '2025-10-01 MIO BARKARBY 25, JARFALLA', '-9999.00', 1, 's8_hist_f2', 200, 'MANUAL', 'APPROVED'),
+              (301, 1, 1, '2025-10-18', '2025-10-18 MIO BARKARBY 25, JARFALLA', '-18187.00', 1, 's8_tx_301', NULL, 'UNASSIGNED', 'NEEDS_REVIEW'),
+              (302, 1, 1, '2025-10-18', '2025-10-18 MIO BARKARBY 25, JARFALLA', '-1346.25', 2, 's8_tx_302', NULL, 'UNASSIGNED', 'NEEDS_REVIEW'),
+              (303, 1, 1, '2025-10-18', '2025-10-18 Ellevio AB', '-2400.00', 1, 's8_tx_303', NULL, 'UNASSIGNED', 'NEEDS_REVIEW'),
+              (304, 1, 1, '2025-10-19', '2025-10-19 Ellevio AB', '-650.00', 1, 's8_tx_304', NULL, 'UNASSIGNED', 'NEEDS_REVIEW')");
+
+$s8CapturedPayload = null;
+$s8MockClient = new MindStudioClient($pdoV2, static function (string $path, array $payload) use (&$s8CapturedPayload): array {
+    $s8CapturedPayload = $payload;
+    return [
+        'success'     => true,
+        'billingCost' => '$0.000500',
+        'result'      => [
+            'categorization_result' => [
+                'suggestions' => [
+                    ['tx_id' => 301, 'category_id' => 14, 'confidence_pct' => 94, 'reason' => 'Möbelinköp enligt familjehistorik'],
+                    ['tx_id' => 303, 'category_id' => 11, 'confidence_pct' => 70, 'reason' => 'Elräkning (tvetydig)'],
+                    ['tx_id' => 304, 'category_id' => 11, 'confidence_pct' => 65, 'reason' => 'Elräkning (tvetydig)'],
+                ],
+            ],
+        ],
+    ];
+});
+
+$s8Res = (new CategorizationPipeline($pdoV2, $s8MockClient))->runForTransactions($ctx, [301, 302, 303, 304], true);
+$s8SentTx = json_decode((string) ($s8CapturedPayload['variables']['transactions_json'] ?? '[]'), true) ?: [];
+$s8SentEx = json_decode((string) ($s8CapturedPayload['variables']['examples_json'] ?? '[]'), true) ?: [];
+$s8SentTxIds = array_map(static fn (array $r): int => (int) $r['tx_id'], $s8SentTx);
+
+$assert(
+    count($s8SentTxIds) === 3
+    && in_array(301, $s8SentTxIds, true)
+    && !in_array(302, $s8SentTxIds, true)
+    && in_array(303, $s8SentTxIds, true)
+    && in_array(304, $s8SentTxIds, true),
+    'MIO BARKARBY deduplicerades till 1 representant (-18187.00, tx 301) medan always_review Ellevio (303, 304) skickades individuellt'
+);
+
+$r301 = $fetchTxAndSugg($pdoV2, 301);
+$r302 = $fetchTxAndSugg($pdoV2, 302);
+$r303 = $fetchTxAndSugg($pdoV2, 303);
+$r304 = $fetchTxAndSugg($pdoV2, 304);
+$assert(
+    $s8Res['ai_auto'] === 2
+    && $s8Res['ai_pending'] === 2
+    && (int) $r301['tx']['category_id'] === 14
+    && (int) $r302['tx']['category_id'] === 14
+    && (int) ($r301['sg']['confidence_pct'] ?? 0) === 94
+    && (int) ($r302['sg']['confidence_pct'] ?? 0) === 94
+    && $r301['tx']['categorization_source'] === 'AI_AUTO'
+    && $r302['tx']['categorization_source'] === 'AI_AUTO'
+    && $r303['tx']['categorization_source'] === 'AI_PENDING'
+    && $r304['tx']['categorization_source'] === 'AI_PENDING',
+    'Båda MIO-transaktionerna fick identisk category_id (14) och confidence_pct (94); Ellevio förblev AI_PENDING'
+);
+
+$s8FirstEx = $s8SentEx[0] ?? [];
+$s8ExJson = (string) json_encode($s8SentEx, JSON_UNESCAPED_UNICODE);
+$assert(
+    is_array($s8FirstEx)
+    && (int) ($s8FirstEx['category_id'] ?? 0) === 14
+    && (int) ($s8FirstEx['times_chosen'] ?? 0) === 2
+    && str_contains((string) ($s8FirstEx['description'] ?? ''), 'MIO BARKARBY')
+    && str_contains((string) ($s8FirstEx['description'] ?? ''), '[PERSONNR-MASKERAT]')
+    && !str_contains($s8ExJson, '19800101-1234')
+    && !str_contains($s8ExJson, 'Hemlig Kategori F2')
+    && !str_contains($s8ExJson, '"category_id":200'),
+    'Dynamiska examples_json prioriterar familjens MIO-historik (times_chosen=2, PII-tvättad) utan cross-tenant-läcka'
+);
+
+// Konsistensvakt (efterkontroll): högst confidence_pct vinner
+$consistent = CategorizationPipeline::enforceMerchantConsistency([
+    401 => [
+        'tx_id' => 401, 'tx_row' => [], 'merchant_key' => 'MIO BARKARBY', 'amount_sign' => 'NEG',
+        'abs_amount' => '18187.00', 'always_review_hint' => false,
+        'category_id' => 14, 'confidence_pct' => 93, 'reason' => 'Möbler', 'model_name' => 'm',
+    ],
+    402 => [
+        'tx_id' => 402, 'tx_row' => [], 'merchant_key' => 'MIO BARKARBY', 'amount_sign' => 'NEG',
+        'abs_amount' => '1346.25', 'always_review_hint' => false,
+        'category_id' => 12, 'confidence_pct' => 61, 'reason' => 'Övrigt', 'model_name' => 'm',
+    ],
+]);
+$assert(
+    $consistent[401]['category_id'] === 14
+    && $consistent[402]['category_id'] === 14
+    && $consistent[402]['confidence_pct'] === 93,
+    'enforceMerchantConsistency låter högst confidence_pct vinna för hela handlargruppen'
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.3: {$passed} godkända, {$failed} misslyckade.\n";
