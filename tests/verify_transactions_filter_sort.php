@@ -292,9 +292,16 @@ $assert(
     && str_contains($txJs, 'aria-sort='),
     'transactions.js contains Nollställ, min/max amount, abs checkbox and accessible sortable headers'
 );
+$versionTxt = trim((string) @file_get_contents($root . '/VERSION'));
 $assert(
-    str_contains($indexHtml, '/assets/transactions.js?v=2.6.0') && str_contains($swJs, 'min-ekonomi-static-v2.6.0'),
-    'index.html and sw.js bumped to v2.6.0'
+    str_contains($txJs, 'id="cat-picker-backdrop"')
+    && str_contains($txJs, 'id="cat-picker-popover"')
+    && str_contains($txJs, 'fixed z-50 w-72'),
+    'transactions.js renders category picker as fixed overlay outside overflow-hidden table'
+);
+$assert(
+    str_contains($indexHtml, '/assets/transactions.js?v=' . $versionTxt) && str_contains($swJs, 'min-ekonomi-static-v' . $versionTxt),
+    'index.html and sw.js match current VERSION (' . $versionTxt . ')'
 );
 
 echo "\nTotalt: {$pass} PASS, {$fail} FAIL\n";

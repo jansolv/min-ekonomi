@@ -176,7 +176,7 @@ $swJs = (string) @file_get_contents($root . '/public/sw.js');
 $deployYml = (string) @file_get_contents($root . '/.github/workflows/deploy-misshosting.yml');
 $versionTxt = trim((string) @file_get_contents($root . '/VERSION'));
 
-assertTrue($versionTxt === '2.6.0', 'VERSION bumped to 2.6.0');
+assertTrue(preg_match('/^\d+\.\d+\.\d+$/', $versionTxt) === 1, 'VERSION is valid SemVer (got: ' . $versionTxt . ')');
 assertTrue(str_contains($indexHtml, '/assets/guide.js?v=' . $versionTxt), 'index.html loads guide.js with current VERSION');
 assertTrue(str_contains($appJs, "'/guide'"), 'app.js registers /guide route');
 assertTrue(str_contains($appJs, 'user-menu-guide-link') && str_contains($appJs, 'Användarhandledning'), 'app.js includes Användarhandledning in PC user menu dropdown');

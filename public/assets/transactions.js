@@ -42,6 +42,7 @@ window.MinEkonomiTransactions = (() => {
     expandedSplits: new Set(),
     // Modaler & popovers
     categoryPickerTxId: null,
+    categoryPickerAnchor: null, // { left, top, bottom, width }
     categorySearch: '',
     extraModal: null, // { tx }
     splitModal: null, // { tx, rows: [{category_id, amount_sek, note, is_extraordinary, extraordinary_note}] }
@@ -566,7 +567,6 @@ window.MinEkonomiTransactions = (() => {
     const acctMask = tx.account_number_masked ? ` (${esc(tx.account_number_masked)})` : '';
     const canApprove = tx.review_status === 'NEEDS_REVIEW' && tx.category_id && !tx.is_internal_transfer;
     const isChecked = state.selectedIds.has(tx.id);
-    const pickerOpen = state.categoryPickerTxId === tx.id;
 
     let categoryCell = '';
     if (tx.is_split) {
@@ -592,9 +592,8 @@ window.MinEkonomiTransactions = (() => {
         <td class="max-w-xs truncate px-3 py-2.5 font-medium text-slate-900" title="${esc(tx.description_clean)}">
           ${esc(tx.description_clean)}
         </td>
-        <td class="relative px-3 py-2.5">
+        <td class="px-3 py-2.5" data-tx-catcell="${tx.id}">
           ${categoryCell}
-          ${pickerOpen ? renderCategoryPickerPopover(tx) : ''}
         </td>
         <td class="px-3 py-2.5">
           <div class="flex flex-wrap items-center gap-1">${renderStatusBadges(tx)}</div>
@@ -650,22 +649,66 @@ window.MinEkonomiTransactions = (() => {
     return html;
   }
 
-  function renderCategoryPickerPopover(tx) {
+  function renderCategoryPickerListItems(tx) {
     const q = state.categorySearch.trim().toLowerCase();
     const filtered = state.flatCategories.filter((c) => !q || c.label.toLowerCase().includes(q));
+    return filtered.slice(0, 40).map((c) => `
+      <button type="button" data-pick-cat="${c.id}" data-pick-tx="${tx.id}"
+        class="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left text-xs hover:bg-teal-50 rounded">
+        <span class="font-medium text-slate-800 truncate">${esc(c.name)}</span>
+        <span class="text-[11px] text-slate-400 shrink-0">${esc(c.group_name)}</span>
+      </button>
+    `).join('') || '<div class="p-2 text-xs text-slate-400">Ingen träff</div>';
+  }
 
+  function computeCategoryPickerStyle() {
+    const margin = 8;
+    const panelWidth = 288; // Tailwind w-72
+    const estHeight = 320;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const anchor = state.categoryPickerAnchor;
+
+    if (!anchor) {
+      const left = Math.max(margin, Math.round((vw - panelWidth) / 2));
+      const top = Math.max(margin, Math.round((vh - estHeight) / 2));
+      return `left:${left}px;top:${top}px;`;
+    }
+
+    let left = Math.round(anchor.left);
+    if (left + panelWidth > vw - margin) {
+      left = Math.max(margin, vw - panelWidth - margin);
+    }
+    if (left < margin) {
+      left = margin;
+    }
+
+    const spaceBelow = vh - anchor.bottom - margin;
+    const spaceAbove = anchor.top - margin;
+    let posStyle = '';
+    if (spaceBelow >= estHeight || spaceBelow >= spaceAbove) {
+      const top = Math.max(margin, Math.min(Math.round(anchor.bottom + 4), vh - margin - 160));
+      posStyle = `top:${top}px;`;
+    } else {
+      const bottom = Math.max(margin, Math.round(vh - anchor.top + 4));
+      posStyle = `bottom:${bottom}px;`;
+    }
+
+    return `left:${left}px;${posStyle}`;
+  }
+
+  function renderCategoryPickerPopover(tx) {
+    const posStyle = computeCategoryPickerStyle();
     return `
-      <div class="absolute left-0 top-full z-30 mt-1 w-72 rounded-xl border border-slate-200 bg-white p-2.5 shadow-lg">
+      <div id="cat-picker-backdrop" class="fixed inset-0 z-40"></div>
+      <div id="cat-picker-popover" style="${posStyle}" class="fixed z-50 w-72 max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] flex flex-col rounded-xl border border-slate-200 bg-white p-2.5 shadow-xl">
+        <div class="mb-2 border-b border-slate-100 pb-1.5">
+          <div class="text-[11px] font-semibold text-slate-800 truncate" title="${esc(tx.description_clean)}">${esc(tx.booking_date)} · ${esc(tx.description_clean)}</div>
+        </div>
         <input type="text" id="cat-picker-search" value="${esc(state.categorySearch)}" placeholder="Sök kategori…" autofocus
-          class="mb-2 w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs focus:border-teal-600 focus:outline-none">
-        <div class="max-h-56 overflow-y-auto divide-y divide-slate-100">
-          ${filtered.slice(0, 40).map((c) => `
-            <button type="button" data-pick-cat="${c.id}" data-pick-tx="${tx.id}"
-              class="flex w-full items-center justify-between px-2 py-1.5 text-left text-xs hover:bg-teal-50 rounded">
-              <span class="font-medium text-slate-800">${esc(c.name)}</span>
-              <span class="text-[11px] text-slate-400">${esc(c.group_name)}</span>
-            </button>
-          `).join('') || '<div class="p-2 text-xs text-slate-400">Ingen träff</div>'}
+          class="mb-2 w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-teal-600 focus:outline-none">
+        <div id="cat-picker-list" class="max-h-60 overflow-y-auto divide-y divide-slate-100">
+          ${renderCategoryPickerListItems(tx)}
         </div>
         <div class="mt-2 border-t border-slate-100 pt-1.5 text-right">
           <button type="button" id="close-cat-picker" class="text-[11px] font-medium text-slate-500 hover:text-slate-800">Stäng</button>
@@ -676,6 +719,14 @@ window.MinEkonomiTransactions = (() => {
 
   function renderModals() {
     let html = '';
+
+    // Kategoriväljare (fixed overlay utanför overflow-hidden så den aldrig klipps)
+    if (state.categoryPickerTxId !== null) {
+      const pickerTx = findTx(state.categoryPickerTxId);
+      if (pickerTx) {
+        html += renderCategoryPickerPopover(pickerTx);
+      }
+    }
 
     // Extraordinär-modal
     if (state.extraModal) {
@@ -1064,47 +1115,71 @@ window.MinEkonomiTransactions = (() => {
       });
     });
 
+    const bindPickCategoryButtons = (scopeEl) => {
+      (scopeEl || c).querySelectorAll('[data-pick-cat]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const catId = Number(btn.getAttribute('data-pick-cat'));
+          const txId = Number(btn.getAttribute('data-pick-tx'));
+          state.categoryPickerTxId = null;
+          state.categoryPickerAnchor = null;
+          try {
+            await window.MinEkonomiApp.apiFetch('/api/transactions/review.php', {
+              method: 'POST',
+              body: { transaction_id: txId, action: 'MANUAL', category_id: catId },
+            });
+            window.MinEkonomiApp.toast('Kategori uppdaterad.', 'success');
+            loadData();
+          } catch (err) {
+            window.MinEkonomiApp.toast(err.message || 'Kunde inte byta kategori.', 'error');
+          }
+        });
+      });
+    };
+
     c.querySelectorAll('[data-tx-catpicker]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const id = Number(btn.getAttribute('data-tx-catpicker'));
-        state.categoryPickerTxId = state.categoryPickerTxId === id ? null : id;
-        state.categorySearch = '';
+        if (state.categoryPickerTxId === id) {
+          state.categoryPickerTxId = null;
+          state.categoryPickerAnchor = null;
+        } else {
+          const cell = c.querySelector(`[data-tx-catcell="${id}"]`) || btn;
+          const rect = cell.getBoundingClientRect();
+          state.categoryPickerAnchor = {
+            left: rect.left,
+            top: rect.top,
+            bottom: rect.bottom,
+            width: rect.width,
+          };
+          state.categoryPickerTxId = id;
+          state.categorySearch = '';
+        }
         render();
+        if (state.categoryPickerTxId !== null) {
+          document.getElementById('cat-picker-search')?.focus();
+        }
       });
     });
 
     document.getElementById('cat-picker-search')?.addEventListener('input', (e) => {
       state.categorySearch = e.target.value;
-      render();
-      const inp = document.getElementById('cat-picker-search');
-      if (inp) {
-        inp.focus();
-        inp.setSelectionRange(inp.value.length, inp.value.length);
+      const listEl = document.getElementById('cat-picker-list');
+      const pickerTx = state.categoryPickerTxId !== null ? findTx(state.categoryPickerTxId) : null;
+      if (listEl && pickerTx) {
+        listEl.innerHTML = renderCategoryPickerListItems(pickerTx);
+        bindPickCategoryButtons(listEl);
       }
     });
 
-    document.getElementById('close-cat-picker')?.addEventListener('click', () => {
+    const closeCategoryPicker = () => {
       state.categoryPickerTxId = null;
+      state.categoryPickerAnchor = null;
       render();
-    });
+    };
+    document.getElementById('close-cat-picker')?.addEventListener('click', closeCategoryPicker);
+    document.getElementById('cat-picker-backdrop')?.addEventListener('click', closeCategoryPicker);
 
-    c.querySelectorAll('[data-pick-cat]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const catId = Number(btn.getAttribute('data-pick-cat'));
-        const txId = Number(btn.getAttribute('data-pick-tx'));
-        state.categoryPickerTxId = null;
-        try {
-          await window.MinEkonomiApp.apiFetch('/api/transactions/review.php', {
-            method: 'POST',
-            body: { transaction_id: txId, action: 'MANUAL', category_id: catId },
-          });
-          window.MinEkonomiApp.toast('Kategori uppdaterad.', 'success');
-          loadData();
-        } catch (err) {
-          window.MinEkonomiApp.toast(err.message || 'Kunde inte byta kategori.', 'error');
-        }
-      });
-    });
+    bindPickCategoryButtons(c);
 
     c.querySelectorAll('[data-tx-extra]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1316,7 +1391,22 @@ window.MinEkonomiTransactions = (() => {
     }
   }
 
+  let escListenerBound = false;
+
+  function ensureEscListener() {
+    if (escListenerBound) return;
+    escListenerBound = true;
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.categoryPickerTxId !== null) {
+        state.categoryPickerTxId = null;
+        state.categoryPickerAnchor = null;
+        render();
+      }
+    });
+  }
+
   function mount(container) {
+    ensureEscListener();
     state.container = container;
     const qs = new URLSearchParams(window.location.search);
     const hasDrill = qs.get('from') === 'dashboard';
