@@ -28,6 +28,40 @@ window.MinEkonomiMobile = (function () {
     MANUAL_ASSET: 'Manuell tillgång'
   };
 
+  var MONTHS_SHORT_SV = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'Maj', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dec'
+  ];
+
+  function currentYearMonth() {
+    var now = new Date();
+    var m = now.getMonth() + 1;
+    return now.getFullYear() + '-' + (m < 10 ? '0' + m : String(m));
+  }
+
+  function shiftYearMonth(ym, deltaMonths) {
+    var parts = String(ym || currentYearMonth()).split('-');
+    var y = parseInt(parts[0], 10);
+    var m = parseInt(parts[1], 10);
+    if (!isFinite(y) || !isFinite(m)) return currentYearMonth();
+    var total = y * 12 + (m - 1) + deltaMonths;
+    var ny = Math.floor(total / 12);
+    var nm = (total % 12) + 1;
+    return ny + '-' + (nm < 10 ? '0' + nm : String(nm));
+  }
+
+  function formatRangeFallback(endYm) {
+    var startYm = shiftYearMonth(endYm, -11);
+    var sp = startYm.split('-');
+    var ep = endYm.split('-');
+    var sy = parseInt(sp[0], 10);
+    var sm = parseInt(sp[1], 10);
+    var ey = parseInt(ep[0], 10);
+    var em = parseInt(ep[1], 10);
+    if (!sy || !sm || !ey || !em) return '';
+    return MONTHS_SHORT_SV[sm - 1] + ' ' + sy + ' – ' + MONTHS_SHORT_SV[em - 1] + ' ' + ey;
+  }
+
   var state = {
     activePath: '/',
     menuOpen: false,
@@ -41,6 +75,8 @@ window.MinEkonomiMobile = (function () {
     overviewMonth: new Date().getMonth() + 1,
     includeRealEstate: true,
     includePension: false,
+    chartMode: 'monthly', // monthly | r12
+    chartEndMonth: currentYearMonth(),
     expandedGroupIds: {},
     subcatSheet: null, // { title, loading, transactions }
 
@@ -500,6 +536,7 @@ window.MinEkonomiMobile = (function () {
       year: String(state.overviewYear),
       period_mode: 'MONTH',
       month: String(state.overviewMonth),
+      end_month: state.chartEndMonth,
       budget_version: 'current',
       include_extraordinary: '0',
       include_real_estate: state.includeRealEstate ? '1' : '0',
@@ -812,6 +849,54 @@ window.MinEkonomiMobile = (function () {
       // Att göra-remsa
       + (todoHtml ? '<div class="space-y-2">' + todoHtml + '</div>' : '')
 
+      // Diagram (12 mån) — Månadsvis | Rullande 12-mån snitt + end_month
+      + (function () {
+          var chartsObj = d.charts || {};
+          var win = chartsObj.window || {};
+          var curYm = currentYearMonth();
+          var endYm = win.end_month ? String(win.end_month) : state.chartEndMonth;
+          var avail = win.available_months || {};
+          var minYm = avail.min ? String(avail.min) : '';
+          var maxYm = avail.max ? String(avail.max) : '';
+          var rangeLbl = win.range_label ? String(win.range_label) : formatRangeFallback(endYm);
+          var isR12 = state.chartMode === 'r12';
+          var atMin = Boolean(minYm && endYm <= minYm);
+          var atMax = Boolean(maxYm && endYm >= maxYm);
+          var isNow = endYm === curYm;
+          var cfTitle = isR12 ? 'Kassaflöde (Rullande 12-mån snitt)' : 'Kassaflöde &amp; Ackumulerad prognos';
+          var nwTitle = isR12 ? 'Likviditet &amp; Nettoförmögenhet (Rullande 12-mån snitt)' : 'Likviditet &amp; Nettoförmögenhet';
+
+          return '<section class="rounded-2xl border border-slate-200 bg-white p-3.5 space-y-3 overflow-hidden">'
+            + '<div class="space-y-2">'
+            + '<div class="grid grid-cols-2 rounded-xl border border-slate-200 bg-slate-50 p-0.5 text-xs">'
+            + '<button type="button" data-mobile-chart-mode="monthly" class="min-h-[40px] rounded-lg font-semibold '
+            + (!isR12 ? 'bg-teal-700 text-white' : 'text-slate-600') + '">Månadsvis</button>'
+            + '<button type="button" data-mobile-chart-mode="r12" class="min-h-[40px] rounded-lg font-semibold '
+            + (isR12 ? 'bg-teal-700 text-white' : 'text-slate-600') + '">Rullande 12-mån snitt</button>'
+            + '</div>'
+            + '<div class="flex flex-wrap items-center justify-between gap-2">'
+            + '<div class="inline-flex items-center rounded-xl border border-slate-300 bg-white overflow-hidden max-w-full">'
+            + '<button type="button" id="mobile-chart-prev" ' + (atMin ? 'disabled ' : '') + 'aria-label="Föregående månad" class="min-h-[44px] min-w-[40px] text-base font-semibold text-slate-700 disabled:opacity-40">‹</button>'
+            + '<input type="month" id="mobile-chart-end-month" value="' + esc(endYm) + '"'
+            + (minYm ? ' min="' + esc(minYm) + '"' : '') + (maxYm ? ' max="' + esc(maxYm) + '"' : '')
+            + ' aria-label="Slutmånad för 12-månadersfönster" class="min-h-[44px] min-w-0 max-w-[140px] border-x border-slate-200 px-2 text-sm font-semibold tabular-nums text-slate-900 bg-white">'
+            + '<button type="button" id="mobile-chart-next" ' + (atMax ? 'disabled ' : '') + 'aria-label="Nästa månad" class="min-h-[44px] min-w-[40px] text-base font-semibold text-slate-700 disabled:opacity-40">›</button>'
+            + '</div>'
+            + (!isNow ? '<button type="button" id="mobile-chart-now" class="min-h-[44px] rounded-xl border border-teal-200 bg-teal-50 px-3 text-xs font-semibold text-teal-800">Nu</button>' : '')
+            + '</div>'
+            + '<div class="text-[11px] font-medium tabular-nums text-slate-500">12 mån t.o.m.: ' + esc(rangeLbl) + '</div>'
+            + '</div>'
+            + '<div class="border-t border-slate-100 pt-3 min-w-0">'
+            + '<div class="text-xs font-semibold text-slate-900 mb-1">' + cfTitle + '</div>'
+            + '<div id="mobile-cashflow-chart" class="min-h-[240px] w-full overflow-hidden"></div>'
+            + '</div>'
+            + '<div class="border-t border-slate-100 pt-3 min-w-0">'
+            + '<div class="text-xs font-semibold text-slate-900 mb-1">' + nwTitle + '</div>'
+            + '<div id="mobile-networth-chart" class="min-h-[240px] w-full overflow-hidden"></div>'
+            + '</div>'
+            + '</section>';
+        })()
+
       // Månadens kategoristatus
       + '<section class="rounded-2xl border border-slate-200 bg-white overflow-hidden">'
       + '<div class="border-b border-slate-200 px-4 py-3 text-sm font-semibold text-slate-900">Månadens kategoristatus</div>'
@@ -826,7 +911,73 @@ window.MinEkonomiMobile = (function () {
       + '</div>'
       + renderSubcatSheet();
 
+    // Diagramrendering (ApexCharts)
+    if (window.MinEkonomiCharts) {
+      var mCharts = d.charts || {};
+      window.MinEkonomiCharts.renderCashflowChart(
+        document.getElementById('mobile-cashflow-chart'),
+        Array.isArray(mCharts.monthly_cashflow) ? mCharts.monthly_cashflow : [],
+        { mode: state.chartMode, r12Data: Array.isArray(mCharts.cashflow_r12) ? mCharts.cashflow_r12 : [], chartKey: 'mobile_cashflow' }
+      );
+      window.MinEkonomiCharts.renderNetWorthChart(
+        document.getElementById('mobile-networth-chart'),
+        mCharts.net_worth_series || null,
+        Boolean(state.includeRealEstate),
+        Boolean(state.includePension),
+        { mode: state.chartMode, chartKey: 'mobile_networth' }
+      );
+    }
+
     // Händelser
+    var mChartModeBtns = main.querySelectorAll('[data-mobile-chart-mode]');
+    for (var mci = 0; mci < mChartModeBtns.length; mci++) {
+      mChartModeBtns[mci].addEventListener('click', function () {
+        var nextMode = this.getAttribute('data-mobile-chart-mode') === 'r12' ? 'r12' : 'monthly';
+        if (state.chartMode !== nextMode) {
+          state.chartMode = nextMode;
+          renderOverview();
+        }
+      });
+    }
+    var mChartPrev = document.getElementById('mobile-chart-prev');
+    if (mChartPrev) {
+      mChartPrev.addEventListener('click', function () {
+        var next = shiftYearMonth(state.chartEndMonth, -1);
+        var minYm = (d.charts && d.charts.window && d.charts.window.available_months && d.charts.window.available_months.min)
+          ? String(d.charts.window.available_months.min) : '';
+        if (minYm && next < minYm) return;
+        state.chartEndMonth = next;
+        loadOverview();
+      });
+    }
+    var mChartNext = document.getElementById('mobile-chart-next');
+    if (mChartNext) {
+      mChartNext.addEventListener('click', function () {
+        var next = shiftYearMonth(state.chartEndMonth, 1);
+        var maxYm = (d.charts && d.charts.window && d.charts.window.available_months && d.charts.window.available_months.max)
+          ? String(d.charts.window.available_months.max) : '';
+        if (maxYm && next > maxYm) return;
+        state.chartEndMonth = next;
+        loadOverview();
+      });
+    }
+    var mChartInput = document.getElementById('mobile-chart-end-month');
+    if (mChartInput) {
+      mChartInput.addEventListener('change', function () {
+        var val = String(this.value || '').trim();
+        if (/^\d{4}-(0[1-9]|1[0-2])$/.test(val)) {
+          state.chartEndMonth = val;
+          loadOverview();
+        }
+      });
+    }
+    var mChartNow = document.getElementById('mobile-chart-now');
+    if (mChartNow) {
+      mChartNow.addEventListener('click', function () {
+        state.chartEndMonth = currentYearMonth();
+        loadOverview();
+      });
+    }
     var prevBtn = document.getElementById('mobile-prev-month');
     if (prevBtn) {
       prevBtn.addEventListener('click', function () {

@@ -12,11 +12,39 @@ window.MinEkonomiDashboard = (() => {
     [9, 'September'], [10, 'Oktober'], [11, 'November'], [12, 'December'],
   ];
 
+  const MONTHS_SHORT_SV = ['Jan', 'Feb', 'Mar', 'Apr', 'Maj', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dec'];
+
+  function currentYearMonth() {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  }
+
+  function shiftYearMonth(ym, deltaMonths) {
+    const parts = String(ym || currentYearMonth()).split('-');
+    const y = Number.parseInt(parts[0], 10);
+    const m = Number.parseInt(parts[1], 10);
+    if (!Number.isFinite(y) || !Number.isFinite(m)) return currentYearMonth();
+    const total = y * 12 + (m - 1) + deltaMonths;
+    const ny = Math.floor(total / 12);
+    const nm = (total % 12) + 1;
+    return `${ny}-${String(nm).padStart(2, '0')}`;
+  }
+
+  function formatRangeFallback(endYm) {
+    const startYm = shiftYearMonth(endYm, -11);
+    const [sy, sm] = startYm.split('-').map((v) => Number.parseInt(v, 10));
+    const [ey, em] = endYm.split('-').map((v) => Number.parseInt(v, 10));
+    if (!sy || !sm || !ey || !em) return '';
+    return `${MONTHS_SHORT_SV[sm - 1]} ${sy} – ${MONTHS_SHORT_SV[em - 1]} ${ey}`;
+  }
+
   const state = {
     container: null,
     loading: false,
     data: null,
     expandedGroups: new Set(),
+    chartMode: 'monthly', // monthly | r12
+    endMonth: currentYearMonth(),
     filters: {
       year: new Date().getFullYear(),
       period_mode: 'YTD', // YTD | MONTH | FULL_YEAR
@@ -62,6 +90,7 @@ window.MinEkonomiDashboard = (() => {
         year: String(state.filters.year),
         period_mode: state.filters.period_mode,
         month: String(state.filters.month),
+        end_month: state.endMonth,
         budget_version: state.filters.budget_version,
         include_extraordinary: state.filters.include_extraordinary ? '1' : '0',
         include_real_estate: state.filters.include_real_estate ? '1' : '0',
@@ -374,6 +403,56 @@ window.MinEkonomiDashboard = (() => {
     `;
   }
 
+  function renderChartsToolbar(win) {
+    const curYm = currentYearMonth();
+    const endYm = (win && win.end_month) ? String(win.end_month) : state.endMonth;
+    const minYm = (win && win.available_months && win.available_months.min) ? String(win.available_months.min) : '';
+    const maxYm = (win && win.available_months && win.available_months.max) ? String(win.available_months.max) : '';
+    const rangeLabel = (win && win.range_label) ? String(win.range_label) : formatRangeFallback(endYm);
+    const atMin = Boolean(minYm && endYm <= minYm);
+    const atMax = Boolean(maxYm && endYm >= maxYm);
+    const isNow = endYm === curYm;
+
+    return `
+      <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-2.5">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <span class="text-xs font-semibold text-slate-700">Diagram</span>
+          <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs" role="group" aria-label="Visningsläge för översiktsdiagram">
+            <button type="button" data-dash-chart-mode="monthly"
+              class="min-h-[34px] sm:min-h-0 rounded-md px-2.5 py-1 font-semibold transition-colors ${state.chartMode === 'monthly' ? 'bg-teal-700 text-white' : 'text-slate-600 hover:text-slate-900'}">
+              Månadsvis
+            </button>
+            <button type="button" data-dash-chart-mode="r12"
+              class="min-h-[34px] sm:min-h-0 rounded-md px-2.5 py-1 font-semibold transition-colors ${state.chartMode === 'r12' ? 'bg-teal-700 text-white' : 'text-slate-600 hover:text-slate-900'}">
+              Rullande 12-mån snitt
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span class="text-[11px] font-medium text-slate-500">12 mån t.o.m.</span>
+          <div class="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden">
+            <button type="button" id="dash-chart-prev" ${atMin ? 'disabled' : ''} aria-label="Föregående månad"
+              class="min-h-[34px] sm:min-h-0 px-2 py-1 text-sm font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed">‹</button>
+            <input type="month" id="dash-chart-end-month" value="${esc(endYm)}"
+              ${minYm ? `min="${esc(minYm)}"` : ''} ${maxYm ? `max="${esc(maxYm)}"` : ''}
+              aria-label="Slutmånad för 12-månadersfönster"
+              class="min-h-[34px] sm:min-h-0 border-x border-slate-200 bg-white px-2 py-1 text-xs font-semibold tabular-nums text-slate-900 focus:outline-none">
+            <button type="button" id="dash-chart-next" ${atMax ? 'disabled' : ''} aria-label="Nästa månad"
+              class="min-h-[34px] sm:min-h-0 px-2 py-1 text-sm font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed">›</button>
+          </div>
+          ${!isNow ? `
+            <button type="button" id="dash-chart-now"
+              class="min-h-[34px] sm:min-h-0 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1 text-xs font-semibold text-teal-800 hover:bg-teal-100">
+              Nu
+            </button>
+          ` : ''}
+          <span class="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium tabular-nums text-slate-600">${esc(rangeLabel)}</span>
+        </div>
+      </div>
+    `;
+  }
+
   function render() {
     const c = state.container;
     if (!c) return;
@@ -382,7 +461,7 @@ window.MinEkonomiDashboard = (() => {
       c.innerHTML = `
         <div class="space-y-5">
           ${renderControlsBar()}
-          <div class="grid grid-cols-5 gap-4">
+          <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
             ${Array.from({ length: 5 }).map(() => '<div class="h-24 animate-pulse rounded-xl border border-slate-200 bg-white"></div>').join('')}
           </div>
           <div class="h-64 animate-pulse rounded-xl border border-slate-200 bg-white"></div>
@@ -393,10 +472,33 @@ window.MinEkonomiDashboard = (() => {
     }
 
     const d = state.data || {};
+    const isR12 = state.chartMode === 'r12';
+    const cfTitle = isR12 ? 'Kassaflöde (Rullande 12-mån snitt)' : 'Kassaflöde &amp; Ackumulerad prognos';
+    const cfSub = isR12 ? 'Genomsnitt per månad över rullande 12 månader' : 'Månadsvis utfall &amp; ackumulerad prognos';
+    const nwTitle = isR12 ? 'Likviditet &amp; Nettoförmögenhet (Rullande 12-mån snitt)' : 'Likviditet &amp; Nettoförmögenhet';
+    const nwSub = isR12 ? 'Genomsnitt per månad över rullande 12 månader' : 'Månadsslutsvärden';
+
     c.innerHTML = `
       <div class="space-y-5">
         ${renderControlsBar()}
         ${renderKpis(d.kpis || {})}
+
+        <!-- Gemensam diagramsektion med valbart 12-månadersfönster & R12-växel -->
+        <section class="space-y-3">
+          ${renderChartsToolbar(d.charts?.window || null)}
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div class="rounded-xl border border-slate-200 bg-white p-5 min-w-0">
+              <h2 class="text-sm font-semibold text-slate-900">${cfTitle}</h2>
+              <p class="text-[11px] text-slate-500 mb-2">${cfSub}</p>
+              <div id="dash-cashflow-chart" class="min-h-[270px]"></div>
+            </div>
+            <div class="rounded-xl border border-slate-200 bg-white p-5 min-w-0">
+              <h2 class="text-sm font-semibold text-slate-900">${nwTitle}</h2>
+              <p class="text-[11px] text-slate-500 mb-2">${nwSub}</p>
+              <div id="dash-networth-chart" class="min-h-[270px]"></div>
+            </div>
+          </div>
+        </section>
 
         <div class="grid grid-cols-12 gap-5 items-start">
           <div class="col-span-12 xl:col-span-7 space-y-5">
@@ -404,22 +506,7 @@ window.MinEkonomiDashboard = (() => {
           </div>
           <div class="col-span-12 xl:col-span-5 space-y-5">
             ${renderActionItemsCard(d.action_items || [])}
-            <div class="rounded-xl border border-slate-200 bg-white p-5">
-              <h2 class="text-sm font-semibold text-slate-900 mb-2">Kassaflöde &amp; Ackumulerad prognos</h2>
-              <div id="dash-cashflow-chart" class="min-h-[270px]"></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="grid grid-cols-12 gap-5 items-start">
-          <div class="col-span-12 xl:col-span-7">
             ${renderAccountsCard(d.accounts_by_class || [])}
-          </div>
-          <div class="col-span-12 xl:col-span-5">
-            <div class="rounded-xl border border-slate-200 bg-white p-5">
-              <h2 class="text-sm font-semibold text-slate-900 mb-2">Likviditet &amp; Nettoförmögenhet</h2>
-              <div id="dash-networth-chart" class="min-h-[250px]"></div>
-            </div>
           </div>
         </div>
       </div>
@@ -430,13 +517,15 @@ window.MinEkonomiDashboard = (() => {
     if (window.MinEkonomiCharts) {
       window.MinEkonomiCharts.renderCashflowChart(
         document.getElementById('dash-cashflow-chart'),
-        d.charts?.monthly_cashflow || []
+        d.charts?.monthly_cashflow || [],
+        { mode: state.chartMode, r12Data: d.charts?.cashflow_r12 || [], chartKey: 'dash_cashflow' }
       );
       window.MinEkonomiCharts.renderNetWorthChart(
         document.getElementById('dash-networth-chart'),
         d.charts?.net_worth_series || null,
         Boolean(state.filters.include_real_estate),
-        Boolean(state.filters.include_pension)
+        Boolean(state.filters.include_pension),
+        { mode: state.chartMode, chartKey: 'dash_networth' }
       );
     }
   }
@@ -473,6 +562,40 @@ window.MinEkonomiDashboard = (() => {
     });
     document.getElementById('dash-pension')?.addEventListener('change', (e) => {
       state.filters.include_pension = e.target.checked;
+      loadOverview();
+    });
+    c.querySelectorAll('[data-dash-chart-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.getAttribute('data-dash-chart-mode') === 'r12' ? 'r12' : 'monthly';
+        if (state.chartMode !== nextMode) {
+          state.chartMode = nextMode;
+          render();
+        }
+      });
+    });
+    document.getElementById('dash-chart-prev')?.addEventListener('click', () => {
+      const next = shiftYearMonth(state.endMonth, -1);
+      const minYm = state.data?.charts?.window?.available_months?.min || '';
+      if (minYm && next < minYm) return;
+      state.endMonth = next;
+      loadOverview();
+    });
+    document.getElementById('dash-chart-next')?.addEventListener('click', () => {
+      const next = shiftYearMonth(state.endMonth, 1);
+      const maxYm = state.data?.charts?.window?.available_months?.max || '';
+      if (maxYm && next > maxYm) return;
+      state.endMonth = next;
+      loadOverview();
+    });
+    document.getElementById('dash-chart-end-month')?.addEventListener('change', (e) => {
+      const val = String(e.target.value || '').trim();
+      if (/^\d{4}-(0[1-9]|1[0-2])$/.test(val)) {
+        state.endMonth = val;
+        loadOverview();
+      }
+    });
+    document.getElementById('dash-chart-now')?.addEventListener('click', () => {
+      state.endMonth = currentYearMonth();
       loadOverview();
     });
     document.getElementById('dash-ask-ai-btn')?.addEventListener('click', () => {

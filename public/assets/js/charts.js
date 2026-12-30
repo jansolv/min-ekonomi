@@ -65,15 +65,31 @@ window.MinEkonomiCharts = (() => {
     return chart;
   }
 
-  function renderCashflowChart(el, monthlyCashflow) {
+  function renderCashflowChart(el, monthlyCashflow, opts = {}) {
     if (!el || !Array.isArray(monthlyCashflow) || monthlyCashflow.length === 0) return null;
-    const labels = monthlyCashflow.map((m) => String(m.label || ''));
-    const incomeSeries = monthlyCashflow.map((m) => Number(m.is_actual ? m.income_actual : m.income_budget));
-    const expenseSeries = monthlyCashflow.map((m) => Number(m.is_actual ? m.expense_actual : m.expense_budget));
-    const cumActFc = monthlyCashflow.map((m) => Number(m.cum_actual_forecast));
-    const cumBud = monthlyCashflow.map((m) => Number(m.cum_budget));
+    const mode = opts && opts.mode === 'r12' ? 'r12' : 'monthly';
+    const chartKey = (opts && opts.chartKey) ? String(opts.chartKey) : 'dash_cashflow';
+    const r12Data = (opts && Array.isArray(opts.r12Data)) ? opts.r12Data : [];
+    const useR12 = mode === 'r12' && r12Data.length === monthlyCashflow.length;
 
-    return mount('dash_cashflow', el, {
+    const source = useR12 ? r12Data : monthlyCashflow;
+    const labels = source.map((m) => String(m.label || ''));
+
+    const series = useR12
+      ? [
+          { name: 'Inkomster', type: 'column', data: r12Data.map((m) => Number(m.income || 0)) },
+          { name: 'Utgifter', type: 'column', data: r12Data.map((m) => Number(m.expense || 0)) },
+          { name: 'Snittresultat (R12)', type: 'line', data: r12Data.map((m) => Number(m.net_result || 0)) },
+          { name: 'Snittbudget (R12)', type: 'line', data: r12Data.map((m) => Number(m.net_budget || 0)) },
+        ]
+      : [
+          { name: 'Inkomster', type: 'column', data: monthlyCashflow.map((m) => Number(m.is_actual ? m.income_actual : m.income_budget)) },
+          { name: 'Utgifter', type: 'column', data: monthlyCashflow.map((m) => Number(m.is_actual ? m.expense_actual : m.expense_budget)) },
+          { name: 'Ack. resultat / prognos', type: 'line', data: monthlyCashflow.map((m) => Number(m.cum_actual_forecast)) },
+          { name: 'Ack. budget', type: 'line', data: monthlyCashflow.map((m) => Number(m.cum_budget)) },
+        ];
+
+    return mount(chartKey, el, {
       chart: {
         height: 270,
         type: 'line',
@@ -85,12 +101,7 @@ window.MinEkonomiCharts = (() => {
       plotOptions: {
         bar: { columnWidth: '48%', borderRadius: 3 },
       },
-      series: [
-        { name: 'Inkomster', type: 'column', data: incomeSeries },
-        { name: 'Utgifter', type: 'column', data: expenseSeries },
-        { name: 'Ack. resultat / prognos', type: 'line', data: cumActFc },
-        { name: 'Ack. budget', type: 'line', data: cumBud },
-      ],
+      series,
       xaxis: {
         categories: labels,
         axisBorder: { show: false },
@@ -108,32 +119,54 @@ window.MinEkonomiCharts = (() => {
       tooltip: {
         shared: true,
         intersect: false,
-        y: { formatter: (v) => formatUnit(v, 'SEK', 0) },
+        x: useR12
+          ? {
+              formatter: (_, ctx) => {
+                const idx = ctx && typeof ctx.dataPointIndex === 'number' ? ctx.dataPointIndex : -1;
+                const item = idx >= 0 ? r12Data[idx] : null;
+                const lbl = item ? String(item.label || '') : '';
+                const cnt = item && Number.isFinite(Number(item.r12_months_count)) ? Number(item.r12_months_count) : 12;
+                return `${lbl} · Snitt ${cnt} mån`;
+              },
+            }
+          : undefined,
+        y: {
+          formatter: (v) => (useR12 ? `${formatUnit(v, 'SEK', 0)}/mån` : formatUnit(v, 'SEK', 0)),
+        },
       },
     });
   }
 
-  function renderNetWorthChart(el, netWorthSeries, includeRealEstate = true, includePension = false) {
+  function renderNetWorthChart(el, netWorthSeries, includeRealEstate = true, includePension = false, opts = {}) {
     if (!el || !netWorthSeries || !Array.isArray(netWorthSeries.labels) || netWorthSeries.labels.length === 0) return null;
+    const mode = opts && opts.mode === 'r12' ? 'r12' : 'monthly';
+    const chartKey = (opts && opts.chartKey) ? String(opts.chartKey) : 'dash_networth';
+    const r12 = netWorthSeries.rolling_12m_avg && typeof netWorthSeries.rolling_12m_avg === 'object'
+      ? netWorthSeries.rolling_12m_avg
+      : null;
+    const useR12 = mode === 'r12' && r12 !== null && Array.isArray(r12.net_worth);
+    const src = useR12 ? r12 : netWorthSeries;
+    const r12Counts = useR12 && Array.isArray(r12.r12_months_count) ? r12.r12_months_count : [];
+
     const series = [
-      { name: 'Nettoförmögenhet', data: (netWorthSeries.net_worth || []).map(Number) },
-      { name: 'Investeringar', data: (netWorthSeries.investments || []).map(Number) },
-      { name: 'Likviditet', data: (netWorthSeries.liquidity || []).map(Number) },
+      { name: 'Nettoförmögenhet', data: (src.net_worth || []).map(Number) },
+      { name: 'Investeringar', data: (src.investments || []).map(Number) },
+      { name: 'Likviditet', data: (src.liquidity || []).map(Number) },
     ];
-    if (includeRealEstate && Array.isArray(netWorthSeries.real_estate_debt)) {
-      const hasAnyRe = netWorthSeries.real_estate_debt.some((v) => Number(v) !== 0);
+    if (includeRealEstate && Array.isArray(src.real_estate_debt)) {
+      const hasAnyRe = src.real_estate_debt.some((v) => Number(v) !== 0);
       if (hasAnyRe) {
-        series.push({ name: 'Fastigheter & skulder', data: netWorthSeries.real_estate_debt.map(Number) });
+        series.push({ name: 'Fastigheter & skulder', data: src.real_estate_debt.map(Number) });
       }
     }
-    if (includePension && Array.isArray(netWorthSeries.pension)) {
-      const hasAnyPension = netWorthSeries.pension.some((v) => Number(v) !== 0);
+    if (includePension && Array.isArray(src.pension)) {
+      const hasAnyPension = src.pension.some((v) => Number(v) !== 0);
       if (hasAnyPension) {
-        series.push({ name: 'Pension', data: netWorthSeries.pension.map(Number) });
+        series.push({ name: 'Pension', data: src.pension.map(Number) });
       }
     }
 
-    return mount('dash_networth', el, {
+    return mount(chartKey, el, {
       chart: {
         height: 250,
         type: 'area',
@@ -164,6 +197,16 @@ window.MinEkonomiCharts = (() => {
       legend: { position: 'top', horizontalAlign: 'left', fontSize: '11px' },
       tooltip: {
         shared: true,
+        x: useR12
+          ? {
+              formatter: (_, ctx) => {
+                const idx = ctx && typeof ctx.dataPointIndex === 'number' ? ctx.dataPointIndex : -1;
+                const lbl = idx >= 0 ? String(netWorthSeries.labels[idx] || '') : '';
+                const cnt = idx >= 0 && r12Counts[idx] !== undefined ? Number(r12Counts[idx]) : 12;
+                return `${lbl} · Snitt ${cnt} mån`;
+              },
+            }
+          : undefined,
         y: { formatter: (v) => formatUnit(v, 'SEK', 0) },
       },
     });

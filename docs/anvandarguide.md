@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.45)
+# Användarguide: Min Ekonomi (v1.46)
 
-> **Version:** v1.45 | **Senast uppdaterad:** 2026-12-30
+> **Version:** v1.46 | **Senast uppdaterad:** 2026-12-30
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -33,6 +33,7 @@
 ## 2. Ekonomiöversikt (Dashboard — `FAMILY_ADMIN`, `FAMILY_MEMBER`)
 - **Global kontrollrad:** Välj **År**, **Period** (*Hittills i år (YTD)*, *Vald månad* eller *Helår*) och **Budgetversion** (*Aktuell* eller *Ursprunglig v1*). Använd reglagen **Inkl. extraordinära ⚡** för att inkludera/exkludera engångsposter i budgetjämförelsen och **Inkl. fastigheter & bolån** för att styra balansräkningen i nettoförmögenheten.
 - **5 KPI-kort:** Ger direkt överblick över **Inkomster**, **Utgifter** (exkl. interna överföringar), **Helårsprognos resultat**, **Sparkvot (%)** samt **Nettoförmögenhet & Likviditet** (med automatisk prioritetsregel mot dubbelräkning på investeringskonton).
+- **Översiktsdiagram med valbart 12-månadersfönster & R12-snitt (PC & Mobil):** Ovanför *Kassaflöde* och *Likviditet & Nettoförmögenhet* finns en gemensam kontrollrad där du kan växla mellan **Månadsvis** (standard) och **Rullande 12-mån snitt (R12)** samt välja vilken månad 12-månadersfönstret slutar på (`‹` / `›`, månadsväljare och snabbknappen **Nu**; default är innevarande månad). Korsar fönstret ett årsskifte visas kort årtal på X-axeln (t.ex. `Jul 25` – `Jun 26`), och i R12-läget anger tooltip hur många månader som ingår i snittet (*Snitt 12 mån* eller *Snitt X mån* vid kortare historik).
 - **3-nivåers Drill-down (*Budget vs. Utfall & Helårsprognos*):**
   1. **Nivå 1 (Huvudkategorier):** Se budget, utfall, avvikelse och helårsprognos med horisontella förbrukningsstaplar.
   2. **Nivå 2 (Underkategorier):** Klicka på en huvudkategori för att fälla ut samtliga underkategorier direkt i tabellen.
@@ -270,3 +271,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.43 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.9.3**): grafen **Portföljutveckling vs. OMXSPI** omindexeras nu till **`0,00 %`** vid startdatum med `%`-axel, streckad `0 %`-referenslinje och svenskt procentformat i tooltip. |
 | v1.44 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.9.4**): kursbackfill utökad från 90 dagar till **1 år** som standard (**Kör 1 års kursbackfill**), och **Kontomatrisens** periodavkastning räknas på totalt kontovärde (värdepapper + likvid) med exakt TWR-%-paritet mot grafen. |
 | v1.45 | 2026-12-30 | Uppdaterade Avsnitt 4 (**v2.9.7**): flexibel kopiering av budget från valfritt tillgängligt budgetår (både framåt och bakåt i tiden, t.ex. `2026 → 2025`), med direktknapp vid ett källår, **Kopiera från år ▾**-meny vid flera källår samt bekräftelsemodal som skapar en ny budgetrevidering om målåret redan har en budget. |
+| v1.46 | 2026-12-30 | Uppdaterade Avsnitt 2 (**v2.10.0**): gemensam kontrollrad för **Kassaflöde** och **Likviditet & Nettoförmögenhet** på både PC och mobil med valbart 12-månadersfönster (`end_month`, `‹`/`›`, **Nu**), årsskiftesetiketter (`Jul 25`–`Jun 26`) samt växel mellan **Månadsvis** och **Rullande 12-mån snitt (R12)** med `Snitt X mån` i tooltip. |

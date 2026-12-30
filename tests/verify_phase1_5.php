@@ -471,6 +471,94 @@ $assert(
     'net_worth är helt immun mot 200k överföring bank -> Avanza (0 kr falskt ras mellan Aug, Sep, Okt, Nov och Dec)'
 );
 
+// Valbart 12-månadersfönster (end_month) & äkta 23-månaders R12-snitt (v2.10.0)
+$r12Pdo = createPhase15TestDb();
+$r12Pdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'R12Fam', 'r12fam')");
+$r12Pdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, color_hex) VALUES
+    (1, 1, 'Inkomster', 'INCOME', '#059669'),
+    (2, 1, 'Boende', 'EXPENSE', '#0F766E')");
+$r12Pdo->exec("INSERT INTO categories (id, family_id, category_group_id, name) VALUES
+    (1, 1, 1, 'Lön'),
+    (2, 1, 2, 'Hyra')");
+$r12Pdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, opening_balance_sek, opening_balance_date, include_in_net_worth, is_active) VALUES
+    (1, 1, 'LIQUID_BANK', 'Skandia', 'Allkonto', '0.00', '2025-01-01', 1, 1)");
+// 18 månader: 2025-01..2025-12 (lön 40 000, hyra 10 000) och 2026-01..2026-06 (lön 52 000, hyra 10 000)
+$insR12Tx = $r12Pdo->prepare("INSERT INTO bank_transactions (family_id, account_id, booking_date, description_clean, amount_sek, intra_day_seq, row_hash, category_id, review_status) VALUES (1, 1, :dt, :dsc, :amt, 1, :rh, :cid, 'APPROVED')");
+$insR12Snap = $r12Pdo->prepare("INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source) VALUES (1, 1, :dt, :bal, 'MANUAL')");
+for ($m = 1; $m <= 12; $m++) {
+    $dt = sprintf('2025-%02d-25', $m);
+    $snapDt = sprintf('2025-%02d-%02d', $m, (int) date('t', mktime(0, 0, 0, $m, 1, 2025)));
+    $insR12Tx->execute([':dt' => $dt, ':dsc' => 'Lön', ':amt' => '40000.00', ':rh' => 'r12_i25_' . $m, ':cid' => 1]);
+    $insR12Tx->execute([':dt' => $dt, ':dsc' => 'Hyra', ':amt' => '-10000.00', ':rh' => 'r12_e25_' . $m, ':cid' => 2]);
+    $insR12Snap->execute([':dt' => $snapDt, ':bal' => '100000.00']);
+}
+for ($m = 1; $m <= 6; $m++) {
+    $dt = sprintf('2026-%02d-25', $m);
+    $snapDt = sprintf('2026-%02d-%02d', $m, (int) date('t', mktime(0, 0, 0, $m, 1, 2026)));
+    $insR12Tx->execute([':dt' => $dt, ':dsc' => 'Lön', ':amt' => '52000.00', ':rh' => 'r12_i26_' . $m, ':cid' => 1]);
+    $insR12Tx->execute([':dt' => $dt, ':dsc' => 'Hyra', ':amt' => '-10000.00', ':rh' => 'r12_e26_' . $m, ':cid' => 2]);
+    $insR12Snap->execute([':dt' => $snapDt, ':bal' => '220000.00']);
+}
+$r12Dash = new DashboardAnalyticsService($r12Pdo);
+
+// Default end_month ska vara innevarande månad
+$r12Def = $r12Dash->getOverview(1, ['year' => 2026, 'period_mode' => 'YTD']);
+$assert(
+    $r12Def['charts']['window']['end_month'] === date('Y-m')
+    && count($r12Def['charts']['monthly_cashflow']) === 12
+    && count($r12Def['charts']['cashflow_r12']) === 12
+    && isset($r12Def['charts']['window']['available_months']['min'], $r12Def['charts']['window']['available_months']['max'])
+    && $r12Def['charts']['window']['available_months']['min'] <= '2025-01',
+    'Default end_month är innevarande månad och available_months täcker historik från 2025-01'
+);
+
+// Explicit end_month=2026-06 (korsar årsskifte: Jul 25 .. Jun 26)
+$r12Ov = $r12Dash->getOverview(1, ['year' => 2026, 'end_month' => '2026-06', 'include_real_estate' => 0]);
+$r12Win = $r12Ov['charts']['window'];
+$r12Cf = $r12Ov['charts']['cashflow_r12'];
+$r12Nw = $r12Ov['charts']['net_worth_series']['rolling_12m_avg'];
+
+$assert(
+    $r12Win['start_month'] === '2025-07'
+    && $r12Win['end_month'] === '2026-06'
+    && $r12Win['crosses_year'] === true
+    && $r12Win['range_label'] === 'Jul 2025 – Jun 2026'
+    && $r12Ov['charts']['monthly_cashflow'][0]['label'] === 'Jul 25'
+    && $r12Ov['charts']['monthly_cashflow'][11]['label'] === 'Jun 26'
+    && $r12Ov['charts']['net_worth_series']['labels'][0] === 'Jul 25'
+    && $r12Ov['charts']['net_worth_series']['labels'][11] === 'Jun 26',
+    'end_month=2026-06 ger exakt 12 mån över årsskifte med korta årtal (Jul 25 – Jun 26)'
+);
+// Jul 2025 har bara 7 månaders historik (2025-01..2025-07) -> r12_months_count = 7, snittinkomst = 40 000, snittnetto = 30 000
+// Jun 2026 har fulla 12 månaders historik (2025-07..2026-06: 6×40k + 6×52k)/12 = 46 000, snittnetto = 36 000
+$assert(
+    $r12Cf[0]['r12_months_count'] === 7
+    && $r12Cf[0]['income'] === '40000.00'
+    && $r12Cf[0]['net_result'] === '30000.00'
+    && $r12Cf[11]['r12_months_count'] === 12
+    && $r12Cf[11]['income'] === '46000.00'
+    && $r12Cf[11]['expense'] === '10000.00'
+    && $r12Cf[11]['net_result'] === '36000.00',
+    'cashflow_r12 räknar exakt snitt för både <12 mån (7 mån) och fulla 12 mån (46 000 / 10 000 / 36 000 kr)'
+);
+// Nettoförmögenhet R12: Jul 2025 (7 mån × 100k)/7 = 100 000; Jun 2026 (6×100k + 6×220k)/12 = 160 000
+$assert(
+    $r12Nw['r12_months_count'][0] === 7
+    && $r12Nw['net_worth'][0] === 100000.0
+    && $r12Nw['r12_months_count'][11] === 12
+    && $r12Nw['net_worth'][11] === 160000.0
+    && $r12Nw['liquidity'][11] === 160000.0,
+    'net_worth_series.rolling_12m_avg räknar exakt snitt för både 7 mån (100k) och 12 mån (160k)'
+);
+
+// Statisk kontroll: declare(strict_types=1) & 0 dubbla :param i DashboardAnalyticsService.php & overview.php
+$dashSrc = (string) file_get_contents(dirname(__DIR__) . '/src/Services/Dashboard/DashboardAnalyticsService.php');
+$ovApiSrc = (string) file_get_contents(dirname(__DIR__) . '/public/api/dashboard/overview.php');
+$assert(
+    str_contains($dashSrc, 'declare(strict_types=1);') && str_contains($ovApiSrc, 'declare(strict_types=1);'),
+    'DashboardAnalyticsService.php och overview.php har declare(strict_types=1)'
+);
+
 // Statisk kontroll: 0 dubbla :param i DashboardAnalyticsService.php
 $dashSrc = (string) file_get_contents(dirname(__DIR__) . '/src/Services/Dashboard/DashboardAnalyticsService.php');
 $dashDupParams = [];

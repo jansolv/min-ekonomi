@@ -98,6 +98,23 @@ final class DashboardAnalyticsService
             ? BudgetAndForecastEngine::EXTRAORDINARY_INCLUDE
             : BudgetAndForecastEngine::EXTRAORDINARY_EXCLUDE;
 
+        $currentYm = date('Y-m');
+        $endMonth = $this->resolveEndMonth($params);
+        $months23 = $this->buildMonthSequence($endMonth, 23);
+        $months12 = array_slice($months23, 11);
+        $crossesYear = $months12[0]['year'] !== $months12[11]['year'];
+        $rangeLabel = sprintf(
+            '%s %d – %s %d',
+            self::MONTH_LABELS_SV[$months12[0]['month']],
+            $months12[0]['year'],
+            self::MONTH_LABELS_SV[$months12[11]['month']],
+            $months12[11]['year']
+        );
+        $availableMonths = $this->resolveAvailableMonthsRange($familyId, $endMonth, $currentYm);
+        $liveYm = (isset($params['as_of_month']) && is_numeric($params['as_of_month']) && $year >= $currentYear && $ytdMonth > 0)
+            ? sprintf('%04d-%02d', $year, $ytdMonth)
+            : $currentYm;
+
         // 1. Budget & utfall från befintlig motor (100 % bcmath)
         $budgetEngine = new BudgetAndForecastEngine($this->pdo);
         $budgetData = $budgetEngine->getBudgetOverview($familyId, $year, $extraMode, $ytdMonth);
@@ -274,37 +291,33 @@ final class DashboardAnalyticsService
             ? DecimalMath::sub($savingsRateActual, $savingsRateBudget, 1)
             : null;
 
-        // 5. Månadsvis kassaflöde & ackumulerad prognoslinje
-        $monthlyCashflow = [];
-        $cumActFc = '0.00';
-        $cumBud = '0.00';
-        for ($m = 1; $m <= 12; $m++) {
-            $ib = $monthlyIncomeBudget[$m];
-            $ia = $monthlyIncomeActual[$m];
-            $eb = $monthlyExpenseBudget[$m];
-            $ea = $monthlyExpenseActual[$m];
-            $netBud = DecimalMath::sub($ib, $eb, 2);
-            $netAct = DecimalMath::sub($ia, $ea, 2);
-            $cumBud = DecimalMath::add($cumBud, $netBud, 2);
-            $cumActFc = DecimalMath::add($cumActFc, ($m <= $ytdMonth ? $netAct : $netBud), 2);
+        // 5. Kassaflöde över 23 månader → 12 månaders visningsfönster + Rullande 12-månaders genomsnitt (R12)
+        $cashflowResult = $this->buildCashflowSeries(
+            $familyId,
+            $months23,
+            $crossesYear,
+            $budgetEngine,
+            $year,
+            $budgetData,
+            $extraMode,
+            $budgetVersion,
+            $liveYm,
+            $currentYear,
+            $currentMonth
+        );
+        $monthlyCashflow = $cashflowResult['monthly'];
 
-            $monthlyCashflow[] = [
-                'month'               => $m,
-                'label'               => self::MONTH_LABELS_SV[$m],
-                'is_actual'           => $m <= $ytdMonth,
-                'income_actual'       => $ia,
-                'expense_actual'      => $ea,
-                'income_budget'       => $ib,
-                'expense_budget'      => $eb,
-                'net_actual'          => $netAct,
-                'net_budget'          => $netBud,
-                'cum_actual_forecast' => $cumActFc,
-                'cum_budget'          => $cumBud,
-            ];
-        }
-
-        // 6. Likviditets- & nettoförmögenhetskurva (12 månader)
-        $netWorthSeries = $this->buildNetWorthSeries($familyId, $year, $ytdMonth, $accounts, $balanceData['totals'], $includeRealEstate, $includePension);
+        // 6. Likviditets- & nettoförmögenhetskurva över 23 månader → 12 månader + R12
+        $netWorthSeries = $this->buildNetWorthSeries(
+            $familyId,
+            $months23,
+            $crossesYear,
+            $liveYm,
+            $accounts,
+            $balanceData['totals'],
+            $includeRealEstate,
+            $includePension
+        );
 
         // 7. Åtgärdskort
         $actionItems = $this->loadActionItems($familyId, $balanceData['unreconciled_count']);
@@ -323,6 +336,7 @@ final class DashboardAnalyticsService
                 'year'                  => $year,
                 'period_mode'           => $periodMode,
                 'month'                 => $month,
+                'end_month'             => $endMonth,
                 'ytd_month'             => $ytdMonth,
                 'include_extraordinary' => $includeExtraordinary,
                 'include_real_estate'   => $includeRealEstate,
@@ -382,7 +396,16 @@ final class DashboardAnalyticsService
             ],
             'budget_groups'     => $budgetGroups,
             'charts'            => [
+                'window' => [
+                    'start_month'      => $months12[0]['ym'],
+                    'end_month'        => $months12[11]['ym'],
+                    'current_month'    => $currentYm,
+                    'crosses_year'     => $crossesYear,
+                    'range_label'      => $rangeLabel,
+                    'available_months' => $availableMonths,
+                ],
                 'monthly_cashflow' => $monthlyCashflow,
+                'cashflow_r12'     => $cashflowResult['r12'],
                 'net_worth_series' => $netWorthSeries,
             ],
             'accounts_by_class' => $balanceData['classes'],
@@ -512,20 +535,387 @@ final class DashboardAnalyticsService
     }
 
     /**
+     * Validerar och returnerar slutmånad (YYYY-MM), default innevarande månad.
+     *
+     * @param array<string, mixed> $params
+     */
+    private function resolveEndMonth(array $params): string
+    {
+        $raw = trim((string) ($params['end_month'] ?? ''));
+        if (preg_match('/^(\d{4})-(0[1-9]|1[0-2])$/', $raw, $m) === 1) {
+            $yr = (int) $m[1];
+            if ($yr >= 2000 && $yr <= 2100) {
+                return $raw;
+            }
+        }
+        return date('Y-m');
+    }
+
+    /**
+     * Bygger en kronologisk sekvens av $count månader som slutar på $endMonth.
+     *
+     * @return list<array{year: int, month: int, ym: string, month_end: string}>
+     */
+    private function buildMonthSequence(string $endMonth, int $count): array
+    {
+        [$endYear, $endM] = array_map('intval', explode('-', $endMonth));
+        $totalEnd = $endYear * 12 + ($endM - 1);
+        $list = [];
+        for ($i = $count - 1; $i >= 0; $i--) {
+            $idx = $totalEnd - $i;
+            $y = intdiv($idx, 12);
+            $m = ($idx % 12) + 1;
+            $days = (int) date('t', mktime(0, 0, 0, $m, 1, $y));
+            $list[] = [
+                'year'      => $y,
+                'month'     => $m,
+                'ym'        => sprintf('%04d-%02d', $y, $m),
+                'month_end' => sprintf('%04d-%02d-%02d', $y, $m, $days),
+            ];
+        }
+        return $list;
+    }
+
+    private function formatMonthAxisLabel(int $year, int $month, bool $withShortYear): string
+    {
+        $base = self::MONTH_LABELS_SV[$month] ?? (string) $month;
+        if (!$withShortYear) {
+            return $base;
+        }
+        return sprintf('%s %02d', $base, $year % 100);
+    }
+
+    /**
+     * Returnerar min/max YYYY-MM med data för familjen (för rimliga gränser i månadsväljaren).
+     *
+     * @return array{min: string, max: string}
+     */
+    private function resolveAvailableMonthsRange(int $familyId, string $endMonth, string $currentYm): array
+    {
+        $minYm = $currentYm;
+        $maxYm = $currentYm;
+        if ($endMonth < $minYm) {
+            $minYm = $endMonth;
+        }
+        if ($endMonth > $maxYm) {
+            $maxYm = $endMonth;
+        }
+
+        $dateQueries = [
+            ['bank_transactions', 'booking_date', "AND review_status <> 'QUARANTINE'"],
+            ['account_balance_snapshots', 'snapshot_date', ''],
+            ['investment_performance_snapshots', 'snapshot_date', ''],
+            ['investment_transactions', 'transaction_date', 'AND is_quarantined = 0'],
+        ];
+        foreach ($dateQueries as [$table, $col, $extraWhere]) {
+            if (!CorporateActionEngine::hasTable($this->pdo, $table)) {
+                continue;
+            }
+            try {
+                $stmt = $this->pdo->prepare(
+                    "SELECT MIN({$col}) AS min_dt, MAX({$col}) AS max_dt
+                     FROM {$table}
+                     WHERE family_id = :fid {$extraWhere}"
+                );
+                $stmt->execute([':fid' => $familyId]);
+                $row = $stmt->fetch();
+                if (is_array($row)) {
+                    $minDt = isset($row['min_dt']) && $row['min_dt'] !== null ? substr((string) $row['min_dt'], 0, 7) : '';
+                    $maxDt = isset($row['max_dt']) && $row['max_dt'] !== null ? substr((string) $row['max_dt'], 0, 7) : '';
+                    if (preg_match('/^\d{4}-\d{2}$/', $minDt) === 1 && $minDt < $minYm) {
+                        $minYm = $minDt;
+                    }
+                    if (preg_match('/^\d{4}-\d{2}$/', $maxDt) === 1 && $maxDt > $maxYm) {
+                        $maxYm = $maxDt;
+                    }
+                }
+            } catch (Throwable) {
+            }
+        }
+
+        if (CorporateActionEngine::hasTable($this->pdo, 'budget_versions')) {
+            try {
+                $bStmt = $this->pdo->prepare(
+                    'SELECT MIN(budget_year) AS min_yr, MAX(budget_year) AS max_yr
+                     FROM budget_versions
+                     WHERE family_id = :fid'
+                );
+                $bStmt->execute([':fid' => $familyId]);
+                $bRow = $bStmt->fetch();
+                if (is_array($bRow)) {
+                    if (isset($bRow['min_yr']) && $bRow['min_yr'] !== null) {
+                        $bMin = sprintf('%04d-01', (int) $bRow['min_yr']);
+                        if ($bMin < $minYm) {
+                            $minYm = $bMin;
+                        }
+                    }
+                    if (isset($bRow['max_yr']) && $bRow['max_yr'] !== null) {
+                        $bMax = sprintf('%04d-12', (int) $bRow['max_yr']);
+                        if ($bMax > $maxYm) {
+                            $maxYm = $bMax;
+                        }
+                    }
+                }
+            } catch (Throwable) {
+            }
+        }
+
+        // Fallback: garantera minst 12 månaders väljbara steg bakåt även på en tom familj
+        $fallbackMin = $this->buildMonthSequence($currentYm, 12)[0]['ym'];
+        if ($minYm > $fallbackMin) {
+            $minYm = $fallbackMin;
+        }
+
+        return ['min' => $minYm, 'max' => $maxYm];
+    }
+
+    /**
+     * Bygger 12-månaders kassaflödesseria + äkta R12-snitt från 23 månaders underlag (100 % DecimalMath).
+     *
+     * @param list<array{year: int, month: int, ym: string, month_end: string}> $months23
+     * @param array<string, mixed> $primaryBudgetData
+     * @return array{monthly: list<array<string, mixed>>, r12: list<array<string, mixed>>}
+     */
+    private function buildCashflowSeries(
+        int $familyId,
+        array $months23,
+        bool $crossesYear,
+        BudgetAndForecastEngine $budgetEngine,
+        int $primaryYear,
+        array $primaryBudgetData,
+        string $extraMode,
+        string $budgetVersion,
+        string $liveYm,
+        int $currentCalendarYear,
+        int $currentCalendarMonth
+    ): array {
+        $yearsNeeded = [];
+        foreach ($months23 as $mi) {
+            $yearsNeeded[$mi['year']] = true;
+        }
+
+        $budgetByYear = [];
+        foreach (array_keys($yearsNeeded) as $calYear) {
+            if ($calYear === $primaryYear) {
+                $budgetByYear[$calYear] = $primaryBudgetData;
+                continue;
+            }
+            $calYtd = ($calYear === $currentCalendarYear)
+                ? $currentCalendarMonth
+                : (($calYear < $currentCalendarYear) ? 12 : 0);
+            try {
+                $budgetByYear[$calYear] = $budgetEngine->getBudgetOverview($familyId, $calYear, $extraMode, $calYtd);
+            } catch (Throwable) {
+                $budgetByYear[$calYear] = ['groups' => []];
+            }
+        }
+
+        // Aggregera månatlig inkomst & utgift per YYYY-MM
+        $aggByYm = [];
+        foreach ($yearsNeeded as $calYear => $_) {
+            $groups = is_array($budgetByYear[$calYear]['groups'] ?? null) ? $budgetByYear[$calYear]['groups'] : [];
+            $incBud = array_fill(1, 12, '0.00');
+            $incAct = array_fill(1, 12, '0.00');
+            $expBud = array_fill(1, 12, '0.00');
+            $expAct = array_fill(1, 12, '0.00');
+
+            foreach ($groups as $g) {
+                $flowType = (string) ($g['flow_type'] ?? 'EXPENSE');
+                foreach ($g['categories'] ?? [] as $c) {
+                    $mBudArr = ($budgetVersion === 'initial') ? ($c['months_v1'] ?? []) : ($c['months'] ?? []);
+                    $mActArr = $c['months_actual'] ?? [];
+                    for ($m = 1; $m <= 12; $m++) {
+                        $mb = DecimalMath::normalize((string) ($mBudArr[$m] ?? '0.00'), 2);
+                        $ma = DecimalMath::normalize((string) ($mActArr[$m] ?? '0.00'), 2);
+                        if ($flowType === 'INCOME') {
+                            $incBud[$m] = DecimalMath::add($incBud[$m], $mb, 2);
+                            $incAct[$m] = DecimalMath::add($incAct[$m], $ma, 2);
+                        } elseif ($flowType === 'EXPENSE' || $flowType === 'DEBT_AMORTIZATION') {
+                            $expBud[$m] = DecimalMath::add($expBud[$m], $mb, 2);
+                            $expAct[$m] = DecimalMath::add($expAct[$m], $ma, 2);
+                        }
+                    }
+                }
+            }
+
+            for ($m = 1; $m <= 12; $m++) {
+                $ymKey = sprintf('%04d-%02d', $calYear, $m);
+                $aggByYm[$ymKey] = [
+                    'income_budget'  => $incBud[$m],
+                    'income_actual'  => $incAct[$m],
+                    'expense_budget' => $expBud[$m],
+                    'expense_actual' => $expAct[$m],
+                ];
+            }
+        }
+
+        // Hitta tidigaste kassaflödesmånad för korrekt R12-nämnare (< 12 månader om historik saknas)
+        $earliestCfYm = null;
+        if (CorporateActionEngine::hasTable($this->pdo, 'bank_transactions')) {
+            try {
+                $eStmt = $this->pdo->prepare(
+                    "SELECT MIN(booking_date) FROM bank_transactions
+                     WHERE family_id = :fid AND review_status <> 'QUARANTINE' AND is_internal_transfer = 0"
+                );
+                $eStmt->execute([':fid' => $familyId]);
+                $minDt = $eStmt->fetchColumn();
+                if (is_string($minDt) && strlen($minDt) >= 7) {
+                    $candidate = substr($minDt, 0, 7);
+                    if (preg_match('/^\d{4}-\d{2}$/', $candidate) === 1) {
+                        $earliestCfYm = $candidate;
+                    }
+                }
+            } catch (Throwable) {
+            }
+        }
+
+        // Bygg 23 månaders basarray
+        $rows23 = [];
+        foreach ($months23 as $mi) {
+            $ym = $mi['ym'];
+            $a = $aggByYm[$ym] ?? [
+                'income_budget'  => '0.00',
+                'income_actual'  => '0.00',
+                'expense_budget' => '0.00',
+                'expense_actual' => '0.00',
+            ];
+            $isActual = $ym <= $liveYm;
+            $netBud = DecimalMath::sub($a['income_budget'], $a['expense_budget'], 2);
+            $netAct = DecimalMath::sub($a['income_actual'], $a['expense_actual'], 2);
+            $hasAnyNonZero = (
+                DecimalMath::compare($a['income_actual'], '0.00', 2) !== 0
+                || DecimalMath::compare($a['expense_actual'], '0.00', 2) !== 0
+                || DecimalMath::compare($a['income_budget'], '0.00', 2) !== 0
+                || DecimalMath::compare($a['expense_budget'], '0.00', 2) !== 0
+            );
+            if ($hasAnyNonZero && ($earliestCfYm === null || $ym < $earliestCfYm)) {
+                $earliestCfYm = $ym;
+            }
+
+            $rows23[] = [
+                'year'           => $mi['year'],
+                'month'          => $mi['month'],
+                'ym'             => $ym,
+                'label'          => $this->formatMonthAxisLabel($mi['year'], $mi['month'], $crossesYear),
+                'is_actual'      => $isActual,
+                'income_actual'  => $a['income_actual'],
+                'expense_actual' => $a['expense_actual'],
+                'income_budget'  => $a['income_budget'],
+                'expense_budget' => $a['expense_budget'],
+                'net_actual'     => $netAct,
+                'net_budget'     => $netBud,
+                'eff_income'     => $isActual ? $a['income_actual'] : $a['income_budget'],
+                'eff_expense'    => $isActual ? $a['expense_actual'] : $a['expense_budget'],
+                'eff_net'        => $isActual ? $netAct : $netBud,
+            ];
+        }
+
+        // Slutliga 12 månader: monthly + ackumulerat + äkta R12-snitt
+        $monthly = [];
+        $r12 = [];
+        $cumActFc = '0.00';
+        $cumBud = '0.00';
+
+        for ($i = 0; $i < 12; $i++) {
+            $endIdx = 11 + $i;
+            $row = $rows23[$endIdx];
+            $cumBud = DecimalMath::add($cumBud, $row['net_budget'], 2);
+            $cumActFc = DecimalMath::add($cumActFc, $row['eff_net'], 2);
+
+            $monthly[] = [
+                'year'                => $row['year'],
+                'month'               => $row['month'],
+                'ym'                  => $row['ym'],
+                'label'               => $row['label'],
+                'is_actual'           => $row['is_actual'],
+                'income_actual'       => $row['income_actual'],
+                'expense_actual'      => $row['expense_actual'],
+                'income_budget'       => $row['income_budget'],
+                'expense_budget'      => $row['expense_budget'],
+                'net_actual'          => $row['net_actual'],
+                'net_budget'          => $row['net_budget'],
+                'cum_actual_forecast' => $cumActFc,
+                'cum_budget'          => $cumBud,
+            ];
+
+            $sumInc = '0.00';
+            $sumExp = '0.00';
+            $sumNet = '0.00';
+            $sumIncBud = '0.00';
+            $sumExpBud = '0.00';
+            $sumNetBud = '0.00';
+            $cnt = 0;
+
+            for ($k = $endIdx - 11; $k <= $endIdx; $k++) {
+                $r23 = $rows23[$k];
+                if ($earliestCfYm !== null && $r23['ym'] < $earliestCfYm) {
+                    continue;
+                }
+                if ($earliestCfYm === null) {
+                    continue;
+                }
+                $sumInc = DecimalMath::add($sumInc, $r23['eff_income'], 2);
+                $sumExp = DecimalMath::add($sumExp, $r23['eff_expense'], 2);
+                $sumNet = DecimalMath::add($sumNet, $r23['eff_net'], 2);
+                $sumIncBud = DecimalMath::add($sumIncBud, $r23['income_budget'], 2);
+                $sumExpBud = DecimalMath::add($sumExpBud, $r23['expense_budget'], 2);
+                $sumNetBud = DecimalMath::add($sumNetBud, $r23['net_budget'], 2);
+                $cnt++;
+            }
+
+            if ($cnt > 0) {
+                $divStr = (string) $cnt;
+                $avgInc = DecimalMath::div($sumInc, $divStr, 2);
+                $avgExp = DecimalMath::div($sumExp, $divStr, 2);
+                $avgNet = DecimalMath::div($sumNet, $divStr, 2);
+                $avgIncBud = DecimalMath::div($sumIncBud, $divStr, 2);
+                $avgExpBud = DecimalMath::div($sumExpBud, $divStr, 2);
+                $avgNetBud = DecimalMath::div($sumNetBud, $divStr, 2);
+            } else {
+                $avgInc = '0.00';
+                $avgExp = '0.00';
+                $avgNet = '0.00';
+                $avgIncBud = '0.00';
+                $avgExpBud = '0.00';
+                $avgNetBud = '0.00';
+            }
+
+            $r12[] = [
+                'year'             => $row['year'],
+                'month'            => $row['month'],
+                'ym'               => $row['ym'],
+                'label'            => $row['label'],
+                'income'           => $avgInc,
+                'expense'          => $avgExp,
+                'net_result'       => $avgNet,
+                'income_budget'    => $avgIncBud,
+                'expense_budget'   => $avgExpBud,
+                'net_budget'       => $avgNetBud,
+                'r12_months_count' => $cnt > 0 ? $cnt : 1,
+            ];
+        }
+
+        return ['monthly' => $monthly, 'r12' => $r12];
+    }
+
+    /**
+     * @param list<array{year: int, month: int, ym: string, month_end: string}> $months23
      * @param list<array<string, mixed>> $accounts
      * @param array<string, string> $currentTotals
-     * @return array{labels: list<string>, liquidity: list<float>, investments: list<float>, real_estate_debt: list<float>, net_worth: list<float>}
+     * @return array<string, mixed>
      */
     private function buildNetWorthSeries(
         int $familyId,
-        int $year,
-        int $ytdMonth,
+        array $months23,
+        bool $crossesYear,
+        string $liveYm,
         array $accounts,
         array $currentTotals,
         bool $includeRealEstate,
         bool $includePension = false
     ): array {
         $labels = [];
+        $monthKeys = [];
         $liquidity = [];
         $investments = [];
         $pensionSeries = [];
@@ -536,6 +926,16 @@ final class DashboardAnalyticsService
         $liquidAccountIds = [];
         $invPortfolioAccountIds = [];
         $pensionPortfolioAccountIds = [];
+        $earliestNwYm = null;
+        $trackYm = static function (?string $dateOrYm) use (&$earliestNwYm): void {
+            if ($dateOrYm === null || strlen($dateOrYm) < 7) {
+                return;
+            }
+            $ym = substr($dateOrYm, 0, 7);
+            if (preg_match('/^\d{4}-\d{2}$/', $ym) === 1 && ($earliestNwYm === null || $ym < $earliestNwYm)) {
+                $earliestNwYm = $ym;
+            }
+        };
 
         foreach ($accounts as $acc) {
             if (empty($acc['include_in_net_worth'])) {
@@ -544,15 +944,19 @@ final class DashboardAnalyticsService
             $aid = (int) $acc['id'];
             $cat = (string) $acc['account_category'];
             $src = (string) ($acc['balance_source'] ?? 'OPENING');
+            $openDate = isset($acc['opening_balance_date']) && $acc['opening_balance_date'] !== null && $acc['opening_balance_date'] !== ''
+                ? (string) $acc['opening_balance_date']
+                : null;
             $accountMeta[$aid] = [
                 'category'             => $cat,
                 'current'              => DecimalMath::normalize((string) ($acc['current_balance_sek'] ?? '0.00'), 2),
                 'source'               => $src,
                 'opening_balance_sek'  => DecimalMath::normalize((string) ($acc['opening_balance_sek'] ?? '0.00'), 2),
-                'opening_balance_date' => isset($acc['opening_balance_date']) && $acc['opening_balance_date'] !== null && $acc['opening_balance_date'] !== ''
-                    ? (string) $acc['opening_balance_date']
-                    : null,
+                'opening_balance_date' => $openDate,
             ];
+            if ($openDate !== null) {
+                $trackYm($openDate);
+            }
             if ($cat === 'LIQUID_BANK' || $cat === 'CREDIT_CARD') {
                 $liquidAccountIds[] = $aid;
             } elseif ($cat === 'INVESTMENT' && $src === 'PORTFOLIO') {
@@ -577,12 +981,13 @@ final class DashboardAnalyticsService
                 if (!isset($accountMeta[$aid])) {
                     continue;
                 }
-                // Respektera prioritetsregeln mot dubbelräkning: ignorera manuella snapshots på INVESTMENT-/PENSION-konton med PORTFOLIO-data
                 if (in_array($accountMeta[$aid]['category'], ['INVESTMENT', 'PENSION'], true) && $accountMeta[$aid]['source'] === 'PORTFOLIO') {
                     continue;
                 }
+                $snDt = (string) $r['snapshot_date'];
+                $trackYm($snDt);
                 $snapsByAccount[$aid][] = [
-                    'date'    => (string) $r['snapshot_date'],
+                    'date'    => $snDt,
                     'balance' => DecimalMath::normalize((string) $r['balance_sek'], 2),
                 ];
             }
@@ -605,8 +1010,10 @@ final class DashboardAnalyticsService
                 $txStmt->execute(array_merge([$familyId], $liquidAccountIds));
                 foreach ($txStmt->fetchAll() ?: [] as $tr) {
                     $aid = (int) $tr['account_id'];
+                    $txDt = (string) $tr['booking_date'];
+                    $trackYm($txDt);
                     $bankTxByAccount[$aid][] = [
-                        'date'   => (string) $tr['booking_date'],
+                        'date'   => $txDt,
                         'amount' => DecimalMath::normalize((string) ($tr['amount_sek'] ?? '0.00'), 2),
                     ];
                 }
@@ -624,13 +1031,20 @@ final class DashboardAnalyticsService
             try {
                 $calc = (new CorporateActionEngine($this->pdo))->recalculateForFamily($familyId, false);
                 $cashTimeline = is_array($calc['account_cash_timeline'] ?? null) ? $calc['account_cash_timeline'] : [];
+                foreach ($cashTimeline as $tl) {
+                    if (is_array($tl)) {
+                        foreach (array_keys($tl) as $dtKey) {
+                            $trackYm((string) $dtKey);
+                        }
+                    }
+                }
             } catch (Throwable) {
                 $cashTimeline = [];
             }
         }
 
-        // Ladda historiska portföljsnapshots (stödjer produktionskolumnen total_market_value_sek samt äldre testschema)
-        $yearEnd = sprintf('%04d-12-31', $year);
+        // Ladda historiska portföljsnapshots upp t.o.m. fönstrets sista dag
+        $windowEndDate = $months23[count($months23) - 1]['month_end'];
         $invPerfSeries = [];
         $invPerfByAccount = [];
         $penPerfByAccount = [];
@@ -640,7 +1054,6 @@ final class DashboardAnalyticsService
                 ? 'total_market_value_sek'
                 : 'total_value_sek';
 
-            // 1. Familjetotal (account_id IS NULL, exkl. PENSION)
             try {
                 $pStmt = $this->pdo->prepare(
                     "SELECT snapshot_date, {$valueCol} AS market_value_sek
@@ -648,10 +1061,12 @@ final class DashboardAnalyticsService
                      WHERE family_id = :fid AND account_id IS NULL AND snapshot_date <= :end_dt
                      ORDER BY snapshot_date ASC, id ASC"
                 );
-                $pStmt->execute([':fid' => $familyId, ':end_dt' => $yearEnd]);
+                $pStmt->execute([':fid' => $familyId, ':end_dt' => $windowEndDate]);
                 foreach ($pStmt->fetchAll() ?: [] as $r) {
+                    $dt = (string) $r['snapshot_date'];
+                    $trackYm($dt);
                     $invPerfSeries[] = [
-                        'date'  => (string) $r['snapshot_date'],
+                        'date'  => $dt,
                         'value' => DecimalMath::normalize((string) $r['market_value_sek'], 2),
                     ];
                 }
@@ -659,7 +1074,6 @@ final class DashboardAnalyticsService
                 $invPerfSeries = [];
             }
 
-            // 2. Per-konto portföljsnapshots (fallback för INVESTMENT & primärkälla för PENSION med PORTFOLIO)
             $perAccIds = array_values(array_unique(array_merge(
                 $invPortfolioAccountIds,
                 $includePension ? $pensionPortfolioAccountIds : []
@@ -673,12 +1087,14 @@ final class DashboardAnalyticsService
                          WHERE family_id = ? AND account_id IN ({$phAcc}) AND snapshot_date <= ?
                          ORDER BY snapshot_date ASC, id ASC"
                     );
-                    $paStmt->execute(array_merge([$familyId], $perAccIds, [$yearEnd]));
+                    $paStmt->execute(array_merge([$familyId], $perAccIds, [$windowEndDate]));
                     $invSet = array_flip($invPortfolioAccountIds);
                     foreach ($paStmt->fetchAll() ?: [] as $r) {
                         $aid = (int) $r['account_id'];
+                        $dt = (string) $r['snapshot_date'];
+                        $trackYm($dt);
                         $entry = [
-                            'date'  => (string) $r['snapshot_date'],
+                            'date'  => $dt,
                             'value' => DecimalMath::normalize((string) $r['market_value_sek'], 2),
                         ];
                         if (isset($invSet[$aid])) {
@@ -694,14 +1110,13 @@ final class DashboardAnalyticsService
             }
         }
 
-        $maxMonth = max(1, $ytdMonth > 0 ? $ytdMonth : 12);
-        $currentCalendarYear = (int) date('Y');
+        // Beräkna samtliga 23 månadsslutsvärden med DecimalMath
+        $pts23 = [];
+        foreach ($months23 as $mi) {
+            $monthEnd = $mi['month_end'];
+            $ym = $mi['ym'];
 
-        for ($m = 1; $m <= $maxMonth; $m++) {
-            $monthEnd = sprintf('%04d-%02d-%02d', $year, $m, (int) date('t', mktime(0, 0, 0, $m, 1, $year)));
-            $labels[] = self::MONTH_LABELS_SV[$m];
-
-            if ($m === $ytdMonth && $year >= $currentCalendarYear) {
+            if ($ym === $liveYm) {
                 $liq = $currentTotals['available_liquidity_sek'];
                 $inv = $currentTotals['investments_sek'];
                 $pen = $currentTotals['pension_sek'] ?? '0.00';
@@ -746,7 +1161,6 @@ final class DashboardAnalyticsService
                     };
                 }
 
-                // Investeringar (PORTFOLIO): (1) familjetotal <= månadsslut (forward-fill), (2) summa per INVESTMENT-konto
                 $invSec = $this->latestValueUpToDate($invPerfSeries, $monthEnd);
                 if ($invSec === null && $invPerfByAccount !== []) {
                     $sumAccInv = '0.00';
@@ -766,7 +1180,6 @@ final class DashboardAnalyticsService
                     $invSec = '0.00';
                 }
 
-                // Inkludera oinvesterad likvid (Avanza-kassa) per månadsslut för samtliga INVESTMENT PORTFOLIO-konton
                 $invCash = '0.00';
                 foreach ($invPortfolioAccountIds as $iaid) {
                     $invCash = DecimalMath::add(
@@ -776,7 +1189,6 @@ final class DashboardAnalyticsService
                     );
                 }
 
-                // $invFromSnaps innehåller endast icke-PORTFOLIO investeringskonton (PORTFOLIO filtreras bort ovan)
                 $inv = DecimalMath::add(DecimalMath::add($invSec, $invCash, 2), $invFromSnaps, 2);
 
                 $nw = DecimalMath::add(DecimalMath::add($liq, $inv, 2), $rec, 2);
@@ -788,20 +1200,99 @@ final class DashboardAnalyticsService
                 }
             }
 
-            $liquidity[] = (float) $liq;
-            $investments[] = (float) $inv;
-            $pensionSeries[] = (float) ($includePension ? $pen : '0.00');
-            $realEstateDebt[] = (float) $re;
-            $netWorth[] = (float) $nw;
+            $pts23[] = [
+                'year'             => $mi['year'],
+                'month'            => $mi['month'],
+                'ym'               => $ym,
+                'liquidity'        => $liq,
+                'investments'      => $inv,
+                'pension'          => $includePension ? $pen : '0.00',
+                'real_estate_debt' => $re,
+                'net_worth'        => $nw,
+            ];
+        }
+
+        // Skapa 12-månaders visningsserier + äkta R12-snitt
+        $r12Liq = [];
+        $r12Inv = [];
+        $r12Pen = [];
+        $r12Re = [];
+        $r12Nw = [];
+        $r12Counts = [];
+
+        for ($i = 0; $i < 12; $i++) {
+            $endIdx = 11 + $i;
+            $pt = $pts23[$endIdx];
+            $labels[] = $this->formatMonthAxisLabel($pt['year'], $pt['month'], $crossesYear);
+            $monthKeys[] = $pt['ym'];
+            $liquidity[] = (float) $pt['liquidity'];
+            $investments[] = (float) $pt['investments'];
+            $pensionSeries[] = (float) $pt['pension'];
+            $realEstateDebt[] = (float) $pt['real_estate_debt'];
+            $netWorth[] = (float) $pt['net_worth'];
+
+            $sumLiq = '0.00';
+            $sumInv = '0.00';
+            $sumPen = '0.00';
+            $sumRe = '0.00';
+            $sumNw = '0.00';
+            $cnt = 0;
+
+            for ($k = $endIdx - 11; $k <= $endIdx; $k++) {
+                $p23 = $pts23[$k];
+                if ($earliestNwYm !== null && $p23['ym'] < $earliestNwYm) {
+                    continue;
+                }
+                if (
+                    $earliestNwYm === null
+                    && DecimalMath::compare($p23['liquidity'], '0.00', 2) === 0
+                    && DecimalMath::compare($p23['investments'], '0.00', 2) === 0
+                    && DecimalMath::compare($p23['net_worth'], '0.00', 2) === 0
+                ) {
+                    continue;
+                }
+                $sumLiq = DecimalMath::add($sumLiq, $p23['liquidity'], 2);
+                $sumInv = DecimalMath::add($sumInv, $p23['investments'], 2);
+                $sumPen = DecimalMath::add($sumPen, $p23['pension'], 2);
+                $sumRe = DecimalMath::add($sumRe, $p23['real_estate_debt'], 2);
+                $sumNw = DecimalMath::add($sumNw, $p23['net_worth'], 2);
+                $cnt++;
+            }
+
+            if ($cnt > 0) {
+                $divStr = (string) $cnt;
+                $r12Liq[] = (float) DecimalMath::div($sumLiq, $divStr, 2);
+                $r12Inv[] = (float) DecimalMath::div($sumInv, $divStr, 2);
+                $r12Pen[] = (float) DecimalMath::div($sumPen, $divStr, 2);
+                $r12Re[] = (float) DecimalMath::div($sumRe, $divStr, 2);
+                $r12Nw[] = (float) DecimalMath::div($sumNw, $divStr, 2);
+                $r12Counts[] = $cnt;
+            } else {
+                $r12Liq[] = 0.0;
+                $r12Inv[] = 0.0;
+                $r12Pen[] = 0.0;
+                $r12Re[] = 0.0;
+                $r12Nw[] = 0.0;
+                $r12Counts[] = 1;
+            }
         }
 
         return [
             'labels'           => $labels,
+            'months'           => $monthKeys,
             'liquidity'        => $liquidity,
             'investments'      => $investments,
             'pension'          => $pensionSeries,
             'real_estate_debt' => $realEstateDebt,
             'net_worth'        => $netWorth,
+            'rolling_12m_avg'  => [
+                'liquidity'        => $r12Liq,
+                'investments'      => $r12Inv,
+                'pension'          => $r12Pen,
+                'real_estate_debt' => $r12Re,
+                'net_worth'        => $r12Nw,
+                'r12_months_count' => $r12Counts,
+            ],
         ];
     }
 
@@ -881,9 +1372,9 @@ final class DashboardAnalyticsService
 
         $cat = $meta['category'];
         if ($cat === 'LIQUID_BANK' || $cat === 'CREDIT_CARD') {
-            // 1. Forward-fill från $prevSnap om inget framtida ankare finns eller inga mellantransaktioner finns
+            // 1. Exakt snapshot på månadsslutet vinner alltid, samt forward-fill om inget framtida ankare/mellantransaktioner finns
             if ($prevSnap !== null) {
-                if ($nextSnap === null) {
+                if ($prevSnap['date'] === $monthEnd || $nextSnap === null) {
                     return $prevSnap['balance'];
                 }
                 $hasTxBetweenSnaps = false;
