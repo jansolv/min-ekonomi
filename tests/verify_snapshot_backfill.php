@@ -26,6 +26,7 @@ require_once dirname(__DIR__) . '/src/bootstrap.php';
 use MinEkonomi\Core\Config;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
+use MinEkonomi\Services\Investments\CorporateActionEngine;
 use MinEkonomi\Services\Investments\PortfolioOverviewService;
 use MinEkonomi\Services\Investments\PriceSyncService;
 use MinEkonomi\Services\Investments\SnapshotBackfillService;
@@ -335,6 +336,171 @@ $assert(
 $assert(
     str_contains($endpointSrc, 'Response::logError($e)'),
     'backfill-snapshots.php logs exceptions with Response::logError()'
+);
+
+// ---------------------------------------------------------------------------
+// 5. Paritet mellan daglig synk (CorporateActionEngine) & SnapshotBackfillService:
+//    - Kedjelänkad twr_index (ej enkel mkt/cst*100)
+//    - Avslutat konto (mv == 0) behåller prev_twr_index
+//    - Exakt identisk realized_pnl_sek vid intradagssälj före köp + unlinked BTA/TO1-rot
+//    - 0.00% falsk spik vid +50 000 kr insättning + köp i daglig synk
+// ---------------------------------------------------------------------------
+$pPdo = createInMemoryBackfillDb();
+Database::setConnection($pPdo);
+
+$pPdo->exec("INSERT INTO families (id, name) VALUES (1, 'Paritetsfamiljen')");
+$pPdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@paritet.se')");
+$pPdo->exec("INSERT INTO family_members (family_id, user_id, role) VALUES (1, 1, 'FAMILY_ADMIN')");
+// Konto 44 = aktivt ISK, Konto 51 = avslutat konto (mv == 0)
+$pPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, owner_user_id, is_active) VALUES
+    (44, 1, 'INVESTMENT', 'Avanza', 'ISK Aktiv', '****0044', 1, 1),
+    (51, 1, 'INVESTMENT', 'Avanza', 'ISK Avslutat', '****0051', 1, 1)");
+$pPdo->exec("INSERT INTO global_assets (id, isin, ticker, yahoo_symbol, name, asset_type, currency, is_active) VALUES
+    (1, 'SE0000744195', 'OMXSPI', '^OMXSPI', 'OMX Stockholm PI', 'BENCHMARK', 'SEK', 1),
+    (2, 'SE0001234567', 'BOL-A', 'BOL-A.ST', 'Bolag A', 'STOCK', 'SEK', 1),
+    (3, 'SE0007654321', 'BTA-R', 'BTA-R.ST', 'Rootbolag BTA', 'STOCK', 'SEK', 1)");
+// Tillgång 201 = aktiv aktie, 202 = o-länkad root-tillgång med "BTA" i namnet (ska INTE ignoreras som sub-asset!)
+$pPdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, parent_asset_id, isin, ticker, name, asset_type, currency, is_active, status) VALUES
+    (201, 1, 2, NULL, 'SE0001234567', 'BOL-A', 'Bolag A', 'STOCK', 'SEK', 1, 'ACTIVE'),
+    (202, 1, 3, NULL, 'SE0007654321', 'BTA-R', 'Rootbolag BTA', 'STOCK', 'SEK', 1, 'ACTIVE')");
+
+$pInsPrice = $pPdo->prepare('INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES (?, ?, ?, ?, ?)');
+$pInsPrice->execute([2, '2026-10-01', '100.000000', 'SEK', 'YAHOO']);
+$pInsPrice->execute([3, '2026-10-01', '100.000000', 'SEK', 'YAHOO']);
+$pInsPrice->execute([2, '2026-10-29', '120.000000', 'SEK', 'YAHOO']);
+$pInsPrice->execute([3, '2026-10-29', '110.000000', 'SEK', 'YAHOO']);
+
+$pInsTx = $pPdo->prepare(
+    'INSERT INTO investment_transactions
+        (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code,
+         quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate, currency, intra_day_seq, row_hash, is_quarantined)
+     VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)'
+);
+// Intradagsordningstest: SELL har LÄGRE intra_day_seq och LÄGRE id än BUY samma dag!
+$pInsTx->execute([44, 201, '2026-10-01', 'Sälj', 'SELL', '-50', '110', '5500.00', '0', '0', '1', 'SEK', 1, 'p1']);
+$pInsTx->execute([44, 201, '2026-10-01', 'Köp', 'BUY', '150', '100', '-15000.00', '0', '0', '1', 'SEK', 2, 'p2']);
+$pInsTx->execute([44, null, '2026-10-01', 'Insättning', 'CASH_DEPOSIT', '0', null, '20000.00', '0', '0', '1', 'SEK', 3, 'p3']);
+// O-länkad root-tillgång med "BTA" i namnet: köp 100 @ 100, sälj 40 @ 120 (+800 realiserad vinst!)
+$pInsTx->execute([44, 202, '2026-10-02', 'Köp', 'BUY', '100', '100', '-10000.00', '0', '0', '1', 'SEK', 1, 'p4']);
+$pInsTx->execute([44, 202, '2026-10-03', 'Sälj', 'SELL', '-40', '120', '4800.00', '0', '0', '1', 'SEK', 1, 'p5']);
+
+$pBackfill = new SnapshotBackfillService($pPdo);
+$pBackfill->backfillForFamily(1, '2026-10-01', '2026-10-29', '3M');
+
+// Sätt ett upparbetat twr_index = 142.500000 på avslutat konto 51 den 2026-10-29
+$pPdo->prepare(
+    'UPDATE investment_performance_snapshots SET total_market_value_sek = ?, twr_index = ? WHERE family_id = 1 AND account_id = 51 AND snapshot_date = ?'
+)->execute(['0.00', '142.500000', '2026-10-29']);
+
+// Även konto 44 och familjetotalen sätts till ett tydligt upparbetat historiskt twr_index (147.350000) som skiljer sig kraftigt från enkel mkt/cst*100
+$pPdo->prepare(
+    'UPDATE investment_performance_snapshots SET twr_index = ? WHERE family_id = 1 AND account_id = 44 AND snapshot_date = ?'
+)->execute(['147.350000', '2026-10-29']);
+$pPdo->prepare(
+    'UPDATE investment_performance_snapshots SET twr_index = ? WHERE family_id = 1 AND account_id IS NULL AND snapshot_date = ?'
+)->execute(['147.350000', '2026-10-29']);
+
+$getSnap = static function (?int $aid, string $date) use ($pPdo): array {
+    if ($aid === null) {
+        $st = $pPdo->prepare('SELECT * FROM investment_performance_snapshots WHERE family_id = 1 AND account_id IS NULL AND snapshot_date = ?');
+        $st->execute([$date]);
+    } else {
+        $st = $pPdo->prepare('SELECT * FROM investment_performance_snapshots WHERE family_id = 1 AND account_id = ? AND snapshot_date = ?');
+        $st->execute([$aid, $date]);
+    }
+    return $st->fetch() ?: [];
+};
+
+$s44_29 = $getSnap(44, '2026-10-29');
+// Förväntad realiserad vinst konto 44: BOL-A (5500 - 5000 = +500) + Rootbolag BTA (4800 - 4000 = +800) = +1300.00
+$assert(
+    DecimalMath::compare((string) $s44_29['realized_pnl_sek'], '1300.00', 2) === 0,
+    'Backfill matches intraday order + unlinked BTA root realized_pnl_sek (1300.00, got ' . $s44_29['realized_pnl_sek'] . ')'
+);
+
+// 2026-10-30: Kurser stiger +2% utan nya affärer -> kör daglig CorporateActionEngine
+$pInsPrice->execute([2, '2026-10-30', '122.400000', 'SEK', 'YAHOO']);
+$pInsPrice->execute([3, '2026-10-30', '112.200000', 'SEK', 'YAHOO']);
+
+$engine = new CorporateActionEngine($pPdo);
+$engine->recalculateForFamily(1, true, '2026-10-30');
+
+$s44_30 = $getSnap(44, '2026-10-30');
+$s51_30 = $getSnap(51, '2026-10-30');
+$sAll_30 = $getSnap(null, '2026-10-30');
+
+$assert(
+    DecimalMath::compare((string) $s44_30['twr_index'], '147.350000', 6) > 0,
+    'Daily sync chain-links account 44 twr_index upward from 147.35 (got ' . $s44_30['twr_index'] . ', no crash to mkt/cst*100)'
+);
+$assert(
+    DecimalMath::compare((string) $sAll_30['twr_index'], '147.350000', 6) > 0,
+    'Daily sync chain-links family total twr_index upward from 147.35 (got ' . $sAll_30['twr_index'] . ')'
+);
+$assert(
+    DecimalMath::compare((string) $s51_30['twr_index'], '142.500000', 6) === 0,
+    'Closed account 51 (mv == 0) preserves prev_twr_index 142.500000 instead of resetting to 100.000000 (got ' . $s51_30['twr_index'] . ')'
+);
+$assert(
+    DecimalMath::compare((string) $s44_30['realized_pnl_sek'], (string) $s44_29['realized_pnl_sek'], 2) === 0,
+    'Daily sync realized_pnl_sek on 2026-10-30 matches backfill on 2026-10-29 identically (' . $s44_30['realized_pnl_sek'] . ')'
+);
+
+// 2026-10-31: +50 000 kr insättning + köp till oförändrad kurs -> 0.00% falsk spik i twr_index
+$pInsTx->execute([44, null, '2026-10-31', 'Insättning', 'CASH_DEPOSIT', '0', null, '50000.00', '0', '0', '1', 'SEK', 1, 'p6']);
+$pInsTx->execute([44, 201, '2026-10-31', 'Köp', 'BUY', '408.496732', '122.40', '-50000.00', '0', '0', '1', 'SEK', 2, 'p7']);
+$engine->recalculateForFamily(1, true, '2026-10-31');
+
+$s44_31 = $getSnap(44, '2026-10-31');
+$assert(
+    DecimalMath::compare((string) $s44_30['twr_index'], (string) $s44_31['twr_index'], 4) === 0,
+    'Daily sync +50 000 kr deposit + buy at flat price produces 0.00% fake spike (' . $s44_30['twr_index'] . ' -> ' . $s44_31['twr_index'] . ')'
+);
+
+// Full backfill t.o.m. 2026-10-31 -> verifiera identisk realized_pnl_sek & twr_index för 2026-10-30 och 2026-10-31
+$pBackfill->backfillForFamily(1, '2026-10-01', '2026-10-31', '3M');
+$bf44_29 = $getSnap(44, '2026-10-29');
+$bf44_30 = $getSnap(44, '2026-10-30');
+$bf44_31 = $getSnap(44, '2026-10-31');
+
+$assert(
+    DecimalMath::compare((string) $bf44_30['realized_pnl_sek'], (string) $s44_30['realized_pnl_sek'], 2) === 0
+    && DecimalMath::compare((string) $bf44_31['realized_pnl_sek'], (string) $s44_31['realized_pnl_sek'], 2) === 0,
+    'Backfill and daily sync realized_pnl_sek are 100% identical on 2026-10-30 and 2026-10-31'
+);
+$assert(
+    DecimalMath::compare((string) $bf44_29['twr_index'], (string) $bf44_30['twr_index'], 6) < 0
+    && DecimalMath::compare((string) $bf44_30['twr_index'], (string) $bf44_31['twr_index'], 4) === 0,
+    'Full backfill TWR series rises on +2% day and stays flat on +50 000 kr deposit day'
+);
+
+// Verifiera att CorporateActionEngine & SnapshotBackfillService båda saknar dubbla :param i sina SQL-frågor
+$findDupNamedParams = static function (string $filePath): array {
+    $src = (string) file_get_contents($filePath);
+    $dups = [];
+    if (preg_match_all("/->prepare\\s*\\(\\s*(['\"])((?:\\\\.|(?!\\1).)*)\\1/s", $src, $matches, PREG_SET_ORDER)) {
+        foreach ($matches as $m) {
+            $sql = $m[2];
+            if (preg_match_all('/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)\b/', $sql, $pm)) {
+                $counts = array_count_values($pm[1]);
+                foreach ($counts as $name => $cnt) {
+                    if ($cnt > 1) {
+                        $dups[] = basename($filePath) . ' :' . $name . ' (x' . $cnt . ')';
+                    }
+                }
+            }
+        }
+    }
+    return $dups;
+};
+$dupParams = array_merge(
+    $findDupNamedParams(dirname(__DIR__) . '/src/Services/Investments/CorporateActionEngine.php'),
+    $findDupNamedParams(dirname(__DIR__) . '/src/Services/Investments/SnapshotBackfillService.php')
+);
+$assert(
+    $dupParams === [],
+    'Zero duplicate named :param placeholders in CorporateActionEngine & SnapshotBackfillService'
+    . ($dupParams !== [] ? ' (found: ' . implode(', ', $dupParams) . ')' : '')
 );
 
 echo "\nSummary: {$passed} passed, {$failed} failed\n";

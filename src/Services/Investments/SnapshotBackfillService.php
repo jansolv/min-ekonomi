@@ -175,17 +175,17 @@ final class SnapshotBackfillService
         $twrState = [];
         foreach ($accounts as $aid => $_) {
             $twrState[(string) $aid] = [
-                'has_prev' => false,
-                'prev_v'   => '0.00',
-                'prev_gap' => '0.00',
-                'twr'      => '100.000000',
+                'has_prev'  => false,
+                'prev_mv'   => '0.00',
+                'prev_cash' => '0.00',
+                'twr'       => '100.000000',
             ];
         }
         $twrState['ALL'] = [
-            'has_prev' => false,
-            'prev_v'   => '0.00',
-            'prev_gap' => '0.00',
-            'twr'      => '100.000000',
+            'has_prev'  => false,
+            'prev_mv'   => '0.00',
+            'prev_cash' => '0.00',
+            'twr'       => '100.000000',
         ];
 
         $rowsToPersist = [];
@@ -368,50 +368,37 @@ final class SnapshotBackfillService
     }
 
     /**
-     * Kassaflödesjusterad daglig TWR-beräkning (Modified funding-gap-skydd):
-     *   V_eff(d)       = market_value(d) + max(0, cash(d))
-     *   funding_gap(d) = max(0, -cash(d))
-     *   CF_eff(d)      = CF_explicit(d) + (funding_gap(d) - funding_gap(d-1))
-     *   denom          = V_eff(d-1) + max(0, CF_eff(d))
-     *   r(d)           = (V_eff(d) - V_eff(d-1) - CF_eff(d)) / denom
-     *   TWR(d)         = max(0.000001, TWR(d-1) * (1 + r(d)))
+     * Kassaflödesjusterad daglig TWR-beräkning (delegerar till CorporateActionEngine::computeChainedTwrStep
+     * så att backfill och daglig kurssynk alltid använder exakt samma formel och bevarar twr för avslutade konton).
      *
-     * @param array{has_prev: bool, prev_v: string, prev_gap: string, twr: string} $state
+     * @param array{has_prev: bool, prev_mv: string, prev_cash: string, twr: string} $state
      */
     private function stepTwr(array &$state, string $marketValue, string $cashBalance, string $explicitCf): string
     {
-        $posCash = DecimalMath::compare($cashBalance, '0', 2) > 0 ? $cashBalance : '0.00';
-        $fundingGap = DecimalMath::compare($cashBalance, '0', 2) < 0 ? DecimalMath::abs($cashBalance, 2) : '0.00';
-        $vEff = DecimalMath::add($marketValue, $posCash, 2);
-
         if (!$state['has_prev']) {
             $state['has_prev'] = true;
-            $state['prev_v'] = $vEff;
-            $state['prev_gap'] = $fundingGap;
+            $state['prev_mv'] = $marketValue;
+            $state['prev_cash'] = $cashBalance;
             $state['twr'] = '100.000000';
             return '100.000000';
         }
 
-        $prevV = $state['prev_v'];
-        $prevGap = $state['prev_gap'];
-        $deltaGap = DecimalMath::sub($fundingGap, $prevGap, 2);
-        $cfEff = DecimalMath::add($explicitCf, $deltaGap, 2);
-        $posCf = DecimalMath::compare($cfEff, '0', 2) > 0 ? $cfEff : '0.00';
-        $denom = DecimalMath::add($prevV, $posCf, 2);
-
-        if (DecimalMath::compare($denom, '0', 2) > 0) {
-            $gain = DecimalMath::sub(DecimalMath::sub($vEff, $prevV, 2), $cfEff, 2);
-            $dailyReturn = DecimalMath::div($gain, $denom, 8);
-            $factor = DecimalMath::add('1.00000000', $dailyReturn, 8);
-            $nextTwr = DecimalMath::mul($state['twr'], $factor, 6);
-            if (DecimalMath::compare($nextTwr, '0.000001', 6) < 0) {
-                $nextTwr = '0.000001';
-            }
-            $state['twr'] = $nextTwr;
+        if (DecimalMath::compare($marketValue, '0', 2) <= 0 && DecimalMath::compare($state['prev_mv'], '0', 2) <= 0) {
+            $state['prev_mv'] = $marketValue;
+            $state['prev_cash'] = $cashBalance;
+            return $state['twr'];
         }
 
-        $state['prev_v'] = $vEff;
-        $state['prev_gap'] = $fundingGap;
+        $state['twr'] = CorporateActionEngine::computeChainedTwrStep(
+            $state['twr'],
+            $state['prev_mv'],
+            $state['prev_cash'],
+            $marketValue,
+            $cashBalance,
+            $explicitCf
+        );
+        $state['prev_mv'] = $marketValue;
+        $state['prev_cash'] = $cashBalance;
 
         return $state['twr'];
     }
@@ -466,16 +453,18 @@ final class SnapshotBackfillService
             $fxRate = '1.000000';
         }
 
-        $rawAsset = ($rawAssetId !== null && isset($assets[$rawAssetId])) ? $assets[$rawAssetId] : null;
-        $isSubAsset = is_array($rawAsset) && (
-            strtoupper((string) ($rawAsset['asset_type'] ?? '')) === 'CORPORATE_ACTION_SUB'
-            || CorporateActionEngine::isCorporateActionSubIsin($rawAsset['isin'] ?? null)
-            || CorporateActionEngine::isCorporateActionSubName((string) ($rawAsset['name'] ?? ''))
-        );
-        $isWarrantTo = is_array($rawAsset)
-            && CorporateActionEngine::isWarrantToName((string) ($rawAsset['name'] ?? ''))
-            && DecimalMath::compare(DecimalMath::abs($amtSek, 2), '0', 2) === 0;
+        $rawAssetMeta = ($rawAssetId !== null && isset($assets[$rawAssetId])) ? $assets[$rawAssetId] : null;
+        $rawAssetType = strtoupper((string) ($rawAssetMeta['asset_type'] ?? ''));
+        $rawAssetName = (string) ($rawAssetMeta['name'] ?? '');
+        $rawAssetIsin = (string) ($rawAssetMeta['isin'] ?? '');
         $isChildAsset = ($rawAssetId !== null && $rootAssetId !== null && $rawAssetId !== $rootAssetId);
+        $isSubAsset = ($rawAssetType === 'CORPORATE_ACTION_SUB')
+            || ($isChildAsset && (
+                CorporateActionEngine::isCorporateActionSubName($rawAssetName)
+                || CorporateActionEngine::isCorporateActionSubName((string) ($tx['broker_type_raw'] ?? ''))
+                || CorporateActionEngine::isCorporateActionSubIsin($rawAssetIsin)
+            ));
+        $isWarrantTo = CorporateActionEngine::isWarrantToName($rawAssetName);
 
         $key = null;
         if ($rootAssetId !== null && $rootAssetId > 0) {
@@ -1223,7 +1212,7 @@ final class SnapshotBackfillService
              WHERE family_id = :fid
                AND is_quarantined = 0
                AND transaction_date <= :dto
-             ORDER BY transaction_date ASC, intra_day_seq ASC, id ASC'
+             ' . CorporateActionEngine::CHRONOLOGICAL_ORDER_SQL
         );
         $stmt->execute([':fid' => $familyId, ':dto' => $endDate]);
         return $stmt->fetchAll() ?: [];

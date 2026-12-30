@@ -18,6 +18,72 @@ final class CorporateActionEngine
 {
     public const DUST_THRESHOLD = '0.000001';
 
+    /**
+     * Delad intradagssortering så att CorporateActionEngine och SnapshotBackfillService
+     * alltid spelar upp transaktioner i exakt samma ordning (t.ex. BUY/SECURITY_QTY_ADJUST före SELL).
+     */
+    public const CHRONOLOGICAL_ORDER_SQL = "ORDER BY transaction_date ASC,
+                      CASE
+                          WHEN canonical_behavior_code IN ('SUBSCRIPTION_PAYMENT_CASH', 'COST_ADJUST_ONLY') THEN 0
+                          WHEN canonical_behavior_code NOT IN ('SELL', 'REDEMPTION', 'REDEMPTION_EXPIRATION', 'SECURITY_QTY_ADJUST') AND (quantity + 0) > 0 THEN 1
+                          WHEN canonical_behavior_code = 'SECURITY_QTY_ADJUST' AND (quantity + 0) < 0 THEN 2
+                          WHEN canonical_behavior_code = 'SECURITY_QTY_ADJUST' AND (quantity + 0) > 0 THEN 3
+                          WHEN (quantity + 0) = 0 THEN 4
+                          ELSE 5
+                      END ASC,
+                      intra_day_seq ASC,
+                      id ASC";
+
+    /**
+     * Kassaflödesjusterat dagligt kedjelänkat TWR-steg (funding-gap-skyddat, 100 % DecimalMath/bcmath):
+     *   V_eff(d)       = market_value(d) + max(0, cash(d))
+     *   funding_gap(d) = max(0, -cash(d))
+     *   CF_eff(d)      = explicitCf + (gapToday - gapPrev)
+     *   denom          = V_eff(prev) + max(0, CF_eff)
+     *   r              = (V_eff(today) - V_eff(prev) - CF_eff) / denom
+     *   TWR(today)     = max(0.000001, prevTwr * (1 + r))
+     */
+    public static function computeChainedTwrStep(
+        string $prevTwr,
+        string $mvPrev,
+        string $cashPrev,
+        string $mvToday,
+        string $cashToday,
+        string $explicitCf
+    ): string {
+        $safePrevTwr = DecimalMath::normalize($prevTwr, 6);
+        if (DecimalMath::compare($safePrevTwr, '0', 6) <= 0) {
+            $safePrevTwr = '100.000000';
+        }
+
+        $posCashPrev = DecimalMath::compare($cashPrev, '0', 2) > 0 ? $cashPrev : '0.00';
+        $gapPrev = DecimalMath::compare($cashPrev, '0', 2) < 0 ? DecimalMath::abs($cashPrev, 2) : '0.00';
+        $vPrev = DecimalMath::add($mvPrev, $posCashPrev, 2);
+
+        $posCashToday = DecimalMath::compare($cashToday, '0', 2) > 0 ? $cashToday : '0.00';
+        $gapToday = DecimalMath::compare($cashToday, '0', 2) < 0 ? DecimalMath::abs($cashToday, 2) : '0.00';
+        $vToday = DecimalMath::add($mvToday, $posCashToday, 2);
+
+        $deltaGap = DecimalMath::sub($gapToday, $gapPrev, 2);
+        $cfEff = DecimalMath::add($explicitCf, $deltaGap, 2);
+        $posCf = DecimalMath::compare($cfEff, '0', 2) > 0 ? $cfEff : '0.00';
+        $denom = DecimalMath::add($vPrev, $posCf, 2);
+
+        if (DecimalMath::compare($denom, '0', 2) <= 0) {
+            return $safePrevTwr;
+        }
+
+        $gain = DecimalMath::sub(DecimalMath::sub($vToday, $vPrev, 2), $cfEff, 2);
+        $dailyReturn = DecimalMath::div($gain, $denom, 8);
+        $factor = DecimalMath::add('1.00000000', $dailyReturn, 8);
+        $nextTwr = DecimalMath::mul($safePrevTwr, $factor, 6);
+        if (DecimalMath::compare($nextTwr, '0.000001', 6) < 0) {
+            $nextTwr = '0.000001';
+        }
+
+        return $nextTwr;
+    }
+
     /** @var \WeakMap<PDO, array<string, array<string, bool>>>|null */
     private static ?\WeakMap $schemaColumnCache = null;
 
@@ -238,8 +304,13 @@ final class CorporateActionEngine
      *   auto_linked_pairs: int
      * }
      */
-    public function recalculateForFamily(int $familyId, bool $writeSnapshots = true): array
+    public function recalculateForFamily(int $familyId, bool $writeSnapshots = true, ?string $snapshotDate = null): array
     {
+        $syncDate = ($snapshotDate !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($snapshotDate)) === 1)
+            ? trim($snapshotDate)
+            : date('Y-m-d');
+        $filterByDate = ($snapshotDate !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($snapshotDate)) === 1);
+
         $assets = $this->loadFamilyAssets($familyId);
         $autoLinkedPairs = $this->autoLinkSplitIsinPairs($familyId, $assets);
         if ($autoLinkedPairs > 0) {
@@ -289,6 +360,12 @@ final class CorporateActionEngine
         // Pool för anskaffningsvärde (SEK) vid ISIN-byte samma dag/konto (negativ -> positiv SECURITY_QTY_ADJUST)
         /** @var array<string, list<array{from_root_id: int, cost_sek: string}>> $pendingSwapCostByAccDate */
         $pendingSwapCostByAccDate = [];
+        /** @var array<int, array<string, string>> $cashTimeline */
+        $cashTimeline = [];
+        /** @var array<int, array<string, string>> $extCfTimeline */
+        $extCfTimeline = [];
+        /** @var array<int, array<string, string>> $intCfTimeline */
+        $intCfTimeline = [];
 
         $adjustSubQty = static function (array &$bucket, string $k, int $aid, string $delta) : void {
             $cur = (string) ($bucket[$k][$aid] ?? '0.000000');
@@ -325,6 +402,9 @@ final class CorporateActionEngine
         };
 
         foreach ($transactions as $tx) {
+            if ($filterByDate && (string) ($tx['transaction_date'] ?? '') > $syncDate) {
+                continue;
+            }
             $txId = (int) $tx['id'];
             $accountId = (int) $tx['account_id'];
             $rawAssetId = $tx['family_asset_id'] !== null ? (int) $tx['family_asset_id'] : null;
@@ -764,11 +844,14 @@ final class CorporateActionEngine
                     break;
 
                 case 'DIVIDEND':
+                case 'INCOME_CASH':
                     $divVal = DecimalMath::compare($amtSek, '0', 2) > 0 ? $amtSek : $absAmt;
-                    if ($key !== null) {
+                    if ($key !== null && DecimalMath::compare($divVal, '0', 2) > 0) {
                         $accAssetState[$key]['dividends_sek'] = DecimalMath::add((string) $accAssetState[$key]['dividends_sek'], $divVal, 2);
                     }
-                    $accountSummaries[$accountId]['dividends_sek'] = DecimalMath::add($accountSummaries[$accountId]['dividends_sek'], $divVal, 2);
+                    if (DecimalMath::compare($divVal, '0', 2) > 0) {
+                        $accountSummaries[$accountId]['dividends_sek'] = DecimalMath::add($accountSummaries[$accountId]['dividends_sek'], $divVal, 2);
+                    }
                     $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
                     if (DecimalMath::compare($absTax, '0', 2) > 0) {
                         if ($key !== null) {
@@ -787,6 +870,7 @@ final class CorporateActionEngine
                 case 'ACCOUNT_TAX':
                 case 'TAX':
                 case 'FEE':
+                case 'EXPENSE_OR_TAX':
                     $isTaxRefund = in_array($code, ['FOREIGN_TAX_REFUND', 'TAX_REFUND', 'WITHHOLDING_TAX_REFUND'], true);
                     $taxVal = DecimalMath::compare($absTax, '0', 2) > 0 ? $absTax : $absAmt;
                     if ($key !== null) {
@@ -863,6 +947,24 @@ final class CorporateActionEngine
                     break;
             }
 
+            $txDateForCash = (string) ($tx['transaction_date'] ?? '');
+            if ($txDateForCash !== '') {
+                $cashTimeline[$accountId][$txDateForCash] = (string) $accountSummaries[$accountId]['cash_balance_sek'];
+                if (in_array($code, ['CASH_DEPOSIT', 'CASH_WITHDRAWAL'], true)) {
+                    $extCfTimeline[$accountId][$txDateForCash] = DecimalMath::add(
+                        $extCfTimeline[$accountId][$txDateForCash] ?? '0.00',
+                        $amtSek,
+                        2
+                    );
+                } elseif ($code === 'INTERNAL_TRANSFER') {
+                    $intCfTimeline[$accountId][$txDateForCash] = DecimalMath::add(
+                        $intCfTimeline[$accountId][$txDateForCash] ?? '0.00',
+                        $amtSek,
+                        2
+                    );
+                }
+            }
+
             if ($key !== null && isset($accAssetState[$key])) {
                 $txRunningState[$txId] = [
                     'quantity_after'     => (string) $accAssetState[$key]['quantity'],
@@ -912,7 +1014,18 @@ final class CorporateActionEngine
         $this->syncAssetActiveFlags($familyId, $assets, $positionsByRoot, $snapActiveRoots);
 
         if ($writeSnapshots) {
-            $this->writePerformanceSnapshots($familyId, $assets, $accAssetState, $accountSummaries, $accountCategories);
+            $this->writePerformanceSnapshots(
+                $familyId,
+                $assets,
+                $accAssetState,
+                $accountSummaries,
+                $accountCategories,
+                $syncDate,
+                $cashTimeline,
+                $extCfTimeline,
+                $intCfTimeline,
+                $rootMap
+            );
         }
 
         return [
@@ -1077,17 +1190,7 @@ final class CorporateActionEngine
                     canonical_behavior_code, quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate
              FROM investment_transactions
              WHERE family_id = :fid AND is_quarantined = 0
-             ORDER BY transaction_date ASC,
-                      CASE
-                          WHEN canonical_behavior_code IN ('SUBSCRIPTION_PAYMENT_CASH', 'COST_ADJUST_ONLY') THEN 0
-                          WHEN canonical_behavior_code NOT IN ('SELL', 'REDEMPTION', 'REDEMPTION_EXPIRATION', 'SECURITY_QTY_ADJUST') AND (quantity + 0) > 0 THEN 1
-                          WHEN canonical_behavior_code = 'SECURITY_QTY_ADJUST' AND (quantity + 0) < 0 THEN 2
-                          WHEN canonical_behavior_code = 'SECURITY_QTY_ADJUST' AND (quantity + 0) > 0 THEN 3
-                          WHEN (quantity + 0) = 0 THEN 4
-                          ELSE 5
-                      END ASC,
-                      intra_day_seq ASC,
-                      id ASC"
+             " . self::CHRONOLOGICAL_ORDER_SQL
         );
         $stmt->execute([':fid' => $familyId]);
         return $stmt->fetchAll();
@@ -1253,18 +1356,29 @@ final class CorporateActionEngine
      * @param array<string, array<string, string|int>> $accAssetState
      * @param array<int, array<string, mixed>> $accountSummaries
      * @param array<int, string> $accountCategories
+     * @param array<int, array<string, string>> $cashTimeline
+     * @param array<int, array<string, string>> $extCfTimeline
+     * @param array<int, array<string, string>> $intCfTimeline
+     * @param array<int, int> $rootMap
      */
     private function writePerformanceSnapshots(
         int $familyId,
         array $assets,
         array $accAssetState,
         array $accountSummaries,
-        array $accountCategories = []
+        array $accountCategories = [],
+        ?string $snapshotDate = null,
+        array $cashTimeline = [],
+        array $extCfTimeline = [],
+        array $intCfTimeline = [],
+        array $rootMap = []
     ): void {
-        $today = date('Y-m-d');
+        $today = ($snapshotDate !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', $snapshotDate) === 1)
+            ? $snapshotDate
+            : date('Y-m-d');
         $latestPrices = $this->loadLatestGlobalPrices();
         $latestFx = $this->loadLatestFxRates();
-        $snapPrices = $this->loadLatestSnapshotPricesByAccountAsset($familyId);
+        $snapPrices = $this->loadLatestSnapshotPricesByAccountAsset($familyId, $rootMap);
 
         $accountMarket = [];
         $accountCost = [];
@@ -1324,14 +1438,37 @@ final class CorporateActionEngine
         $totalDividends = '0.00';
         $totalFees = '0.00';
         $totalTaxes = '0.00';
+        $totalCashToday = '0.00';
+        $nonPensionAccountIds = [];
 
         foreach ($accountSummaries as $aid => $sum) {
             $mkt = $accountMarket[$aid] ?? '0.00';
             $cst = $accountCost[$aid] ?? '0.00';
             $unrealized = DecimalMath::sub($mkt, $cst, 2);
-            $twr = DecimalMath::compare($cst, '0', 2) > 0
-                ? DecimalMath::mul(DecimalMath::div($mkt, $cst, 6), '100', 6)
-                : '100.000000';
+
+            // Kedjelänka twr_index mot föregående snapshot (< $today) i stället för (mkt / cst) * 100
+            $prevSnap = $this->loadPreviousPerformanceSnapshot($familyId, $aid, $today);
+            $prevTwr = $prevSnap !== null ? DecimalMath::normalize((string) ($prevSnap['twr_index'] ?? '0'), 6) : '0.000000';
+            $prevMv = $prevSnap !== null ? DecimalMath::normalize((string) ($prevSnap['total_market_value_sek'] ?? '0'), 2) : '0.00';
+            $prevDate = $prevSnap !== null ? (string) ($prevSnap['snapshot_date'] ?? '') : '';
+
+            if (DecimalMath::compare($mkt, '0', 2) <= 0) {
+                // Avslutat/tomt konto behåller föregående twr_index oförändrat (återställs aldrig till 100.000000)
+                $twr = ($prevSnap !== null && DecimalMath::compare($prevTwr, '0', 6) > 0)
+                    ? $prevTwr
+                    : '100.000000';
+            } elseif ($prevSnap !== null && DecimalMath::compare($prevMv, '0', 2) > 0 && DecimalMath::compare($prevTwr, '0', 6) > 0) {
+                $cashPrev = $this->resolveCashOnDate($cashTimeline[$aid] ?? [], $prevDate);
+                $cashToday = (string) $sum['cash_balance_sek'];
+                $extCf = $this->sumFlowBetween($extCfTimeline[$aid] ?? [], $prevDate, $today);
+                $intCf = $this->sumFlowBetween($intCfTimeline[$aid] ?? [], $prevDate, $today);
+                $explicitCf = DecimalMath::add($extCf, $intCf, 2);
+                $twr = self::computeChainedTwrStep($prevTwr, $prevMv, $cashPrev, $mkt, $cashToday, $explicitCf);
+            } elseif ($prevSnap !== null && DecimalMath::compare($prevTwr, '0', 6) > 0) {
+                $twr = $prevTwr;
+            } else {
+                $twr = '100.000000';
+            }
 
             $this->upsertPerfSnapshot($familyId, $aid, $today, [
                 'total_market_value_sek' => $mkt,
@@ -1347,6 +1484,7 @@ final class CorporateActionEngine
 
             // Familjeövergripande snapshot (account_id IS NULL) exkluderar privata PENSION-konton
             if (($accountCategories[$aid] ?? 'INVESTMENT') !== 'PENSION') {
+                $nonPensionAccountIds[] = $aid;
                 $totalMarket = DecimalMath::add($totalMarket, $mkt, 2);
                 $totalCost = DecimalMath::add($totalCost, $cst, 2);
                 $totalDeposits = DecimalMath::add($totalDeposits, (string) $sum['net_deposits_sek'], 2);
@@ -1354,13 +1492,41 @@ final class CorporateActionEngine
                 $totalDividends = DecimalMath::add($totalDividends, (string) $sum['dividends_sek'], 2);
                 $totalFees = DecimalMath::add($totalFees, (string) $sum['fees_sek'], 2);
                 $totalTaxes = DecimalMath::add($totalTaxes, (string) $sum['taxes_sek'], 2);
+                $totalCashToday = DecimalMath::add($totalCashToday, (string) $sum['cash_balance_sek'], 2);
             }
         }
 
         $totalUnrealized = DecimalMath::sub($totalMarket, $totalCost, 2);
-        $totalTwr = DecimalMath::compare($totalCost, '0', 2) > 0
-            ? DecimalMath::mul(DecimalMath::div($totalMarket, $totalCost, 6), '100', 6)
-            : '100.000000';
+        $prevTotalSnap = $this->loadPreviousPerformanceSnapshot($familyId, null, $today);
+        $prevTotalTwr = $prevTotalSnap !== null ? DecimalMath::normalize((string) ($prevTotalSnap['twr_index'] ?? '0'), 6) : '0.000000';
+        $prevTotalMv = $prevTotalSnap !== null ? DecimalMath::normalize((string) ($prevTotalSnap['total_market_value_sek'] ?? '0'), 2) : '0.00';
+        $prevTotalDate = $prevTotalSnap !== null ? (string) ($prevTotalSnap['snapshot_date'] ?? '') : '';
+
+        if (DecimalMath::compare($totalMarket, '0', 2) <= 0) {
+            $totalTwr = ($prevTotalSnap !== null && DecimalMath::compare($prevTotalTwr, '0', 6) > 0)
+                ? $prevTotalTwr
+                : '100.000000';
+        } elseif ($prevTotalSnap !== null && DecimalMath::compare($prevTotalMv, '0', 2) > 0 && DecimalMath::compare($prevTotalTwr, '0', 6) > 0) {
+            $totalCashPrev = '0.00';
+            $totalExtCf = '0.00';
+            foreach ($nonPensionAccountIds as $npAid) {
+                $totalCashPrev = DecimalMath::add(
+                    $totalCashPrev,
+                    $this->resolveCashOnDate($cashTimeline[$npAid] ?? [], $prevTotalDate),
+                    2
+                );
+                $totalExtCf = DecimalMath::add(
+                    $totalExtCf,
+                    $this->sumFlowBetween($extCfTimeline[$npAid] ?? [], $prevTotalDate, $today),
+                    2
+                );
+            }
+            $totalTwr = self::computeChainedTwrStep($prevTotalTwr, $prevTotalMv, $totalCashPrev, $totalMarket, $totalCashToday, $totalExtCf);
+        } elseif ($prevTotalSnap !== null && DecimalMath::compare($prevTotalTwr, '0', 6) > 0) {
+            $totalTwr = $prevTotalTwr;
+        } else {
+            $totalTwr = '100.000000';
+        }
 
         $this->upsertPerfSnapshot($familyId, null, $today, [
             'total_market_value_sek' => $totalMarket,
@@ -1503,9 +1669,68 @@ final class CorporateActionEngine
     }
 
     /**
+     * Hämtar senaste snapshot före angivet datum (< $beforeDate) för kedjelänkning av twr_index.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function loadPreviousPerformanceSnapshot(int $familyId, ?int $accountId, string $beforeDate): ?array
+    {
+        if ($accountId === null) {
+            $stmt = $this->pdo->prepare(
+                'SELECT snapshot_date, total_market_value_sek, total_cost_basis_sek, net_deposits_sek, twr_index
+                 FROM investment_performance_snapshots
+                 WHERE family_id = :fid AND account_id IS NULL AND snapshot_date < :dt
+                 ORDER BY snapshot_date DESC, id DESC
+                 LIMIT 1'
+            );
+            $stmt->execute([':fid' => $familyId, ':dt' => $beforeDate]);
+        } else {
+            $stmt = $this->pdo->prepare(
+                'SELECT snapshot_date, total_market_value_sek, total_cost_basis_sek, net_deposits_sek, twr_index
+                 FROM investment_performance_snapshots
+                 WHERE family_id = :fid AND account_id = :aid AND snapshot_date < :dt
+                 ORDER BY snapshot_date DESC, id DESC
+                 LIMIT 1'
+            );
+            $stmt->execute([':fid' => $familyId, ':aid' => $accountId, ':dt' => $beforeDate]);
+        }
+        $row = $stmt->fetch();
+        return is_array($row) ? $row : null;
+    }
+
+    /**
+     * @param array<string, string> $timeline
+     */
+    private function resolveCashOnDate(array $timeline, string $targetDate): string
+    {
+        $last = '0.00';
+        foreach ($timeline as $dt => $bal) {
+            if ($dt <= $targetDate) {
+                $last = $bal;
+            }
+        }
+        return $last;
+    }
+
+    /**
+     * @param array<string, string> $timeline
+     */
+    private function sumFlowBetween(array $timeline, string $afterDate, string $upToDate): string
+    {
+        $sum = '0.00';
+        foreach ($timeline as $dt => $flow) {
+            if ($dt > $afterDate && $dt <= $upToDate) {
+                $sum = DecimalMath::add($sum, $flow, 2);
+            }
+        }
+        return $sum;
+    }
+
+    /**
+     * @param array<int, int> $rootMap
      * @return array<string, array<string, mixed>>
      */
-    private function loadLatestSnapshotPricesByAccountAsset(int $familyId): array
+    private function loadLatestSnapshotPricesByAccountAsset(int $familyId, array $rootMap = []): array
     {
         $stmt = $this->pdo->prepare(
             'SELECT ps.account_id, ps.family_asset_id, ps.quantity, ps.market_price_native, ps.fx_rate, ps.market_value_sek
@@ -1520,7 +1745,9 @@ final class CorporateActionEngine
 
         $map = [];
         foreach ($stmt->fetchAll() as $r) {
-            $map[(int) $r['account_id'] . ':' . (int) $r['family_asset_id']] = $r;
+            $rawId = (int) $r['family_asset_id'];
+            $rootId = $rootMap[$rawId] ?? $rawId;
+            $map[(int) $r['account_id'] . ':' . $rootId] = $r;
         }
         return $map;
     }
