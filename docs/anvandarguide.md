@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.43)
+# Användarguide: Min Ekonomi (v1.44)
 
-> **Version:** v1.43 | **Senast uppdaterad:** 2026-12-30
+> **Version:** v1.44 | **Senast uppdaterad:** 2026-12-30
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -159,7 +159,7 @@
   - **Tillgångsregister:** Redigera status, typ, sektor, land, kurssymbol (t.ex. `STO:BOL`, `NASDAQ:FLEX`, `005930.KS`, `AVANZA:<id>`) och `underlying_asset_id` för certifikat.
   - **`Parent_Asset_ID`-länkare:** Koppla okopplade dotterinstrument (UR/TR/BTU/BTA/TO) eller gamla split-ISIN till rätt modertillgång med automatiskt förslag och cykelskydd; portföljen räknas om direkt.
   - **Sektorer & KPI-definitioner:** Överblick över systemets globala sektorer/KPI-mallar (skrivskyddade för familjer, underhålls av `SYSTEM_ADMIN`) samt CRUD för familjens egna sektorer och KPI:er.
-  - **Marknadsdatastatus:** Visar saknade eller gamla kurser, antal historikdagar, RSI-status, OMXSPI samt dynamiska FX-kurser — med knappar för **Synka kurser nu**, **Kör 90d historikbackfill** samt **Återskapa historisk portföljgraf** (välj **1 år** eller **3 år** för att hämta saknad kurs-/FX-/OMXSPI-historik utan att skriva över nyare kurser och deterministiskt återskapa dagliga portföljsnapshots bakåt i tiden så att både **Portföljutveckling vs. OMXSPI** och tidsspannsfiltren i **Kontomatrisen** fylls korrekt utan falska spikar vid insättningar/uttag).
+  - **Marknadsdatastatus:** Visar saknade eller gamla kurser, antal historikdagar, RSI-status, OMXSPI samt dynamiska FX-kurser — med knappar för **Synka kurser nu**, **Kör 1 års kursbackfill** samt **Återskapa historisk portföljgraf** (välj **1 år** eller **3 år** för att hämta saknad kurs-/FX-/OMXSPI-historik utan att skriva över nyare kurser och deterministiskt återskapa dagliga portföljsnapshots bakåt i tiden så att både **Portföljutveckling vs. OMXSPI** och tidsspannsfiltren i **Kontomatrisen** fylls korrekt utan falska spikar vid insättningar/uttag).
   - **Rapportverktyg & PDF (`FAMILY_ADMIN`):**
     - **Regenerera alla analys-PDF:er (0 AI-tokens):** Bygger om familjens samtliga svenska PDF-analyser med aktuell mall, ordlista och familjenamn.
     - **Skriv om rapporter till lättläst svenska:** Filtrera på år/kvartal och kör en batch-omskrivning rapport för rapport med live-progress, logg och *Avbryt*-knapp. En atomär JSON-backup sparas automatiskt före varje AI-anrop och svaret avvisas om något värderingsband skulle ändras.
@@ -268,3 +268,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.41 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.8.0**): dokumenterade **tidsspannsfilter** (`1M`–`3Å`, `Alla`, `Eget intervall`), normalisering till **Index = 100** på valt startdatum för både portfölj och OMXSPI samt kassaflödesjusterad periodutveckling i **Kontomatrisen**. |
 | v1.42 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.9.0**): dokumenterade **Återskapa historisk portföljgraf** (`1 år` / `3 år`) under `/admin` → *Investeringsregister & Sektorer* → *Marknadsdatastatus* för historisk backfill av kurser, FX, OMXSPI och dagliga portföljsnapshots. |
 | v1.43 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.9.3**): grafen **Portföljutveckling vs. OMXSPI** omindexeras nu till **`0,00 %`** vid startdatum med `%`-axel, streckad `0 %`-referenslinje och svenskt procentformat i tooltip. |
+| v1.44 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.9.4**): kursbackfill utökad från 90 dagar till **1 år** som standard (**Kör 1 års kursbackfill**), och **Kontomatrisens** periodavkastning räknas på totalt kontovärde (värdepapper + likvid) med exakt TWR-%-paritet mot grafen. |

@@ -2528,7 +2528,7 @@ window.MinEkonomiAdmin = (() => {
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button type="button" id="inv-mkt-backfill-btn" ${state.invBusy ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
-              ${state.invBusy ? 'Arbetar…' : 'Kör 90d historikbackfill'}
+              ${state.invBusy ? 'Arbetar…' : 'Kör 1 års kursbackfill'}
             </button>
             <div class="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-1.5 py-1">
               <select id="inv-mkt-snap-range" aria-label="Historikperiod för portföljgraf" ${state.invBusy ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 disabled:opacity-50">
@@ -3092,9 +3092,10 @@ window.MinEkonomiAdmin = (() => {
       state.invBusy = true;
       render(container);
       try {
-        const res = await window.MinEkonomiApp.apiFetch('/api/investments/market-status.php', { method: 'POST', body: { action: 'backfill_90d' } });
+        const res = await window.MinEkonomiApp.apiFetch('/api/investments/market-status.php', { method: 'POST', body: { action: 'backfill_1y', range: '1y' } });
         const d = res.data || {};
-        window.MinEkonomiApp.toast(`90d historikbackfill klar: ${d.inserted_days || 0} kursdagar inlästa för ${d.assets_count || 0} tillgångar.`, 'success');
+        const fxDays = d.market_history?.fx_days_inserted || 0;
+        window.MinEkonomiApp.toast(`1 års kursbackfill klar: ${d.inserted_days || 0} kursdagar för ${d.assets_count || 0} tillgångar${fxDays ? ` + ${fxDays} FX-kurser` : ''}.`, 'success');
         await loadTabData(container);
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Historikbackfill misslyckades.', 'error');

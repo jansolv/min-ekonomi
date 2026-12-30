@@ -253,14 +253,23 @@ final class SnapshotBackfillService
 
                 $globalId = is_array($asset) && $asset['global_asset_id'] !== null ? (int) $asset['global_asset_id'] : null;
                 $assetCcy = strtoupper((string) ($asset['currency'] ?? 'SEK'));
-                $assetFx = $assetCcy === 'SEK' ? '1.000000' : ($fxCur[$assetCcy] ?? '1.000000');
+                $assetFx = $assetCcy === 'SEK'
+                    ? '1.000000'
+                    : ($fxCur[$assetCcy] ?? ($fxByCurrency[$assetCcy][0]['rate'] ?? '1.000000'));
+
+                // Använd kurs <= datum, annars tidigaste tillgängliga kurs i daily_prices så vi undviker konstgjorda trappsteg mot cost_basis
+                $effectivePrice = null;
+                if ($globalId !== null) {
+                    $effectivePrice = $priceCur[$globalId] ?? ($pricesByGlobal[$globalId][0] ?? null);
+                }
 
                 $marketVal = null;
-                if ($globalId !== null && isset($priceCur[$globalId])) {
-                    $p = $priceCur[$globalId];
-                    $pCcy = strtoupper((string) $p['currency']);
-                    $pFx = $pCcy === 'SEK' ? '1.000000' : ($fxCur[$pCcy] ?? $assetFx);
-                    $marketVal = DecimalMath::mul(DecimalMath::mul($qty, (string) $p['close_price'], 6), $pFx, 2);
+                if ($effectivePrice !== null) {
+                    $pCcy = strtoupper((string) $effectivePrice['currency']);
+                    $pFx = $pCcy === 'SEK'
+                        ? '1.000000'
+                        : ($fxCur[$pCcy] ?? ($fxByCurrency[$pCcy][0]['rate'] ?? $assetFx));
+                    $marketVal = DecimalMath::mul(DecimalMath::mul($qty, (string) $effectivePrice['close_price'], 6), $pFx, 2);
                 } elseif (isset($snapCur[$stateKey])) {
                     $sp = $snapCur[$stateKey];
                     if (DecimalMath::compare((string) $sp['market_value_sek'], '0', 2) > 0) {

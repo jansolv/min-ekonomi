@@ -71,7 +71,7 @@ Database::setConnection($pdo);
 $assert(PriceSyncService::normalizeHistoryRange('1Y') === '1y', 'normalizeHistoryRange(1Y) -> 1y');
 $assert(PriceSyncService::normalizeHistoryRange('3yr') === '3y', 'normalizeHistoryRange(3yr) -> 3y');
 $assert(PriceSyncService::normalizeHistoryRange('90d') === '3mo', 'normalizeHistoryRange(90d) -> 3mo');
-$assert(PriceSyncService::normalizeHistoryRange(null) === '3mo', 'normalizeHistoryRange(null) -> 3mo');
+$assert(PriceSyncService::normalizeHistoryRange(null) === '1y', 'normalizeHistoryRange(null) -> 1y');
 
 // Seed global_assets: OMXSPI (1), Svensk Aktie (2), US Aktie (3)
 $pdo->exec("INSERT INTO global_assets (id, isin, ticker, yahoo_symbol, name, asset_type, currency, is_active) VALUES
@@ -519,12 +519,126 @@ $findDupNamedParams = static function (string $filePath): array {
 };
 $dupParams = array_merge(
     $findDupNamedParams(dirname(__DIR__) . '/src/Services/Investments/CorporateActionEngine.php'),
-    $findDupNamedParams(dirname(__DIR__) . '/src/Services/Investments/SnapshotBackfillService.php')
+    $findDupNamedParams(dirname(__DIR__) . '/src/Services/Investments/SnapshotBackfillService.php'),
+    $findDupNamedParams(dirname(__DIR__) . '/src/Services/Investments/PortfolioOverviewService.php'),
+    $findDupNamedParams(dirname(__DIR__) . '/src/Services/Investments/PriceSyncService.php')
 );
 $assert(
     $dupParams === [],
-    'Zero duplicate named :param placeholders in CorporateActionEngine & SnapshotBackfillService'
+    'Zero duplicate named :param placeholders in CorporateActionEngine, SnapshotBackfillService, PortfolioOverviewService & PriceSyncService'
     . ($dupParams !== [] ? ' (found: ' . implode(', ', $dupParams) . ')' : '')
+);
+
+// ---------------------------------------------------------------------------
+// 6. Regressionskontroller v2.9.4:
+//    - Bug 1: Konto som sålt allt till likvid (0 kr aktier, 12 225 kr kassa)
+//      visar korrekt totalavkastning (-334 kr, matchar grafens TWR-%), ALDRIG -100,00 %
+//    - Bug 2: Bilspar saknar daily_prices före 2026-09-28 -> använder tidigaste kurs
+//      (0,00 kr trappsteg 2026-09-28), medan tillgång utan kurser behåller cost_basis
+//    - Default backfill-range = 1y (Yahoo & Avanza)
+// ---------------------------------------------------------------------------
+$bPdo = createInMemoryBackfillDb();
+Database::setConnection($bPdo);
+
+$bPdo->exec("INSERT INTO families (id, name) VALUES (1, 'Bugfixfamiljen')");
+$bPdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@bugfix.se')");
+$bPdo->exec("INSERT INTO family_members (family_id, user_id, role) VALUES (1, 1, 'FAMILY_ADMIN')");
+$bPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, owner_user_id, is_active) VALUES
+    (45, 1, 'INVESTMENT', 'Avanza', 'Bilspar', '****0045', 1, 1),
+    (46, 1, 'INVESTMENT', 'Avanza', 'Mitt och Åsas konto', '****0046', 1, 1)");
+$bPdo->exec("INSERT INTO global_assets (id, isin, ticker, yahoo_symbol, name, asset_type, currency, is_active) VALUES
+    (1, 'SE0000744195', 'OMXSPI', '^OMXSPI', 'OMX Stockholm PI', 'BENCHMARK', 'SEK', 1),
+    (2, 'SE0001111111', 'SOLD', 'SOLD.ST', 'Såld Aktie', 'STOCK', 'SEK', 1),
+    (3, 'SE0002222222', 'BIL', 'BIL.ST', 'Bilspar Aktie', 'STOCK', 'SEK', 1)");
+$bPdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, parent_asset_id, isin, ticker, name, asset_type, currency, is_active, status) VALUES
+    (301, 1, 2, NULL, 'SE0001111111', 'SOLD', 'Såld Aktie', 'STOCK', 'SEK', 1, 'ACTIVE'),
+    (302, 1, 3, NULL, 'SE0002222222', 'BIL', 'Bilspar Aktie', 'STOCK', 'SEK', 1, 'ACTIVE'),
+    (303, 1, NULL, NULL, 'SE0003333333', 'NOCOURSE', 'Kurslös Fond', 'FUND', 'SEK', 1, 'ACTIVE')");
+
+$bInsPrice = $bPdo->prepare('INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES (?, ?, ?, ?, ?)');
+$bInsPrice->execute([1, '2026-01-02', '1000.000000', 'SEK', 'YAHOO']);
+$bInsPrice->execute([2, '2026-01-02', '112.340000', 'SEK', 'YAHOO']);
+// Bilspar-aktien har FÖRST kurs 2026-09-28 (144,3225 kr -> 100 st = 14 432,25 kr)
+$bInsPrice->execute([3, '2026-09-28', '144.322500', 'SEK', 'YAHOO']);
+$bInsPrice->execute([3, '2026-09-29', '145.000000', 'SEK', 'YAHOO']);
+
+$bInsTx = $bPdo->prepare(
+    'INSERT INTO investment_transactions
+        (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code,
+         quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate, currency, intra_day_seq, row_hash, is_quarantined)
+     VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)'
+);
+// Konto 46 (Mitt och Åsas konto): start 12 559 kr (11 234 kr aktier + 1 325 kr kassa), säljer allt för 10 900 kr -> 0 kr aktier, 12 225 kr likvid (-334 kr)
+$bInsTx->execute([46, null, '2026-01-02', 'Insättning', 'CASH_DEPOSIT', '0', null, '12559.00', '0', '0', '1', 'SEK', 1, 'b1']);
+$bInsTx->execute([46, 301, '2026-01-02', 'Köp', 'BUY', '100', '112.34', '-11234.00', '0', '0', '1', 'SEK', 2, 'b2']);
+$bInsTx->execute([46, 301, '2026-06-15', 'Sälj', 'SELL', '-100', '109.00', '10900.00', '0', '0', '1', 'SEK', 1, 'b3']);
+// Konto 45 (Bilspar): köp 100 BIL @ 100 kr (-10 000 kr) den 2026-01-02 + kurslös fond 2 000 kr
+$bInsTx->execute([45, null, '2026-01-02', 'Insättning', 'CASH_DEPOSIT', '0', null, '12000.00', '0', '0', '1', 'SEK', 1, 'b4']);
+$bInsTx->execute([45, 302, '2026-01-02', 'Köp', 'BUY', '100', '100.00', '-10000.00', '0', '0', '1', 'SEK', 2, 'b5']);
+$bInsTx->execute([45, 303, '2026-01-02', 'Köp', 'BUY', '10', '200.00', '-2000.00', '0', '0', '1', 'SEK', 3, 'b6']);
+
+(new SnapshotBackfillService($bPdo))->backfillForFamily(1, '2026-01-02', '2026-09-29', '1Y');
+
+$getBSnap = static function (int $aid, string $date) use ($bPdo): array {
+    $st = $bPdo->prepare('SELECT * FROM investment_performance_snapshots WHERE family_id = 1 AND account_id = ? AND snapshot_date = ?');
+    $st->execute([$aid, $date]);
+    return $st->fetch() ?: [];
+};
+
+// Bug 2 verifiering: 2026-09-27 och 2026-09-28 har SAMMA marknadsvärde (14 432,25 + 2 000,00 cost_basis för kurslös fond = 16 432,25 kr)
+$bil27 = $getBSnap(45, '2026-09-27');
+$bil28 = $getBSnap(45, '2026-09-28');
+$assert(
+    DecimalMath::compare((string) $bil27['total_market_value_sek'], '16432.25', 2) === 0
+    && DecimalMath::compare((string) $bil28['total_market_value_sek'], '16432.25', 2) === 0,
+    'Bilspar uses earliest daily_prices before 2026-09-28 (0.00 SEK step jump) and keeps cost_basis for asset without any quotes (16432.25)'
+);
+
+// Bug 1 verifiering: både YTD och ALL på konto 46 visar -334,00 kr och exakt samma TWR-% som grafen (-2,66 %)
+$bOverview = new PortfolioOverviewService($bPdo);
+$bAll = $bOverview->getOverview(1, 46, false, null, 1, 'exclude', null, 'ALL');
+$bCard46 = null;
+foreach ($bAll['accounts_matrix'] as $m) {
+    if ((int) $m['id'] === 46) {
+        $bCard46 = $m;
+    }
+}
+$assert(
+    $bCard46 !== null
+    && $bCard46['period_return_sek'] === '-334.00'
+    && $bCard46['period_return_pct'] === $bAll['performance_series']['portfolio_return_pct']
+    && $bCard46['period_return_pct'] !== '-100.00',
+    'All-cash account 46 (ALL) shows total-value return -334.00 SEK and matches chart TWR % (' . ($bCard46['period_return_pct'] ?? 'null') . ' %)'
+);
+
+$bCustom = $bOverview->getOverview(1, 46, false, null, 1, 'exclude', null, 'CUSTOM', '2026-01-02', '2026-09-29');
+$bCard46C = null;
+foreach ($bCustom['accounts_matrix'] as $m) {
+    if ((int) $m['id'] === 46) {
+        $bCard46C = $m;
+    }
+}
+$assert(
+    $bCard46C !== null
+    && $bCard46C['period_return_sek'] === '-334.00'
+    && $bCard46C['period_return_pct'] === $bCustom['performance_series']['portfolio_return_pct']
+    && $bCard46C['period_return_pct'] !== '-100.00',
+    'All-cash account 46 (YTD/CUSTOM) shows total-value return -334.00 SEK and matches chart TWR % (' . ($bCard46C['period_return_pct'] ?? 'null') . ' %)'
+);
+
+// Verifiera att default backfillHistoryForAsset använder 1y (Yahoo) och one_year (Avanza)
+$defUrls = [];
+$defHttp = static function (string $url) use (&$defUrls): ?string {
+    $defUrls[] = $url;
+    return json_encode(['chart' => ['result' => []], 'ohlc' => []]);
+};
+$defSync = new PriceSyncService($bPdo, $defHttp);
+$defSync->backfillHistoryForAsset(2);
+$defSync->backfillHistoryForAsset(2, 'AVANZA:99999');
+$assert(
+    count(array_filter($defUrls, static fn (string $u): bool => str_contains($u, 'range=1y'))) === 1
+    && count(array_filter($defUrls, static fn (string $u): bool => str_contains($u, 'timePeriod=one_year'))) === 1,
+    'PriceSyncService::backfillHistoryForAsset() defaults to range=1y (Yahoo) and timePeriod=one_year (Avanza)'
 );
 
 echo "\nSummary: {$passed} passed, {$failed} failed\n";

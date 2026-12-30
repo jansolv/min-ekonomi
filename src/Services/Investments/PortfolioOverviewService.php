@@ -363,13 +363,14 @@ final class PortfolioOverviewService
         $accountsMatrix = [];
 
         $accountPeriodReturns = [];
-        if ($periodInfo['period'] !== 'ALL' && $accStats !== []) {
+        if ($accStats !== []) {
             $accountPeriodReturns = $this->computeAccountPeriodReturns(
                 $familyId,
                 array_keys($accStats),
-                $periodInfo['from_date'],
-                $periodInfo['to_date'],
-                $periodInfo['label']
+                $periodInfo['period'] === 'ALL' ? null : $periodInfo['from_date'],
+                $periodInfo['period'] === 'ALL' ? null : $periodInfo['to_date'],
+                $periodInfo['period'] === 'ALL' ? 'Totalt' : $periodInfo['label'],
+                is_array($calc['account_cash_timeline'] ?? null) ? $calc['account_cash_timeline'] : []
             );
         }
 
@@ -379,22 +380,22 @@ final class PortfolioOverviewService
             $st['unrealized_pnl_pct'] = $pct ?? '0.00';
             $st['total_value_sek'] = DecimalMath::add($st['market_value_sek'], $st['cash_balance_sek'], 2);
 
-            if ($periodInfo['period'] === 'ALL') {
+            $pr = $accountPeriodReturns[$aid] ?? null;
+            if ($pr !== null && !empty($pr['period_has_history'])) {
+                $st['period_return_sek'] = $pr['period_return_sek'];
+                $st['period_return_pct'] = $pr['period_return_pct'];
+                $st['period_label'] = $pr['period_label'];
+                $st['period_has_history'] = true;
+            } elseif ($periodInfo['period'] === 'ALL') {
                 $st['period_return_sek'] = $st['unrealized_pnl_sek'];
                 $st['period_return_pct'] = $st['unrealized_pnl_pct'];
                 $st['period_label'] = 'Totalt';
                 $st['period_has_history'] = (bool) $st['has_imported_data'];
             } else {
-                $pr = $accountPeriodReturns[$aid] ?? [
-                    'period_return_sek'  => '0.00',
-                    'period_return_pct'  => '0.00',
-                    'period_label'       => $periodInfo['label'],
-                    'period_has_history' => false,
-                ];
-                $st['period_return_sek'] = $pr['period_return_sek'];
-                $st['period_return_pct'] = $pr['period_return_pct'];
-                $st['period_label'] = $pr['period_label'];
-                $st['period_has_history'] = $pr['period_has_history'];
+                $st['period_return_sek'] = '0.00';
+                $st['period_return_pct'] = '0.00';
+                $st['period_label'] = $periodInfo['label'];
+                $st['period_has_history'] = false;
             }
 
             $accountsMatrix[] = $st;
@@ -1310,10 +1311,13 @@ final class PortfolioOverviewService
     }
 
     /**
-     * Beräknar kassaflödesjusterad periodutveckling (Modified Dietz) per konto
+     * Beräknar kassaflödesjusterad periodutveckling per konto på totalt kontovärde (värdepapper + likvid)
      * mellan periodens första och sista tillgängliga snapshot (DecimalMath).
+     * Procenttalet speglar kontots kedjelänkade twr_index så kortet och grafen alltid stämmer överens
+     * även när alla innehav sålts till likvid.
      *
      * @param list<int> $accountIds
+     * @param array<int, array<string, string>> $cashTimelineByAccount
      * @return array<int, array{period_return_sek: string, period_return_pct: string, period_label: string, period_has_history: bool}>
      */
     private function computeAccountPeriodReturns(
@@ -1321,7 +1325,8 @@ final class PortfolioOverviewService
         array $accountIds,
         ?string $fromDate,
         ?string $toDate,
-        string $periodLabel
+        string $periodLabel,
+        array $cashTimelineByAccount = []
     ): array {
         $out = [];
         foreach ($accountIds as $aid) {
@@ -1416,36 +1421,62 @@ final class PortfolioOverviewService
 
             $deltaDep = DecimalMath::sub($d1, $d0, 2);
             $posDep = DecimalMath::compare($deltaDep, '0', 2) > 0 ? $deltaDep : '0.00';
+            $dt0 = (string) ($s0['snapshot_date'] ?? '');
+            $dt1 = (string) ($s1['snapshot_date'] ?? '');
+            $cashTimeline = $cashTimelineByAccount[$aid] ?? [];
+            $hasCashHistory = $cashTimeline !== [];
 
-            if (DecimalMath::compare($c0, '0', 2) > 0 || DecimalMath::compare($c1, '0', 2) > 0) {
-                // Fullständig snapshot från CorporateActionEngine: kassaflödesjusterad totalavkastning
+            $cash0 = '0.00';
+            $cash1 = '0.00';
+            if ($hasCashHistory) {
+                $cash0 = $this->resolveCashOnTimeline($cashTimeline, $dt0);
+                $cash1 = $this->resolveCashOnTimeline($cashTimeline, $dt1);
+                $v0 = DecimalMath::add($m0, $cash0, 2);
+                $v1 = DecimalMath::add($m1, $cash1, 2);
+                // Totalt kontovärde (värdepapper + likvid) justerat för nettoinsättningar/uttag
+                $deltaReturn = DecimalMath::sub(DecimalMath::sub($v1, $v0, 2), $deltaDep, 2);
+            } elseif (DecimalMath::compare($c0, '0', 2) > 0 || DecimalMath::compare($c1, '0', 2) > 0) {
+                // Fallback för syntetiska snapshots utan transaktionskassa: totalavkastning ur snapshot-kolumner
                 $deltaReturn = DecimalMath::sub($u1, $u0, 2);
                 $deltaReturn = DecimalMath::add($deltaReturn, DecimalMath::sub($r1, $r0, 2), 2);
                 $deltaReturn = DecimalMath::add($deltaReturn, DecimalMath::sub($div1, $div0, 2), 2);
                 $deltaReturn = DecimalMath::sub($deltaReturn, DecimalMath::sub($f1, $f0, 2), 2);
                 $deltaReturn = DecimalMath::sub($deltaReturn, DecimalMath::sub($t1, $t0, 2), 2);
+            } else {
+                $deltaReturn = DecimalMath::sub(DecimalMath::sub($m1, $m0, 2), $deltaDep, 2);
+            }
 
+            // Primärt: använd exakt samma kedjelänkade TWR-% som grafen
+            $twr0 = ($s0['twr_index'] !== null && $s0['twr_index'] !== '')
+                ? DecimalMath::normalize((string) $s0['twr_index'], 6)
+                : '0.000000';
+            $twr1 = ($s1['twr_index'] !== null && $s1['twr_index'] !== '')
+                ? DecimalMath::normalize((string) $s1['twr_index'], 6)
+                : '0.000000';
+
+            if (DecimalMath::compare($twr0, '0', 6) > 0 && DecimalMath::compare($twr1, '0', 6) > 0) {
+                $ratio = DecimalMath::div($twr1, $twr0, 8);
+                $pct = DecimalMath::mul(DecimalMath::sub($ratio, '1.00000000', 8), '100', 2);
+            } else {
+                $posCash0 = DecimalMath::compare($cash0, '0', 2) > 0 ? $cash0 : '0.00';
+                $v0Start = DecimalMath::add($m0, $posCash0, 2);
                 $deltaCost = DecimalMath::sub($c1, $c0, 2);
                 $posCost = DecimalMath::compare($deltaCost, '0', 2) > 0 ? $deltaCost : '0.00';
-                $capitalIn = DecimalMath::compare($posCost, '0', 2) > 0 ? $posCost : $posDep;
-            } else {
-                // Förenklade snapshots utan cost_basis: justera marknadsvärdeförändring med nettoinsättningar
-                $deltaReturn = DecimalMath::sub(DecimalMath::sub($m1, $m0, 2), $deltaDep, 2);
-                $capitalIn = $posDep;
-            }
+                $capitalIn = $hasCashHistory ? $posDep : (DecimalMath::compare($posCost, '0', 2) > 0 ? $posCost : $posDep);
 
-            if (DecimalMath::compare($m0, '0', 2) > 0) {
-                $halfIn = DecimalMath::div($capitalIn, '2', 2);
-                $baseCap = DecimalMath::add($m0, $halfIn, 2);
-            } elseif (DecimalMath::compare($capitalIn, '0', 2) > 0) {
-                $baseCap = $capitalIn;
-            } else {
-                $baseCap = '0.00';
-            }
+                if (DecimalMath::compare($v0Start, '0', 2) > 0) {
+                    $halfIn = DecimalMath::div($capitalIn, '2', 2);
+                    $baseCap = DecimalMath::add($v0Start, $halfIn, 2);
+                } elseif (DecimalMath::compare($capitalIn, '0', 2) > 0) {
+                    $baseCap = $capitalIn;
+                } else {
+                    $baseCap = '0.00';
+                }
 
-            $pct = DecimalMath::compare($baseCap, '0', 2) > 0
-                ? (DecimalMath::percent($deltaReturn, $baseCap, 2) ?? '0.00')
-                : '0.00';
+                $pct = DecimalMath::compare($baseCap, '0', 2) > 0
+                    ? (DecimalMath::percent($deltaReturn, $baseCap, 2) ?? '0.00')
+                    : '0.00';
+            }
 
             $out[$aid] = [
                 'period_return_sek'  => $deltaReturn,
@@ -1456,6 +1487,20 @@ final class PortfolioOverviewService
         }
 
         return $out;
+    }
+
+    /**
+     * @param array<string, string> $timeline
+     */
+    private function resolveCashOnTimeline(array $timeline, string $targetDate): string
+    {
+        $last = '0.00';
+        foreach ($timeline as $dt => $bal) {
+            if ($dt <= $targetDate) {
+                $last = $bal;
+            }
+        }
+        return $last;
     }
 
     /**

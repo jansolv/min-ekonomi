@@ -40,11 +40,11 @@ final class PriceSyncService
      */
     public static function normalizeHistoryRange(?string $range): string
     {
-        $r = strtolower(trim((string) ($range ?? '3mo')));
+        $r = strtolower(trim((string) ($range ?? '1y')));
         return match ($r) {
-            '1y', '1yr', '1år', '1ar', 'one_year'       => '1y',
+            '3m', '3mo', '90d', 'three_months'          => '3mo',
             '3y', '3yr', '3år', '3ar', 'three_years'    => '3y',
-            default                                     => '3mo',
+            default                                     => '1y',
         };
     }
 
@@ -53,7 +53,7 @@ final class PriceSyncService
      *
      * @return array<string, mixed>
      */
-    public function syncAll(bool $force = false, ?string $targetDate = null, string $historyRange = '3mo'): array
+    public function syncAll(bool $force = false, ?string $targetDate = null, string $historyRange = '1y'): array
     {
         $normalizedRange = self::normalizeHistoryRange($historyRange);
         $date = ($targetDate !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($targetDate)) === 1)
@@ -170,14 +170,14 @@ final class PriceSyncService
                     $this->upsertDailyPrice($gid, $date, $quote['price'], $quote['currency'], $quote['source']);
                 }
 
-                // Auto-backfill historik om kurshistoriken är tunn (< 15 dagar) eller om djupare intervall begärts
-                if ($assetType !== 'FUND' && ($this->countPriceDays($gid) < 15 || $normalizedRange !== '3mo')) {
+                // Auto-backfill minst 1 års historik om kurshistoriken är tunn (< 200 dagar) så YTD har riktiga dagskurser
+                if ($assetType !== 'FUND' && ($this->countPriceDays($gid) < 200 || $normalizedRange !== '1y')) {
                     $this->backfillHistoryForAsset(
                         $gid,
                         $familySym !== '' ? $familySym : $yahooSym,
                         $defaultCcy,
                         $normalizedRange,
-                        $normalizedRange !== '3mo'
+                        true
                     );
                 } else {
                     $this->recalculateIndicatorsForAsset($gid, $priceDate);
@@ -337,7 +337,7 @@ final class PriceSyncService
         int $globalAssetId,
         ?string $priceSymbol = null,
         string $defaultCurrency = 'SEK',
-        string $historyRange = '3mo',
+        string $historyRange = '1y',
         bool $preserveExisting = false
     ): int {
         $range = self::normalizeHistoryRange($historyRange);
@@ -380,6 +380,13 @@ final class PriceSyncService
                 (string) ($ga['asset_type'] ?? ''),
                 (string) ($ga['ticker'] ?? '')
             );
+            if ($ySym === null || $ySym === '') {
+                $ySym = $this->resolveYahooSymbol((string) ($ga['isin'] ?? ''), (string) ($ga['ticker'] ?? ''));
+                if ($ySym !== null && $ySym !== '' && empty($ga['yahoo_symbol'])) {
+                    $this->pdo->prepare('UPDATE global_assets SET yahoo_symbol = :sym WHERE id = :id')
+                        ->execute([':sym' => $ySym, ':id' => $globalAssetId]);
+                }
+            }
             if ($ySym === null || $ySym === '') {
                 return 0;
             }
@@ -507,6 +514,10 @@ final class PriceSyncService
             ? "fa.status <> 'DELISTED_FROZEN'"
             : 'fa.is_active = 1';
 
+        $fundFilter = $hasSym
+            ? "(fa.asset_type <> 'FUND' OR (ga.yahoo_symbol IS NOT NULL AND TRIM(ga.yahoo_symbol) <> '') OR (fa.price_symbol IS NOT NULL AND TRIM(fa.price_symbol) <> ''))"
+            : "(fa.asset_type <> 'FUND' OR (ga.yahoo_symbol IS NOT NULL AND TRIM(ga.yahoo_symbol) <> ''))";
+
         $stmt = $this->pdo->prepare(
             "SELECT fa.id, fa.global_asset_id, fa.name, fa.currency, fa.asset_type, {$symCol}, ga.yahoo_symbol
              FROM family_assets fa
@@ -514,7 +525,8 @@ final class PriceSyncService
              WHERE fa.family_id = :fid
                AND fa.global_asset_id IS NOT NULL
                AND fa.parent_asset_id IS NULL
-               AND fa.asset_type NOT IN ('FUND', 'CORPORATE_ACTION_SUB')
+               AND fa.asset_type <> 'CORPORATE_ACTION_SUB'
+               AND {$fundFilter}
                AND {$statusFilter}
              ORDER BY fa.id ASC"
         );

@@ -663,7 +663,7 @@ $assert(
     'CUSTOM 2026-11-15..2026-12-15 omindexerar både portfölj och OMXSPI till exakt 0,00 % vid start och +10,00 % vid slut (bakåtkompatibelt Index = 100)'
 );
 
-// Kontrollera kontomatrisens kassaflödesjusterade periodavkastning (Modified Dietz: +6 000 / (118 500 + 20 000/2) = +6 000 / 128 500 = +4,67 %)
+// Kontrollera kontomatrisens kassaflödesjusterade periodavkastning (kronor = +6 000 kr, procent = kedjelänkad TWR +10,00 % exakt som grafen)
 $matById = [];
 foreach ($customOv['accounts_matrix'] as $m) {
     $matById[(int) $m['id']] = $m;
@@ -672,9 +672,9 @@ $assert(
     isset($matById[30], $matById[31])
     && $matById[30]['period_has_history'] === true
     && $matById[30]['period_return_sek'] === '6000.00'
-    && $matById[30]['period_return_pct'] === '4.67'
+    && $matById[30]['period_return_pct'] === '10.00'
     && $matById[30]['period_label'] === '2026-11-15 – 2026-12-15',
-    'Kontomatrisen justerar för +20 000 kr insättning (period_return_sek = 6 000,00 kr, Modified Dietz = +4,67 %)'
+    'Kontomatrisen justerar för +20 000 kr insättning (period_return_sek = 6 000,00 kr, TWR = +10,00 % exakt som grafen)'
 );
 $assert(
     $matById[31]['period_has_history'] === false

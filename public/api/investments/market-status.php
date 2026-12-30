@@ -28,47 +28,48 @@ try {
         $action = strtolower(trim((string) ($body['action'] ?? 'sync')));
         $syncService = new PriceSyncService();
 
-        if ($action === 'backfill_90d') {
+        if ($action === 'backfill_90d' || $action === 'backfill_1y') {
+            $range = PriceSyncService::normalizeHistoryRange(isset($body['range']) ? (string) $body['range'] : '1y');
             $targetAssetId = isset($body['family_asset_id']) && (int) $body['family_asset_id'] > 0
                 ? (int) $body['family_asset_id']
                 : null;
-            $pdo = Database::connection();
-            $hasStatus = CorporateActionEngine::hasColumn($pdo, 'family_assets', 'status');
-            $hasSym = CorporateActionEngine::hasColumn($pdo, 'family_assets', 'price_symbol');
-            $where = $targetAssetId !== null
-                ? 'fa.family_id = :fid AND fa.id = :aid'
-                : ($hasStatus
-                    ? "fa.family_id = :fid AND fa.status IN ('ACTIVE','WATCHLIST','INDIRECT_HOLDING') AND fa.parent_asset_id IS NULL"
-                    : 'fa.family_id = :fid AND fa.is_active = 1 AND fa.parent_asset_id IS NULL');
-            $symCol = $hasSym ? 'fa.price_symbol' : 'NULL AS price_symbol';
-            $stmt = $pdo->prepare(
-                "SELECT fa.id, fa.global_asset_id, fa.name, fa.currency, {$symCol}, ga.yahoo_symbol
-                 FROM family_assets fa
-                 LEFT JOIN global_assets ga ON ga.id = fa.global_asset_id
-                 WHERE {$where}"
-            );
-            $params = [':fid' => $familyId];
-            if ($targetAssetId !== null) {
-                $params[':aid'] = $targetAssetId;
-            }
-            $stmt->execute($params);
-            $rows = $stmt->fetchAll();
 
-            $totalInserted = 0;
-            $processed = [];
-            foreach ($rows as $row) {
-                $gid = $row['global_asset_id'] !== null ? (int) $row['global_asset_id'] : 0;
-                if ($gid <= 0) {
-                    continue;
+            if ($targetAssetId === null) {
+                $hist = $syncService->backfillMarketHistoryForFamily($familyId, $range, true);
+                $totalInserted = (int) ($hist['asset_days_inserted'] ?? 0) + (int) ($hist['omxspi_days_inserted'] ?? 0);
+                $processed = is_array($hist['details'] ?? null) ? $hist['details'] : [];
+                $assetsCount = (int) ($hist['assets_processed'] ?? count($processed));
+            } else {
+                $pdo = Database::connection();
+                $hasSym = CorporateActionEngine::hasColumn($pdo, 'family_assets', 'price_symbol');
+                $symCol = $hasSym ? 'fa.price_symbol' : 'NULL AS price_symbol';
+                $stmt = $pdo->prepare(
+                    "SELECT fa.id, fa.global_asset_id, fa.name, fa.currency, {$symCol}, ga.yahoo_symbol
+                     FROM family_assets fa
+                     LEFT JOIN global_assets ga ON ga.id = fa.global_asset_id
+                     WHERE fa.family_id = :fid AND fa.id = :aid"
+                );
+                $stmt->execute([':fid' => $familyId, ':aid' => $targetAssetId]);
+                $rows = $stmt->fetchAll();
+
+                $totalInserted = 0;
+                $processed = [];
+                foreach ($rows as $row) {
+                    $gid = $row['global_asset_id'] !== null ? (int) $row['global_asset_id'] : 0;
+                    if ($gid <= 0) {
+                        continue;
+                    }
+                    $sym = trim((string) ($row['price_symbol'] ?: ($row['yahoo_symbol'] ?? '')));
+                    $cnt = $syncService->backfillHistoryForAsset($gid, $sym !== '' ? $sym : null, (string) $row['currency'], $range, true);
+                    $totalInserted += $cnt;
+                    $processed[] = [
+                        'family_asset_id' => (int) $row['id'],
+                        'name'            => (string) $row['name'],
+                        'inserted_days'   => $cnt,
+                    ];
                 }
-                $sym = trim((string) ($row['price_symbol'] ?: ($row['yahoo_symbol'] ?? '')));
-                $cnt = $syncService->backfillHistoryForAsset($gid, $sym !== '' ? $sym : null, (string) $row['currency']);
-                $totalInserted += $cnt;
-                $processed[] = [
-                    'family_asset_id' => (int) $row['id'],
-                    'name'            => (string) $row['name'],
-                    'inserted_days'   => $cnt,
-                ];
+                $assetsCount = count($processed);
+                $hist = null;
             }
 
             (new CorporateActionEngine())->recalculateForFamily($familyId, true);
@@ -76,16 +77,18 @@ try {
                 $familyId,
                 $ctx->userId,
                 $ctx->actorRole(),
-                'MARKET_BACKFILL_90D',
+                $range === '3mo' ? 'MARKET_BACKFILL_90D' : 'MARKET_BACKFILL_1Y',
                 'global_asset',
                 null,
-                ['assets_count' => count($processed), 'inserted_days' => $totalInserted]
+                ['range' => $range, 'assets_count' => $assetsCount, 'inserted_days' => $totalInserted]
             );
 
             Response::ok([
-                'action'        => 'backfill_90d',
-                'assets_count'  => count($processed),
+                'action'        => $action,
+                'range'         => $range,
+                'assets_count'  => $assetsCount,
                 'inserted_days' => $totalInserted,
+                'market_history'=> $hist,
                 'details'       => $processed,
             ]);
         }

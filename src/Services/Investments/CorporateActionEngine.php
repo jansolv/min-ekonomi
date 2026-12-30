@@ -1032,6 +1032,7 @@ final class CorporateActionEngine
             'positions_by_account_asset' => $accAssetState,
             'positions_by_root_asset'    => $positionsByRoot,
             'account_summaries'          => $accountSummaries,
+            'account_cash_timeline'      => $cashTimeline,
             'tx_running_state'           => $txRunningState,
             'auto_linked_pairs'          => $autoLinkedPairs,
         ];
