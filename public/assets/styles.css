@@ -7,6 +7,11 @@
   font-variant-numeric: tabular-nums;
 }
 
+.apexcharts-tooltip,
+.apexcharts-tooltip-y-group {
+  font-variant-numeric: tabular-nums;
+}
+
 /* Hopfälld sidomeny (64px ikonläge) */
 .sidebar-collapsed {
   width: 64px !important;

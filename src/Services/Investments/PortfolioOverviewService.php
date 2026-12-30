@@ -1459,12 +1459,14 @@ final class PortfolioOverviewService
     }
 
     /**
-     * Bygger portföljens avkastningshistorik rebaserad till exakt Index = 100.00 på första visade datum (t0)
-     * inom det valda tidsintervallet, jämförd mot OMXSPI (också rebaserad till 100.00 vid t0).
+     * Bygger portföljens avkastningshistorik omindexerad till exakt 0,00 % (samt bakåtkompatibelt Index = 100.00)
+     * på första visade datum (t0) inom det valda tidsintervallet, jämförd mot OMXSPI.
      *
      * @param list<int> $allowedAccountIds
      * @return array{
      *   labels: list<string>,
+     *   portfolio_pct: list<float>,
+     *   omxspi_pct: list<float>,
      *   portfolio_index: list<float>,
      *   omxspi_index: list<float>,
      *   portfolio_return_pct: ?string,
@@ -1483,6 +1485,8 @@ final class PortfolioOverviewService
     ): array {
         $empty = [
             'labels'               => [],
+            'portfolio_pct'        => [],
+            'omxspi_pct'           => [],
             'portfolio_index'      => [],
             'omxspi_index'         => [],
             'portfolio_return_pct' => null,
@@ -1608,12 +1612,14 @@ final class PortfolioOverviewService
         }
 
         $labels = [];
+        $portfolioPct = [];
+        $omxPct = [];
         $portfolioIndex = [];
         $omxIndex = [];
         $portBase = null;
         $omxBase = null;
-        $lastPortIdx = null;
-        $lastOmxIdx = null;
+        $lastPortPct = null;
+        $lastOmxPct = null;
 
         foreach ($snaps as $s) {
             $dt = (string) $s['snapshot_date'];
@@ -1643,36 +1649,44 @@ final class PortfolioOverviewService
                 if ($portBase === null) {
                     $portBase = $rawPort;
                 }
-                $portIdxStr = DecimalMath::mul(DecimalMath::div($rawPort, $portBase, 8), '100', 2);
-                $lastPortIdx = $portIdxStr;
-                $portfolioIndex[] = (float) $portIdxStr;
+                $portRatio = DecimalMath::div($rawPort, $portBase, 8);
+                $portPctStr = DecimalMath::mul(DecimalMath::sub($portRatio, '1.00000000', 8), '100', 2);
+                $lastPortPct = $portPctStr;
+                $portfolioPct[] = (float) $portPctStr;
+                $portfolioIndex[] = (float) DecimalMath::add('100.00', $portPctStr, 2);
             } else {
+                $portfolioPct[] = 0.0;
                 $portfolioIndex[] = 100.0;
             }
 
-            // Rebasera OMXSPI mot första tillgängliga kurs inom intervallet (t0)
+            // Omindexera OMXSPI till 0,00 % vid första tillgängliga kurs inom intervallet (t0)
             $omxClose = $omxByDate[$dt] ?? $this->findNearestPriorClose($omxByDate, $dt);
             if ($omxClose !== null && DecimalMath::compare($omxClose, '0', 6) > 0) {
                 if ($omxBase === null) {
                     $omxBase = $omxClose;
                 }
-                $omxIdxStr = DecimalMath::mul(DecimalMath::div($omxClose, $omxBase, 8), '100', 2);
-                $lastOmxIdx = $omxIdxStr;
-                $omxIndex[] = (float) $omxIdxStr;
+                $omxRatio = DecimalMath::div($omxClose, $omxBase, 8);
+                $omxPctStr = DecimalMath::mul(DecimalMath::sub($omxRatio, '1.00000000', 8), '100', 2);
+                $lastOmxPct = $omxPctStr;
+                $omxPct[] = (float) $omxPctStr;
+                $omxIndex[] = (float) DecimalMath::add('100.00', $omxPctStr, 2);
             } else {
+                $omxPct[] = 0.0;
                 $omxIndex[] = 100.0;
             }
         }
 
-        $portReturnPct = (count($labels) >= 2 && $lastPortIdx !== null)
-            ? DecimalMath::sub($lastPortIdx, '100.00', 2)
+        $portReturnPct = (count($labels) >= 2 && $lastPortPct !== null)
+            ? $lastPortPct
             : null;
-        $omxReturnPct = (count($labels) >= 2 && $lastOmxIdx !== null)
-            ? DecimalMath::sub($lastOmxIdx, '100.00', 2)
+        $omxReturnPct = (count($labels) >= 2 && $lastOmxPct !== null)
+            ? $lastOmxPct
             : null;
 
         return [
             'labels'               => $labels,
+            'portfolio_pct'        => $portfolioPct,
+            'omxspi_pct'           => $omxPct,
             'portfolio_index'      => $portfolioIndex,
             'omxspi_index'         => $omxIndex,
             'portfolio_return_pct' => $portReturnPct,

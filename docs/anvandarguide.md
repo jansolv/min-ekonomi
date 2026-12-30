@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.42)
+# Användarguide: Min Ekonomi (v1.43)
 
-> **Version:** v1.42 | **Senast uppdaterad:** 2026-12-30
+> **Version:** v1.43 | **Senast uppdaterad:** 2026-12-30
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -147,7 +147,7 @@
   - **Prioritetsregel mot dubbelräkning:** Om ett Avanza-konto först har ett manuellt saldosnapshot (t.ex. `100 000 kr` före import) och därefter får importerade transaktioner eller positioner, överskuggas det manuella snapshotet automatiskt av den importerade portföljdatan (likvid beräknas deterministiskt ur importerade transaktioner — aldrig ovanpå ett äldre totalsaldo). Saknar kontot importerad data visas det manuella saldosnapshotet som fallback.
   - **Tidsspann & Periodfilter (`1M` | `3M` | `6M` | `YTD` | `1Å` | `3Å` | `Alla` | `Eget intervall`):** Styr samtidigt både **Kontomatrisen** och grafen **Portföljutveckling vs. OMXSPI**. Vid **Eget intervall** anger du valfritt *Från*- och *Till*-datum och klickar på **Visa**.
   - **Kontomatrisen** listar familjens inkluderade Avanza-konton — klicka på ett konto för att filtrera innehavstabellen och grafen. Utvecklingsraden (`+X kr (+Y %)`) följer det valda tidsspannet (justerat för insättningar/uttag under perioden så en insättning inte ser ut som avkastning) och visar tydligt vald periodetikett vid rubriken.
-  - **Avkastningsgrafen (ApexCharts)** jämför portföljens utveckling mot indexet **OMXSPI**, alltid normaliserat (rebaserat) så att **båda linjerna startar i exakt `100`** på det valda tidsspannets första datapunkt.
+  - **Avkastningsgrafen (ApexCharts)** jämför portföljens utveckling mot indexet **OMXSPI**, alltid omindexerad så att **båda linjerna startar på exakt `0,00 %`** på det valda tidsspannets första datapunkt med en streckad referenslinje vid `0 %`, procentformaterad Y-axel och tooltip i svenskt procentformat.
   - **Innehavstabellen** slår ihop historiska ISIN-byten och splits via `Parent_Asset_ID`, har **5-stegs statusfilter** (*Aktiva*, *Bevakning*, *Indirekta*, *Avslutade*, *Avnoterade*, *Alla*), klickbar kolumnsortering, kolumner för **1V**, **1M**, **RSI(14)** och en kompakt **Värdering**-kolumn (3-zons värderingsmätare Negativ/Neutral/Positiv eller 52V-spann) samt badges/länkar mellan certifikat (`Bull / LONG`, `Bear / INVERSE`) och underliggande bolag. Avnoterade (`DELISTED_FROZEN`) visas alltid med värdet `0 kr`, och indirekt exponerade bolag (`INDIRECT_HOLDING`) dubbelräknas aldrig i portföljvärdet.
   - **`+ Ny köpkandidat` (`FAMILY_ADMIN`, `FAMILY_MEMBER`):** Lägg till nya bevakningskandidater (`WATCHLIST`) direkt från `/investments`. Som `FAMILY_MEMBER` kan du skapa, redigera och ta bort `WATCHLIST`-kandidater utan transaktioner; så snart ett värdepapper köps via Avanza-import uppgraderas det automatiskt till `ACTIVE`.
 - **Värdepappersdetalj (`/investments/asset/{id}`) & Kurssynk:**
@@ -159,7 +159,7 @@
   - **Tillgångsregister:** Redigera status, typ, sektor, land, kurssymbol (t.ex. `STO:BOL`, `NASDAQ:FLEX`, `005930.KS`, `AVANZA:<id>`) och `underlying_asset_id` för certifikat.
   - **`Parent_Asset_ID`-länkare:** Koppla okopplade dotterinstrument (UR/TR/BTU/BTA/TO) eller gamla split-ISIN till rätt modertillgång med automatiskt förslag och cykelskydd; portföljen räknas om direkt.
   - **Sektorer & KPI-definitioner:** Överblick över systemets globala sektorer/KPI-mallar (skrivskyddade för familjer, underhålls av `SYSTEM_ADMIN`) samt CRUD för familjens egna sektorer och KPI:er.
-  - **Marknadsdatastatus:** Visar saknade eller gamla kurser, antal historikdagar, RSI-status, OMXSPI samt dynamiska FX-kurser — med knappar för **Synka kurser nu**, **Kör 90d historikbackfill** samt **Återskapa historisk portföljgraf** (välj **1 år** eller **3 år** för att hämta saknad kurs-/FX-/OMXSPI-historik utan att skriva över nyare kurser och deterministiskt återskapa dagliga portföljsnapshots bakåt i tiden så att både **Portföljutveckling vs. OMXSPI (Index = 100)** och tidsspannsfiltren i **Kontomatrisen** fylls korrekt utan falska spikar vid insättningar/uttag).
+  - **Marknadsdatastatus:** Visar saknade eller gamla kurser, antal historikdagar, RSI-status, OMXSPI samt dynamiska FX-kurser — med knappar för **Synka kurser nu**, **Kör 90d historikbackfill** samt **Återskapa historisk portföljgraf** (välj **1 år** eller **3 år** för att hämta saknad kurs-/FX-/OMXSPI-historik utan att skriva över nyare kurser och deterministiskt återskapa dagliga portföljsnapshots bakåt i tiden så att både **Portföljutveckling vs. OMXSPI** och tidsspannsfiltren i **Kontomatrisen** fylls korrekt utan falska spikar vid insättningar/uttag).
   - **Rapportverktyg & PDF (`FAMILY_ADMIN`):**
     - **Regenerera alla analys-PDF:er (0 AI-tokens):** Bygger om familjens samtliga svenska PDF-analyser med aktuell mall, ordlista och familjenamn.
     - **Skriv om rapporter till lättläst svenska:** Filtrera på år/kvartal och kör en batch-omskrivning rapport för rapport med live-progress, logg och *Avbryt*-knapp. En atomär JSON-backup sparas automatiskt före varje AI-anrop och svaret avvisas om något värderingsband skulle ändras.
@@ -267,3 +267,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.40 | 2026-12-30 | Uppdaterade Avsnitt 6 (**v2.7.2**): dokumenterade kontobundna kategoriseringsregler (**Konto (valfritt)**, snabbvalet **Endast detta konto** i `/transactions` → **+ Skapa regel**, `Konto: ...`-badge & kontofilter i `/admin` → *Kategoriseringsregler*, samt att kontospecifika regler prioriteras före generella). |
 | v1.41 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.8.0**): dokumenterade **tidsspannsfilter** (`1M`–`3Å`, `Alla`, `Eget intervall`), normalisering till **Index = 100** på valt startdatum för både portfölj och OMXSPI samt kassaflödesjusterad periodutveckling i **Kontomatrisen**. |
 | v1.42 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.9.0**): dokumenterade **Återskapa historisk portföljgraf** (`1 år` / `3 år`) under `/admin` → *Investeringsregister & Sektorer* → *Marknadsdatastatus* för historisk backfill av kurser, FX, OMXSPI och dagliga portföljsnapshots. |
+| v1.43 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.9.3**): grafen **Portföljutveckling vs. OMXSPI** omindexeras nu till **`0,00 %`** vid startdatum med `%`-axel, streckad `0 %`-referenslinje och svenskt procentformat i tooltip. |

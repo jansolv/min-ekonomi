@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.12)
+# UI Design Guidelines: Min Ekonomi (v1.13)
 
-> **Version:** v1.12 | **Senast uppdaterad:** 2026-12-26
+> **Version:** v1.13 | **Senast uppdaterad:** 2026-12-30
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -128,7 +128,7 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 
 ### 5.6 Investeringsportfölj (`/investments` & `/investments/asset/{id}` via `investments.js`)
 * **4 KPI-kort:** *Totalt portföljvärde*, *Orealiserat resultat (kr/%)*, *Realiserat + Utdelningar* och *Kontant saldo* samt knappen **Synka kurser nu**.
-* **Kontomatris & OMXSPI-graf:** Klickbara kontokort (filtrerar innehavstabell) med ägar-/fullmaktsbadges för `PENSION`-konton, 3-läges pensionsfilter (`Exkl. pension | Inkl. pension | Endast pension`) bredvid en ApexCharts-linjegraf (*Familjens portfölj* vs. *OMXSPI*, Index = 100).
+* **Kontomatris & OMXSPI-graf:** Klickbara kontokort (filtrerar innehavstabell) med ägar-/fullmaktsbadges för `PENSION`-konton, 3-läges pensionsfilter (`Exkl. pension | Inkl. pension | Endast pension`) bredvid en ApexCharts-linjegraf (*Portföljutveckling vs. OMXSPI*, omindexerad till `0,0 %` vid startdatum med streckad `0 %`-referenslinje, procentaxel och 2-decimals tooltip i `tabular-nums`).
 * **Dedikerad Pensionsöversikt (`/pension` via `pension.js`):** Sidomenyval direkt efter *Investeringar*. 2 flikar (*Översikt & Innehav* och *Fullmakter & Delning*), ägarfilter-pills, 4 KPI-kort, klickbar kontomatris med **Uppdatera saldo** (endast ägare), 2 ApexCharts (donut för tillgångsslag + area för kapitalutveckling), innehavstabell med `MinEkonomiValuationGauge`, **+ Nytt pensionskonto**, **Fråga AI om min pension** samt fullmaktsmatris med **Dela alla / Återkalla alla**.
 * **Innehavstabell & Detaljvy:** Visar sammanslagna `Parent_Asset_ID`-poster (`+N historisk ISIN`), switch **Visa avslutade innehav (`EXITED`)**, `tabular-nums`, högerjusterade belopp samt radklick till `/investments/asset/{id}` med kurshistorik och komplett transaktions-/corporate action-tabell.
 
@@ -186,3 +186,4 @@ Aktiveras automatiskt under `768px` (eller via `?view=mobile` på PC för testni
 | v1.10 | 2026-12-26 | Dokumenterade **Fas 2.1d (v2.0.0)** UI-mönster: XSS-säker GFM Markdown-tabellrendering (`tabular-nums`, auto-högerjustering), inline `[[CHART:i]]`-placering med `stacked`/`horizontal`/`sort`-badges, kopieringsknappar (*Kopiera svar* & *Kopiera chatt (Markdown)*), auto-växande `Shift+Enter`-textarea, bolagskontext-pill (*Fokus: Bolag (TICKER)*) samt kompakt 3-zons/52V-värderingsmätare (`valuation-gauge.js`) i `/investments`-tabellen. |
 | v1.11 | 2026-12-26 | Dokumenterade **Fas 2.2 (v2.2.0)**: nya SPA-vyn `/pension` (`pension.js`), sidomenyvalet *Pension*, 7:e kontoklassen **Pensionssparande** med ägar-/fullmaktsbadges (`Mitt` / `Delat av ...`), Dashboard-togglen **Inkl. pension** + violett `Pension`-serie i nettoförmögenhetsgrafen, 3-läges pensionsfilter i `/investments` samt konsoliderad Avanza-/pensionsimport i `/import` (borttagen separat Avanza-flik, *Ignorerade externa konton* under *Formatprofiler & Alias*, obligatorisk ägarväljare vid `PENSION` i Steg B). |
 | v1.12 | 2026-12-26 | Uppdaterade Avsnitt 7 för **Fas 2.2 (v2.3.0)**: komplett 4-fliks PWA-mobilvy (`mobile.js`, safe-area-insets, `16px`-inputskydd, svepkort, bottom-sheets), nya logotypen/favikoner/PWA-ikoner från `logo-source.png` samt förenklad direktinloggningsvy (`/login` utan kontrollkod). |
+| v1.13 | 2026-12-30 | Uppdaterade Avsnitt 5.6 (**v2.9.3**): grafen **Portföljutveckling vs. OMXSPI** visar procentuell förändring från startdatum (`0,0 %`-baslinje, streckad `0 %`-referenslinje, svensk `%`-formatering på Y-axel och 2-decimals tooltip med `tabular-nums`). |

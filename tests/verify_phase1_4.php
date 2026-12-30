@@ -648,13 +648,19 @@ $customOv = $overviewSvc->getOverview(1, null, false, null, 1, 'exclude', null, 
 $perfCustom = $customOv['performance_series'];
 $assert(
     count($perfCustom['labels']) === 3
+    && $perfCustom['portfolio_pct'][0] === 0.0
+    && $perfCustom['omxspi_pct'][0] === 0.0
+    && $perfCustom['portfolio_pct'][2] === 10.0
+    && $perfCustom['omxspi_pct'][2] === 10.0
     && $perfCustom['portfolio_index'][0] === 100.0
     && $perfCustom['omxspi_index'][0] === 100.0
     && $perfCustom['portfolio_index'][2] === 110.0
     && $perfCustom['omxspi_index'][2] === 110.0
     && $perfCustom['portfolio_return_pct'] === '10.00'
-    && $perfCustom['omxspi_return_pct'] === '10.00',
-    'CUSTOM 2026-11-15..2026-12-15 rebaserar både portfölj (118,5 -> 130,35 = +10 %) och OMXSPI (1000 -> 1100 = +10 %) till exakt 100,00'
+    && $perfCustom['omxspi_return_pct'] === '10.00'
+    && (float) $perfCustom['portfolio_return_pct'] === $perfCustom['portfolio_pct'][2]
+    && (float) $perfCustom['omxspi_return_pct'] === $perfCustom['omxspi_pct'][2],
+    'CUSTOM 2026-11-15..2026-12-15 omindexerar både portfölj och OMXSPI till exakt 0,00 % vid start och +10,00 % vid slut (bakåtkompatibelt Index = 100)'
 );
 
 // Kontrollera kontomatrisens kassaflödesjusterade periodavkastning (Modified Dietz: +6 000 / (118 500 + 20 000/2) = +6 000 / 128 500 = +4,67 %)
@@ -677,13 +683,15 @@ $assert(
     'Konto med endast 1 snapshot i perioden returnerar 0,00 kr / 0,00 % utan division med noll'
 );
 
-// ALL & YTD startar också alltid i exakt 100.00 (även vid konto-drill-down)
+// ALL & YTD startar också alltid i exakt 0.00 % (bakåtkompatibelt Index = 100.00)
 $allOv = $overviewSvc->getOverview(1, 30, false, null, 1, 'exclude', null, 'ALL');
 $assert(
-    $allOv['performance_series']['portfolio_index'][0] === 100.0
+    $allOv['performance_series']['portfolio_pct'][0] === 0.0
+    && $allOv['performance_series']['omxspi_pct'][0] === 0.0
+    && $allOv['performance_series']['portfolio_index'][0] === 100.0
     && $allOv['performance_series']['omxspi_index'][0] === 100.0
     && $allOv['period_info']['period'] === 'ALL',
-    'ALL-läge för enskilt konto (id=30) startar på exakt 100,00 för både portfölj och OMXSPI'
+    'ALL-läge för enskilt konto (id=30) startar på exakt 0,00 % (och Index = 100,00) för både portfölj och OMXSPI'
 );
 
 // Ogiltigt CUSTOM-intervall (from > to) kastar InvalidArgumentException

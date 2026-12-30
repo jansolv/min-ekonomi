@@ -579,11 +579,11 @@ window.MinEkonomiInvestments = (() => {
           <div class="col-span-7 rounded-xl border border-slate-200 bg-white p-5">
             <div class="mb-2 flex flex-wrap items-start justify-between gap-2">
               <div>
-                <h2 class="text-sm font-semibold text-slate-900">Portföljutveckling vs. OMXSPI (Index = 100)</h2>
+                <h2 class="text-sm font-semibold text-slate-900">Portföljutveckling vs. OMXSPI</h2>
                 <p class="text-xs text-slate-500 tabular-nums">
                   ${perfMeta.startDate && perfMeta.endDate
-                    ? `Basdatum 100: ${esc(perfMeta.startDate)} – ${esc(perfMeta.endDate)}`
-                    : 'Normaliserat till 100 på valt startdatum.'}
+                    ? `${esc(perfMeta.startDate)} – ${esc(perfMeta.endDate)} · Omindexerad till 0,0 % vid startdatum`
+                    : 'Omindexerad till 0,0 % vid startdatum.'}
                 </p>
               </div>
               ${perfMeta.portReturnPct !== null ? `
@@ -1299,9 +1299,19 @@ window.MinEkonomiInvestments = (() => {
 
         <!-- Responsiv OMXSPI-graf -->
         <div class="rounded-2xl border border-slate-200 bg-white p-3.5 overflow-hidden">
-          <div class="mb-1.5">
-            <h2 class="text-sm font-semibold text-slate-900">Portfölj vs. OMXSPI</h2>
-            <p class="text-[11px] text-slate-500">Index = 100 (${esc(periodInfo.label || 'Totalt')})</p>
+          <div class="mb-1.5 space-y-1">
+            <h2 class="text-sm font-semibold text-slate-900">Portföljutveckling vs. OMXSPI</h2>
+            <p class="text-[11px] text-slate-500 tabular-nums">
+              ${perfMeta.startDate && perfMeta.endDate
+                ? `${esc(perfMeta.startDate)} – ${esc(perfMeta.endDate)} · Omindexerad till 0,0 % vid startdatum`
+                : `Omindexerad till 0,0 % vid startdatum (${esc(periodInfo.label || 'Totalt')})`}
+            </p>
+            ${perfMeta.portReturnPct !== null ? `
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] tabular-nums">
+                <span class="font-semibold ${pctClass(perfMeta.portReturnPct)}">Portfölj: ${formatPct(perfMeta.portReturnPct)}</span>
+                <span class="font-medium text-slate-500">OMXSPI: <span class="${pctClass(perfMeta.omxReturnPct)}">${formatPct(perfMeta.omxReturnPct)}</span></span>
+              </div>
+            ` : ''}
           </div>
           <div id="portfolio-omxspi-chart" class="h-52 w-full min-w-0"></div>
         </div>
@@ -1816,6 +1826,15 @@ window.MinEkonomiInvestments = (() => {
     `;
   }
 
+  function formatSignedChartPct(val, decimals = 2) {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return '';
+    const rounded = Number(num.toFixed(decimals));
+    const normalized = Math.abs(rounded) === 0 ? 0 : rounded;
+    const sign = normalized > 0 ? '+' : (normalized < 0 ? '\u2212' : '');
+    return `${sign}${Math.abs(normalized).toFixed(decimals).replace('.', ',')} %`;
+  }
+
   function renderOverviewChart(data) {
     const el = document.getElementById('portfolio-omxspi-chart');
     if (!el) return;
@@ -1827,6 +1846,22 @@ window.MinEkonomiInvestments = (() => {
       return;
     }
 
+    const toPctSeries = (pctArr, idxArr) => {
+      if (Array.isArray(pctArr) && pctArr.length > 0) {
+        return pctArr.map((v) => (v !== null && Number.isFinite(Number(v)) ? Number(v) : 0));
+      }
+      return (Array.isArray(idxArr) ? idxArr : []).map((v) =>
+        (v !== null && Number.isFinite(Number(v)) ? Number((Number(v) - 100).toFixed(2)) : 0)
+      );
+    };
+    const portData = toPctSeries(series.portfolio_pct, series.portfolio_index);
+    const omxData = toPctSeries(series.omxspi_pct, series.omxspi_index);
+
+    const allVals = [0, ...portData, ...omxData].filter((v) => Number.isFinite(v));
+    const minVal = Math.min(...allVals);
+    const maxVal = Math.max(...allVals);
+    const yDecimals = (maxVal - minVal) < 5 ? 1 : 0;
+
     state.chartInstance = new window.ApexCharts(el, {
       chart: {
         type: 'line',
@@ -1835,11 +1870,22 @@ window.MinEkonomiInvestments = (() => {
         fontFamily: 'Inter, sans-serif',
       },
       series: [
-        { name: 'Familjens portfölj', data: series.portfolio_index || [] },
-        { name: 'OMXSPI', data: series.omxspi_index || [] },
+        { name: 'Familjens portfölj', data: portData },
+        { name: 'OMXSPI', data: omxData },
       ],
       colors: ['#0F766E', '#64748B'],
       stroke: { width: [2.5, 2], dashArray: [0, 4], curve: 'smooth' },
+      annotations: {
+        yaxis: [
+          {
+            y: 0,
+            borderColor: '#94A3B8',
+            strokeDashArray: 4,
+            borderWidth: 1.5,
+            opacity: 0.9,
+          },
+        ],
+      },
       xaxis: {
         categories: labels,
         tickAmount: mobile ? 4 : undefined,
@@ -1851,12 +1897,19 @@ window.MinEkonomiInvestments = (() => {
       },
       yaxis: {
         labels: {
-          formatter: (v) => (v !== null && Number.isFinite(Number(v)) ? `${Number(v).toFixed(0)}` : ''),
+          formatter: (v) => formatSignedChartPct(v, yDecimals),
           style: { fontSize: mobile ? '10px' : '11px', colors: '#64748B' },
         },
       },
       grid: { borderColor: '#E2E8F0', strokeDashArray: 4 },
       legend: { position: 'top', horizontalAlign: mobile ? 'left' : 'right', fontSize: mobile ? '11px' : '12px' },
+      tooltip: {
+        shared: true,
+        intersect: false,
+        y: {
+          formatter: (v) => formatSignedChartPct(v, 2),
+        },
+      },
     });
     state.chartInstance.render();
   }

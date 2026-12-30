@@ -299,11 +299,35 @@ $overview = (new PortfolioOverviewService($pdo))->getOverview(
 );
 $ps = $overview['performance_series'];
 $assert(count($ps['labels']) === 30, 'PortfolioOverviewService returns all 30 rebased points');
-$assert(abs($ps['portfolio_index'][0] - 100.0) < 0.001, 'Portfolio series starts at exactly Index = 100.00');
-$assert(abs($ps['omxspi_index'][0] - 100.0) < 0.001, 'OMXSPI series starts at exactly Index = 100.00');
-$idx14 = $ps['portfolio_index'][13]; // 2026-10-14
-$idx15 = $ps['portfolio_index'][14]; // 2026-10-15 (+50 000 kr deposit)
-$assert(abs($idx14 - $idx15) < 0.01, 'Portfolio Index = 100 shows 0.00% fake spike on +50 000 kr deposit day (' . $idx14 . ' vs ' . $idx15 . ')');
+$assert($ps['portfolio_pct'][0] === 0.0, 'Portfolio pct series starts at exactly 0.00 %');
+$assert($ps['omxspi_pct'][0] === 0.0, 'OMXSPI pct series starts at exactly 0.00 %');
+$assert(abs($ps['portfolio_index'][0] - 100.0) < 0.001, 'Portfolio backward-compat series starts at exactly Index = 100.00');
+$assert(abs($ps['omxspi_index'][0] - 100.0) < 0.001, 'OMXSPI backward-compat series starts at exactly Index = 100.00');
+$pct14 = $ps['portfolio_pct'][13]; // 2026-10-14
+$pct15 = $ps['portfolio_pct'][14]; // 2026-10-15 (+50 000 kr deposit)
+$assert(abs($pct14 - $pct15) < 0.01, 'Portfolio pct series shows 0.00% fake spike on +50 000 kr deposit day (' . $pct14 . ' % vs ' . $pct15 . ' %)');
+$lastIdx = count($ps['labels']) - 1;
+$assert(
+    abs((float) $ps['portfolio_return_pct'] - $ps['portfolio_pct'][$lastIdx]) < 0.001
+    && abs((float) $ps['omxspi_return_pct'] - $ps['omxspi_pct'][$lastIdx]) < 0.001,
+    'Summary return_pct matches final curve endpoints exactly'
+);
+
+// Statiska kontroller av 0 %-graf i investments.js & styles.css
+$invJsSrc = (string) file_get_contents(dirname(__DIR__) . '/public/assets/investments.js');
+$stylesSrc = (string) file_get_contents(dirname(__DIR__) . '/public/assets/styles.css');
+$assert(
+    !str_contains($invJsSrc, '(Index = 100)') && !str_contains($invJsSrc, 'Basdatum 100:'),
+    'investments.js removed legacy (Index = 100) and Basdatum 100 labels'
+);
+$assert(
+    str_contains($invJsSrc, 'Omindexerad till 0,0 % vid startdatum')
+    && str_contains($invJsSrc, 'y: 0')
+    && str_contains($invJsSrc, 'formatSignedChartPct(v, yDecimals)')
+    && str_contains($invJsSrc, 'formatSignedChartPct(v, 2)')
+    && str_contains($stylesSrc, '.apexcharts-tooltip'),
+    'investments.js & styles.css include 0% subtitle, y=0 dashed line, % Y-axis, 2-dec tooltip, and tabular-nums'
+);
 
 // ---------------------------------------------------------------------------
 // 3. Idempotens: andra körningen skapar 0 dubbletter & identiska värden
