@@ -605,6 +605,96 @@ $assert(
     'PortfolioOverviewService ignorerar 0.00-rader i daily_prices och bevarar fondens värde (39 700,68 kr)'
 );
 
+// =============================================================================
+// 7. Index = 100-rebasering & Tidsspannsfilter (Graf + Kontomatris, v2.8.0)
+// =============================================================================
+$pdo->exec("DELETE FROM investment_performance_snapshots WHERE family_id = 1");
+// Hämta befintlig OMXSPI-tillgång (eller skapa om den saknas) och seed:a kurser över flera månader
+$omxGid = (int) $pdo->query("SELECT id FROM global_assets WHERE ticker = 'OMXSPI' OR isin = 'SE0000744195' LIMIT 1")->fetchColumn();
+if ($omxGid <= 0) {
+    $pdo->exec("INSERT INTO global_assets (id, isin, ticker, name, asset_type, currency, exchange) VALUES (9001, 'SE0000744195', 'OMXSPI', 'OMX Stockholm PI', 'INDEX', 'SEK', 'XSTO')");
+    $omxGid = 9001;
+}
+$pdo->prepare("DELETE FROM daily_prices WHERE global_asset_id = :gid")->execute([':gid' => $omxGid]);
+$insOmx = $pdo->prepare("INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES (:gid, :dt, :px, 'SEK', 'TEST')");
+foreach ([
+    '2026-01-02' => '900.000000',
+    '2026-11-15' => '1000.000000',
+    '2026-12-01' => '1050.000000',
+    '2026-12-15' => '1100.000000',
+] as $dt => $px) {
+    $insOmx->execute([':gid' => $omxGid, ':dt' => $dt, ':px' => $px]);
+}
+
+// Skapa konto 31 (utan historik: bara 1 snapshot) för 0-divisionsskydd
+$pdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, opening_balance_sek, is_active)
+            VALUES (31, 1, 'INVESTMENT', 'Avanza', 'Nytt Likvidkonto', '****7777', '25000.00', 1)");
+
+// Seed snapshots för familjetotal (account_id NULL) & konto 30 där t0 redan har upparbetad vinst (twr_index = 118.50)
+// Under december sätts +20 000 kr in (cost ökar från 100k till 120k), medan orealiserat ökar från +18 500 till +24 500 (+6 000 kr avkastning)
+$pdo->exec("INSERT INTO investment_performance_snapshots (family_id, account_id, snapshot_date, total_market_value_sek, total_cost_basis_sek, net_deposits_sek, realized_pnl_sek, unrealized_pnl_sek, dividends_sek, fees_sek, taxes_sek, twr_index) VALUES
+    (1, NULL, '2026-01-02', '100000.00', '100000.00', '100000.00', '0.00', '0.00', '0.00', '0.00', '0.00', '100.000000'),
+    (1, NULL, '2026-11-15', '118500.00', '100000.00', '100000.00', '0.00', '18500.00', '0.00', '0.00', '0.00', '118.500000'),
+    (1, NULL, '2026-12-01', '142200.00', '120000.00', '120000.00', '0.00', '22200.00', '0.00', '0.00', '0.00', '121.000000'),
+    (1, NULL, '2026-12-15', '144500.00', '120000.00', '120000.00', '0.00', '24500.00', '0.00', '0.00', '0.00', '130.350000'),
+    (1, 30, '2026-01-02', '100000.00', '100000.00', '100000.00', '0.00', '0.00', '0.00', '0.00', '0.00', '100.000000'),
+    (1, 30, '2026-11-15', '118500.00', '100000.00', '100000.00', '0.00', '18500.00', '0.00', '0.00', '0.00', '118.500000'),
+    (1, 30, '2026-12-01', '142200.00', '120000.00', '120000.00', '0.00', '22200.00', '0.00', '0.00', '0.00', '121.000000'),
+    (1, 30, '2026-12-15', '144500.00', '120000.00', '120000.00', '0.00', '24500.00', '0.00', '0.00', '0.00', '130.350000'),
+    (1, 31, '2026-12-15', '25000.00', '0.00', '25000.00', '0.00', '0.00', '0.00', '0.00', '0.00', '100.000000')");
+
+// CUSTOM intervall 2026-11-15 .. 2026-12-15 (portföljen har redan +18.5 % vid start!)
+$customOv = $overviewSvc->getOverview(1, null, false, null, 1, 'exclude', null, 'CUSTOM', '2026-11-15', '2026-12-15');
+$perfCustom = $customOv['performance_series'];
+$assert(
+    count($perfCustom['labels']) === 3
+    && $perfCustom['portfolio_index'][0] === 100.0
+    && $perfCustom['omxspi_index'][0] === 100.0
+    && $perfCustom['portfolio_index'][2] === 110.0
+    && $perfCustom['omxspi_index'][2] === 110.0
+    && $perfCustom['portfolio_return_pct'] === '10.00'
+    && $perfCustom['omxspi_return_pct'] === '10.00',
+    'CUSTOM 2026-11-15..2026-12-15 rebaserar både portfölj (118,5 -> 130,35 = +10 %) och OMXSPI (1000 -> 1100 = +10 %) till exakt 100,00'
+);
+
+// Kontrollera kontomatrisens kassaflödesjusterade periodavkastning (Modified Dietz: +6 000 / (118 500 + 20 000/2) = +6 000 / 128 500 = +4,67 %)
+$matById = [];
+foreach ($customOv['accounts_matrix'] as $m) {
+    $matById[(int) $m['id']] = $m;
+}
+$assert(
+    isset($matById[30], $matById[31])
+    && $matById[30]['period_has_history'] === true
+    && $matById[30]['period_return_sek'] === '6000.00'
+    && $matById[30]['period_return_pct'] === '4.67'
+    && $matById[30]['period_label'] === '2026-11-15 – 2026-12-15',
+    'Kontomatrisen justerar för +20 000 kr insättning (period_return_sek = 6 000,00 kr, Modified Dietz = +4,67 %)'
+);
+$assert(
+    $matById[31]['period_has_history'] === false
+    && $matById[31]['period_return_sek'] === '0.00'
+    && $matById[31]['period_return_pct'] === '0.00',
+    'Konto med endast 1 snapshot i perioden returnerar 0,00 kr / 0,00 % utan division med noll'
+);
+
+// ALL & YTD startar också alltid i exakt 100.00 (även vid konto-drill-down)
+$allOv = $overviewSvc->getOverview(1, 30, false, null, 1, 'exclude', null, 'ALL');
+$assert(
+    $allOv['performance_series']['portfolio_index'][0] === 100.0
+    && $allOv['performance_series']['omxspi_index'][0] === 100.0
+    && $allOv['period_info']['period'] === 'ALL',
+    'ALL-läge för enskilt konto (id=30) startar på exakt 100,00 för både portfölj och OMXSPI'
+);
+
+// Ogiltigt CUSTOM-intervall (from > to) kastar InvalidArgumentException
+$badPeriodThrew = false;
+try {
+    $overviewSvc->getOverview(1, null, false, null, 1, 'exclude', null, 'CUSTOM', '2026-12-31', '2026-01-01');
+} catch (InvalidArgumentException) {
+    $badPeriodThrew = true;
+}
+$assert($badPeriodThrew, 'Ogiltigt CUSTOM-intervall (from_date > to_date) kastar InvalidArgumentException');
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.4: {$passed} godkända, {$failed} misslyckade.\n";

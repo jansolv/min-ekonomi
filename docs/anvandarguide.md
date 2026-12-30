@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.40)
+# Användarguide: Min Ekonomi (v1.41)
 
-> **Version:** v1.40 | **Senast uppdaterad:** 2026-12-30
+> **Version:** v1.41 | **Senast uppdaterad:** 2026-12-30
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -145,8 +145,9 @@
 - **Investeringsöversikt (`/investments` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Toppkorten visar **Totalt portföljvärde** (innehav + likvid), **Orealiserat resultat (kr och %)**, **Realiserat + Utdelningar** samt **Kontant saldo**.
   - **Prioritetsregel mot dubbelräkning:** Om ett Avanza-konto först har ett manuellt saldosnapshot (t.ex. `100 000 kr` före import) och därefter får importerade transaktioner eller positioner, överskuggas det manuella snapshotet automatiskt av den importerade portföljdatan (likvid beräknas deterministiskt ur importerade transaktioner — aldrig ovanpå ett äldre totalsaldo). Saknar kontot importerad data visas det manuella saldosnapshotet som fallback.
-  - **Kontomatrisen** listar familjens inkluderade Avanza-konton — klicka på ett konto för att filtrera innehavstabellen och grafen.
-  - **Avkastningsgrafen (ApexCharts)** jämför portföljens utveckling mot indexet **OMXSPI**.
+  - **Tidsspann & Periodfilter (`1M` | `3M` | `6M` | `YTD` | `1Å` | `3Å` | `Alla` | `Eget intervall`):** Styr samtidigt både **Kontomatrisen** och grafen **Portföljutveckling vs. OMXSPI**. Vid **Eget intervall** anger du valfritt *Från*- och *Till*-datum och klickar på **Visa**.
+  - **Kontomatrisen** listar familjens inkluderade Avanza-konton — klicka på ett konto för att filtrera innehavstabellen och grafen. Utvecklingsraden (`+X kr (+Y %)`) följer det valda tidsspannet (justerat för insättningar/uttag under perioden så en insättning inte ser ut som avkastning) och visar tydligt vald periodetikett vid rubriken.
+  - **Avkastningsgrafen (ApexCharts)** jämför portföljens utveckling mot indexet **OMXSPI**, alltid normaliserat (rebaserat) så att **båda linjerna startar i exakt `100`** på det valda tidsspannets första datapunkt.
   - **Innehavstabellen** slår ihop historiska ISIN-byten och splits via `Parent_Asset_ID`, har **5-stegs statusfilter** (*Aktiva*, *Bevakning*, *Indirekta*, *Avslutade*, *Avnoterade*, *Alla*), klickbar kolumnsortering, kolumner för **1V**, **1M**, **RSI(14)** och en kompakt **Värdering**-kolumn (3-zons värderingsmätare Negativ/Neutral/Positiv eller 52V-spann) samt badges/länkar mellan certifikat (`Bull / LONG`, `Bear / INVERSE`) och underliggande bolag. Avnoterade (`DELISTED_FROZEN`) visas alltid med värdet `0 kr`, och indirekt exponerade bolag (`INDIRECT_HOLDING`) dubbelräknas aldrig i portföljvärdet.
   - **`+ Ny köpkandidat` (`FAMILY_ADMIN`, `FAMILY_MEMBER`):** Lägg till nya bevakningskandidater (`WATCHLIST`) direkt från `/investments`. Som `FAMILY_MEMBER` kan du skapa, redigera och ta bort `WATCHLIST`-kandidater utan transaktioner; så snart ett värdepapper köps via Avanza-import uppgraderas det automatiskt till `ACTIVE`.
 - **Värdepappersdetalj (`/investments/asset/{id}`) & Kurssynk:**
@@ -264,3 +265,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.38 | 2026-12-27 | Uppdaterade Avsnitt 6 (**v2.6.0**): ny 2-rads filterrad i `/transactions` med **Min/Max belopp (SEK)**, **Absolutbelopp (±)**, knappen **Nollställ** samt klickbar serverside-sortering på samtliga tabellkolumner (inkl. investeringsläge). |
 | v1.39 | 2026-12-30 | Uppdaterade Avsnitt 6 (**v2.7.0**): dokumenterade **Parregler baserade på relativt belopp** (`Parregel (största / lägre belopp)`, tidsfönster `0–14` dagar) i både `/admin` → *Kategoriseringsregler* och `/transactions` → **+ Skapa regel**. |
 | v1.40 | 2026-12-30 | Uppdaterade Avsnitt 6 (**v2.7.2**): dokumenterade kontobundna kategoriseringsregler (**Konto (valfritt)**, snabbvalet **Endast detta konto** i `/transactions` → **+ Skapa regel**, `Konto: ...`-badge & kontofilter i `/admin` → *Kategoriseringsregler*, samt att kontospecifika regler prioriteras före generella). |
+| v1.41 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.8.0**): dokumenterade **tidsspannsfilter** (`1M`–`3Å`, `Alla`, `Eget intervall`), normalisering till **Index = 100** på valt startdatum för både portfölj och OMXSPI samt kassaflödesjusterad periodutveckling i **Kontomatrisen**. |

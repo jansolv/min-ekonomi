@@ -27,10 +27,33 @@ $rawPensionMode = isset($_GET['pension_mode']) && trim((string) $_GET['pension_m
     : ((($_GET['include_pension'] ?? '0') === '1') ? 'include' : 'exclude');
 $pensionMode = AccountVisibilityService::normalizePensionMode($rawPensionMode);
 
+$period = isset($_GET['period']) && trim((string) $_GET['period']) !== ''
+    ? strtoupper(trim((string) $_GET['period']))
+    : 'ALL';
+$fromDate = isset($_GET['from_date']) && trim((string) $_GET['from_date']) !== ''
+    ? trim((string) $_GET['from_date'])
+    : null;
+$toDate = isset($_GET['to_date']) && trim((string) $_GET['to_date']) !== ''
+    ? trim((string) $_GET['to_date'])
+    : null;
+
 $service = new PortfolioOverviewService();
 try {
-    $overview = $service->getOverview($familyId, $accountId, $includeExited, $statusFilter, $ctx->userId, $pensionMode);
+    $overview = $service->getOverview(
+        $familyId,
+        $accountId,
+        $includeExited,
+        $statusFilter,
+        $ctx->userId,
+        $pensionMode,
+        null,
+        $period,
+        $fromDate,
+        $toDate
+    );
     Response::ok($overview);
+} catch (InvalidArgumentException $e) {
+    Response::error($e->getMessage(), 400, 'INVALID_PERIOD_RANGE');
 } catch (RuntimeException $e) {
     $status = $e->getCode() === 403 ? 403 : 404;
     Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'INVESTMENTS_ERROR');

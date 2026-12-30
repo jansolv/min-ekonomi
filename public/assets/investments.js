@@ -23,7 +23,9 @@ window.MinEkonomiInvestments = (() => {
     accountId: '',
     pensionMode: 'exclude', // exclude | include | only
     statusFilter: 'ACTIVE', // ACTIVE | WATCHLIST | INDIRECT_HOLDING | EXITED | DELISTED_FROZEN | ALL
-    periodFilter: 'ALL', // 1W | 1M | YTD | 1Y | ALL
+    periodFilter: 'ALL', // 1M | 3M | 6M | YTD | 1Y | 3Y | ALL | CUSTOM
+    customFromDate: '',
+    customToDate: '',
     search: '',
     sortKey: 'market_value_sek',
     sortDir: 'desc',
@@ -60,73 +62,83 @@ window.MinEkonomiInvestments = (() => {
     return Boolean(window.MinEkonomiApp?.isMobileMode?.());
   }
 
-  function slicePerformanceSeries(series, period) {
-    const labels = Array.isArray(series?.labels) ? series.labels : [];
-    const port = Array.isArray(series?.portfolio_index) ? series.portfolio_index : [];
-    const omx = Array.isArray(series?.omxspi_index) ? series.omxspi_index : [];
-    const len = labels.length;
-    if (len === 0) {
-      return { labels: [], portfolio_index: [], omxspi_index: [], portReturnPct: null, omxReturnPct: null };
-    }
+  const PERIOD_OPTIONS = [
+    ['1M', '1M'],
+    ['3M', '3M'],
+    ['6M', '6M'],
+    ['YTD', 'YTD'],
+    ['1Y', '1Å'],
+    ['3Y', '3Å'],
+    ['ALL', 'Alla'],
+    ['CUSTOM', 'Eget intervall'],
+  ];
 
-    let startIdx = 0;
-    const lastLabel = String(labels[len - 1] || '');
-    const lastTs = Date.parse(lastLabel);
-    if (period !== 'ALL' && Number.isFinite(lastTs)) {
-      let cutoffTs = null;
-      if (period === '1W') cutoffTs = lastTs - 7 * 86400000;
-      else if (period === '1M') cutoffTs = lastTs - 31 * 86400000;
-      else if (period === '1Y') cutoffTs = lastTs - 366 * 86400000;
-      else if (period === 'YTD') {
-        const y = new Date(lastTs).getUTCFullYear();
-        cutoffTs = Date.UTC(y, 0, 1);
-      }
-      if (cutoffTs !== null) {
-        const idx = labels.findIndex((lbl) => {
-          const t = Date.parse(String(lbl || ''));
-          return Number.isFinite(t) && t >= cutoffTs;
-        });
-        if (idx >= 0) startIdx = idx;
-      }
-    } else if (period === '1W') {
-      startIdx = Math.max(0, len - 6);
-    } else if (period === '1M') {
-      startIdx = Math.max(0, len - 22);
-    } else if (period === '1Y') {
-      startIdx = Math.max(0, len - 252);
-    }
+  function todayIso() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
 
-    if (len - startIdx < 2 && len >= 2) {
-      startIdx = 0;
-    }
+  function startOfYearIso() {
+    return `${new Date().getFullYear()}-01-01`;
+  }
 
-    const sLabels = labels.slice(startIdx);
-    const sPortRaw = port.slice(startIdx).map((v) => Number.parseFloat(String(v)));
-    const sOmxRaw = omx.slice(startIdx).map((v) => Number.parseFloat(String(v)));
-
-    const rebase = (arr) => {
-      const base = arr.find((v) => Number.isFinite(v) && v > 0);
-      if (!Number.isFinite(base) || base <= 0) return arr.map((v) => (Number.isFinite(v) ? v : null));
-      return arr.map((v) => (Number.isFinite(v) ? Number(((v / base) * 100).toFixed(2)) : null));
-    };
-
-    const rebased = period !== 'ALL' && startIdx > 0;
-    const outPort = rebased ? rebase(sPortRaw) : sPortRaw.map((v) => (Number.isFinite(v) ? v : null));
-    const outOmx = rebased ? rebase(sOmxRaw) : sOmxRaw.map((v) => (Number.isFinite(v) ? v : null));
-
-    const calcRet = (arr) => {
-      const vals = arr.filter((v) => Number.isFinite(v) && v > 0);
-      if (vals.length < 2) return null;
-      return ((vals[vals.length - 1] - vals[0]) / vals[0]) * 100;
-    };
-
+  function formatPerformanceMeta(series) {
+    const pRet = series?.portfolio_return_pct !== null && series?.portfolio_return_pct !== undefined
+      ? Number.parseFloat(String(series.portfolio_return_pct))
+      : null;
+    const oRet = series?.omxspi_return_pct !== null && series?.omxspi_return_pct !== undefined
+      ? Number.parseFloat(String(series.omxspi_return_pct))
+      : null;
     return {
-      labels: sLabels,
-      portfolio_index: outPort,
-      omxspi_index: outOmx,
-      portReturnPct: calcRet(outPort),
-      omxReturnPct: calcRet(outOmx),
+      portReturnPct: Number.isFinite(pRet) ? pRet : null,
+      omxReturnPct: Number.isFinite(oRet) ? oRet : null,
+      startDate: series?.start_date || (Array.isArray(series?.labels) && series.labels[0]) || null,
+      endDate: series?.end_date || (Array.isArray(series?.labels) && series.labels[series.labels.length - 1]) || null,
     };
+  }
+
+  function renderPeriodSelectorBar(compact = false) {
+    const showCustom = state.periodFilter === 'CUSTOM';
+    const pillCls = (active) => compact
+      ? `shrink-0 min-h-[36px] rounded-full border px-2.5 text-xs font-semibold transition-colors ${active ? 'border-teal-700 bg-teal-700 text-white' : 'border-slate-200 bg-white text-slate-600'}`
+      : `rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${active ? 'bg-teal-700 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'}`;
+    const wrapperCls = compact
+      ? 'flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5'
+      : 'inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-slate-200 bg-slate-50 p-0.5';
+
+    return `
+      <div class="${compact ? 'space-y-2' : 'flex flex-wrap items-center justify-between gap-3'}">
+        <div class="${compact ? 'flex flex-col gap-2' : 'flex flex-wrap items-center gap-2.5'}">
+          ${compact ? '' : '<span class="text-xs font-medium text-slate-500">Tidsspann:</span>'}
+          <div class="${wrapperCls}" role="group" aria-label="Tidsspann för graf och kontomatris">
+            ${PERIOD_OPTIONS.map(([key, lbl]) => `
+              <button type="button" data-inv-period="${key}" class="${pillCls(state.periodFilter === key)}">${esc(lbl)}</button>
+            `).join('')}
+          </div>
+          ${showCustom ? `
+            <div class="flex flex-wrap items-center gap-2">
+              <label class="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                <span>Från</span>
+                <input type="date" id="inv-custom-from" value="${esc(state.customFromDate)}"
+                  class="${compact ? 'min-h-[38px] text-xs' : 'py-1 text-xs'} rounded-lg border border-slate-300 bg-white px-2 text-slate-900 tabular-nums focus:border-teal-600 focus:outline-none">
+              </label>
+              <label class="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                <span>Till</span>
+                <input type="date" id="inv-custom-to" value="${esc(state.customToDate)}"
+                  class="${compact ? 'min-h-[38px] text-xs' : 'py-1 text-xs'} rounded-lg border border-slate-300 bg-white px-2 text-slate-900 tabular-nums focus:border-teal-600 focus:outline-none">
+              </label>
+              <button type="button" id="inv-custom-apply-btn"
+                class="${compact ? 'min-h-[38px]' : 'py-1'} rounded-lg bg-teal-700 px-3 text-xs font-semibold text-white hover:bg-teal-800">
+                Visa
+              </button>
+            </div>
+          ` : ''}
+        </div>
+      </div>
+    `;
   }
 
   function renderValuationGaugeHtml(assetType, currentPriceNative, currency, lv, range52w, compact) {
@@ -284,6 +296,11 @@ window.MinEkonomiInvestments = (() => {
         if (state.accountId) qs.set('account_id', state.accountId);
         qs.set('status', state.statusFilter);
         qs.set('pension_mode', state.pensionMode || 'exclude');
+        qs.set('period', state.periodFilter || 'ALL');
+        if (state.periodFilter === 'CUSTOM' && state.customFromDate && state.customToDate) {
+          qs.set('from_date', state.customFromDate);
+          qs.set('to_date', state.customToDate);
+        }
         if (state.statusFilter === 'ALL' || state.statusFilter === 'EXITED') {
           qs.set('include_exited', '1');
         }
@@ -424,6 +441,9 @@ window.MinEkonomiInvestments = (() => {
     const realNum = Number.parseFloat(kpis.realized_plus_dividends_sek || '0');
     const realCls = realNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
     const canSync = isAdmin();
+    const periodInfo = data.period_info || { period: state.periodFilter, label: state.periodFilter === 'ALL' ? 'Totalt' : state.periodFilter };
+    const perfSeries = data.performance_series || {};
+    const perfMeta = formatPerformanceMeta(perfSeries);
 
     const pills = [
       { key: 'ACTIVE', label: 'Aktiva', count: statusCounts.ACTIVE ?? 0 },
@@ -496,11 +516,19 @@ window.MinEkonomiInvestments = (() => {
           </div>
         </div>
 
+        <!-- Tidsspannsfilter för Kontomatris & Graf -->
+        <div class="rounded-xl border border-slate-200 bg-white px-4 py-2.5">
+          ${renderPeriodSelectorBar(false)}
+        </div>
+
         <!-- Kontomatris & Avkastningsgraf mot OMXSPI -->
         <div class="grid grid-cols-12 gap-5">
           <div class="col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-3">
-            <div class="flex items-center justify-between">
-              <h2 class="text-sm font-semibold text-slate-900">Kontomatris (Familjens Avanza)</h2>
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <h2 class="text-sm font-semibold text-slate-900">Kontomatris (Familjens Avanza)</h2>
+                <span class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-600 tabular-nums">${esc(periodInfo.label || 'Totalt')}</span>
+              </div>
               ${state.accountId ? `<button type="button" id="clear-acc-filter-btn" class="text-xs font-medium text-teal-700 hover:underline">Visa alla</button>` : ''}
             </div>
             ${accounts.length === 0 ? `
@@ -511,8 +539,12 @@ window.MinEkonomiInvestments = (() => {
               <div class="space-y-2.5">
                 ${accounts.map((a) => {
                   const selected = String(state.accountId) === String(a.id);
-                  const uNum = Number.parseFloat(a.unrealized_pnl_sek || '0');
-                  const uCls = uNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
+                  const isAllPeriod = (periodInfo.period || 'ALL') === 'ALL';
+                  const hasPeriodHist = isAllPeriod ? (a.has_imported_data !== false) : Boolean(a.period_has_history);
+                  const pSek = a.period_return_sek ?? a.unrealized_pnl_sek ?? '0.00';
+                  const pPct = a.period_return_pct ?? a.unrealized_pnl_pct ?? '0.00';
+                  const uNum = Number.parseFloat(String(pSek || '0'));
+                  const uCls = uNum > 0 ? 'text-emerald-600' : (uNum < 0 ? 'text-rose-600' : 'text-slate-600');
                   return `
                     <button type="button" data-select-account="${a.id}"
                       class="w-full rounded-xl border p-3.5 text-left transition-colors ${
@@ -532,7 +564,9 @@ window.MinEkonomiInvestments = (() => {
                           <span class="text-slate-400">Väntar på Avanza-import</span>
                         ` : `
                           <span>${a.holdings_count} innehav · Likvid ${formatKr(a.cash_balance_sek, 0)}${a.last_activity_date ? ` · ${esc(a.last_activity_date)}` : ''}</span>
-                          <span class="font-semibold ${uCls}">${formatSignedKr(a.unrealized_pnl_sek, 0)} (${formatPct(a.unrealized_pnl_pct)})</span>
+                          ${hasPeriodHist
+                            ? `<span class="font-semibold ${uCls}">${formatSignedKr(pSek, 0)} (${formatPct(pPct)})</span>`
+                            : `<span class="text-slate-400" title="Färre än 2 snapshots i valt intervall">0 kr (0,00 %)</span>`}
                         `}
                       </div>
                     </button>
@@ -543,9 +577,21 @@ window.MinEkonomiInvestments = (() => {
           </div>
 
           <div class="col-span-7 rounded-xl border border-slate-200 bg-white p-5">
-            <div class="mb-2">
-              <h2 class="text-sm font-semibold text-slate-900">Portföljutveckling vs. OMXSPI (Index = 100)</h2>
-              <p class="text-xs text-slate-500">Tidsserie baserad på deterministiska portföljsnapshots och dagliga indexkurser.</p>
+            <div class="mb-2 flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 class="text-sm font-semibold text-slate-900">Portföljutveckling vs. OMXSPI (Index = 100)</h2>
+                <p class="text-xs text-slate-500 tabular-nums">
+                  ${perfMeta.startDate && perfMeta.endDate
+                    ? `Basdatum 100: ${esc(perfMeta.startDate)} – ${esc(perfMeta.endDate)}`
+                    : 'Normaliserat till 100 på valt startdatum.'}
+                </p>
+              </div>
+              ${perfMeta.portReturnPct !== null ? `
+                <div class="flex items-center gap-3 text-xs tabular-nums">
+                  <span class="font-semibold ${pctClass(perfMeta.portReturnPct)}">Portfölj: ${formatPct(perfMeta.portReturnPct)}</span>
+                  <span class="font-medium text-slate-500">OMXSPI: <span class="${pctClass(perfMeta.omxReturnPct)}">${formatPct(perfMeta.omxReturnPct)}</span></span>
+                </div>
+              ` : ''}
             </div>
             <div id="portfolio-omxspi-chart" class="h-64"></div>
           </div>
@@ -1149,10 +1195,11 @@ window.MinEkonomiInvestments = (() => {
 
     const unrealNum = Number.parseFloat(kpis.unrealized_pnl_sek || '0');
     const unrealCls = unrealNum >= 0 ? 'text-emerald-700' : 'text-rose-700';
-    const sliced = slicePerformanceSeries(data.performance_series || {}, state.periodFilter);
-    const hasPeriodCmp = sliced.portReturnPct !== null;
-    const periodDiff = (sliced.portReturnPct !== null && sliced.omxReturnPct !== null)
-      ? (sliced.portReturnPct - sliced.omxReturnPct)
+    const periodInfo = data.period_info || { period: state.periodFilter, label: state.periodFilter === 'ALL' ? 'Totalt' : state.periodFilter };
+    const perfMeta = formatPerformanceMeta(data.performance_series || {});
+    const hasPeriodCmp = perfMeta.portReturnPct !== null;
+    const periodDiff = (perfMeta.portReturnPct !== null && perfMeta.omxReturnPct !== null)
+      ? (perfMeta.portReturnPct - perfMeta.omxReturnPct)
       : null;
     const canSync = isAdmin();
 
@@ -1163,10 +1210,6 @@ window.MinEkonomiInvestments = (() => {
       { key: 'EXITED', label: 'Avslutade', count: statusCounts.EXITED ?? 0 },
       { key: 'DELISTED_FROZEN', label: 'Avnoterade', count: statusCounts.DELISTED_FROZEN ?? 0 },
       { key: 'ALL', label: 'Alla', count: statusCounts.ALL ?? rawHoldings.length },
-    ];
-
-    const periodPills = [
-      ['1W', '1V'], ['1M', '1M'], ['YTD', 'YTD'], ['1Y', '1Å'], ['ALL', 'Alla'],
     ];
 
     const recentNews = Array.isArray(data.recent_news) ? data.recent_news : [];
@@ -1200,14 +1243,7 @@ window.MinEkonomiInvestments = (() => {
             `).join('')}
           </div>
 
-          <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-            ${periodPills.map(([key, lbl]) => `
-              <button type="button" data-inv-period="${key}"
-                class="shrink-0 min-h-[38px] rounded-full border px-3 text-xs font-semibold ${state.periodFilter === key ? 'border-teal-700 bg-teal-50 text-teal-800' : 'border-slate-200 bg-white text-slate-600'}">
-                ${lbl}
-              </button>
-            `).join('')}
-          </div>
+          ${renderPeriodSelectorBar(true)}
 
           <select id="inv-account-filter" class="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-slate-900">
             <option value="">Alla familjekonton</option>
@@ -1245,10 +1281,10 @@ window.MinEkonomiInvestments = (() => {
             <div class="mt-0.5 text-[11px] font-semibold tabular-nums ${unrealCls}">${formatPct(kpis.unrealized_pnl_pct || 0)}</div>
           </div>
           <div class="rounded-2xl border border-slate-200 bg-white p-3.5 min-w-0">
-            <div class="text-[11px] font-medium text-slate-500">${hasPeriodCmp ? `Period (${esc(state.periodFilter === 'ALL' ? 'Alla' : state.periodFilter)}) vs. OMXSPI` : 'Realiserat + Utd.'}</div>
+            <div class="text-[11px] font-medium text-slate-500">${hasPeriodCmp ? `Period (${esc(periodInfo.label || 'Alla')}) vs. OMXSPI` : 'Realiserat + Utd.'}</div>
             ${hasPeriodCmp ? `
-              <div class="mt-1 text-lg font-bold tabular-nums ${pctClass(sliced.portReturnPct)} truncate">${formatPct(sliced.portReturnPct, 1)}</div>
-              <div class="mt-0.5 text-[11px] tabular-nums text-slate-500 truncate">OMX: ${formatPct(sliced.omxReturnPct, 1)}${periodDiff !== null ? ` (${formatPct(periodDiff, 1)})` : ''}</div>
+              <div class="mt-1 text-lg font-bold tabular-nums ${pctClass(perfMeta.portReturnPct)} truncate">${formatPct(perfMeta.portReturnPct, 1)}</div>
+              <div class="mt-0.5 text-[11px] tabular-nums text-slate-500 truncate">OMX: ${formatPct(perfMeta.omxReturnPct, 1)}${periodDiff !== null ? ` (${formatPct(periodDiff, 1)})` : ''}</div>
             ` : `
               <div class="mt-1 text-lg font-bold tabular-nums ${Number.parseFloat(kpis.realized_plus_dividends_sek || '0') >= 0 ? 'text-emerald-700' : 'text-rose-700'} truncate">${formatSignedKr(kpis.realized_plus_dividends_sek || 0, 0)}</div>
               <div class="mt-0.5 text-[11px] tabular-nums text-slate-500 truncate">Utd: ${formatKr(kpis.dividends_sek || 0, 0)}</div>
@@ -1265,7 +1301,7 @@ window.MinEkonomiInvestments = (() => {
         <div class="rounded-2xl border border-slate-200 bg-white p-3.5 overflow-hidden">
           <div class="mb-1.5">
             <h2 class="text-sm font-semibold text-slate-900">Portfölj vs. OMXSPI</h2>
-            <p class="text-[11px] text-slate-500">Index = 100 (${state.periodFilter === 'ALL' ? 'Hela perioden' : esc(state.periodFilter)})</p>
+            <p class="text-[11px] text-slate-500">Index = 100 (${esc(periodInfo.label || 'Totalt')})</p>
           </div>
           <div id="portfolio-omxspi-chart" class="h-52 w-full min-w-0"></div>
         </div>
@@ -1273,14 +1309,19 @@ window.MinEkonomiInvestments = (() => {
         <!-- Konton (kompakta tryckbara kort) -->
         ${accounts.length > 0 ? `
           <div class="rounded-2xl border border-slate-200 bg-white p-3.5 space-y-2">
-            <div class="flex items-center justify-between">
-              <h2 class="text-sm font-semibold text-slate-900">Konton (${accounts.length})</h2>
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5">
+                <h2 class="text-sm font-semibold text-slate-900">Konton (${accounts.length})</h2>
+                <span class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-600">${esc(periodInfo.label || 'Totalt')}</span>
+              </div>
               ${state.accountId ? '<button type="button" id="clear-acc-filter-btn" class="text-xs font-semibold text-teal-700">Visa alla</button>' : ''}
             </div>
             <div class="space-y-2">
               ${accounts.map((a) => {
                 const selected = String(state.accountId) === String(a.id);
-                const uNum = Number.parseFloat(a.unrealized_pnl_sek || '0');
+                const pSek = a.period_return_sek ?? a.unrealized_pnl_sek ?? '0.00';
+                const pPct = a.period_return_pct ?? a.unrealized_pnl_pct ?? '0.00';
+                const uNum = Number.parseFloat(String(pSek || '0'));
                 return `
                   <button type="button" data-select-account="${a.id}"
                     class="w-full min-h-[52px] rounded-xl border p-3 text-left ${selected ? 'border-teal-600 bg-teal-50/50' : 'border-slate-200 bg-slate-50/50'}">
@@ -1295,7 +1336,7 @@ window.MinEkonomiInvestments = (() => {
                       </div>
                       <div class="shrink-0 text-right tabular-nums">
                         <div class="text-sm font-bold text-slate-900">${formatKr(a.total_value_sek, 0)}</div>
-                        ${a.has_imported_data !== false ? `<div class="text-[11px] font-semibold ${uNum >= 0 ? 'text-emerald-700' : 'text-rose-700'}">${formatPct(a.unrealized_pnl_pct)}</div>` : ''}
+                        ${a.has_imported_data !== false ? `<div class="text-[11px] font-semibold ${uNum > 0 ? 'text-emerald-700' : (uNum < 0 ? 'text-rose-700' : 'text-slate-500')}">${formatPct(pPct)}</div>` : ''}
                       </div>
                     </div>
                   </button>
@@ -1778,9 +1819,8 @@ window.MinEkonomiInvestments = (() => {
   function renderOverviewChart(data) {
     const el = document.getElementById('portfolio-omxspi-chart');
     if (!el) return;
-    const rawSeries = data.performance_series || {};
+    const series = data.performance_series || {};
     const mobile = isMobile();
-    const series = mobile ? slicePerformanceSeries(rawSeries, state.periodFilter) : rawSeries;
     const labels = series.labels || [];
     if (labels.length === 0 || typeof window.ApexCharts === 'undefined') {
       el.innerHTML = '<div class="flex h-full items-center justify-center text-center text-xs text-slate-400 px-2">Ingen avkastningshistorik ännu — importera transaktioner eller synka kurser för att skapa första datapunkten.</div>';
@@ -1898,9 +1938,48 @@ window.MinEkonomiInvestments = (() => {
     c.querySelectorAll('[data-inv-period]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextPeriod = btn.getAttribute('data-inv-period') || 'ALL';
+        if (nextPeriod === 'CUSTOM') {
+          if (!state.customFromDate) state.customFromDate = startOfYearIso();
+          if (!state.customToDate) state.customToDate = todayIso();
+          state.periodFilter = 'CUSTOM';
+          if (state.customFromDate && state.customToDate && state.customFromDate <= state.customToDate) {
+            loadView();
+          } else {
+            render();
+          }
+          return;
+        }
         if (state.periodFilter === nextPeriod) return;
         state.periodFilter = nextPeriod;
-        render();
+        loadView();
+      });
+    });
+
+    const applyCustomPeriod = () => {
+      const fromVal = (document.getElementById('inv-custom-from')?.value || '').trim();
+      const toVal = (document.getElementById('inv-custom-to')?.value || '').trim();
+      if (!fromVal || !toVal) {
+        window.MinEkonomiApp.toast('Välj både från-datum och till-datum.', 'error');
+        return;
+      }
+      if (fromVal > toVal) {
+        window.MinEkonomiApp.toast('Från-datum får inte vara senare än till-datum.', 'error');
+        return;
+      }
+      state.periodFilter = 'CUSTOM';
+      state.customFromDate = fromVal;
+      state.customToDate = toVal;
+      loadView();
+    };
+    document.getElementById('inv-custom-apply-btn')?.addEventListener('click', applyCustomPeriod);
+    ['inv-custom-from', 'inv-custom-to'].forEach((id) => {
+      document.getElementById(id)?.addEventListener('change', (e) => {
+        if (id === 'inv-custom-from') state.customFromDate = e.target.value;
+        else state.customToDate = e.target.value;
+        if (state.customFromDate && state.customToDate && state.customFromDate <= state.customToDate) {
+          state.periodFilter = 'CUSTOM';
+          loadView();
+        }
       });
     });
 
