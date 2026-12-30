@@ -384,12 +384,12 @@ $assert(
     'net_worth_series.investments läser total_market_value_sek med cross-year forward-fill Jan–Dec (aldrig 0 kr)'
 );
 $assert(
-    $nwS['liquidity'][0] === 72000.0 // 25k (running) + 50k (snap) - 3k (bakåt från Dec)
-    && $nwS['liquidity'][3] === 70000.0 // 25k + 50k - 5k
-    && $nwS['liquidity'][5] === 75000.0 // 30k (running jun) + 50k - 5k
-    && $nwS['liquidity'][6] === 85000.0 // 30k + 60k (snap jul) - 5k
+    $nwS['liquidity'][0] === 82000.0 // 35k (Konto 10 ankrad bakåt från Dec 40k - 5k jun) + 50k (snap) - 3k (bakåt från Dec)
+    && $nwS['liquidity'][3] === 80000.0 // 35k + 50k - 5k
+    && $nwS['liquidity'][5] === 85000.0 // 40k + 50k - 5k
+    && $nwS['liquidity'][6] === 95000.0 // 40k + 60k (snap jul) - 5k
     && $nwS['liquidity'][11] === 95000.0, // 40k (snap dec) + 60k (snap jul) - 5k (kreditkort dec) = 95k
-    'net_worth_series.liquidity kombinerar snapshots, forward-fill, running_balance_sek & bakåtrekonstruktion'
+    'net_worth_series.liquidity ankrar bakåtrekonstruktion mot account_balance_snapshots (ignorerar inaktuell running_balance_sek)'
 );
 $allNwMatch = true;
 for ($i = 0; $i < 12; $i++) {
@@ -399,6 +399,77 @@ for ($i = 0; $i < 12; $i++) {
     }
 }
 $assert($allNwMatch, 'net_worth[m] === liquidity[m] + investments[m] + real_estate_debt[m] för alla 12 månader');
+
+// Produktionsliknande scenario (v2.9.6):
+// 1) Bank → Avanza överföring 200 000 kr den 2026-09-15; 100 000 kr investeras i sep, 100 000 kr ligger som oinvesterad kassa till 2026-12-22
+// 2) Endast 2026-12-27 snapshots (summa 133 543 kr) inkl. sparkonto utan tx, missvisande running_balance_sek (650 000 kr),
+//    intern överföring 2026-12-15 (netto 0), kortköp 2026-12-10 (-2 000 kr), tx EFTER snapshot 2026-12-28 (-50 000 kr) och QUARANTINE (-99 000 kr).
+$nw2Pdo = createPhase15TestDb();
+$nw2Pdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'ProdLik', 'prodlik')");
+$nw2Pdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, opening_balance_sek, include_in_net_worth, is_active) VALUES
+    (40, 1, 'LIQUID_BANK', 'Skandia', 'Allkonto', '0.00', 1, 1),
+    (41, 1, 'LIQUID_BANK', 'Skandia', 'Sparkonto', '0.00', 1, 1),
+    (42, 1, 'CREDIT_CARD', 'Skandia', 'Kreditkort', '0.00', 1, 1),
+    (44, 1, 'INVESTMENT',  'Avanza',  'Avanza AF', '0.00', 1, 1)");
+$nw2Pdo->exec("INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source) VALUES
+    (1, 40, '2026-12-27', '85543.00', 'MANUAL'),
+    (1, 41, '2026-12-27', '50000.00', 'MANUAL'),
+    (1, 42, '2026-12-27', '-2000.00', 'MANUAL')");
+// Summa 2026-12-27 snapshots: 85 543 + 50 000 - 2 000 = 133 543 kr
+$nw2Pdo->exec("INSERT INTO bank_transactions (family_id, account_id, booking_date, description_clean, amount_sek, running_balance_sek, intra_day_seq, row_hash, review_status) VALUES
+    (1, 40, '2026-09-15', 'Överföring till Avanza', '-200000.00', '650000.00', 1, 'p2_1', 'APPROVED'),
+    (1, 40, '2026-11-30', 'Lön nov', '30000.00', '650000.00', 1, 'p2_2', 'APPROVED'),
+    (1, 40, '2026-12-15', 'Intern till Sparkonto', '-10000.00', '640000.00', 1, 'p2_3', 'APPROVED'),
+    (1, 41, '2026-12-15', 'Intern från Allkonto', '10000.00', NULL, 1, 'p2_4', 'APPROVED'),
+    (1, 42, '2026-12-10', 'Julhandel', '-2000.00', NULL, 1, 'p2_5', 'APPROVED'),
+    (1, 40, '2026-12-28', 'Efter snapshot', '-50000.00', NULL, 1, 'p2_6', 'APPROVED'),
+    (1, 40, '2026-12-20', 'Karantänrad', '-99000.00', NULL, 1, 'p2_7', 'QUARANTINE')");
+$nw2Pdo->exec("INSERT INTO transaction_type_mappings (family_id, scope_key, institution, broker_type_raw, canonical_behavior_code, affects_quantity, affects_cost_basis, affects_cash, is_active) VALUES
+    (NULL, 'GLOBAL', 'AVANZA', 'Insättning', 'CASH_DEPOSIT', 0, 0, 1, 1),
+    (NULL, 'GLOBAL', 'AVANZA', 'Köp', 'BUY', 1, 1, 1, 1)");
+$nw2Pdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active) VALUES
+    (1, 1, 1, 'SE0000108656', 'ERIC-B', 'Ericsson B', 'STOCK', 'SEK', 1)");
+$nw2Pdo->exec("INSERT INTO global_assets (id, isin, ticker, currency) VALUES (1, 'SE0000108656', 'ERIC-B', 'SEK')");
+$nw2Pdo->exec("INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES (1, '2026-12-27', '100.00', 'SEK', 'YAHOO')");
+$nw2Pdo->exec("INSERT INTO investment_transactions (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code, quantity, price_native, amount_sek, fx_rate, currency, intra_day_seq, is_quarantined) VALUES
+    (1, 44, NULL, '2026-09-15', 'Insättning', 'CASH_DEPOSIT', '0', NULL, '200000.00', '1', 'SEK', 1, 0),
+    (1, 44, 1,    '2026-09-20', 'Köp',        'BUY',          '1000', '100.00', '-100000.00', '1', 'SEK', 1, 0),
+    (1, 44, 1,    '2026-12-22', 'Köp',        'BUY',          '1000', '100.00', '-100000.00', '1', 'SEK', 1, 0)");
+$nw2Pdo->exec("INSERT INTO investment_performance_snapshots (family_id, account_id, snapshot_date, total_market_value_sek, twr_index) VALUES
+    (1, NULL, '2026-09-30', '100000.00', '100.000000'),
+    (1, NULL, '2026-10-31', '100000.00', '100.000000'),
+    (1, NULL, '2026-11-30', '100000.00', '100.000000'),
+    (1, NULL, '2026-12-27', '200000.00', '100.000000')");
+$nw2Pdo->exec("INSERT INTO position_snapshots (family_id, account_id, family_asset_id, snapshot_date, quantity, avg_cost_sek, market_price_native, market_value_sek) VALUES
+    (1, 44, 1, '2026-12-27', '2000.000000', '100.000000', '100.000000', '200000.00')");
+
+$nw2Dash = new DashboardAnalyticsService($nw2Pdo);
+$nw2Ov = $nw2Dash->getOverview(1, ['year' => 2026, 'period_mode' => 'FULL_YEAR', 'as_of_month' => 12, 'include_real_estate' => 0]);
+$nw2S = $nw2Ov['charts']['net_worth_series'];
+
+$assert(
+    $nw2S['investments'][7] === 0.0
+    && $nw2S['investments'][8] === 200000.0
+    && $nw2S['investments'][9] === 200000.0
+    && $nw2S['investments'][10] === 200000.0
+    && $nw2S['investments'][11] === 200000.0,
+    'net_worth_series.investments inkluderar oinvesterad Avanza-kassa i Sep–Nov (100k värdepapper + 100k kassa = 200k)'
+);
+$assert(
+    $nw2S['liquidity'][11] === 133543.0
+    && $nw2S['liquidity'][10] === 135543.0 // Endast kortköp -2 000 i (2026-11-30, 2026-12-27]; intern=0, 28/12 & QUARANTINE ignoreras
+    && $nw2S['liquidity'][8] === 105543.0  // Före Lön nov (+30k): 135 543 - 30 000
+    && $nw2S['liquidity'][7] === 305543.0, // Före 2026-09-15 överföring (-200k): 105 543 + 200 000
+    'net_worth_series.liquidity rekonstrueras sömlöst bakåt från 2026-12-27 utan running_balance-skarv, post-snapshot eller QUARANTINE'
+);
+$assert(
+    $nw2S['net_worth'][7] === 305543.0
+    && $nw2S['net_worth'][8] === 305543.0  // 0 kr diff trots 200k bank -> Avanza (100k värdepapper + 100k Avanza-kassa)
+    && $nw2S['net_worth'][9] === 305543.0
+    && $nw2S['net_worth'][10] === 335543.0 // +30k Lön nov
+    && $nw2S['net_worth'][11] === 333543.0, // Endast verkliga kortköpet -2 000 kr i december
+    'net_worth är helt immun mot 200k överföring bank -> Avanza (0 kr falskt ras mellan Aug, Sep, Okt, Nov och Dec)'
+);
 
 // Statisk kontroll: 0 dubbla :param i DashboardAnalyticsService.php
 $dashSrc = (string) file_get_contents(dirname(__DIR__) . '/src/Services/Dashboard/DashboardAnalyticsService.php');
