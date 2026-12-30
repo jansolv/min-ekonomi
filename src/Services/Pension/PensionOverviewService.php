@@ -239,8 +239,8 @@ final class PensionOverviewService
             }
         }
 
-        // Historikserie över pensionskapitalet (account_balance_snapshots + per-konto investment_performance_snapshots)
-        $historySeries = $this->buildHistorySeries($familyId, $filteredAccounts, $accountModeById);
+        // Historikserie över pensionskapitalet (account_balance_snapshots + per-konto investment_performance_snapshots + historisk kassa)
+        $historySeries = $this->buildHistorySeries($familyId, $filteredAccounts, $accountModeById, $totalPension);
 
         $secUnreal = DecimalMath::sub($securitiesMarket, $securitiesCost, 2);
         $secUnrealPct = DecimalMath::compare($securitiesCost, '0', 2) > 0
@@ -276,24 +276,33 @@ final class PensionOverviewService
 
     /**
      * Bygger en kronologisk utvecklingsserie över de valda pensionskontona
-     * (respekterar prioritetsregeln mot dubbelräkning mellan importerade värdepapper och manuella snapshots).
+     * inklusive historisk oinvesterad likvid (cash_balance_sek) på värdepappersbaserade pensionskonton.
+     * Respekterar prioritetsregeln mot dubbelräkning mellan importerade värdepapper och manuella snapshots.
      *
      * @param list<array<string, mixed>> $accounts
      * @param array<int, string> $accountModeById
      * @return array{labels: list<string>, total_sek: list<float>}
      */
-    private function buildHistorySeries(int $familyId, array $accounts, array $accountModeById): array
+    private function buildHistorySeries(int $familyId, array $accounts, array $accountModeById, string $currentTotalSek = '0.00'): array
     {
         if ($accounts === []) {
             return ['labels' => [], 'total_sek' => []];
         }
 
         $accIds = array_map(static fn (array $a): int => (int) $a['id'], $accounts);
+        $secAccIds = array_values(array_filter(
+            $accIds,
+            static fn (int $aid): bool => ($accountModeById[$aid] ?? 'BALANCE') === 'SECURITIES'
+        ));
         $ph = implode(',', array_fill(0, count($accIds), '?'));
         $params = array_merge([$familyId], $accIds);
 
-        /** @var array<int, array<string, string>> $seriesByAcc */
-        $seriesByAcc = [];
+        /** @var array<int, array<string, string>> $balanceByAcc */
+        $balanceByAcc = [];
+        /** @var array<int, array<string, string>> $secPerfByAcc */
+        $secPerfByAcc = [];
+        /** @var array<int, array<string, string>> $cashTimeline */
+        $cashTimeline = [];
         $allDates = [];
 
         // 1. Manuella/importerade saldosnapshots för saldobaserade konton
@@ -311,14 +320,14 @@ final class PensionOverviewService
                     continue;
                 }
                 $dt = (string) $r['snapshot_date'];
-                $seriesByAcc[$aid][$dt] = DecimalMath::normalize((string) $r['balance_sek'], 2);
+                $balanceByAcc[$aid][$dt] = DecimalMath::normalize((string) $r['balance_sek'], 2);
                 $allDates[$dt] = true;
             }
         } catch (Throwable) {
         }
 
         // 2. Per-konto portföljsnapshots för värdepappersbaserade konton
-        if (CorporateActionEngine::hasTable($this->pdo, 'investment_performance_snapshots')) {
+        if ($secAccIds !== [] && CorporateActionEngine::hasTable($this->pdo, 'investment_performance_snapshots')) {
             try {
                 $pStmt = $this->pdo->prepare(
                     "SELECT account_id, snapshot_date, total_market_value_sek
@@ -333,44 +342,112 @@ final class PensionOverviewService
                         continue;
                     }
                     $dt = (string) $r['snapshot_date'];
-                    $seriesByAcc[$aid][$dt] = DecimalMath::normalize((string) $r['total_market_value_sek'], 2);
+                    $secPerfByAcc[$aid][$dt] = DecimalMath::normalize((string) $r['total_market_value_sek'], 2);
                     $allDates[$dt] = true;
                 }
             } catch (Throwable) {
             }
         }
 
+        // 3. Historisk kassa (likvid) per värdepappersbaserat pensionskonto (ignorerar karantänrader)
+        if ($secAccIds !== [] && CorporateActionEngine::hasTable($this->pdo, 'investment_transactions')) {
+            try {
+                $calc = (new CorporateActionEngine($this->pdo))->recalculateForFamily($familyId, false);
+                $rawCash = is_array($calc['account_cash_timeline'] ?? null) ? $calc['account_cash_timeline'] : [];
+                foreach ($secAccIds as $secAid) {
+                    if (!isset($rawCash[$secAid]) || !is_array($rawCash[$secAid])) {
+                        continue;
+                    }
+                    foreach ($rawCash[$secAid] as $dtKey => $balStr) {
+                        $dt = (string) $dtKey;
+                        $cashTimeline[$secAid][$dt] = DecimalMath::normalize((string) $balStr, 2);
+                        $allDates[$dt] = true;
+                    }
+                }
+            } catch (Throwable) {
+            }
+        }
+
+        $today = date('Y-m-d');
+        $currentTotalNorm = DecimalMath::normalize($currentTotalSek, 2);
+
         if ($allDates === []) {
+            if (DecimalMath::compare($currentTotalNorm, '0.00', 2) > 0) {
+                return [
+                    'labels'    => [$today],
+                    'total_sek' => [(float) $currentTotalNorm],
+                ];
+            }
             return ['labels' => [], 'total_sek' => []];
         }
 
         $sortedDates = array_keys($allDates);
         sort($sortedDates);
-        // Begränsa till max 60 punkter (nyaste)
+        // Begränsa till max 60 punkter (nyaste); resolveTimelineUpToDate() bevarar äldre snapshots/kassa via forward-fill
         if (count($sortedDates) > 60) {
             $sortedDates = array_slice($sortedDates, -60);
         }
 
         $labels = [];
         $totals = [];
-        $lastByAcc = [];
+        $lastComputedSum = '0.00';
         foreach ($sortedDates as $dt) {
             $sum = '0.00';
             foreach ($accIds as $aid) {
-                if (isset($seriesByAcc[$aid][$dt])) {
-                    $lastByAcc[$aid] = $seriesByAcc[$aid][$dt];
+                if (($accountModeById[$aid] ?? 'BALANCE') === 'SECURITIES') {
+                    $secVal = $this->resolveTimelineUpToDate($secPerfByAcc[$aid] ?? [], $dt);
+                    $cashVal = $this->resolveTimelineUpToDate($cashTimeline[$aid] ?? [], $dt);
+                    $accVal = DecimalMath::add($secVal, $cashVal, 2);
+                } else {
+                    $accVal = $this->resolveTimelineUpToDate($balanceByAcc[$aid] ?? [], $dt);
                 }
-                if (isset($lastByAcc[$aid])) {
-                    $sum = DecimalMath::add($sum, $lastByAcc[$aid], 2);
-                }
+                $sum = DecimalMath::add($sum, $accVal, 2);
             }
             $labels[] = $dt;
             $totals[] = (float) $sum;
+            $lastComputedSum = $sum;
+        }
+
+        // Säkerställ att sista datapunkten matchar nuvarande summa (värdepapper + likvid + saldobaserade konton)
+        if ($labels !== [] && DecimalMath::compare($lastComputedSum, $currentTotalNorm, 2) !== 0) {
+            $lastIdx = count($labels) - 1;
+            if ($labels[$lastIdx] === $today) {
+                $totals[$lastIdx] = (float) $currentTotalNorm;
+            } elseif ($labels[$lastIdx] < $today) {
+                $labels[] = $today;
+                $totals[] = (float) $currentTotalNorm;
+                if (count($labels) > 60) {
+                    $labels = array_slice($labels, -60);
+                    $totals = array_slice($totals, -60);
+                }
+            }
         }
 
         return [
             'labels'    => $labels,
             'total_sek' => $totals,
         ];
+    }
+
+    /**
+     * Hämtar senaste värdet med datum <= $targetDate (deterministisk forward-fill).
+     *
+     * @param array<string, string> $timeline
+     */
+    private function resolveTimelineUpToDate(array $timeline, string $targetDate): string
+    {
+        if ($timeline === []) {
+            return '0.00';
+        }
+        $bestDate = null;
+        $bestVal = '0.00';
+        foreach ($timeline as $dt => $val) {
+            $d = (string) $dt;
+            if ($d <= $targetDate && ($bestDate === null || $d > $bestDate)) {
+                $bestDate = $d;
+                $bestVal = DecimalMath::normalize((string) $val, 2);
+            }
+        }
+        return $bestVal;
     }
 }

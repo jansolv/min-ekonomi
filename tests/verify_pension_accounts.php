@@ -1401,5 +1401,105 @@ foreach ($apiPaths as $p) {
 }
 $assert($badCalls === 0, 'Inga felaktiga Response::ok($data, <int>)-anrop i Fas 2.2-endpoints');
 
+echo "\n=== 7. Historisk likvid i Pensionssidans Kapitalutveckling (SEK) (v2.10.2) ===\n";
+$phPdo = new PDO('sqlite::memory:', null, null, [
+    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+]);
+$phPdo->exec('PRAGMA foreign_keys = ON');
+$phPdo->exec("CREATE TABLE families (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+$phPdo->exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, display_name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1)");
+$phPdo->exec("CREATE TABLE family_members (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'FAMILY_ADMIN', is_active INTEGER NOT NULL DEFAULT 1)");
+$phPdo->exec("CREATE TABLE accounts (
+    id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL, account_category TEXT NOT NULL, owner_user_id INTEGER NULL,
+    institution TEXT NOT NULL, display_name TEXT NOT NULL, account_number_enc TEXT NULL, account_number_bidx TEXT NULL,
+    account_number_masked TEXT NULL, currency TEXT NOT NULL DEFAULT 'SEK', opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
+    opening_balance_date TEXT NULL, credit_limit_sek TEXT NULL, interest_rate_pct TEXT NULL, include_in_net_worth INTEGER NOT NULL DEFAULT 1,
+    is_active INTEGER NOT NULL DEFAULT 1, archived_at TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+)");
+$phPdo->exec("CREATE TABLE account_access_grants (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL, permission TEXT NOT NULL DEFAULT 'READ_ONLY', created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+$phPdo->exec("CREATE TABLE account_balance_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, balance_sek TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'MANUAL')");
+$phPdo->exec("CREATE TABLE reconciliation_checkpoints (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, checkpoint_date TEXT NOT NULL, status TEXT NOT NULL, difference_sek TEXT NOT NULL DEFAULT '0.00')");
+$phPdo->exec("CREATE TABLE bank_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, amount_sek TEXT NOT NULL, review_status TEXT NOT NULL DEFAULT 'APPROVED')");
+$phPdo->exec("CREATE TABLE global_assets (id INTEGER PRIMARY KEY, isin TEXT NULL, ticker TEXT NULL, currency TEXT NOT NULL DEFAULT 'SEK')");
+$phPdo->exec("CREATE TABLE daily_prices (id INTEGER PRIMARY KEY AUTOINCREMENT, global_asset_id INTEGER NOT NULL, price_date TEXT NOT NULL, close_price TEXT NOT NULL, currency TEXT NOT NULL DEFAULT 'SEK', source TEXT NOT NULL)");
+$phPdo->exec("CREATE TABLE fx_rates (id INTEGER PRIMARY KEY AUTOINCREMENT, base_currency TEXT NOT NULL, quote_currency TEXT NOT NULL, rate_date TEXT NOT NULL, rate TEXT NOT NULL)");
+$phPdo->exec("CREATE TABLE family_assets (id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL, global_asset_id INTEGER NULL, parent_asset_id INTEGER NULL, isin TEXT NULL, ticker TEXT NULL, name TEXT NOT NULL, asset_type TEXT NOT NULL DEFAULT 'STOCK', currency TEXT NOT NULL DEFAULT 'SEK', is_active INTEGER NOT NULL DEFAULT 1)");
+$phPdo->exec("CREATE TABLE transaction_type_mappings (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, scope_key TEXT NOT NULL, institution TEXT NOT NULL DEFAULT 'AVANZA', broker_type_raw TEXT NOT NULL, canonical_behavior_code TEXT NOT NULL, affects_quantity INTEGER NOT NULL DEFAULT 0, affects_cost_basis INTEGER NOT NULL DEFAULT 0, affects_cash INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)");
+$phPdo->exec("CREATE TABLE investment_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, import_batch_id INTEGER NULL, family_asset_id INTEGER NULL, transaction_date TEXT NOT NULL, settlement_date TEXT NULL, broker_type_raw TEXT NOT NULL, canonical_behavior_code TEXT NOT NULL, quantity TEXT NOT NULL DEFAULT '0', price_native TEXT NULL, amount_native TEXT NULL, amount_sek TEXT NOT NULL DEFAULT '0', fee_sek TEXT NOT NULL DEFAULT '0', tax_sek TEXT NOT NULL DEFAULT '0', fx_rate TEXT NOT NULL DEFAULT '1', currency TEXT NOT NULL DEFAULT 'SEK', intra_day_seq INTEGER NOT NULL DEFAULT 1, is_quarantined INTEGER NOT NULL DEFAULT 0)");
+$phPdo->exec("CREATE TABLE position_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, family_asset_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, quantity TEXT NOT NULL, avg_cost_sek TEXT NOT NULL, market_price_native TEXT NOT NULL DEFAULT '0', fx_rate TEXT NOT NULL DEFAULT '1.000000', market_value_sek TEXT NOT NULL, unrealized_pnl_sek TEXT NOT NULL DEFAULT '0')");
+$phPdo->exec("CREATE TABLE investment_performance_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NULL, snapshot_date TEXT NOT NULL, total_market_value_sek TEXT NOT NULL DEFAULT '0.00', total_cost_basis_sek TEXT NOT NULL DEFAULT '0.00', net_deposits_sek TEXT NOT NULL DEFAULT '0.00', realized_pnl_sek TEXT NOT NULL DEFAULT '0.00', unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00', dividends_sek TEXT NOT NULL DEFAULT '0.00', fees_sek TEXT NOT NULL DEFAULT '0.00', taxes_sek TEXT NOT NULL DEFAULT '0.00', twr_index TEXT NOT NULL DEFAULT '100.000000')");
+
+$phPdo->exec("INSERT INTO families VALUES (1, 'Test')");
+$phPdo->exec("INSERT INTO users VALUES (1, 'a@test.se', 'Anna', 1)");
+$phPdo->exec("INSERT INTO family_members (family_id, user_id, role, is_active) VALUES (1, 1, 'FAMILY_ADMIN', 1)");
+$phPdo->exec("INSERT INTO accounts (id, family_id, account_category, owner_user_id, institution, display_name) VALUES
+    (43, 1, 'PENSION', 1, 'Avanza', 'Tjänstepension Avanza'),
+    (50, 1, 'PENSION', 1, 'Alecta', 'Alecta ITP')");
+$phPdo->exec("INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek) VALUES
+    (1, 50, '2026-12-01', '150000.00'),
+    (1, 43, '2026-12-01', '999999.00')"); // Manuellt snapshot på SECURITIES-konto ska ignoreras (ingen dubbelräkning)
+$phPdo->exec("INSERT INTO global_assets VALUES (1, 'SE0000108656', 'ERIC-B', 'SEK')");
+$phPdo->exec("INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES (1, '2026-12-22', '100.00', 'SEK', 'YAHOO')");
+$phPdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active) VALUES (1, 1, 1, 'SE0000108656', 'ERIC-B', 'Ericsson B', 'STOCK', 'SEK', 1)");
+$phPdo->exec("INSERT INTO transaction_type_mappings (family_id, scope_key, institution, broker_type_raw, canonical_behavior_code, affects_quantity, affects_cost_basis, affects_cash, is_active) VALUES
+    (NULL, 'GLOBAL', 'AVANZA', 'Insättning', 'CASH_DEPOSIT', 0, 0, 1, 1),
+    (NULL, 'GLOBAL', 'AVANZA', 'Köp', 'BUY', 1, 1, 1, 1)");
+// Kassa 106 358 kr sätts in 2026-12-15, investeras 2026-12-22, plus en karantänsatt rad som SKA ignoreras
+$phPdo->exec("INSERT INTO investment_transactions (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code, quantity, price_native, amount_sek, fx_rate, currency, intra_day_seq, is_quarantined) VALUES
+    (1, 43, NULL, '2026-12-15', 'Insättning', 'CASH_DEPOSIT', '0', NULL, '106358.00', '1', 'SEK', 1, 0),
+    (1, 43, 1,    '2026-12-22', 'Köp',        'BUY',          '1063.58', '100.00', '-106358.00', '1', 'SEK', 1, 0),
+    (1, 43, NULL, '2026-12-16', 'Insättning', 'CASH_DEPOSIT', '0', NULL, '999000.00', '1', 'SEK', 1, 1)");
+$phPdo->exec("INSERT INTO investment_performance_snapshots (family_id, account_id, snapshot_date, total_market_value_sek) VALUES
+    (1, 43, '2026-12-21', '0.00'),
+    (1, 43, '2026-12-22', '106358.00')");
+$phPdo->exec("INSERT INTO position_snapshots (family_id, account_id, family_asset_id, snapshot_date, quantity, avg_cost_sek, market_price_native, market_value_sek) VALUES
+    (1, 43, 1, '2026-12-22', '1063.580000', '100.000000', '100.000000', '106358.00')");
+
+$phSvc = new PensionOverviewService($phPdo);
+$phOv = $phSvc->getOverview(1, 1);
+$phHist = $phOv['history_series'];
+$phByDate = array_combine($phHist['labels'], $phHist['total_sek']);
+$phAccSum = 0.0;
+foreach ($phOv['accounts'] as $pa) {
+    $phAccSum += (float) $pa['total_value_sek'];
+}
+$assert(
+    isset($phByDate['2026-12-21'], $phByDate['2026-12-22'])
+    && $phByDate['2026-12-21'] === 256358.0
+    && $phByDate['2026-12-22'] === 256358.0,
+    'Kapitalutveckling (SEK) inkluderar pensionskassa (0 kr falskt hopp 2026-12-21 -> 2026-12-22, 0 dubbelräkning & ignorerar karantän)'
+);
+$assert(
+    end($phHist['total_sek']) === (float) $phOv['kpis']['total_pension_sek']
+    && abs(end($phHist['total_sek']) - $phAccSum) < 0.01,
+    'Sista datapunkten i Kapitalutveckling (SEK) matchar exakt kontokortens summa (värdepapper + likvid + saldo)'
+);
+
+$phFiles = [
+    dirname(__DIR__) . '/src/Services/Pension/PensionOverviewService.php',
+    dirname(__DIR__) . '/public/api/pension/overview.php',
+];
+$phStrict = true;
+$phDups = [];
+foreach ($phFiles as $pf) {
+    $ps = (string) file_get_contents($pf);
+    if (!str_contains($ps, 'declare(strict_types=1);')) {
+        $phStrict = false;
+    }
+    if (preg_match_all("/->prepare\\s*\\(\\s*(['\"])((?:\\\\.|(?!\\1).)*)\\1/s", $ps, $pmAll, PREG_SET_ORDER)) {
+        foreach ($pmAll as $m) {
+            if (preg_match_all('/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)\b/', $m[2], $pm)) {
+                foreach (array_count_values($pm[1]) as $pName => $cnt) {
+                    if ($cnt > 1) {
+                        $phDups[] = basename($pf) . '::' . $pName;
+                    }
+                }
+            }
+        }
+    }
+}
+$assert($phStrict && $phDups === [], 'PensionOverviewService.php och overview.php har declare(strict_types=1) och 0 dubbla :param');
+
 echo "\nRESULTAT: {$passed} OK, {$failed} FAIL\n";
 exit($failed > 0 ? 1 : 0);
