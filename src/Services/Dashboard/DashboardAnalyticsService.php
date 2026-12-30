@@ -7,9 +7,11 @@ namespace MinEkonomi\Services\Dashboard;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Services\Accounts\AccountService;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use MinEkonomi\Services\Budget\BudgetAndForecastEngine;
 use MinEkonomi\Services\Investments\CorporateActionEngine;
 use MinEkonomi\Services\Investments\PortfolioOverviewService;
+use MinEkonomi\Services\Transactions\TransactionService;
 use PDO;
 use Throwable;
 
@@ -320,7 +322,7 @@ final class DashboardAnalyticsService
         );
 
         // 7. Åtgärdskort
-        $actionItems = $this->loadActionItems($familyId, $balanceData['unreconciled_count']);
+        $actionItems = $this->loadActionItems($familyId, $balanceData['unreconciled_count'], $userId);
 
         // 8. Portföljsammanfattning (exkluderar alltid privata pensionskonton från delad KPI)
         $portfolioSummary = null;
@@ -447,8 +449,6 @@ final class DashboardAnalyticsService
         $manualAssets = '0.00';
         $unreconciled = 0;
 
-        $cutoff = date('Y-m-d', strtotime('-45 days'));
-
         foreach ($accounts as $acc) {
             $cat = (string) ($acc['account_category'] ?? 'LIQUID_BANK');
             if (!isset($buckets[$cat])) {
@@ -457,14 +457,28 @@ final class DashboardAnalyticsService
             $bal = DecimalMath::normalize((string) ($acc['current_balance_sek'] ?? '0.00'), 2);
             $asOf = $acc['balance_as_of_date'] !== null ? (string) $acc['balance_as_of_date'] : null;
             $cpStatus = $acc['latest_checkpoint_status'] !== null ? (string) $acc['latest_checkpoint_status'] : null;
+            $cpDate = isset($acc['latest_checkpoint_date']) && $acc['latest_checkpoint_date'] !== null ? (string) $acc['latest_checkpoint_date'] : null;
+            $cpDiff = isset($acc['latest_checkpoint_diff_sek']) && $acc['latest_checkpoint_diff_sek'] !== null ? (string) $acc['latest_checkpoint_diff_sek'] : null;
 
-            if ($cpStatus === 'DISCREPANCY') {
-                $recStatus = 'DISCREPANCY';
-                $unreconciled++;
-            } elseif ($cpStatus === 'MATCHED' || ($asOf !== null && $asOf >= $cutoff)) {
-                $recStatus = 'OK';
+            if (array_key_exists('needs_reconciliation', $acc) && isset($acc['reconciliation_status'])) {
+                $recStatus = (string) $acc['reconciliation_status'];
+                $needsRec = (bool) $acc['needs_reconciliation'];
+                $recReason = isset($acc['reconciliation_reason']) && $acc['reconciliation_reason'] !== null
+                    ? (string) $acc['reconciliation_reason']
+                    : null;
             } else {
-                $recStatus = 'NEEDS_CHECK';
+                $eval = AccountService::evaluateReconciliationStatus(
+                    array_key_exists('is_active', $acc) ? (bool) $acc['is_active'] : true,
+                    $cpStatus,
+                    $cpDate,
+                    $cpDiff,
+                    $asOf
+                );
+                $recStatus = $eval['reconciliation_status'];
+                $needsRec = $eval['needs_reconciliation'];
+                $recReason = $eval['reconciliation_reason'];
+            }
+            if ($needsRec) {
                 $unreconciled++;
             }
 
@@ -483,6 +497,8 @@ final class DashboardAnalyticsService
                 'balance_as_of_date'    => $asOf,
                 'balance_source'        => (string) ($acc['balance_source'] ?? 'OPENING'),
                 'reconciliation_status' => $recStatus,
+                'needs_reconciliation'  => $needsRec,
+                'reconciliation_reason' => $recReason,
                 'include_in_net_worth'  => $includeNw,
             ];
 
@@ -1455,7 +1471,7 @@ final class DashboardAnalyticsService
     /**
      * @return list<array<string, mixed>>
      */
-    private function loadActionItems(int $familyId, int $unreconciledAccounts): array
+    private function loadActionItems(int $familyId, int $unreconciledAccounts, ?int $userId = null): array
     {
         $uncategorized = 0;
         $needsReview = 0;
@@ -1463,13 +1479,26 @@ final class DashboardAnalyticsService
         $pendingStaging = 0;
 
         try {
-            $s = $this->pdo->prepare(
-                "SELECT COUNT(*) FROM bank_transactions
-                 WHERE family_id = :fid AND category_id IS NULL
-                   AND is_internal_transfer = 0 AND review_status <> 'QUARANTINE'"
-            );
-            $s->execute([':fid' => $familyId]);
-            $uncategorized = (int) $s->fetchColumn();
+            $visibleIds = (new AccountVisibilityService($this->pdo))->getVisibleAccountIds($familyId, $userId, 'include', false);
+            if ($visibleIds !== []) {
+                $uncatSql = TransactionService::buildUncategorizedConditionSql('bt', 'a');
+                $params = [':fid' => $familyId];
+                $visPh = [];
+                foreach (array_values($visibleIds) as $vi => $vid) {
+                    $pk = ':vis_u_' . $vi;
+                    $visPh[] = $pk;
+                    $params[$pk] = $vid;
+                }
+                $s = $this->pdo->prepare(
+                    "SELECT COUNT(*) FROM bank_transactions bt
+                     INNER JOIN accounts a ON a.id = bt.account_id AND a.family_id = bt.family_id
+                     WHERE bt.family_id = :fid
+                       AND bt.account_id IN (" . implode(',', $visPh) . ")
+                       AND {$uncatSql}"
+                );
+                $s->execute($params);
+                $uncategorized = (int) $s->fetchColumn();
+            }
         } catch (Throwable) {
         }
 
@@ -1511,7 +1540,7 @@ final class DashboardAnalyticsService
                 'label' => 'Okategoriserade transaktioner',
                 'count' => $uncategorized,
                 'tone'  => $uncategorized > 0 ? 'amber' : 'emerald',
-                'href'  => '/transactions?tab=review&needs_review=1',
+                'href'  => '/transactions?tab=all&source=UNASSIGNED',
             ],
             [
                 'key'   => 'needs_review',
@@ -1539,7 +1568,7 @@ final class DashboardAnalyticsService
                 'label' => 'Konton att stämma av',
                 'count' => $unreconciledAccounts,
                 'tone'  => $unreconciledAccounts > 0 ? 'amber' : 'emerald',
-                'href'  => '/admin',
+                'href'  => '/admin?tab=accounts&reconcile=1',
             ],
         ];
     }

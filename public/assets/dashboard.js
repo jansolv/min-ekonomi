@@ -382,9 +382,10 @@ window.MinEkonomiDashboard = (() => {
                     return `
                       <div class="flex items-center justify-between text-xs pl-1">
                         <div class="flex items-center gap-2 min-w-0">
-                          <span class="h-2 w-2 shrink-0 rounded-full ${dot}" title="${esc(a.reconciliation_status)}"></span>
+                          <span class="h-2 w-2 shrink-0 rounded-full ${dot}" title="${esc(a.reconciliation_reason || a.reconciliation_status)}"></span>
                           <span class="truncate text-slate-700">${esc(a.display_name)}</span>
                           ${a.account_number_masked ? `<span class="text-[11px] tabular-nums text-slate-400">(${esc(a.account_number_masked)})</span>` : ''}
+                          ${a.needs_reconciliation ? `<span title="${esc(a.reconciliation_reason || 'Behöver stämmas av')}" class="shrink-0 rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800">${a.reconciliation_status === 'DISCREPANCY' ? 'Avvikelse' : 'Behöver stämma av'}</span>` : ''}
                           ${cls.class_code === 'PENSION' ? (a.is_owner ? '<span class="shrink-0 rounded-full border border-teal-200 bg-teal-50 px-1.5 py-0.5 text-[9px] font-semibold text-teal-800">Mitt</span>' : `<span class="shrink-0 rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-800">Delat: ${esc(a.owner_name || '')}</span>`) : ''}
                         </div>
                         <div class="flex items-center gap-3 shrink-0">

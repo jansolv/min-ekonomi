@@ -90,6 +90,7 @@ window.MinEkonomiAdmin = (() => {
     globalImportBusy: false,
     globalImportExpanded: {},
     globalPromoteModal: null, // { profile: obj }
+    highlightReconcile: false,
   };
 
   function esc(val) {
@@ -139,6 +140,14 @@ window.MinEkonomiAdmin = (() => {
         state.accounts = res.data.accounts || [];
         state.canCreatePension = Boolean(res.data.can_create_pension);
         state.accountFamilyMembers = res.data.family_members || [];
+        if (state.highlightReconcile) {
+          setTimeout(() => {
+            const firstEl = container.querySelector('[data-needs-reconcile="1"]');
+            if (firstEl && typeof firstEl.scrollIntoView === 'function') {
+              firstEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+          }, 80);
+        }
       } else if (state.activeTab === 'categories') {
         const res = await window.MinEkonomiApp.apiFetch('/api/categories/index.php?include_inactive=1');
         state.categoriesTree = res.data.groups || [];
@@ -616,6 +625,21 @@ window.MinEkonomiAdmin = (() => {
   }
 
   function renderAccountsTab(admin) {
+    const unreconciledAccounts = state.accounts.filter((a) => Boolean(a.needs_reconciliation));
+    const reconcileBannerHtml = unreconciledAccounts.length > 0
+      ? `
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-amber-500 text-[11px] font-bold text-white tabular-nums">${unreconciledAccounts.length}</span>
+            <span><strong>${unreconciledAccounts.length} ${unreconciledAccounts.length === 1 ? 'konto behöver' : 'konton behöver'} stämmas av</strong> — se gulmarkerade rader nedan.</span>
+          </div>
+          <button type="button" id="scroll-to-reconcile-btn" class="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100">
+            Gå till markerat konto
+          </button>
+        </div>
+      `
+      : '';
+
     const groupedHtml = ACCOUNT_CLASS_META.map((cls) => {
       const items = state.accounts.filter((a) => a.account_category === cls.code);
       const rows =
@@ -623,17 +647,31 @@ window.MinEkonomiAdmin = (() => {
           ? `<tr><td colspan="6" class="px-4 py-4 text-xs text-slate-400">Inga konton registrerade i denna klass.</td></tr>`
           : items
               .map((acc) => {
+                const needsRec = Boolean(acc.needs_reconciliation);
+                const isDisc = acc.reconciliation_status === 'DISCREPANCY';
                 const checkDot =
-                  acc.latest_checkpoint_status === 'MATCHED'
-                    ? '<span class="inline-block h-2 w-2 rounded-full bg-emerald-500" title="Avstämt utan differens"></span>'
-                    : acc.latest_checkpoint_status === 'DISCREPANCY'
-                      ? '<span class="inline-block h-2 w-2 rounded-full bg-amber-500" title="Avstämningsdifferens finns"></span>'
-                      : '<span class="inline-block h-2 w-2 rounded-full bg-slate-300" title="Ej avstämt ännu"></span>';
+                  isDisc
+                    ? '<span class="inline-block h-2 w-2 shrink-0 rounded-full bg-rose-500" title="Avstämningsdifferens finns"></span>'
+                    : needsRec
+                      ? '<span class="inline-block h-2 w-2 shrink-0 rounded-full bg-amber-500" title="Behöver stämmas av"></span>'
+                      : acc.latest_checkpoint_status === 'MATCHED'
+                        ? '<span class="inline-block h-2 w-2 shrink-0 rounded-full bg-emerald-500" title="Avstämt utan differens"></span>'
+                        : '<span class="inline-block h-2 w-2 shrink-0 rounded-full bg-emerald-500" title="Uppdaterat saldo"></span>';
+
+                const recBadge = needsRec
+                  ? (isDisc
+                      ? '<span class="inline-flex shrink-0 items-center rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800">Avvikelse — stäm av</span>'
+                      : '<span class="inline-flex shrink-0 items-center rounded-full border border-amber-200 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">Behöver stämma av</span>')
+                  : '';
+
+                const rowHighlight = needsRec
+                  ? (state.highlightReconcile ? 'bg-amber-50/70 ring-1 ring-inset ring-amber-300' : 'bg-amber-50/40')
+                  : 'hover:bg-slate-50/80';
 
                 return `
-                  <tr class="border-t border-slate-100 hover:bg-slate-50/80 ${!acc.is_active ? 'opacity-60' : ''}">
+                  <tr id="account-row-${acc.id}" data-needs-reconcile="${needsRec ? '1' : '0'}" class="border-t border-slate-100 ${rowHighlight} ${!acc.is_active ? 'opacity-60' : ''}">
                     <td class="px-4 py-3">
-                      <div class="flex items-center gap-2">
+                      <div class="flex flex-wrap items-center gap-2">
                         ${checkDot}
                         <span class="text-sm font-medium text-slate-900">${esc(acc.display_name)}</span>
                         ${
@@ -648,8 +686,10 @@ window.MinEkonomiAdmin = (() => {
                               : `<span class="rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800">Delat av ${esc(acc.owner_name || 'medlem')}</span>`)
                             : ''
                         }
+                        ${recBadge}
                       </div>
                       <div class="text-xs text-slate-500 pl-4">${esc(acc.institution)}${!acc.include_in_net_worth ? ' · Exkl. nettoförmögenhet' : ''}</div>
+                      ${needsRec && acc.reconciliation_reason ? `<div class="mt-0.5 pl-4 text-[11px] font-medium ${isDisc ? 'text-rose-700' : 'text-amber-800'}">${esc(acc.reconciliation_reason)}</div>` : ''}
                     </td>
                     <td class="px-4 py-3 text-right text-sm font-semibold tabular-nums text-slate-900">
                       ${formatKr(acc.current_balance_sek, 2)}
@@ -668,9 +708,15 @@ window.MinEkonomiAdmin = (() => {
                       }
                     </td>
                     <td class="px-4 py-3 text-right whitespace-nowrap space-x-1.5">
-                      <button type="button" data-open-snapshots="${acc.id}" class="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">
-                        Saldo / Avstämning
-                      </button>
+                      ${
+                        needsRec
+                          ? `<button type="button" data-open-snapshots="${acc.id}" data-snapshot-type="CHECKPOINT" class="rounded-md border border-amber-300 bg-amber-100 px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-200">
+                              Stäm av
+                            </button>`
+                          : `<button type="button" data-open-snapshots="${acc.id}" data-snapshot-type="SNAPSHOT" class="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50">
+                              Saldo / Avstämning
+                            </button>`
+                      }
                       ${
                         (acc.account_category === 'PENSION' ? Boolean(acc.is_owner) : admin)
                           ? `
@@ -734,6 +780,7 @@ window.MinEkonomiAdmin = (() => {
             }
           </div>
         </div>
+        ${reconcileBannerHtml}
         <div class="space-y-4">${groupedHtml}</div>
       </div>
     `;
@@ -1385,8 +1432,8 @@ window.MinEkonomiAdmin = (() => {
                 <div>
                   <label class="block text-xs font-medium text-slate-600">Typ</label>
                   <select name="type" class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                    <option value="SNAPSHOT">Saldosnapshot</option>
-                    <option value="CHECKPOINT">Avstämningskontrollpunkt</option>
+                    <option value="SNAPSHOT" ${sm.defaultType !== 'CHECKPOINT' ? 'selected' : ''}>Saldosnapshot</option>
+                    <option value="CHECKPOINT" ${sm.defaultType === 'CHECKPOINT' ? 'selected' : ''}>Avstämningskontrollpunkt</option>
                   </select>
                 </div>
                 <div>
@@ -1716,14 +1763,24 @@ window.MinEkonomiAdmin = (() => {
       }
     });
 
+    container.querySelector('#scroll-to-reconcile-btn')?.addEventListener('click', () => {
+      state.highlightReconcile = true;
+      render(container);
+      const firstEl = container.querySelector('[data-needs-reconcile="1"]');
+      if (firstEl && typeof firstEl.scrollIntoView === 'function') {
+        firstEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+
     container.querySelectorAll('[data-open-snapshots]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const accountId = Number.parseInt(btn.getAttribute('data-open-snapshots') || '0', 10);
-        state.snapshotModal = { accountId, loading: true, data: null };
+        const defaultType = btn.getAttribute('data-snapshot-type') === 'CHECKPOINT' ? 'CHECKPOINT' : 'SNAPSHOT';
+        state.snapshotModal = { accountId, loading: true, data: null, defaultType };
         render(container);
         try {
           const res = await window.MinEkonomiApp.apiFetch(`/api/accounts/snapshots.php?account_id=${accountId}`);
-          state.snapshotModal = { accountId, loading: false, data: res.data };
+          state.snapshotModal = { accountId, loading: false, data: res.data, defaultType };
           render(container);
         } catch (err) {
           state.snapshotModal = null;
@@ -4102,6 +4159,18 @@ window.MinEkonomiAdmin = (() => {
 
   return {
     mount(container) {
+      const qs = new URLSearchParams(window.location.search);
+      const tabParam = qs.get('tab');
+      const allowedTabs = ['accounts', 'categories', 'rules', 'investments-registry', 'news-newsletter', 'excel-seed', 'members', 'ai-usage', 'global-import-profiles', 'session'];
+      if (tabParam && allowedTabs.includes(tabParam)) {
+        state.activeTab = tabParam;
+      }
+      if (qs.get('reconcile') === '1') {
+        state.activeTab = 'accounts';
+        state.highlightReconcile = true;
+      } else {
+        state.highlightReconcile = false;
+      }
       state.accountModal = null;
       state.snapshotModal = null;
       state.categoryModal = null;

@@ -683,10 +683,13 @@ window.MinEkonomiMobile = (function () {
       var cnt = Number(item.count || 0);
       if (cnt <= 0) continue;
       var targetHref = '/';
+      var itemKey = String(item.key || '');
       var lblLower = String(item.label || '').toLowerCase();
-      if (lblLower.indexOf('karantän') >= 0) targetHref = '/mobile/upload';
-      else if (lblLower.indexOf('granska') >= 0 || lblLower.indexOf('okategor') >= 0) targetHref = '/mobile/review';
-      else targetHref = '/mobile/review';
+      if (itemKey === 'unreconciled_accounts') targetHref = '/admin?tab=accounts&reconcile=1';
+      else if (itemKey === 'uncategorized') targetHref = '/transactions?tab=all&source=UNASSIGNED';
+      else if (itemKey === 'quarantine' || itemKey === 'pending_staging' || lblLower.indexOf('karantän') >= 0) targetHref = '/mobile/upload';
+      else if (itemKey === 'needs_review' || lblLower.indexOf('granska') >= 0) targetHref = '/mobile/review';
+      else targetHref = String(item.href || '/mobile/review');
       todoHtml += '<a href="' + targetHref + '" data-spa-link '
         + 'class="flex min-h-[44px] items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900">'
         + '<span>' + esc(item.label) + '</span>'
@@ -786,15 +789,24 @@ window.MinEkonomiMobile = (function () {
             ? '<span class="rounded-full bg-teal-50 border border-teal-200 px-1.5 py-0.5 text-[10px] font-semibold text-teal-800">Mitt</span>'
             : '<span class="rounded-full bg-indigo-50 border border-indigo-200 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-800">Delat</span>';
         }
-        rowsHtml += '<div class="flex items-center justify-between gap-2 py-2 text-xs">'
-          + '<div class="flex items-center gap-2 min-w-0">'
+        var recBadge = a.needs_reconciliation
+          ? '<span class="shrink-0 rounded-full bg-amber-100 border border-amber-200 px-1.5 py-0.5 text-[9px] font-semibold text-amber-900">'
+            + (a.reconciliation_status === 'DISCREPANCY' ? 'Avvikelse' : 'Stäm av') + '</span>'
+          : '';
+        rowsHtml += '<div class="py-2 text-xs">'
+          + '<div class="flex items-center justify-between gap-2">'
+          + '<div class="flex flex-wrap items-center gap-1.5 min-w-0">'
           + '<span class="h-2 w-2 shrink-0 rounded-full ' + dot + '"></span>'
           + '<span class="truncate text-slate-700">' + esc(a.display_name || '') + '</span>'
           + (a.account_number_masked ? '<span class="shrink-0 tabular-nums text-[11px] text-slate-400">' + esc(a.account_number_masked) + '</span>' : '')
-          + ownerBadge
+          + ownerBadge + recBadge
           + '</div>'
           + '<span class="shrink-0 font-semibold tabular-nums ' + (numVal(a.current_balance_sek) < 0 ? 'text-rose-700' : 'text-slate-900') + '">'
-          + formatKr(a.current_balance_sek, 0) + '</span></div>';
+          + formatKr(a.current_balance_sek, 0) + '</span></div>'
+          + (a.needs_reconciliation && a.reconciliation_reason
+              ? '<div class="mt-0.5 pl-3.5 text-[11px] font-medium text-amber-800">' + esc(a.reconciliation_reason) + '</div>'
+              : '')
+          + '</div>';
       }
       accountsHtml += '<div class="p-3.5 border-b border-slate-100 last:border-b-0">'
         + '<div class="flex items-center justify-between text-xs font-semibold text-slate-800 mb-1">'

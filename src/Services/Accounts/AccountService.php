@@ -22,6 +22,8 @@ use Throwable;
  */
 final class AccountService
 {
+    public const RECONCILIATION_MAX_AGE_DAYS = 45;
+
     public const VALID_CATEGORIES = [
         'LIQUID_BANK',
         'CREDIT_CARD',
@@ -156,6 +158,14 @@ final class AccountService
                 $balanceSource = $txSum !== '0.00' ? 'CALCULATED' : 'OPENING';
             }
 
+            $rec = self::evaluateReconciliationStatus(
+                (int) $row['is_active'] === 1,
+                $row['latest_checkpoint_status'] !== null ? (string) $row['latest_checkpoint_status'] : null,
+                $row['latest_checkpoint_date'] !== null ? (string) $row['latest_checkpoint_date'] : null,
+                $row['latest_checkpoint_diff_sek'] !== null ? DecimalMath::normalize((string) $row['latest_checkpoint_diff_sek'], 2) : null,
+                $balanceDate
+            );
+
             $result[] = [
                 'id'                         => $accountId,
                 'account_category'           => $cat,
@@ -181,11 +191,86 @@ final class AccountService
                 'latest_checkpoint_date'     => $row['latest_checkpoint_date'] !== null ? (string) $row['latest_checkpoint_date'] : null,
                 'latest_checkpoint_status'   => $row['latest_checkpoint_status'] !== null ? (string) $row['latest_checkpoint_status'] : null,
                 'latest_checkpoint_diff_sek' => $row['latest_checkpoint_diff_sek'] !== null ? DecimalMath::normalize((string) $row['latest_checkpoint_diff_sek'], 2) : null,
+                'reconciliation_status'      => $rec['reconciliation_status'],
+                'needs_reconciliation'       => $rec['needs_reconciliation'],
+                'reconciliation_reason'      => $rec['reconciliation_reason'],
                 'can_delete'                 => !isset($usedAccountIds[$accountId]),
             ];
         }
 
         return $result;
+    }
+
+    /**
+     * Enda sanningskällan för om ett konto behöver stämmas av (delas mellan AccountService & DashboardAnalyticsService).
+     *
+     * @return array{reconciliation_status: 'OK'|'NEEDS_CHECK'|'DISCREPANCY', needs_reconciliation: bool, reconciliation_reason: ?string}
+     */
+    public static function evaluateReconciliationStatus(
+        bool $isActive,
+        ?string $checkpointStatus,
+        ?string $checkpointDate,
+        ?string $checkpointDiffSek,
+        ?string $balanceAsOfDate,
+        ?string $today = null
+    ): array {
+        if (!$isActive) {
+            return [
+                'reconciliation_status' => 'OK',
+                'needs_reconciliation'  => false,
+                'reconciliation_reason' => null,
+            ];
+        }
+
+        if ($checkpointStatus === 'DISCREPANCY') {
+            $diffNorm = DecimalMath::normalize($checkpointDiffSek ?? '0.00', 2);
+            $diffNum = (float) $diffNorm;
+            $absFormatted = number_format(abs($diffNum), 2, ',', "\u{00A0}");
+            $sign = $diffNum < 0 ? "\u{2212}" : ($diffNum > 0 ? '+' : '');
+            $diffText = "{$sign}{$absFormatted} kr";
+            $dateSuffix = ($checkpointDate !== null && $checkpointDate !== '') ? " ({$checkpointDate})" : '';
+            return [
+                'reconciliation_status' => 'DISCREPANCY',
+                'needs_reconciliation'  => true,
+                'reconciliation_reason' => "Avvikelse på {$diffText}{$dateSuffix}",
+            ];
+        }
+
+        if ($checkpointStatus === 'MATCHED') {
+            return [
+                'reconciliation_status' => 'OK',
+                'needs_reconciliation'  => false,
+                'reconciliation_reason' => null,
+            ];
+        }
+
+        $todayDate = ($today !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', $today) === 1) ? $today : date('Y-m-d');
+        $cutoff = date('Y-m-d', strtotime($todayDate . ' -' . self::RECONCILIATION_MAX_AGE_DAYS . ' days'));
+
+        if ($balanceAsOfDate !== null && $balanceAsOfDate !== '' && $balanceAsOfDate >= $cutoff) {
+            return [
+                'reconciliation_status' => 'OK',
+                'needs_reconciliation'  => false,
+                'reconciliation_reason' => null,
+            ];
+        }
+
+        if ($balanceAsOfDate !== null && $balanceAsOfDate !== '') {
+            $tsToday = strtotime($todayDate);
+            $tsAsOf = strtotime($balanceAsOfDate);
+            $days = ($tsToday !== false && $tsAsOf !== false) ? max(self::RECONCILIATION_MAX_AGE_DAYS + 1, (int) floor(($tsToday - $tsAsOf) / 86400)) : (self::RECONCILIATION_MAX_AGE_DAYS + 1);
+            return [
+                'reconciliation_status' => 'NEEDS_CHECK',
+                'needs_reconciliation'  => true,
+                'reconciliation_reason' => sprintf('Ej avstämt på %d dagar (> %d dagar sedan %s)', $days, self::RECONCILIATION_MAX_AGE_DAYS, $balanceAsOfDate),
+            ];
+        }
+
+        return [
+            'reconciliation_status' => 'NEEDS_CHECK',
+            'needs_reconciliation'  => true,
+            'reconciliation_reason' => 'Saknar saldosnapshot och avstämning',
+        ];
     }
 
     /**

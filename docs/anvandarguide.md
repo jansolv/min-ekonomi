@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.46)
+# Användarguide: Min Ekonomi (v1.47)
 
-> **Version:** v1.46 | **Senast uppdaterad:** 2026-12-30
+> **Version:** v1.47 | **Senast uppdaterad:** 2026-12-30
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -272,3 +272,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.44 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.9.4**): kursbackfill utökad från 90 dagar till **1 år** som standard (**Kör 1 års kursbackfill**), och **Kontomatrisens** periodavkastning räknas på totalt kontovärde (värdepapper + likvid) med exakt TWR-%-paritet mot grafen. |
 | v1.45 | 2026-12-30 | Uppdaterade Avsnitt 4 (**v2.9.7**): flexibel kopiering av budget från valfritt tillgängligt budgetår (både framåt och bakåt i tiden, t.ex. `2026 → 2025`), med direktknapp vid ett källår, **Kopiera från år ▾**-meny vid flera källår samt bekräftelsemodal som skapar en ny budgetrevidering om målåret redan har en budget. |
 | v1.46 | 2026-12-30 | Uppdaterade Avsnitt 2 (**v2.10.0**): gemensam kontrollrad för **Kassaflöde** och **Likviditet & Nettoförmögenhet** på både PC och mobil med valbart 12-månadersfönster (`end_month`, `‹`/`›`, **Nu**), årsskiftesetiketter (`Jul 25`–`Jun 26`) samt växel mellan **Månadsvis** och **Rullande 12-mån snitt (R12)** med `Snitt X mån` i tooltip. |
+| v1.47 | 2026-12-30 | Synkroniserade **Att göra & Avstämning** (**v2.10.1**): **Okategoriserade transaktioner** använder nu samma SQL-villkor som `/transactions` (exkl. splittade poster, interna överföringar, karantän och arkiverade konton) och länkar direkt till filtret `Okategoriserad`; **Konton & Saldon** visar tydliga **Behöver stämma av** / **Avvikelse — stäm av**-badges med förklaringstext och snabbknapp **Stäm av** som förväljer *Avstämningskontrollpunkt*. |

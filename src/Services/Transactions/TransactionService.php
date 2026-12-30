@@ -27,6 +27,23 @@ final class TransactionService
     }
 
     /**
+     * Enda sanningskällan för "Okategoriserade transaktioner" (delas mellan TransactionService och DashboardAnalyticsService).
+     * Exkluderar interna överföringar, karantänrader, arkiverade konton och fullt splittade transaktioner.
+     */
+    public static function buildUncategorizedConditionSql(string $txAlias = 'bt', string $accAlias = 'a'): string
+    {
+        return "({$txAlias}.category_id IS NULL
+            AND {$txAlias}.is_internal_transfer = 0
+            AND {$txAlias}.review_status <> 'QUARANTINE'
+            AND NOT ({$txAlias}.is_split = 1 AND EXISTS (
+                SELECT 1 FROM transaction_splits ts_uncat
+                WHERE ts_uncat.family_id = {$txAlias}.family_id
+                  AND ts_uncat.bank_transaction_id = {$txAlias}.id
+            ))
+            AND {$accAlias}.is_active = 1)";
+    }
+
+    /**
      * Listar familjens transaktioner med flikar, filter, splittar, AI-förslag och flikräknare.
      *
      * @param array<string, mixed> $filters
@@ -76,6 +93,8 @@ final class TransactionService
         $excludeExtraordinary = array_key_exists('include_extraordinary', $filters)
             && in_array(strtolower((string) $filters['include_extraordinary']), ['0', 'false', 'no'], true);
         $source = strtoupper(trim((string) ($filters['source'] ?? '')));
+        $uncategorizedOnly = isset($filters['uncategorized'])
+            && in_array(strtolower(trim((string) $filters['uncategorized'])), ['1', 'true', 'yes'], true);
 
         $minAmount = $this->parseOptionalAmount($filters['min_amount'] ?? null);
         $maxAmount = $this->parseOptionalAmount($filters['max_amount'] ?? null);
@@ -234,7 +253,9 @@ final class TransactionService
             $params[':dto'] = $dateTo;
         }
 
-        if (in_array($source, ['UNASSIGNED', 'AUTO_RULE', 'AI_PENDING', 'AI_AUTO', 'MANUAL', 'TRANSFER'], true)) {
+        if ($uncategorizedOnly || $source === 'UNASSIGNED') {
+            $where[] = self::buildUncategorizedConditionSql('bt', 'a');
+        } elseif (in_array($source, ['AUTO_RULE', 'AI_PENDING', 'AI_AUTO', 'MANUAL', 'TRANSFER'], true)) {
             $where[] = 'bt.categorization_source = :src';
             $params[':src'] = $source;
         }
@@ -260,6 +281,7 @@ final class TransactionService
 
         $countStmt = $this->pdo->prepare(
             "SELECT COUNT(*) FROM bank_transactions bt
+             INNER JOIN accounts a ON a.id = bt.account_id AND a.family_id = bt.family_id
              LEFT JOIN categories c ON c.id = bt.category_id AND c.family_id = bt.family_id
              WHERE {$whereSql}"
         );

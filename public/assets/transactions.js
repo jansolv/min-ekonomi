@@ -1520,6 +1520,7 @@ window.MinEkonomiTransactions = (() => {
       state.tab = 'all';
     }
 
+    const uncatAlias = ['1', 'true', 'yes'].includes(String(qs.get('uncategorized') || '').toLowerCase());
     state.filters = {
       q: qs.get('q') || '',
       account_id: qs.get('account_id') || '',
@@ -1531,7 +1532,7 @@ window.MinEkonomiTransactions = (() => {
       month: qs.get('month') || '',
       include_extraordinary: qs.get('include_extraordinary') ?? '',
       needs_review: qs.get('needs_review') || '',
-      source: qs.get('source') || '',
+      source: qs.get('source') || (uncatAlias ? 'UNASSIGNED' : ''),
       min_amount: qs.get('min_amount') || '',
       max_amount: qs.get('max_amount') || '',
       abs_amount: ['1', 'true', 'yes'].includes(String(qs.get('abs_amount') || '').toLowerCase()),

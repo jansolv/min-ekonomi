@@ -559,6 +559,117 @@ $assert(
     'DashboardAnalyticsService.php och overview.php har declare(strict_types=1)'
 );
 
+// Paritetstest (v2.10.1): Okategoriserade transaktioner (Dashboard <-> TransactionService) & Avstämningsstatus (AccountService <-> Dashboard)
+$parPdo = createPhase15TestDb();
+$parPdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'ParFam', 'parfam')");
+$parPdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, color_hex) VALUES (1, 1, 'Övrigt', 'EXPENSE', '#0F766E')");
+$parPdo->exec("INSERT INTO categories (id, family_id, category_group_id, name) VALUES (1, 1, 1, 'Mat'), (2, 1, 1, 'Hem')");
+$todayStr = date('Y-m-d');
+$oldSnapStr = date('Y-m-d', strtotime('-60 days'));
+$freshSnapStr = date('Y-m-d', strtotime('-10 days'));
+$parPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, opening_balance_sek, include_in_net_worth, is_active) VALUES
+    (1, 1, 'LIQUID_BANK', 'Skandia', 'Färskt konto', '1000.00', 1, 1),
+    (2, 1, 'LIQUID_BANK', 'Skandia', 'Gammalt konto', '2000.00', 1, 1),
+    (3, 1, 'LIQUID_BANK', 'Skandia', 'Avvikelsekonto', '3000.00', 1, 1),
+    (4, 1, 'LIQUID_BANK', 'Skandia', 'Arkiverat konto', '0.00', 1, 0),
+    (5, 1, 'LIQUID_BANK', 'Skandia', 'Matchat konto', '500.00', 1, 1),
+    (6, 1, 'LIQUID_BANK', 'Skandia', 'Saknar snapshot', '0.00', 1, 1)");
+$parPdo->exec("INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source) VALUES
+    (1, 1, '{$freshSnapStr}', '1000.00', 'MANUAL'),
+    (1, 2, '{$oldSnapStr}', '2000.00', 'MANUAL'),
+    (1, 3, '{$freshSnapStr}', '3000.00', 'MANUAL'),
+    (1, 5, '{$oldSnapStr}', '500.00', 'MANUAL')");
+$parPdo->exec("INSERT INTO reconciliation_checkpoints (family_id, account_id, checkpoint_date, expected_balance_sek, actual_balance_sek, difference_sek, status) VALUES
+    (1, 3, '{$todayStr}', '3000.00', '2550.00', '-450.00', 'DISCREPANCY'),
+    (1, 5, '{$oldSnapStr}', '500.00', '500.00', '0.00', 'MATCHED')");
+// Transaktioner:
+// - 2 splittade (category_id=NULL, is_split=1, MANUAL) -> SKA INTE räknas som okategoriserade
+// - 1 intern överföring (category_id=NULL, is_internal_transfer=1) -> SKA INTE räknas
+// - 1 karantän (category_id=NULL, QUARANTINE) -> SKA INTE räknas
+// - 1 okategoriserad på arkiverat konto 4 -> SKA INTE räknas
+// - 1 äkta okategoriserad på aktivt konto 1 (category_id=NULL, is_split=0, AI_PENDING) -> SKA räknas!
+$parPdo->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, row_hash, category_id, categorization_source, review_status, is_internal_transfer, is_split) VALUES
+    (101, 1, 1, '{$todayStr}', 'Splitt 1', '-200.00', 'par1', NULL, 'MANUAL', 'APPROVED', 0, 1),
+    (102, 1, 1, '{$todayStr}', 'Splitt 2', '-300.00', 'par2', NULL, 'MANUAL', 'APPROVED', 0, 1),
+    (103, 1, 1, '{$todayStr}', 'Intern överföring', '-500.00', 'par3', NULL, 'TRANSFER', 'APPROVED', 1, 0),
+    (104, 1, 1, '{$todayStr}', 'Karantän', '-100.00', 'par4', NULL, 'UNASSIGNED', 'QUARANTINE', 0, 0),
+    (105, 1, 4, '{$todayStr}', 'Arkiverat okat', '-50.00', 'par5', NULL, 'UNASSIGNED', 'NEEDS_REVIEW', 0, 0),
+    (106, 1, 1, '{$todayStr}', 'Äkta okategoriserad', '-199.00', 'par6', NULL, 'AI_PENDING', 'NEEDS_REVIEW', 0, 0)");
+$parPdo->exec("INSERT INTO transaction_splits (family_id, bank_transaction_id, category_id, amount_sek) VALUES
+    (1, 101, 1, '-100.00'), (1, 101, 2, '-100.00'),
+    (1, 102, 1, '-150.00'), (1, 102, 2, '-150.00')");
+
+$parDash = (new DashboardAnalyticsService($parPdo))->getOverview(1, ['year' => (int) date('Y')]);
+$parTxSvc = new \MinEkonomi\Services\Transactions\TransactionService($parPdo);
+$parTxSource = $parTxSvc->listTransactions(1, ['tab' => 'all', 'source' => 'UNASSIGNED']);
+$parTxAlias = $parTxSvc->listTransactions(1, ['uncategorized' => '1']);
+$parAccSvc = new \MinEkonomi\Services\Accounts\AccountService($parPdo);
+$parAccounts = $parAccSvc->listAccounts(1, true);
+$parAccById = [];
+foreach ($parAccounts as $pa) {
+    $parAccById[(int) $pa['id']] = $pa;
+}
+
+$uncatItem = null;
+$unrecItem = null;
+foreach ($parDash['action_items'] as $ai) {
+    if ($ai['key'] === 'uncategorized') {
+        $uncatItem = $ai;
+    }
+    if ($ai['key'] === 'unreconciled_accounts') {
+        $unrecItem = $ai;
+    }
+}
+$assert(
+    $uncatItem !== null
+    && $uncatItem['count'] === 1
+    && $uncatItem['href'] === '/transactions?tab=all&source=UNASSIGNED'
+    && $parTxSource['pagination']['total'] === 1
+    && (int) $parTxSource['transactions'][0]['id'] === 106
+    && $parTxAlias['pagination']['total'] === 1
+    && (int) $parTxAlias['transactions'][0]['id'] === 106,
+    'Dashboard och TransactionService (source=UNASSIGNED & uncategorized=1) returnerar exakt samma 1 okategoriserade transaktion (0 splittade)'
+);
+$assert(
+    $unrecItem !== null
+    && $unrecItem['count'] === 3 // konto 2 (>45 dagar), konto 3 (DISCREPANCY), konto 6 (saknar snapshot)
+    && $unrecItem['href'] === '/admin?tab=accounts&reconcile=1'
+    && $parAccById[1]['needs_reconciliation'] === false
+    && $parAccById[2]['needs_reconciliation'] === true && str_contains((string) $parAccById[2]['reconciliation_reason'], 'dagar')
+    && $parAccById[3]['needs_reconciliation'] === true && str_contains((string) $parAccById[3]['reconciliation_reason'], 'Avvikelse')
+    && $parAccById[4]['needs_reconciliation'] === false
+    && $parAccById[5]['needs_reconciliation'] === false
+    && $parAccById[6]['needs_reconciliation'] === true && str_contains((string) $parAccById[6]['reconciliation_reason'], 'Saknar'),
+    'AccountService och Dashboard delar exakt samma avstämningsstatus och orsakstext för alla kontotyper'
+);
+
+// Statisk kontroll: 0 dubbla :param & declare(strict_types=1) i AccountService.php & TransactionService.php
+$parityFiles = [
+    dirname(__DIR__) . '/src/Services/Accounts/AccountService.php',
+    dirname(__DIR__) . '/src/Services/Transactions/TransactionService.php',
+    dirname(__DIR__) . '/src/Services/Dashboard/DashboardAnalyticsService.php',
+];
+$parityDups = [];
+$parityStrict = true;
+foreach ($parityFiles as $pf) {
+    $ps = (string) file_get_contents($pf);
+    if (!str_contains($ps, 'declare(strict_types=1);')) {
+        $parityStrict = false;
+    }
+    if (preg_match_all("/->prepare\\s*\\(\\s*(['\"])((?:\\\\.|(?!\\1).)*)\\1/s", $ps, $pmAll, PREG_SET_ORDER)) {
+        foreach ($pmAll as $m) {
+            if (preg_match_all('/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)\b/', $m[2], $pm)) {
+                foreach (array_count_values($pm[1]) as $pName => $cnt) {
+                    if ($cnt > 1) {
+                        $parityDups[] = basename($pf) . '::' . $pName;
+                    }
+                }
+            }
+        }
+    }
+}
+$assert($parityStrict && $parityDups === [], 'AccountService, TransactionService och DashboardAnalyticsService har declare(strict_types=1) och 0 dubbla :param');
+
 // Statisk kontroll: 0 dubbla :param i DashboardAnalyticsService.php
 $dashSrc = (string) file_get_contents(dirname(__DIR__) . '/src/Services/Dashboard/DashboardAnalyticsService.php');
 $dashDupParams = [];
