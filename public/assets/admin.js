@@ -47,6 +47,7 @@ window.MinEkonomiAdmin = (() => {
     categoryConfirmModal: null, // null | { kind: 'seed_template' | 'rollback_standard_template' | 'delete_category' | 'delete_group', id?: int, name?: string }
     rules: [],
     ruleSearch: '',
+    ruleAccountFilter: '',
     ruleModal: null, // null | { mode: 'create' | 'edit', rule: obj|null }
     lastRecategorizeResult: null,
     aiUsageData: null,
@@ -142,7 +143,7 @@ window.MinEkonomiAdmin = (() => {
         state.categoriesTree = res.data.groups || [];
       } else if (state.activeTab === 'rules') {
         const [rulesRes, accRes, catRes] = await Promise.all([
-          window.MinEkonomiApp.apiFetch('/api/rules/index.php?q=' + encodeURIComponent(state.ruleSearch || '')),
+          window.MinEkonomiApp.apiFetch('/api/rules/index.php?q=' + encodeURIComponent(state.ruleSearch || '') + '&account_id=' + encodeURIComponent(state.ruleAccountFilter || '')),
           state.accounts.length ? Promise.resolve(null) : window.MinEkonomiApp.apiFetch('/api/accounts/index.php?include_archived=1'),
           state.categoriesTree.length ? Promise.resolve(null) : window.MinEkonomiApp.apiFetch('/api/categories/index.php?include_inactive=0'),
         ]);
@@ -2109,6 +2110,11 @@ window.MinEkonomiAdmin = (() => {
       loadTabData(container);
     });
 
+    container.querySelector('#rules-account-filter')?.addEventListener('change', (e) => {
+      state.ruleAccountFilter = e.target.value || '';
+      loadTabData(container);
+    });
+
     container.querySelector('#add-rule-btn')?.addEventListener('click', () => {
       state.ruleModal = { mode: 'create', rule: null };
       render(container);
@@ -3671,9 +3677,16 @@ window.MinEkonomiAdmin = (() => {
     return `
       <div class="space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
-          <form id="rules-search-form" class="flex items-center gap-2">
-            <input type="text" id="rules-search-input" value="${esc(state.ruleSearch)}" placeholder="Sök mönster eller kategori…"
+          <form id="rules-search-form" class="flex flex-wrap items-center gap-2">
+            <input type="text" id="rules-search-input" value="${esc(state.ruleSearch)}" placeholder="Sök mönster, kategori eller konto…"
               class="w-72 rounded-lg border border-slate-300 px-3 py-1.5 text-sm focus:border-teal-600 focus:outline-none">
+            <select id="rules-account-filter" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm text-slate-900 focus:border-teal-600 focus:outline-none">
+              <option value="" ${state.ruleAccountFilter === '' ? 'selected' : ''}>Alla regler</option>
+              <option value="global" ${state.ruleAccountFilter === 'global' ? 'selected' : ''}>Endast alla konton (generella)</option>
+              ${state.accounts.map((a) => `
+                <option value="${a.id}" ${String(state.ruleAccountFilter) === String(a.id) ? 'selected' : ''}>${esc(a.display_name)}${a.account_number_masked ? ' (' + esc(a.account_number_masked) + ')' : ''}</option>
+              `).join('')}
+            </select>
             <button type="submit" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">Sök</button>
           </form>
           <div class="flex flex-wrap items-center gap-2">
@@ -3708,15 +3721,21 @@ window.MinEkonomiAdmin = (() => {
                 ${state.rules.map((r) => {
                   const isPair = r.rule_mode === 'PAIR_BY_AMOUNT';
                   const winDays = Number(r.pair_window_days || 0);
+                  const accountLabel = r.account_display_name
+                    ? `${r.account_display_name}${r.account_number_masked ? ' (' + r.account_number_masked + ')' : ''}`
+                    : '';
                   const ctxParts = [];
                   if (isPair) {
                     ctxParts.push(winDays === 0 ? 'Samma dag' : `±${winDays} dagar`);
                   }
-                  if (r.account_display_name) ctxParts.push(r.account_display_name);
                   if (r.min_amount !== null || r.max_amount !== null) {
                     ctxParts.push(`${r.min_amount ?? '0'}–${r.max_amount ?? '∞'} kr`);
                   }
                   if (r.month_mask) ctxParts.push('Säsongsmask');
+                  const accountBadgeHtml = accountLabel
+                    ? `<span class="inline-flex items-center rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-800">Konto: ${esc(accountLabel)}</span>`
+                    : `<span class="text-slate-400">Alla konton</span>`;
+                  const ctxCellHtml = `<div class="flex flex-wrap items-center gap-1.5">${accountBadgeHtml}${ctxParts.length ? `<span class="text-slate-600">${esc(ctxParts.join(' · '))}</span>` : ''}</div>`;
                   const catCellHtml = isPair
                     ? `<div class="space-y-0.5">
                         <div><span class="font-semibold text-teal-800">Störst:</span> <span class="font-medium text-slate-900">${esc(r.category_name)}</span> <span class="text-slate-400">(${esc(r.group_name)})</span></div>
@@ -3731,7 +3750,7 @@ window.MinEkonomiAdmin = (() => {
                         <span class="font-medium text-slate-900">${esc(r.pattern)}</span>
                         <span class="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">${esc(r.match_type)}</span>
                       </td>
-                      <td class="px-4 py-2.5 text-xs text-slate-600 tabular-nums">${ctxParts.length ? esc(ctxParts.join(' · ')) : '<span class="text-slate-400">Statisk</span>'}</td>
+                      <td class="px-4 py-2.5 text-xs text-slate-600 tabular-nums">${ctxCellHtml}</td>
                       <td class="px-4 py-2.5 text-xs">${catCellHtml}</td>
                       <td class="px-4 py-2.5">
                         <div class="flex flex-wrap gap-1">
@@ -3813,11 +3832,11 @@ window.MinEkonomiAdmin = (() => {
                 </select>
               </div>
               <div>
-                <label class="block text-xs font-medium text-slate-600">Konto (valfri kontext)</label>
+                <label class="block text-xs font-medium text-slate-600">Konto (valfritt)</label>
                 <select name="account_id" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
                   <option value="">Alla konton</option>
                   ${state.accounts.map((a) => `
-                    <option value="${a.id}" ${Number(r.account_id) === Number(a.id) ? 'selected' : ''}>${esc(a.display_name)}</option>
+                    <option value="${a.id}" ${Number(r.account_id) === Number(a.id) ? 'selected' : ''}>${esc(a.display_name)}${a.account_number_masked ? ' (' + esc(a.account_number_masked) + ')' : ''}</option>
                   `).join('')}
                 </select>
               </div>

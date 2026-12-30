@@ -14,9 +14,12 @@ if ($method === 'GET') {
     $ctx = TenantGuard::requireFamilyContext(false);
     $search = (string) ($_GET['q'] ?? '');
     $onlyActive = ($_GET['only_active'] ?? '0') === '1';
+    $accountFilter = isset($_GET['account_id']) && trim((string) $_GET['account_id']) !== ''
+        ? trim((string) $_GET['account_id'])
+        : null;
 
     $service = new RuleService();
-    $rules = $service->listRules($ctx->requireFamilyId(), $search, $onlyActive);
+    $rules = $service->listRules($ctx->requireFamilyId(), $search, $onlyActive, $accountFilter);
     Response::ok([
         'rules'      => $rules,
         'can_manage' => $ctx->isFamilyAdmin(),

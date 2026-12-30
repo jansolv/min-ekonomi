@@ -878,6 +878,25 @@ window.MinEkonomiTransactions = (() => {
               </div>
 
               <div>
+                <div class="flex items-center justify-between gap-2">
+                  <label for="rule-account-input" class="block text-xs font-medium text-slate-600">Konto (valfritt)</label>
+                  ${tx.account_id ? `
+                    <button type="button" id="rule-only-this-account-btn" data-tx-account-id="${esc(tx.account_id)}"
+                      class="text-[11px] font-semibold text-teal-700 hover:text-teal-900">
+                      Endast detta konto
+                    </button>
+                  ` : ''}
+                </div>
+                <select id="rule-account-input" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-600 focus:outline-none">
+                  <option value="">Alla konton</option>
+                  ${state.accounts.map((a) => `
+                    <option value="${a.id}">${esc(a.display_name)}${a.account_number_masked ? ' (' + esc(a.account_number_masked) + ')' : ''}</option>
+                  `).join('')}
+                </select>
+                ${tx.account_display_name ? `<p class="mt-1 text-[11px] text-slate-500">Aktuell transaktion hör till ${esc(tx.account_display_name)}${tx.account_number_masked ? ' (' + esc(tx.account_number_masked) + ')' : ''}. Kontospecifika regler prioriteras före generella regler.</p>` : ''}
+              </div>
+
+              <div>
                 <label id="rule-primary-cat-label" class="block text-xs font-medium text-slate-600">Målkategori</label>
                 <select id="rule-category-input" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-600 focus:outline-none">
                   ${renderCategoryOptions(tx.category_id)}
@@ -1340,6 +1359,25 @@ window.MinEkonomiTransactions = (() => {
       if (secSelect) secSelect.required = isPair;
     });
 
+    document.getElementById('rule-only-this-account-btn')?.addEventListener('click', (e) => {
+      const btn = e.currentTarget;
+      const acctSel = document.getElementById('rule-account-input');
+      const targetId = btn.getAttribute('data-tx-account-id') || '';
+      if (!acctSel || !targetId) return;
+      const isAlreadySelected = String(acctSel.value) === String(targetId);
+      acctSel.value = isAlreadySelected ? '' : String(targetId);
+      btn.textContent = isAlreadySelected ? 'Endast detta konto' : 'Gäller alla konton';
+    });
+
+    document.getElementById('rule-account-input')?.addEventListener('change', (e) => {
+      const btn = document.getElementById('rule-only-this-account-btn');
+      if (!btn) return;
+      const targetId = btn.getAttribute('data-tx-account-id') || '';
+      btn.textContent = (String(e.target.value) === String(targetId) && targetId !== '')
+        ? 'Gäller alla konton'
+        : 'Endast detta konto';
+    });
+
     document.getElementById('tx-create-rule-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
@@ -1349,6 +1387,8 @@ window.MinEkonomiTransactions = (() => {
         const targetCatId = Number(document.getElementById('rule-category-input')?.value || 0);
         const secondaryCatId = isPair ? Number(document.getElementById('rule-secondary-category-input')?.value || 0) : null;
         const pairWindowDays = isPair ? Number(document.getElementById('rule-pair-window-input')?.value || 0) : 0;
+        const accountIdRaw = (document.getElementById('rule-account-input')?.value || '').trim();
+        const selectedAccountId = accountIdRaw !== '' ? Number(accountIdRaw) : null;
 
         if (isPair) {
           if (!secondaryCatId || secondaryCatId <= 0) {
@@ -1372,6 +1412,7 @@ window.MinEkonomiTransactions = (() => {
           target_category_id: targetCatId,
           secondary_category_id: isPair ? secondaryCatId : null,
           pair_window_days: isPair ? pairWindowDays : 0,
+          account_id: selectedAccountId,
           min_amount: document.getElementById('rule-min-input')?.value || null,
           max_amount: document.getElementById('rule-max-input')?.value || null,
           priority: Number(document.getElementById('rule-prio-input')?.value || 100),
@@ -1389,6 +1430,7 @@ window.MinEkonomiTransactions = (() => {
             method: 'POST',
             body: {
               rule_id: createdRuleId,
+              account_id: selectedAccountId,
               include_manual: false,
               run_ai: false,
               dry_run: false,

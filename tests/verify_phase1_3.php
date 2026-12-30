@@ -879,6 +879,106 @@ $assert(
     'enforceMerchantConsistency låter högst confidence_pct vinna för hela handlargruppen'
 );
 
+// =============================================================================
+// 9. Kontobundna kategoriseringsregler (account_id & specificitetsordning, v2.7.2)
+// =============================================================================
+$pdoV2->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, is_active) VALUES
+    (3, 1, 'LIQUID_BANK', 'Skandiabanken', 'Åsas konto', '****2815', 1),
+    (4, 1, 'LIQUID_BANK', 'Skandiabanken', 'Gemensamt', '****5500', 1)");
+$pdoV2->exec("INSERT INTO category_groups (id, family_id, name, flow_type, color_hex, sort_order) VALUES
+    (4, 1, 'Inkomster', 'INCOME', '#059669', 0)");
+$pdoV2->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order) VALUES
+    (15, 1, 4, 'Lön Janne', 1),
+    (16, 1, 4, 'Lön Åsa', 2),
+    (17, 1, 4, 'Lön Övrigt', 3)");
+
+// Cross-tenant account_id (konto 2 tillhör Familj 2) måste nekas
+$crossTenantRejected = false;
+try {
+    $ruleSvcV2->createRule($ctx, [
+        'priority'           => 50,
+        'match_type'         => 'CONTAINS',
+        'pattern'            => 'Lön',
+        'account_id'         => 2,
+        'target_category_id' => 15,
+    ]);
+} catch (InvalidArgumentException) {
+    $crossTenantRejected = true;
+}
+$assert($crossTenantRejected, 'RuleService avvisar account_id som tillhör en annan familj (TenantGuard)');
+
+// Generell regel med LÄGRE prioritetsnummer (1 = "högre prio") vs kontospecifika regler (100)
+$ruleGenericLon = $ruleSvcV2->createRule($ctx, [
+    'priority'           => 1,
+    'match_type'         => 'CONTAINS',
+    'pattern'            => 'Lön',
+    'account_id'         => null,
+    'target_category_id' => 17,
+]);
+$ruleJanneLon = $ruleSvcV2->createRule($ctx, [
+    'priority'           => 100,
+    'match_type'         => 'CONTAINS',
+    'pattern'            => 'Lön',
+    'account_id'         => 1, // Allkonto (****-4)
+    'target_category_id' => 15, // Lön Janne
+]);
+$ruleAsaLon = $ruleSvcV2->createRule($ctx, [
+    'priority'           => 100,
+    'match_type'         => 'CONTAINS',
+    'pattern'            => 'Lön',
+    'account_id'         => 3, // Åsas konto (****2815)
+    'target_category_id' => 16, // Lön Åsa
+]);
+
+$assert(
+    $ruleAsaLon['account_id'] === 3
+    && $ruleAsaLon['account_display_name'] === 'Åsas konto'
+    && $ruleAsaLon['account_number_masked'] === '****2815'
+    && count($ruleSvcV2->listRules(1, 'Lön', false, '3')) === 1
+    && count($ruleSvcV2->listRules(1, 'Lön', false, 'global')) === 1,
+    'RuleService returnerar kontonamn/maskat suffix och filtrerar på specifikt account_id & global'
+);
+
+$pdoV2->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, intra_day_seq, row_hash, category_id, categorization_source, review_status) VALUES
+    (501, 1, 1, '2026-12-25', 'Lön', '45000.00', 1, 's9_tx_501', NULL, 'UNASSIGNED', 'NEEDS_REVIEW'),
+    (502, 1, 3, '2026-12-25', 'Lön', '42000.00', 1, 's9_tx_502', NULL, 'UNASSIGNED', 'NEEDS_REVIEW'),
+    (503, 1, 4, '2026-12-25', 'Lön', '1000.00', 1, 's9_tx_503', NULL, 'UNASSIGNED', 'NEEDS_REVIEW')");
+
+$s9Res = (new CategorizationPipeline($pdoV2))->runForTransactions($ctx, [501, 502, 503], false);
+$t501 = $fetchTxAndSugg($pdoV2, 501);
+$t502 = $fetchTxAndSugg($pdoV2, 502);
+$t503 = $fetchTxAndSugg($pdoV2, 503);
+$assert(
+    (int) $t501['tx']['category_id'] === 15
+    && (int) $t502['tx']['category_id'] === 16
+    && (int) $t503['tx']['category_id'] === 17
+    && $t501['tx']['categorization_source'] === 'AUTO_RULE'
+    && $t502['tx']['categorization_source'] === 'AUTO_RULE'
+    && $t503['tx']['categorization_source'] === 'AUTO_RULE',
+    'Kontobundna regler (prio 100) vinner över generell Lön-regel (prio 1); 3:e kontot faller tillbaka på generell regel'
+);
+
+// Kör om regler (dry_run + rule_id): återställ 501/502 till annan kategori och bekräfta att single-rule-läge respekterar account_id
+$pdoV2->exec("UPDATE bank_transactions SET category_id = 17, categorization_source = 'AUTO_RULE', review_status = 'APPROVED' WHERE id IN (501, 502)");
+$s9Dry = (new CategorizationPipeline($pdoV2))->reprocessTransactions(1, [
+    'rule_id' => (int) $ruleAsaLon['id'],
+    'dry_run' => true,
+    'ctx'     => $ctx,
+]);
+$s9Apply = (new CategorizationPipeline($pdoV2))->reprocessTransactions(1, [
+    'rule_id' => (int) $ruleAsaLon['id'],
+    'dry_run' => false,
+    'ctx'     => $ctx,
+]);
+$assert(
+    $s9Dry['scanned_count'] === 1
+    && $s9Dry['updated_by_rule_count'] === 1
+    && $s9Apply['updated_by_rule_count'] === 1
+    && (int) $fetchTxAndSugg($pdoV2, 502)['tx']['category_id'] === 16
+    && (int) $fetchTxAndSugg($pdoV2, 501)['tx']['category_id'] === 17,
+    'Single-rule reprocess & dry_run filtrerar strikt på regelns account_id (Åsas konto uppdateras, Allkonto rörs ej)'
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.3: {$passed} godkända, {$failed} misslyckade.\n";

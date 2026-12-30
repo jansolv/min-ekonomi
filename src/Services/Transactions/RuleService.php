@@ -65,9 +65,10 @@ final class RuleService
     }
 
     /**
+     * @param string|null $accountFilter null/'' = alla regler, 'global'/'none' = endast account_id IS NULL, eller numeriskt konto-ID
      * @return list<array<string, mixed>>
      */
-    public function listRules(int $familyId, string $search = '', bool $onlyActive = false): array
+    public function listRules(int $familyId, string $search = '', bool $onlyActive = false, ?string $accountFilter = null): array
     {
         $hasPair = $this->hasPairColumns();
 
@@ -103,24 +104,33 @@ final class RuleService
         if ($onlyActive) {
             $sql .= ' AND r.is_active = 1';
         }
+        $normalizedAccountFilter = $accountFilter !== null ? strtolower(trim($accountFilter)) : '';
+        if ($normalizedAccountFilter === 'global' || $normalizedAccountFilter === 'none') {
+            $sql .= ' AND r.account_id IS NULL';
+        } elseif ($normalizedAccountFilter !== '' && ctype_digit($normalizedAccountFilter) && (int) $normalizedAccountFilter > 0) {
+            $sql .= ' AND r.account_id = :filter_aid';
+            $params[':filter_aid'] = (int) $normalizedAccountFilter;
+        }
         if (trim($search) !== '') {
             $q = '%' . trim($search) . '%';
             if ($hasPair) {
-                $sql .= ' AND (r.pattern LIKE :q1 OR c.name LIKE :q2 OR g.name LIKE :q3 OR c2.name LIKE :q4 OR g2.name LIKE :q5)';
+                $sql .= ' AND (r.pattern LIKE :q1 OR c.name LIKE :q2 OR g.name LIKE :q3 OR c2.name LIKE :q4 OR g2.name LIKE :q5 OR a.display_name LIKE :q6)';
                 $params[':q1'] = $q;
                 $params[':q2'] = $q;
                 $params[':q3'] = $q;
                 $params[':q4'] = $q;
                 $params[':q5'] = $q;
+                $params[':q6'] = $q;
             } else {
-                $sql .= ' AND (r.pattern LIKE :q1 OR c.name LIKE :q2 OR g.name LIKE :q3)';
+                $sql .= ' AND (r.pattern LIKE :q1 OR c.name LIKE :q2 OR g.name LIKE :q3 OR a.display_name LIKE :q4)';
                 $params[':q1'] = $q;
                 $params[':q2'] = $q;
                 $params[':q3'] = $q;
+                $params[':q4'] = $q;
             }
         }
 
-        $sql .= ' ORDER BY r.priority ASC, r.id ASC';
+        $sql .= ' ORDER BY CASE WHEN r.account_id IS NOT NULL THEN 0 ELSE 1 END, r.priority ASC, r.id ASC';
         $stmt = $this->pdo->prepare($sql);
         $stmt->execute($params);
 
@@ -239,6 +249,7 @@ final class RuleService
             [
                 'pattern'               => $validated['pattern'],
                 'rule_mode'             => $validated['rule_mode'],
+                'account_id'            => $validated['account_id'],
                 'target_category_id'    => $validated['target_category_id'],
                 'secondary_category_id' => $validated['secondary_category_id'],
                 'pair_window_days'      => $validated['pair_window_days'],
@@ -349,6 +360,7 @@ final class RuleService
             [
                 'pattern'               => $validated['pattern'],
                 'rule_mode'             => $validated['rule_mode'],
+                'account_id'            => $validated['account_id'],
                 'secondary_category_id' => $validated['secondary_category_id'],
                 'pair_window_days'      => $validated['pair_window_days'],
             ]

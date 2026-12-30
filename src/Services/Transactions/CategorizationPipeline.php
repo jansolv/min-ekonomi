@@ -103,6 +103,7 @@ final class CategorizationPipeline
 
         $rules = $this->loadActiveRules($familyId);
         $pairRules = [];
+        $accountSpecificRules = [];
         $staticRules = [];
         $contextualRules = [];
         $alwaysReviewPatterns = [];
@@ -115,7 +116,9 @@ final class CategorizationPipeline
             if ((int) $rule['always_review'] === 1) {
                 $alwaysReviewPatterns[] = $rule;
             }
-            if ($this->isContextualRule($rule)) {
+            if ($rule['account_id'] !== null) {
+                $accountSpecificRules[] = $rule;
+            } elseif ($this->isContextualRule($rule)) {
                 $contextualRules[] = $rule;
             } else {
                 $staticRules[] = $rule;
@@ -178,6 +181,31 @@ final class CategorizationPipeline
         foreach ($transactions as $tx) {
             $txId = (int) $tx['id'];
             if (isset($handledPairIds[$txId])) {
+                continue;
+            }
+
+            // Steg 0 (högst specificitet): Kontospecifika regler (account_id IS NOT NULL)
+            $accountMatch = $accountSpecificRules !== []
+                ? $this->findBestMatchingRuleForReprocess($tx, $accountSpecificRules)
+                : null;
+            if ($accountMatch !== null) {
+                $isAlwaysReview = (int) $accountMatch['always_review'] === 1;
+                $updateTx->execute([
+                    ':cid' => (int) $accountMatch['target_category_id'],
+                    ':src' => $isAlwaysReview ? 'AI_PENDING' : 'AUTO_RULE',
+                    ':rev' => $isAlwaysReview ? 'NEEDS_REVIEW' : 'APPROVED',
+                    ':id'  => $txId,
+                    ':fid' => $familyId,
+                ]);
+                $bumpHit->execute([':id' => (int) $accountMatch['id'], ':fid' => $familyId]);
+                $contextMatched++;
+                if ($isAlwaysReview) {
+                    $ambiguousStaticHits[$txId] = $accountMatch;
+                    if ($useAi) {
+                        $tx['always_review_hint'] = true;
+                        $aiCandidates[] = $tx;
+                    }
+                }
                 continue;
             }
 
@@ -406,7 +434,12 @@ final class CategorizationPipeline
             }
         }
 
-        $transactions = $this->loadReprocessCandidateTransactions($familyId, $accountId, $dateFrom, $dateTo);
+        $effectiveAccountId = $accountId;
+        if ($isSingleRuleMode && $effectiveAccountId === null && $rules[0]['account_id'] !== null) {
+            $effectiveAccountId = (int) $rules[0]['account_id'];
+        }
+
+        $transactions = $this->loadReprocessCandidateTransactions($familyId, $effectiveAccountId, $dateFrom, $dateTo);
 
         $scannedCount = 0;
         $updatedByRuleCount = 0;
@@ -461,7 +494,7 @@ final class CategorizationPipeline
                 }
                 $extFrom = $dateFrom !== null ? $this->shiftIsoDate($dateFrom, -$maxWindow) : null;
                 $extTo = $dateTo !== null ? $this->shiftIsoDate($dateTo, $maxWindow) : null;
-                $extTxs = $this->loadReprocessCandidateTransactions($familyId, $accountId, $extFrom, $extTo);
+                $extTxs = $this->loadReprocessCandidateTransactions($familyId, $effectiveAccountId, $extFrom, $extTo);
                 $peerPool = [];
                 foreach ($extTxs as $etx) {
                     $eSrc = (string) ($etx['categorization_source'] ?? 'UNASSIGNED');
@@ -1618,7 +1651,7 @@ final class CategorizationPipeline
             "SELECT {$selectCols}
              FROM categorization_rules
              WHERE family_id = :fid AND is_active = 1
-             ORDER BY priority ASC, id ASC"
+             ORDER BY CASE WHEN account_id IS NOT NULL THEN 0 ELSE 1 END, priority ASC, id ASC"
         );
         $stmt->execute([':fid' => $familyId]);
         return array_map(fn (array $r): array => $this->normalizeRuleRow($r), $stmt->fetchAll());

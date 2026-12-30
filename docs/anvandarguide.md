@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.39)
+# Användarguide: Min Ekonomi (v1.40)
 
-> **Version:** v1.39 | **Senast uppdaterad:** 2026-12-30
+> **Version:** v1.40 | **Senast uppdaterad:** 2026-12-30
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -111,7 +111,7 @@
   1. **Interna överföringar (`⇄`):** Överföringar mellan familjens egna konton och kreditkortsbetalningar inom ±3 bankdagar kopplas automatiskt och exkluderas från budgetutfallet.
   2. **Statiska & kontextuella regler (`Regel`):** Prioriterade nyckelordsregler samt kontextuella regler med beloppsintervall, konto och/eller månadsmask (t.ex. för att skilja *Ellevio* mellan *Hus - el* och *Nfj - el*).
   3. **Batchad AI-kategorisering (`AI XX %`):** Okategoriserade rader (tvättade från kontonummer, kortnummer och personnummer via `PiiScrubber`) skickas i batch om max 30 st till MindStudio (`categorize_batch`). Håll muspekaren över `AI XX %`-badgen för att läsa AI:ns korta motivering. Förslag med konfidens `≥ 90 %` utan `always_review`-regel godkänns automatiskt (`AI_AUTO`), medan poster med konfidens `< 90 %` eller flaggan `Tvetydig` (`always_review = 1`) alltid hamnar i **Att granska**. När du klickar på **Kör regler & AI på okategoriserade** visas laddningsläge under anropet och tydlig återkoppling vid resultat, saknad API-konfiguration eller ev. AI-fel (regelträffar sparas ändå).
-  4. **Snabbåtgärder per rad:** Klicka på **✓** (1-klicksgodkännande), **✎** (sökbar kategoriväljare), **⚡** (markera som extraordinär med anteckning), **✂** (splitta) eller **+** (skapa regel direkt av transaktionen; kryssrutan *Applicera den nya regeln direkt på befintliga liknande transaktioner* är förbockad så regeln slår igenom direkt utan AI-kostnad). Du kan även välja **Parregel (största / lägre belopp)** direkt i modalen. Du kan även kryssa i flera rader och klicka på **Godkänn markerade**.
+  4. **Snabbåtgärder per rad:** Klicka på **✓** (1-klicksgodkännande), **✎** (sökbar kategoriväljare), **⚡** (markera som extraordinär med anteckning), **✂** (splitta) eller **+** (skapa regel direkt av transaktionen; kryssrutan *Applicera den nya regeln direkt på befintliga liknande transaktioner* är förbockad så regeln slår igenom direkt utan AI-kostnad). I modalen kan du välja **Parregel (största / lägre belopp)** samt begränsa regeln till ett specifikt konto under **Konto (valfritt)** (t.ex. med 1-klicksvalet **Endast detta konto** så att `Lön` på olika konton får olika kategori). Du kan även kryssa i flera rader och klicka på **Godkänn markerade**.
 - **Köra om kategoriseringsregler på befintliga transaktioner (`/transactions` & `/admin` — `FAMILY_ADMIN`, `FAMILY_MEMBER` i `/transactions`, endast `FAMILY_ADMIN` i `/admin`):**
   - Klicka på **Kör om regler** i verktygsfältet under `/transactions` eller **Kör om regler på transaktioner** under `/admin` → *Kategoriseringsregler*.
   - I modalen kan du välja konto och datumintervall, kryssa i om även manuellt godkända transaktioner (`VERIFIED`/`MANUAL`) ska ingå, samt välja om AI-kategorisering ska köras på rader som saknar regelträff (`0 kr AI-kostnad när avbockad`). Splittade transaktioner och interna överföringar skyddas alltid.
@@ -121,7 +121,7 @@
 - **Extraordinära poster (`⚡ Extraordinär`):**
   - Markera engångshändelser med **⚡** + anteckning. De exkluderas automatiskt från ordinarie budgetutfall i `/budget` om du inte väljer *Inkl. extraordinära* eller *Endast extraordinära*.
 - **Kategoriseringsregler (`/admin` → *Kategoriseringsregler* — endast `FAMILY_ADMIN`):**
-  - Lista, sök, skapa, redigera, prioritera och radera regler inklusive kontextuella villkor (`account_id`, `min_amount`, `max_amount`, månadsmask och `always_review`).
+  - Lista, sök (mönster, kategori eller kontonamn), filtrera på konto (*Alla regler*, *Endast alla konton (generella)* eller ett specifikt konto), skapa, redigera, prioritera och radera regler inklusive kontextuella villkor (`account_id`, `min_amount`, `max_amount`, månadsmask och `always_review`). Kontobundna regler markeras med en blå `Konto: ...`-badge och prioriteras alltid före generella regler (`Alla konton`) med samma mönster.
   - **Parregler baserade på relativt belopp (`Parregel (största / lägre belopp)`):** Används när samma leverantör drar två belopp per månad/period (t.ex. `Fortum Markets AB` eller `Ellevio` för två bostäder). Välj *Kategori för största beloppet*, *Kategori för lägre beloppet* och *Tidsfönster (dagar)* (`0` = samma datum, `3` = inom ±3 dagar, max `14`). När exakt 2 matchande transaktioner med olika absolutbelopp hittas på samma konto inom tidsfönstret kategoriseras de automatiskt (0 AI-tokens). Om endast 1 eller fler än 2 rader matchar, eller om beloppen är exakt lika stora, faller transaktionerna vidare till övriga regler/AI/granskning.
 
 ## 7. Investeringar, Pension & Fullmakter (`/investments`, `/pension` & `/import`)
@@ -263,3 +263,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.37 | 2026-12-27 | Uppdaterade Avsnitt 3 & 5 (**v2.5.2**): automatisk kontomatchning på befintligt kontonamn (`display_name`) och gul dubblettvarning med 1-klicksväxling i *Steg B* (PC och mobil), samt möjlighet att permanent radera helt tomma konton (**Radera**) under *Konton & Saldon* (t.ex. efter batch-rollback). |
 | v1.38 | 2026-12-27 | Uppdaterade Avsnitt 6 (**v2.6.0**): ny 2-rads filterrad i `/transactions` med **Min/Max belopp (SEK)**, **Absolutbelopp (±)**, knappen **Nollställ** samt klickbar serverside-sortering på samtliga tabellkolumner (inkl. investeringsläge). |
 | v1.39 | 2026-12-30 | Uppdaterade Avsnitt 6 (**v2.7.0**): dokumenterade **Parregler baserade på relativt belopp** (`Parregel (största / lägre belopp)`, tidsfönster `0–14` dagar) i både `/admin` → *Kategoriseringsregler* och `/transactions` → **+ Skapa regel**. |
+| v1.40 | 2026-12-30 | Uppdaterade Avsnitt 6 (**v2.7.2**): dokumenterade kontobundna kategoriseringsregler (**Konto (valfritt)**, snabbvalet **Endast detta konto** i `/transactions` → **+ Skapa regel**, `Konto: ...`-badge & kontofilter i `/admin` → *Kategoriseringsregler*, samt att kontospecifika regler prioriteras före generella). |
