@@ -8,6 +8,7 @@ use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Services\Accounts\AccountService;
 use MinEkonomi\Services\Budget\BudgetAndForecastEngine;
+use MinEkonomi\Services\Investments\CorporateActionEngine;
 use MinEkonomi\Services\Investments\PortfolioOverviewService;
 use PDO;
 use Throwable;
@@ -532,28 +533,46 @@ final class DashboardAnalyticsService
         $netWorth = [];
 
         $accountMeta = [];
+        $liquidAccountIds = [];
+        $invPortfolioAccountIds = [];
+        $pensionPortfolioAccountIds = [];
+
         foreach ($accounts as $acc) {
             if (empty($acc['include_in_net_worth'])) {
                 continue;
             }
-            $accountMeta[(int) $acc['id']] = [
-                'category' => (string) $acc['account_category'],
-                'current'  => DecimalMath::normalize((string) ($acc['current_balance_sek'] ?? '0.00'), 2),
-                'source'   => (string) ($acc['balance_source'] ?? 'OPENING'),
+            $aid = (int) $acc['id'];
+            $cat = (string) $acc['account_category'];
+            $src = (string) ($acc['balance_source'] ?? 'OPENING');
+            $accountMeta[$aid] = [
+                'category'             => $cat,
+                'current'              => DecimalMath::normalize((string) ($acc['current_balance_sek'] ?? '0.00'), 2),
+                'source'               => $src,
+                'opening_balance_sek'  => DecimalMath::normalize((string) ($acc['opening_balance_sek'] ?? '0.00'), 2),
+                'opening_balance_date' => isset($acc['opening_balance_date']) && $acc['opening_balance_date'] !== null && $acc['opening_balance_date'] !== ''
+                    ? (string) $acc['opening_balance_date']
+                    : null,
             ];
+            if ($cat === 'LIQUID_BANK' || $cat === 'CREDIT_CARD') {
+                $liquidAccountIds[] = $aid;
+            } elseif ($cat === 'INVESTMENT' && $src === 'PORTFOLIO') {
+                $invPortfolioAccountIds[] = $aid;
+            } elseif ($cat === 'PENSION' && $src === 'PORTFOLIO') {
+                $pensionPortfolioAccountIds[] = $aid;
+            }
         }
 
-        // Ladda samtliga saldosnapshots t.o.m. årets slut
+        // Ladda samtliga saldosnapshots (inkl. ev. framtida ankar-snapshot för bakåtrekonstruktion av bankkonton)
         $snapsByAccount = [];
         try {
             $stmt = $this->pdo->prepare(
                 'SELECT account_id, snapshot_date, balance_sek
                  FROM account_balance_snapshots
-                 WHERE family_id = :fid AND snapshot_date <= :end_dt
+                 WHERE family_id = :fid
                  ORDER BY snapshot_date ASC, id ASC'
             );
-            $stmt->execute([':fid' => $familyId, ':end_dt' => sprintf('%04d-12-31', $year)]);
-            foreach ($stmt->fetchAll() as $r) {
+            $stmt->execute([':fid' => $familyId]);
+            foreach ($stmt->fetchAll() ?: [] as $r) {
                 $aid = (int) $r['account_id'];
                 if (!isset($accountMeta[$aid])) {
                     continue;
@@ -571,29 +590,103 @@ final class DashboardAnalyticsService
             $snapsByAccount = [];
         }
 
-        // Ladda ev. historiska portföljsnapshots
-        $invPerfByMonth = [];
-        try {
-            $pStmt = $this->pdo->prepare(
-                'SELECT snapshot_date, total_value_sek
-                 FROM investment_performance_snapshots
-                 WHERE family_id = :fid AND account_id IS NULL AND snapshot_date <= :end_dt
-                 ORDER BY snapshot_date ASC, id ASC'
-            );
-            $pStmt->execute([':fid' => $familyId, ':end_dt' => sprintf('%04d-12-31', $year)]);
-            foreach ($pStmt->fetchAll() as $r) {
-                $ym = substr((string) $r['snapshot_date'], 0, 7);
-                $invPerfByMonth[$ym] = DecimalMath::normalize((string) $r['total_value_sek'], 2);
+        // Ladda banktransaktioner för aktiva LIQUID_BANK/CREDIT_CARD-konton (för fallback & bakåtrekonstruktion)
+        $bankTxByAccount = [];
+        if ($liquidAccountIds !== [] && CorporateActionEngine::hasTable($this->pdo, 'bank_transactions')) {
+            try {
+                $phLiq = implode(',', array_fill(0, count($liquidAccountIds), '?'));
+                $hasRunning = CorporateActionEngine::hasColumn($this->pdo, 'bank_transactions', 'running_balance_sek');
+                $runCol = $hasRunning ? 'running_balance_sek' : 'NULL AS running_balance_sek';
+                $txStmt = $this->pdo->prepare(
+                    "SELECT account_id, booking_date, amount_sek, {$runCol}
+                     FROM bank_transactions
+                     WHERE family_id = ? AND account_id IN ({$phLiq})
+                     ORDER BY booking_date ASC, intra_day_seq ASC, id ASC"
+                );
+                $txStmt->execute(array_merge([$familyId], $liquidAccountIds));
+                foreach ($txStmt->fetchAll() ?: [] as $tr) {
+                    $aid = (int) $tr['account_id'];
+                    $bankTxByAccount[$aid][] = [
+                        'date'    => (string) $tr['booking_date'],
+                        'amount'  => DecimalMath::normalize((string) ($tr['amount_sek'] ?? '0.00'), 2),
+                        'running' => ($tr['running_balance_sek'] !== null && $tr['running_balance_sek'] !== '')
+                            ? DecimalMath::normalize((string) $tr['running_balance_sek'], 2)
+                            : null,
+                    ];
+                }
+            } catch (Throwable) {
+                $bankTxByAccount = [];
             }
-        } catch (Throwable) {
-            $invPerfByMonth = [];
+        }
+
+        // Ladda historiska portföljsnapshots (stödjer produktionskolumnen total_market_value_sek samt äldre testschema)
+        $yearEnd = sprintf('%04d-12-31', $year);
+        $invPerfSeries = [];
+        $invPerfByAccount = [];
+        $penPerfByAccount = [];
+
+        if (CorporateActionEngine::hasTable($this->pdo, 'investment_performance_snapshots')) {
+            $valueCol = CorporateActionEngine::hasColumn($this->pdo, 'investment_performance_snapshots', 'total_market_value_sek')
+                ? 'total_market_value_sek'
+                : 'total_value_sek';
+
+            // 1. Familjetotal (account_id IS NULL, exkl. PENSION)
+            try {
+                $pStmt = $this->pdo->prepare(
+                    "SELECT snapshot_date, {$valueCol} AS market_value_sek
+                     FROM investment_performance_snapshots
+                     WHERE family_id = :fid AND account_id IS NULL AND snapshot_date <= :end_dt
+                     ORDER BY snapshot_date ASC, id ASC"
+                );
+                $pStmt->execute([':fid' => $familyId, ':end_dt' => $yearEnd]);
+                foreach ($pStmt->fetchAll() ?: [] as $r) {
+                    $invPerfSeries[] = [
+                        'date'  => (string) $r['snapshot_date'],
+                        'value' => DecimalMath::normalize((string) $r['market_value_sek'], 2),
+                    ];
+                }
+            } catch (Throwable) {
+                $invPerfSeries = [];
+            }
+
+            // 2. Per-konto portföljsnapshots (fallback för INVESTMENT & primärkälla för PENSION med PORTFOLIO)
+            $perAccIds = array_values(array_unique(array_merge(
+                $invPortfolioAccountIds,
+                $includePension ? $pensionPortfolioAccountIds : []
+            )));
+            if ($perAccIds !== []) {
+                try {
+                    $phAcc = implode(',', array_fill(0, count($perAccIds), '?'));
+                    $paStmt = $this->pdo->prepare(
+                        "SELECT account_id, snapshot_date, {$valueCol} AS market_value_sek
+                         FROM investment_performance_snapshots
+                         WHERE family_id = ? AND account_id IN ({$phAcc}) AND snapshot_date <= ?
+                         ORDER BY snapshot_date ASC, id ASC"
+                    );
+                    $paStmt->execute(array_merge([$familyId], $perAccIds, [$yearEnd]));
+                    $invSet = array_flip($invPortfolioAccountIds);
+                    foreach ($paStmt->fetchAll() ?: [] as $r) {
+                        $aid = (int) $r['account_id'];
+                        $entry = [
+                            'date'  => (string) $r['snapshot_date'],
+                            'value' => DecimalMath::normalize((string) $r['market_value_sek'], 2),
+                        ];
+                        if (isset($invSet[$aid])) {
+                            $invPerfByAccount[$aid][] = $entry;
+                        } else {
+                            $penPerfByAccount[$aid][] = $entry;
+                        }
+                    }
+                } catch (Throwable) {
+                    $invPerfByAccount = [];
+                    $penPerfByAccount = [];
+                }
+            }
         }
 
         $maxMonth = max(1, $ytdMonth > 0 ? $ytdMonth : 12);
-        $lastInvTotal = '0.00';
 
         for ($m = 1; $m <= $maxMonth; $m++) {
-            $ym = sprintf('%04d-%02d', $year, $m);
             $monthEnd = sprintf('%04d-%02d-%02d', $year, $m, (int) date('t', mktime(0, 0, 0, $m, 1, $year)));
             $labels[] = self::MONTH_LABELS_SV[$m];
 
@@ -612,16 +705,28 @@ final class DashboardAnalyticsService
                 $re = '0.00';
 
                 foreach ($accountMeta as $aid => $meta) {
-                    $balAtEnd = null;
-                    foreach ($snapsByAccount[$aid] ?? [] as $sn) {
-                        if ($sn['date'] <= $monthEnd) {
-                            $balAtEnd = $sn['balance'];
+                    $cat = $meta['category'];
+                    $balAtEnd = $this->resolveAccountBalanceAtDate(
+                        $meta,
+                        $snapsByAccount[$aid] ?? [],
+                        $bankTxByAccount[$aid] ?? [],
+                        $monthEnd
+                    );
+
+                    if ($cat === 'PENSION' && $meta['source'] === 'PORTFOLIO') {
+                        if ($includePension) {
+                            $pVal = $this->latestValueUpToDate($penPerfByAccount[$aid] ?? [], $monthEnd);
+                            if ($pVal !== null) {
+                                $pen = DecimalMath::add($pen, $pVal, 2);
+                            }
                         }
+                        continue;
                     }
+
                     if ($balAtEnd === null) {
                         continue;
                     }
-                    match ($meta['category']) {
+                    match ($cat) {
                         'LIQUID_BANK', 'CREDIT_CARD' => $liq = DecimalMath::add($liq, $balAtEnd, 2),
                         'INVESTMENT'                 => $invFromSnaps = DecimalMath::add($invFromSnaps, $balAtEnd, 2),
                         'PENSION'                    => $pen = DecimalMath::add($pen, $balAtEnd, 2),
@@ -631,13 +736,24 @@ final class DashboardAnalyticsService
                     };
                 }
 
-                if (isset($invPerfByMonth[$ym])) {
-                    $lastInvTotal = $invPerfByMonth[$ym];
-                    $inv = $lastInvTotal;
-                } elseif (DecimalMath::compare($invFromSnaps, '0', 2) > 0) {
+                // Investeringar: (1) familjetotal <= månadsslut (forward-fill), (2) summa per INVESTMENT-konto, (3) icke-PORTFOLIO saldosnapshot
+                $inv = $this->latestValueUpToDate($invPerfSeries, $monthEnd);
+                if ($inv === null && $invPerfByAccount !== []) {
+                    $sumAccInv = '0.00';
+                    $hasAnyAccInv = false;
+                    foreach ($invPerfByAccount as $series) {
+                        $val = $this->latestValueUpToDate($series, $monthEnd);
+                        if ($val !== null) {
+                            $sumAccInv = DecimalMath::add($sumAccInv, $val, 2);
+                            $hasAnyAccInv = true;
+                        }
+                    }
+                    if ($hasAnyAccInv) {
+                        $inv = $sumAccInv;
+                    }
+                }
+                if ($inv === null) {
                     $inv = $invFromSnaps;
-                } else {
-                    $inv = $lastInvTotal;
                 }
 
                 $nw = DecimalMath::add(DecimalMath::add($liq, $inv, 2), $rec, 2);
@@ -664,6 +780,109 @@ final class DashboardAnalyticsService
             'real_estate_debt' => $realEstateDebt,
             'net_worth'        => $netWorth,
         ];
+    }
+
+    /**
+     * Hämtar senaste värdet med date <= $targetDate (deterministisk forward-fill över månad/år).
+     *
+     * @param list<array{date: string, value: string}> $series
+     */
+    private function latestValueUpToDate(array $series, string $targetDate): ?string
+    {
+        $best = null;
+        foreach ($series as $pt) {
+            if ($pt['date'] <= $targetDate) {
+                $best = $pt['value'];
+            } else {
+                break;
+            }
+        }
+        return $best;
+    }
+
+    /**
+     * Beräknar ett kontos saldo per $monthEnd deterministiskt:
+     * 1) Senaste account_balance_snapshots <= $monthEnd (forward-fill)
+     * 2) (Bank/kreditkort) Senaste bank_transactions.running_balance_sek <= $monthEnd
+     * 3) (Bank/kreditkort) Bakåtrekonstruktion från tidigaste ankar-snapshot > $monthEnd minus mellantransaktioner
+     * 4) (Bank/kreditkort) opening_balance_sek + SUM(amount_sek <= $monthEnd) om transaktioner/öppningsdatum finns
+     * 5) (Övriga) opening_balance_sek om skilt från 0 och öppningsdatum <= $monthEnd (eller saknas)
+     *
+     * @param array{category: string, current: string, source: string, opening_balance_sek: string, opening_balance_date: ?string} $meta
+     * @param list<array{date: string, balance: string}> $snaps
+     * @param list<array{date: string, amount: string, running: ?string}> $txs
+     */
+    private function resolveAccountBalanceAtDate(array $meta, array $snaps, array $txs, string $monthEnd): ?string
+    {
+        // 1. Senaste saldosnapshot <= månadsslut (forward-fill)
+        $balAtEnd = null;
+        $firstFutureAnchor = null;
+        foreach ($snaps as $sn) {
+            if ($sn['date'] <= $monthEnd) {
+                $balAtEnd = $sn['balance'];
+            } elseif ($firstFutureAnchor === null) {
+                $firstFutureAnchor = $sn;
+                break;
+            }
+        }
+        if ($balAtEnd !== null) {
+            return $balAtEnd;
+        }
+
+        $cat = $meta['category'];
+        if ($cat === 'LIQUID_BANK' || $cat === 'CREDIT_CARD') {
+            // 2. Senaste löpande saldo (running_balance_sek) <= månadsslut
+            $lastRunning = null;
+            $hasTxUpToEnd = false;
+            $txSumUpToEnd = '0.00';
+            foreach ($txs as $tx) {
+                if ($tx['date'] <= $monthEnd) {
+                    $hasTxUpToEnd = true;
+                    $txSumUpToEnd = DecimalMath::add($txSumUpToEnd, $tx['amount'], 2);
+                    if ($tx['running'] !== null) {
+                        $lastRunning = $tx['running'];
+                    }
+                } else {
+                    break;
+                }
+            }
+            if ($lastRunning !== null) {
+                return $lastRunning;
+            }
+
+            // 3. Bakåtrekonstruktion från tidigaste ankar-snapshot efter månadsslut
+            if ($firstFutureAnchor !== null && $txs !== []) {
+                $anchorDate = $firstFutureAnchor['date'];
+                $betweenSum = '0.00';
+                $hasBetweenOrBefore = $hasTxUpToEnd;
+                foreach ($txs as $tx) {
+                    if ($tx['date'] > $monthEnd && $tx['date'] <= $anchorDate) {
+                        $betweenSum = DecimalMath::add($betweenSum, $tx['amount'], 2);
+                        $hasBetweenOrBefore = true;
+                    }
+                }
+                if ($hasBetweenOrBefore) {
+                    return DecimalMath::sub($firstFutureAnchor['balance'], $betweenSum, 2);
+                }
+            }
+
+            // 4. Öppningssaldo + ackumulerade transaktioner <= månadsslut
+            if ($hasTxUpToEnd || ($meta['opening_balance_date'] !== null && $meta['opening_balance_date'] <= $monthEnd)) {
+                return DecimalMath::add($meta['opening_balance_sek'], $txSumUpToEnd, 2);
+            }
+
+            return null;
+        }
+
+        // 5. Övriga kontoklasser: öppningssaldo om skilt från 0 och giltigt per månadsslut
+        if (
+            DecimalMath::compare($meta['opening_balance_sek'], '0.00', 2) !== 0
+            && ($meta['opening_balance_date'] === null || $meta['opening_balance_date'] <= $monthEnd)
+        ) {
+            return $meta['opening_balance_sek'];
+        }
+
+        return null;
     }
 
     /**

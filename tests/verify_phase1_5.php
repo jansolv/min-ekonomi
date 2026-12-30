@@ -330,6 +330,92 @@ $assert(
     'AiUsageService: FAMILY_MEMBER ser enbart sin egen AI-användning (1 anrop)'
 );
 
+// -----------------------------------------------------------------------------
+// 5. Regressionskontroller v2.9.5: Likviditet & Nettoförmögenhet (Jan–Dec)
+//    - Läser total_market_value_sek (ej obefintliga total_value_sek)
+//    - Cross-year forward-fill för investment_performance_snapshots & account_balance_snapshots
+//    - bank_transactions running_balance_sek + bakåtrekonstruktion från Dec-snapshot
+//    - 0 dubbla :param i DashboardAnalyticsService
+// -----------------------------------------------------------------------------
+$nwPdo = createPhase15TestDb();
+$nwPdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'Kurvfamiljen', 'kurva')");
+$nwPdo->exec("INSERT INTO users (id, email, display_name) VALUES (1, 'admin@kurva.local', 'Admin')");
+$nwPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, opening_balance_sek, include_in_net_worth, is_active) VALUES
+    (10, 1, 'LIQUID_BANK', 'Skandia', 'Allkonto', '0.00', 1, 1),
+    (11, 1, 'LIQUID_BANK', 'Skandia', 'Sparkonto', '0.00', 1, 1),
+    (12, 1, 'CREDIT_CARD', 'Skandia', 'Kreditkort', '0.00', 1, 1),
+    (13, 1, 'INVESTMENT', 'Avanza', 'Avanza ISK', '0.00', 1, 1),
+    (14, 1, 'LIABILITY', 'SBAB', 'Bolån', '0.00', 1, 1)");
+// Konto 10: endast Dec-snapshot, men har bank_transactions med running_balance_sek i jan/jun
+// Konto 11: snapshot jan (50 000) & jul (60 000) -> forward-fill feb-jun och aug-nov
+// Konto 12: kreditkort, endast Dec-snapshot (-5 000), köp i apr (-2 000) -> bakåtrekonstruktion jan-mar = -3 000, apr-nov = -5 000
+// Konto 14: bolån snapshot dec 2025 (-1 000 000) -> forward-fill hela 2026
+$nwPdo->exec("INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source) VALUES
+    (1, 10, '2026-12-20', '40000.00', 'MANUAL'),
+    (1, 11, '2026-01-31', '50000.00', 'MANUAL'),
+    (1, 11, '2026-07-31', '60000.00', 'MANUAL'),
+    (1, 12, '2026-12-20', '-5000.00', 'MANUAL'),
+    (1, 14, '2025-12-30', '-1000000.00', 'MANUAL')");
+$nwPdo->exec("INSERT INTO bank_transactions (family_id, account_id, booking_date, description_clean, amount_sek, running_balance_sek, intra_day_seq, row_hash, review_status) VALUES
+    (1, 10, '2026-01-25', 'Lön jan', '25000.00', '25000.00', 1, 'nw1', 'APPROVED'),
+    (1, 10, '2026-06-25', 'Lön jun', '5000.00', '30000.00', 1, 'nw2', 'APPROVED'),
+    (1, 12, '2026-04-10', 'Kortköp', '-2000.00', NULL, 1, 'nw3', 'APPROVED')");
+// Portfölj i produktionsschemat (total_market_value_sek) inkl. föregående år (2025-12-30) -> forward-fill i jan–maj & jul–nov
+$nwPdo->exec("INSERT INTO investment_performance_snapshots (family_id, account_id, snapshot_date, total_market_value_sek, twr_index) VALUES
+    (1, NULL, '2025-12-30', '200000.00', '100.000000'),
+    (1, NULL, '2026-06-30', '250000.00', '125.000000'),
+    (1, NULL, '2026-12-29', '300000.00', '150.000000')");
+$nwPdo->exec("INSERT INTO family_assets (id, family_id, isin, ticker, name, asset_type, currency, is_active) VALUES
+    (1, 1, 'SE0000108656', 'ERIC-B', 'Ericsson B', 'STOCK', 'SEK', 1)");
+$nwPdo->exec("INSERT INTO position_snapshots (family_id, account_id, family_asset_id, snapshot_date, quantity, avg_cost_sek, market_price_native, market_value_sek) VALUES
+    (1, 13, 1, '2026-12-29', '3000.000000', '80.000000', '100.000000', '300000.00')");
+
+$nwDash = new DashboardAnalyticsService($nwPdo);
+$nwOv = $nwDash->getOverview(1, ['year' => 2026, 'period_mode' => 'FULL_YEAR', 'as_of_month' => 12, 'include_real_estate' => 1]);
+$nwS = $nwOv['charts']['net_worth_series'];
+
+$assert(
+    count($nwS['labels']) === 12
+    && $nwS['investments'][0] === 200000.0
+    && $nwS['investments'][4] === 200000.0
+    && $nwS['investments'][5] === 250000.0
+    && $nwS['investments'][10] === 250000.0
+    && $nwS['investments'][11] === 300000.0,
+    'net_worth_series.investments läser total_market_value_sek med cross-year forward-fill Jan–Dec (aldrig 0 kr)'
+);
+$assert(
+    $nwS['liquidity'][0] === 72000.0 // 25k (running) + 50k (snap) - 3k (bakåt från Dec)
+    && $nwS['liquidity'][3] === 70000.0 // 25k + 50k - 5k
+    && $nwS['liquidity'][5] === 75000.0 // 30k (running jun) + 50k - 5k
+    && $nwS['liquidity'][6] === 85000.0 // 30k + 60k (snap jul) - 5k
+    && $nwS['liquidity'][11] === 95000.0, // 40k (snap dec) + 60k (snap jul) - 5k (kreditkort dec) = 95k
+    'net_worth_series.liquidity kombinerar snapshots, forward-fill, running_balance_sek & bakåtrekonstruktion'
+);
+$allNwMatch = true;
+for ($i = 0; $i < 12; $i++) {
+    $expected = round($nwS['liquidity'][$i] + $nwS['investments'][$i] + $nwS['real_estate_debt'][$i], 2);
+    if (abs($nwS['net_worth'][$i] - $expected) > 0.01) {
+        $allNwMatch = false;
+    }
+}
+$assert($allNwMatch, 'net_worth[m] === liquidity[m] + investments[m] + real_estate_debt[m] för alla 12 månader');
+
+// Statisk kontroll: 0 dubbla :param i DashboardAnalyticsService.php
+$dashSrc = (string) file_get_contents(dirname(__DIR__) . '/src/Services/Dashboard/DashboardAnalyticsService.php');
+$dashDupParams = [];
+if (preg_match_all("/->prepare\\s*\\(\\s*(['\"])((?:\\\\.|(?!\\1).)*)\\1/s", $dashSrc, $dm, PREG_SET_ORDER)) {
+    foreach ($dm as $m) {
+        if (preg_match_all('/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)\b/', $m[2], $pm)) {
+            foreach (array_count_values($pm[1]) as $pName => $cnt) {
+                if ($cnt > 1) {
+                    $dashDupParams[] = ':' . $pName;
+                }
+            }
+        }
+    }
+}
+$assert($dashDupParams === [], 'DashboardAnalyticsService.php saknar dubbla :param-platshållare i PDO-frågor');
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.5 (v1.0.0): {$passed} godkända, {$failed} misslyckade.\n";
@@ -406,7 +492,7 @@ function createPhase15TestDb(): PDO
     $pdo->exec("CREATE TABLE transaction_type_mappings (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, scope_key TEXT NOT NULL, institution TEXT NOT NULL DEFAULT 'AVANZA', broker_type_raw TEXT NOT NULL, canonical_behavior_code TEXT NOT NULL, affects_quantity INTEGER NOT NULL DEFAULT 0, affects_cost_basis INTEGER NOT NULL DEFAULT 0, affects_cash INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)");
     $pdo->exec("CREATE TABLE investment_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, import_batch_id INTEGER NULL, family_asset_id INTEGER NULL, transaction_date TEXT NOT NULL, settlement_date TEXT NULL, broker_type_raw TEXT NOT NULL, canonical_behavior_code TEXT NOT NULL, quantity TEXT NOT NULL DEFAULT '0', price_native TEXT NULL, amount_native TEXT NULL, amount_sek TEXT NOT NULL DEFAULT '0', fee_sek TEXT NOT NULL DEFAULT '0', tax_sek TEXT NOT NULL DEFAULT '0', fx_rate TEXT NOT NULL DEFAULT '1', currency TEXT NOT NULL DEFAULT 'SEK', intra_day_seq INTEGER NOT NULL DEFAULT 1, is_quarantined INTEGER NOT NULL DEFAULT 0)");
     $pdo->exec("CREATE TABLE position_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, family_asset_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, quantity TEXT NOT NULL, avg_cost_sek TEXT NOT NULL, market_price_native TEXT NOT NULL DEFAULT '0', fx_rate TEXT NOT NULL DEFAULT '1.000000', market_value_sek TEXT NOT NULL, unrealized_pnl_sek TEXT NOT NULL DEFAULT '0')");
-    $pdo->exec("CREATE TABLE investment_performance_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NULL, snapshot_date TEXT NOT NULL, total_value_sek TEXT NOT NULL, twr_index TEXT NOT NULL DEFAULT '100.0000')");
+    $pdo->exec("CREATE TABLE investment_performance_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NULL, snapshot_date TEXT NOT NULL, total_market_value_sek TEXT NOT NULL DEFAULT '0.00', total_cost_basis_sek TEXT NOT NULL DEFAULT '0.00', net_deposits_sek TEXT NOT NULL DEFAULT '0.00', realized_pnl_sek TEXT NOT NULL DEFAULT '0.00', unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00', dividends_sek TEXT NOT NULL DEFAULT '0.00', fees_sek TEXT NOT NULL DEFAULT '0.00', taxes_sek TEXT NOT NULL DEFAULT '0.00', twr_index TEXT NOT NULL DEFAULT '100.000000')");
     $pdo->exec("CREATE TABLE global_assets (id INTEGER PRIMARY KEY AUTOINCREMENT, isin TEXT NULL, ticker TEXT NULL, currency TEXT NOT NULL DEFAULT 'SEK')");
     $pdo->exec("CREATE TABLE daily_prices (id INTEGER PRIMARY KEY AUTOINCREMENT, global_asset_id INTEGER NOT NULL, price_date TEXT NOT NULL, close_price TEXT NOT NULL, currency TEXT NOT NULL DEFAULT 'SEK', source TEXT NOT NULL)");
     $pdo->exec("CREATE TABLE ai_usage_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NULL, workflow_type TEXT NOT NULL, model_name TEXT NULL, model_mode TEXT NULL, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, cost_usd TEXT NOT NULL, cost_sek TEXT NOT NULL, fx_usd_sek TEXT NOT NULL, latency_ms INTEGER NULL, status TEXT NOT NULL DEFAULT 'SUCCESS', error_code TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
