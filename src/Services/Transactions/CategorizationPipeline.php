@@ -28,11 +28,47 @@ final class CategorizationPipeline
 
     private PDO $pdo;
     private ?MindStudioClient $aiClient;
+    private ?bool $pairColumnsSupported = null;
 
     public function __construct(?PDO $pdo = null, ?MindStudioClient $aiClient = null)
     {
         $this->pdo = $pdo ?? Database::connection();
         $this->aiClient = $aiClient;
+    }
+
+    /**
+     * Kontrollerar om categorization_rules har parregelskolumnerna (bakåtkompatibelt mot äldre scheman/tester).
+     */
+    private function hasPairColumns(): bool
+    {
+        if ($this->pairColumnsSupported !== null) {
+            return $this->pairColumnsSupported;
+        }
+
+        try {
+            $driver = strtolower((string) $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME));
+            if ($driver === 'sqlite') {
+                $stmt = $this->pdo->query('PRAGMA table_info(categorization_rules)');
+                if ($stmt !== false) {
+                    foreach ($stmt->fetchAll() as $col) {
+                        if (($col['name'] ?? '') === 'rule_mode') {
+                            return $this->pairColumnsSupported = true;
+                        }
+                    }
+                }
+                return $this->pairColumnsSupported = false;
+            }
+
+            $stmt = $this->pdo->query(
+                "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
+                 WHERE TABLE_SCHEMA = DATABASE()
+                   AND TABLE_NAME = 'categorization_rules'
+                   AND COLUMN_NAME = 'rule_mode'"
+            );
+            return $this->pairColumnsSupported = ($stmt !== false && (int) $stmt->fetchColumn() > 0);
+        } catch (\Throwable) {
+            return $this->pairColumnsSupported = false;
+        }
     }
 
     /**
@@ -63,11 +99,16 @@ final class CategorizationPipeline
         }
 
         $rules = $this->loadActiveRules($familyId);
+        $pairRules = [];
         $staticRules = [];
         $contextualRules = [];
         $alwaysReviewPatterns = [];
 
         foreach ($rules as $rule) {
+            if ($this->isPairRule($rule)) {
+                $pairRules[] = $rule;
+                continue;
+            }
             if ((int) $rule['always_review'] === 1) {
                 $alwaysReviewPatterns[] = $rule;
             }
@@ -93,9 +134,49 @@ final class CategorizationPipeline
         $contextMatched = 0;
         $aiCandidates = [];
         $ambiguousStaticHits = [];
+        $handledPairIds = [];
+
+        // Steg 2a: Kontextuella parregler (PAIR_BY_AMOUNT, 0 AI-tokens)
+        if ($pairRules !== []) {
+            $maxWindow = 0;
+            foreach ($pairRules as $pr) {
+                $maxWindow = max($maxWindow, min(RuleService::MAX_PAIR_WINDOW_DAYS, max(0, (int) ($pr['pair_window_days'] ?? 0))));
+            }
+            $candidateIdSet = [];
+            foreach ($transactions as $t) {
+                $candidateIdSet[(int) $t['id']] = true;
+            }
+            $peerPool = $this->loadPairPeerPoolForRun($familyId, $transactions, $candidateIdSet, $maxWindow);
+            $pairAssignments = $this->resolvePairMatchesInPool($peerPool, $pairRules);
+
+            foreach ($pairAssignments as $txId => $assign) {
+                $partnerId = (int) $assign['partner_tx_id'];
+                // Applicera bara par där minst en av transaktionerna ingår i denna körning
+                if (!isset($candidateIdSet[$txId]) && !isset($candidateIdSet[$partnerId])) {
+                    continue;
+                }
+                $rule = $assign['rule'];
+                $isAlwaysReview = (int) $rule['always_review'] === 1;
+                $updateTx->execute([
+                    ':cid' => (int) $assign['category_id'],
+                    ':src' => $isAlwaysReview ? 'AI_PENDING' : 'AUTO_RULE',
+                    ':rev' => $isAlwaysReview ? 'NEEDS_REVIEW' : 'APPROVED',
+                    ':id'  => $txId,
+                    ':fid' => $familyId,
+                ]);
+                $bumpHit->execute([':id' => (int) $rule['id'], ':fid' => $familyId]);
+                $handledPairIds[$txId] = true;
+                if (isset($candidateIdSet[$txId])) {
+                    $contextMatched++;
+                }
+            }
+        }
 
         foreach ($transactions as $tx) {
             $txId = (int) $tx['id'];
+            if (isset($handledPairIds[$txId])) {
+                continue;
+            }
 
             // Steg 1: Statiska textregler
             $staticMatch = $this->findFirstMatchingRule($tx, $staticRules);
@@ -283,29 +364,43 @@ final class CategorizationPipeline
 
         $isSingleRuleMode = $ruleId !== null;
         if ($isSingleRuleMode) {
+            $selectCols = $this->hasPairColumns()
+                ? 'id, priority, match_type, pattern, rule_mode, account_id, min_amount, max_amount,
+                   month_mask, target_category_id, secondary_category_id, pair_window_days, always_review'
+                : 'id, priority, match_type, pattern, account_id, min_amount, max_amount,
+                   month_mask, target_category_id, always_review';
             $rStmt = $this->pdo->prepare(
-                'SELECT id, priority, match_type, pattern, account_id, min_amount, max_amount,
-                        month_mask, target_category_id, always_review
+                "SELECT {$selectCols}
                  FROM categorization_rules
                  WHERE family_id = :fid AND id = :rid AND is_active = 1
-                 LIMIT 1'
+                 LIMIT 1"
             );
             $rStmt->execute([':fid' => $familyId, ':rid' => $ruleId]);
             $singleRule = $rStmt->fetch();
             if (!is_array($singleRule)) {
                 throw new InvalidArgumentException('Vald kategoriseringsregel hittades inte eller är inaktiv.');
             }
-            $rules = [$singleRule];
+            $rules = [$this->normalizeRuleRow($singleRule)];
             $alwaysReviewPatterns = array_values(array_filter(
                 $this->loadActiveRules($familyId),
-                static fn (array $r): bool => (int) $r['always_review'] === 1
+                fn (array $r): bool => (int) $r['always_review'] === 1 && !$this->isPairRule($r)
             ));
         } else {
             $rules = $this->loadActiveRules($familyId);
             $alwaysReviewPatterns = array_values(array_filter(
                 $rules,
-                static fn (array $r): bool => (int) $r['always_review'] === 1
+                fn (array $r): bool => (int) $r['always_review'] === 1 && !$this->isPairRule($r)
             ));
+        }
+
+        $pairRules = [];
+        $singleRules = [];
+        foreach ($rules as $r) {
+            if ($this->isPairRule($r)) {
+                $pairRules[] = $r;
+            } else {
+                $singleRules[] = $r;
+            }
         }
 
         $transactions = $this->loadReprocessCandidateTransactions($familyId, $accountId, $dateFrom, $dateTo);
@@ -323,9 +418,9 @@ final class CategorizationPipeline
         $ruleUpdates = [];
         $unmatchedResets = [];
         $aiCandidates = [];
+        $eligibleTxs = [];
 
         foreach ($transactions as $tx) {
-            $txId = (int) $tx['id'];
             $source = (string) ($tx['categorization_source'] ?? 'UNASSIGNED');
             $reviewStatus = (string) ($tx['review_status'] ?? 'NEEDS_REVIEW');
 
@@ -349,12 +444,63 @@ final class CategorizationPipeline
                 continue;
             }
 
+            $eligibleTxs[] = $tx;
+        }
+
+        $pairAssignments = [];
+        if ($pairRules !== [] && $eligibleTxs !== []) {
+            if ($dateFrom === null && $dateTo === null) {
+                $peerPool = $eligibleTxs;
+            } else {
+                $maxWindow = 0;
+                foreach ($pairRules as $pr) {
+                    $maxWindow = max($maxWindow, min(RuleService::MAX_PAIR_WINDOW_DAYS, max(0, (int) ($pr['pair_window_days'] ?? 0))));
+                }
+                $extFrom = $dateFrom !== null ? $this->shiftIsoDate($dateFrom, -$maxWindow) : null;
+                $extTo = $dateTo !== null ? $this->shiftIsoDate($dateTo, $maxWindow) : null;
+                $extTxs = $this->loadReprocessCandidateTransactions($familyId, $accountId, $extFrom, $extTo);
+                $peerPool = [];
+                foreach ($extTxs as $etx) {
+                    $eSrc = (string) ($etx['categorization_source'] ?? 'UNASSIGNED');
+                    $eRev = (string) ($etx['review_status'] ?? 'NEEDS_REVIEW');
+                    if ((int) $etx['is_internal_transfer'] === 1 || $eSrc === 'TRANSFER') {
+                        continue;
+                    }
+                    if ((int) $etx['is_split'] === 1 || (int) ($etx['has_splits'] ?? 0) === 1) {
+                        continue;
+                    }
+                    $eLocked = ($eSrc === 'MANUAL')
+                        || ($eSrc === 'AI_PENDING' && $eRev === 'APPROVED')
+                        || in_array($eRev, ['VERIFIED', 'MANUAL'], true);
+                    if ($eLocked && !$includeManual) {
+                        continue;
+                    }
+                    $peerPool[] = $etx;
+                }
+            }
+            $pairAssignments = $this->resolvePairMatchesInPool($peerPool, $pairRules);
+        }
+
+        foreach ($eligibleTxs as $tx) {
+            $txId = (int) $tx['id'];
+            $source = (string) ($tx['categorization_source'] ?? 'UNASSIGNED');
+            $reviewStatus = (string) ($tx['review_status'] ?? 'NEEDS_REVIEW');
+
             $scannedCount++;
-            $matchedRule = $this->findBestMatchingRuleForReprocess($tx, $rules);
+            $matchedRule = null;
+            $targetCatId = 0;
+            if (isset($pairAssignments[$txId])) {
+                $matchedRule = $pairAssignments[$txId]['rule'];
+                $targetCatId = (int) $pairAssignments[$txId]['category_id'];
+            } else {
+                $matchedRule = $this->findBestMatchingRuleForReprocess($tx, $singleRules);
+                if ($matchedRule !== null) {
+                    $targetCatId = (int) $matchedRule['target_category_id'];
+                }
+            }
             $currentCatId = $tx['category_id'] !== null ? (int) $tx['category_id'] : null;
 
             if ($matchedRule !== null) {
-                $targetCatId = (int) $matchedRule['target_category_id'];
                 $isAlwaysReview = (int) $matchedRule['always_review'] === 1;
                 $newSource = $isAlwaysReview ? 'AI_PENDING' : 'AUTO_RULE';
                 $newReview = $isAlwaysReview ? 'NEEDS_REVIEW' : 'APPROVED';
@@ -705,9 +851,19 @@ final class CategorizationPipeline
     /**
      * @param array<string, mixed> $rule
      */
+    private function isPairRule(array $rule): bool
+    {
+        return ($rule['rule_mode'] ?? 'SINGLE') === 'PAIR_BY_AMOUNT'
+            && !empty($rule['secondary_category_id']);
+    }
+
+    /**
+     * @param array<string, mixed> $rule
+     */
     private function isContextualRule(array $rule): bool
     {
-        return $rule['account_id'] !== null
+        return $this->isPairRule($rule)
+            || $rule['account_id'] !== null
             || $rule['min_amount'] !== null
             || $rule['max_amount'] !== null
             || $rule['month_mask'] !== null;
@@ -720,48 +876,285 @@ final class CategorizationPipeline
      */
     private function findFirstMatchingRule(array $tx, array $rules): ?array
     {
-        $desc = (string) ($tx['description_clean'] ?? '');
-        $txAccountId = (int) ($tx['account_id'] ?? 0);
-        $txAmount = DecimalMath::normalize((string) ($tx['amount_sek'] ?? '0.00'), 2);
-        $txAbsAmount = DecimalMath::abs($txAmount, 2);
-        $txMonth = (int) substr((string) ($tx['booking_date'] ?? '2026-01-01'), 5, 2);
-
         foreach ($rules as $rule) {
-            if (!$this->matchesPattern($desc, (string) $rule['match_type'], (string) $rule['pattern'])) {
+            if ($this->isPairRule($rule)) {
                 continue;
             }
-
-            if ($rule['account_id'] !== null && (int) $rule['account_id'] !== $txAccountId) {
-                continue;
+            if ($this->matchesRuleCriteria($tx, $rule)) {
+                return $rule;
             }
-
-            if ($rule['month_mask'] !== null && $txMonth >= 1 && $txMonth <= 12) {
-                $bit = 1 << ($txMonth - 1);
-                if (((int) $rule['month_mask'] & $bit) === 0) {
-                    continue;
-                }
-            }
-
-            if ($rule['min_amount'] !== null) {
-                $minAmt = DecimalMath::normalize((string) $rule['min_amount'], 2);
-                $cmpSubject = DecimalMath::compare($minAmt, '0', 2) < 0 ? $txAmount : $txAbsAmount;
-                if (DecimalMath::compare($cmpSubject, $minAmt, 2) < 0) {
-                    continue;
-                }
-            }
-
-            if ($rule['max_amount'] !== null) {
-                $maxAmt = DecimalMath::normalize((string) $rule['max_amount'], 2);
-                $cmpSubject = DecimalMath::compare($maxAmt, '0', 2) < 0 ? $txAmount : $txAbsAmount;
-                if (DecimalMath::compare($cmpSubject, $maxAmt, 2) > 0) {
-                    continue;
-                }
-            }
-
-            return $rule;
         }
 
         return null;
+    }
+
+    /**
+     * Gemensam basmatchning för textmönster, konto, månadsmask och beloppsspann.
+     *
+     * @param array<string, mixed> $tx
+     * @param array<string, mixed> $rule
+     */
+    private function matchesRuleCriteria(array $tx, array $rule): bool
+    {
+        $desc = (string) ($tx['description_clean'] ?? '');
+        if (!$this->matchesPattern($desc, (string) $rule['match_type'], (string) $rule['pattern'])) {
+            return false;
+        }
+
+        $txAccountId = (int) ($tx['account_id'] ?? 0);
+        if ($rule['account_id'] !== null && (int) $rule['account_id'] !== $txAccountId) {
+            return false;
+        }
+
+        $txMonth = (int) substr((string) ($tx['booking_date'] ?? '2026-01-01'), 5, 2);
+        if ($rule['month_mask'] !== null && $txMonth >= 1 && $txMonth <= 12) {
+            $bit = 1 << ($txMonth - 1);
+            if (((int) $rule['month_mask'] & $bit) === 0) {
+                return false;
+            }
+        }
+
+        $txAmount = DecimalMath::normalize((string) ($tx['amount_sek'] ?? '0.00'), 2);
+        $txAbsAmount = DecimalMath::abs($txAmount, 2);
+
+        if ($rule['min_amount'] !== null) {
+            $minAmt = DecimalMath::normalize((string) $rule['min_amount'], 2);
+            $cmpSubject = DecimalMath::compare($minAmt, '0', 2) < 0 ? $txAmount : $txAbsAmount;
+            if (DecimalMath::compare($cmpSubject, $minAmt, 2) < 0) {
+                return false;
+            }
+        }
+
+        if ($rule['max_amount'] !== null) {
+            $maxAmt = DecimalMath::normalize((string) $rule['max_amount'], 2);
+            $cmpSubject = DecimalMath::compare($maxAmt, '0', 2) < 0 ? $txAmount : $txAbsAmount;
+            if (DecimalMath::compare($cmpSubject, $maxAmt, 2) > 0) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Löser parregler (PAIR_BY_AMOUNT) deterministiskt i prioritetsordning över en transaktionspool.
+     * Kräver exakt 2 ömsesidigt matchande transaktioner på samma konto inom ±pair_window_days
+     * med strikt skilda absolutbelopp (DecimalMath).
+     *
+     * @param list<array<string, mixed>> $pool
+     * @param list<array<string, mixed>> $pairRules
+     * @return array<int, array{rule: array<string, mixed>, category_id: int, partner_tx_id: int}>
+     */
+    private function resolvePairMatchesInPool(array $pool, array $pairRules): array
+    {
+        $assignments = [];
+        $claimedIds = [];
+
+        foreach ($pairRules as $rule) {
+            $window = max(0, min(RuleService::MAX_PAIR_WINDOW_DAYS, (int) ($rule['pair_window_days'] ?? 0)));
+            $targetCatId = (int) $rule['target_category_id'];
+            $secondaryCatId = (int) ($rule['secondary_category_id'] ?? 0);
+            if ($secondaryCatId <= 0 || $secondaryCatId === $targetCatId) {
+                continue;
+            }
+
+            // Gruppera matchande, ännu ej parade transaktioner per konto
+            $buckets = [];
+            foreach ($pool as $tx) {
+                $txId = (int) $tx['id'];
+                if (isset($claimedIds[$txId])) {
+                    continue;
+                }
+                if (!$this->matchesRuleCriteria($tx, $rule)) {
+                    continue;
+                }
+                $acctId = (int) $tx['account_id'];
+                $buckets[$acctId][] = $tx;
+            }
+
+            foreach ($buckets as $bucket) {
+                if (count($bucket) < 2) {
+                    continue;
+                }
+
+                $dayMap = [];
+                foreach ($bucket as $row) {
+                    $dayMap[(int) $row['id']] = $this->dateToDayNumber((string) ($row['booking_date'] ?? ''));
+                }
+
+                foreach ($bucket as $tx) {
+                    $txId = (int) $tx['id'];
+                    if (isset($claimedIds[$txId]) || $dayMap[$txId] === null) {
+                        continue;
+                    }
+                    $dayTx = $dayMap[$txId];
+
+                    $neighbors = [];
+                    foreach ($bucket as $cand) {
+                        $candId = (int) $cand['id'];
+                        if (isset($claimedIds[$candId]) || $dayMap[$candId] === null) {
+                            continue;
+                        }
+                        if (abs($dayMap[$candId] - $dayTx) <= $window) {
+                            $neighbors[] = $cand;
+                        }
+                    }
+
+                    if (count($neighbors) !== 2) {
+                        continue;
+                    }
+
+                    $partner = ((int) $neighbors[0]['id'] === $txId) ? $neighbors[1] : $neighbors[0];
+                    $partnerId = (int) $partner['id'];
+                    $dayPartner = $dayMap[$partnerId];
+
+                    // Ömsesidig kontroll: partnern får inte heller ha någon tredje granne inom ±window
+                    $partnerNeighborsCount = 0;
+                    foreach ($bucket as $cand) {
+                        $candId = (int) $cand['id'];
+                        if (isset($claimedIds[$candId]) || $dayMap[$candId] === null) {
+                            continue;
+                        }
+                        if (abs($dayMap[$candId] - $dayPartner) <= $window) {
+                            $partnerNeighborsCount++;
+                        }
+                    }
+                    if ($partnerNeighborsCount !== 2) {
+                        continue;
+                    }
+
+                    $absTx = DecimalMath::abs(DecimalMath::normalize((string) ($tx['amount_sek'] ?? '0.00'), 2), 2);
+                    $absPartner = DecimalMath::abs(DecimalMath::normalize((string) ($partner['amount_sek'] ?? '0.00'), 2), 2);
+                    $cmp = DecimalMath::compare($absTx, $absPartner, 2);
+
+                    if ($cmp === 0) {
+                        // Lika absolutbelopp → kan inte avgöra störst/lägst, låt falla vidare
+                        continue;
+                    }
+
+                    if ($cmp > 0) {
+                        $txCat = $targetCatId;
+                        $partnerCat = $secondaryCatId;
+                    } else {
+                        $txCat = $secondaryCatId;
+                        $partnerCat = $targetCatId;
+                    }
+
+                    $claimedIds[$txId] = true;
+                    $claimedIds[$partnerId] = true;
+                    $assignments[$txId] = [
+                        'rule'          => $rule,
+                        'category_id'   => $txCat,
+                        'partner_tx_id' => $partnerId,
+                    ];
+                    $assignments[$partnerId] = [
+                        'rule'          => $rule,
+                        'category_id'   => $partnerCat,
+                        'partner_tx_id' => $txId,
+                    ];
+                }
+            }
+        }
+
+        return $assignments;
+    }
+
+    private function dateToDayNumber(string $isoDate): ?int
+    {
+        if (preg_match('/^\d{4}-\d{2}-\d{2}/', $isoDate, $m) !== 1) {
+            return null;
+        }
+        try {
+            $dt = new \DateTimeImmutable($m[0] . ' 00:00:00', new \DateTimeZone('UTC'));
+            return intdiv((int) $dt->format('U'), 86400);
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private function shiftIsoDate(string $isoDate, int $days): string
+    {
+        $dt = new \DateTimeImmutable($isoDate . ' 00:00:00', new \DateTimeZone('UTC'));
+        $mod = $days >= 0 ? "+{$days} days" : "{$days} days";
+        return $dt->modify($mod)->format('Y-m-d');
+    }
+
+    /**
+     * Hämtar kompatibla peer-transaktioner för parregler under runForTransactions().
+     *
+     * @param list<array<string, mixed>> $transactions
+     * @param array<int, true> $candidateIdSet
+     * @return list<array<string, mixed>>
+     */
+    private function loadPairPeerPoolForRun(
+        int $familyId,
+        array $transactions,
+        array $candidateIdSet,
+        int $maxWindow
+    ): array {
+        $accountIds = [];
+        $minDate = null;
+        $maxDate = null;
+
+        foreach ($transactions as $tx) {
+            $accountIds[(int) $tx['account_id']] = true;
+            $d = substr((string) ($tx['booking_date'] ?? ''), 0, 10);
+            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $d) === 1) {
+                if ($minDate === null || $d < $minDate) {
+                    $minDate = $d;
+                }
+                if ($maxDate === null || $d > $maxDate) {
+                    $maxDate = $d;
+                }
+            }
+        }
+
+        if ($accountIds === [] || $minDate === null || $maxDate === null) {
+            return $transactions;
+        }
+
+        $extFrom = $this->shiftIsoDate($minDate, -$maxWindow);
+        $extTo = $this->shiftIsoDate($maxDate, $maxWindow);
+        $acctList = array_keys($accountIds);
+        $ph = implode(',', array_fill(0, count($acctList), '?'));
+
+        $sql = "SELECT bt.id, bt.account_id, bt.booking_date, bt.description_clean, bt.amount_sek,
+                       bt.categorization_source, bt.review_status
+                FROM bank_transactions bt
+                WHERE bt.family_id = ?
+                  AND bt.account_id IN ({$ph})
+                  AND bt.booking_date >= ?
+                  AND bt.booking_date <= ?
+                  AND bt.is_internal_transfer = 0
+                  AND bt.categorization_source <> 'TRANSFER'
+                  AND bt.is_split = 0
+                  AND bt.review_status <> 'QUARANTINE'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM transaction_splits ts
+                      WHERE ts.family_id = bt.family_id AND ts.bank_transaction_id = bt.id
+                  )
+                ORDER BY bt.booking_date ASC, bt.id ASC";
+
+        $stmt = $this->pdo->prepare($sql);
+        $stmt->execute(array_merge([$familyId], $acctList, [$extFrom, $extTo]));
+        $rows = $stmt->fetchAll();
+
+        $pool = [];
+        foreach ($rows as $row) {
+            $id = (int) $row['id'];
+            if (isset($candidateIdSet[$id])) {
+                $pool[] = $row;
+                continue;
+            }
+            $src = (string) ($row['categorization_source'] ?? 'UNASSIGNED');
+            $rev = (string) ($row['review_status'] ?? 'NEEDS_REVIEW');
+            // Exkludera manuellt låsta och redan godkända rader som inte ingår i körningen
+            if (in_array($src, ['UNASSIGNED', 'AI_PENDING'], true) && $rev !== 'APPROVED' && $rev !== 'VERIFIED' && $rev !== 'MANUAL') {
+                $pool[] = $row;
+            }
+        }
+
+        return $pool;
     }
 
     private function matchesPattern(string $text, string $matchType, string $pattern): bool
@@ -977,19 +1370,37 @@ final class CategorizationPipeline
     }
 
     /**
+     * @param array<string, mixed> $r
+     * @return array<string, mixed>
+     */
+    private function normalizeRuleRow(array $r): array
+    {
+        $r['rule_mode'] = (string) ($r['rule_mode'] ?? 'SINGLE');
+        $r['secondary_category_id'] = isset($r['secondary_category_id']) && $r['secondary_category_id'] !== null
+            ? (int) $r['secondary_category_id']
+            : null;
+        $r['pair_window_days'] = (int) ($r['pair_window_days'] ?? 0);
+        return $r;
+    }
+
+    /**
      * @return list<array<string, mixed>>
      */
     private function loadActiveRules(int $familyId): array
     {
+        $selectCols = $this->hasPairColumns()
+            ? 'id, priority, match_type, pattern, rule_mode, account_id, min_amount, max_amount,
+               month_mask, target_category_id, secondary_category_id, pair_window_days, always_review'
+            : 'id, priority, match_type, pattern, account_id, min_amount, max_amount,
+               month_mask, target_category_id, always_review';
         $stmt = $this->pdo->prepare(
-            'SELECT id, priority, match_type, pattern, account_id, min_amount, max_amount,
-                    month_mask, target_category_id, always_review
+            "SELECT {$selectCols}
              FROM categorization_rules
              WHERE family_id = :fid AND is_active = 1
-             ORDER BY priority ASC, id ASC'
+             ORDER BY priority ASC, id ASC"
         );
         $stmt->execute([':fid' => $familyId]);
-        return $stmt->fetchAll();
+        return array_map(fn (array $r): array => $this->normalizeRuleRow($r), $stmt->fetchAll());
     }
 
     /**

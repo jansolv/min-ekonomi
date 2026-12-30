@@ -848,10 +848,18 @@ window.MinEkonomiTransactions = (() => {
 
       html += `
         <div id="rule-modal-backdrop" class="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
-          <div class="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div class="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
             <h3 class="text-base font-semibold text-slate-900">+ Skapa regel av transaktion</h3>
             <p class="mt-1 text-xs text-slate-500">Automatisera framtida importer (0 AI-tokens).</p>
             <form id="tx-create-rule-form" class="mt-4 space-y-3.5">
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Regeltyp</label>
+                <select id="rule-mode-input" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm focus:border-teal-600 focus:outline-none">
+                  <option value="SINGLE">Enkel regel</option>
+                  <option value="PAIR_BY_AMOUNT">Parregel (största / lägre belopp)</option>
+                </select>
+              </div>
+
               <div class="grid grid-cols-3 gap-3">
                 <div class="col-span-2">
                   <label class="block text-xs font-medium text-slate-600">Nyckelord / Mönster</label>
@@ -870,10 +878,25 @@ window.MinEkonomiTransactions = (() => {
               </div>
 
               <div>
-                <label class="block text-xs font-medium text-slate-600">Målkategori</label>
+                <label id="rule-primary-cat-label" class="block text-xs font-medium text-slate-600">Målkategori</label>
                 <select id="rule-category-input" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-600 focus:outline-none">
                   ${renderCategoryOptions(tx.category_id)}
                 </select>
+              </div>
+
+              <div id="rule-pair-fields" class="hidden grid grid-cols-3 gap-3 rounded-lg border border-teal-200 bg-teal-50/50 p-3">
+                <div class="col-span-2">
+                  <label class="block text-xs font-medium text-teal-900">Kategori för lägre beloppet</label>
+                  <select id="rule-secondary-category-input" class="mt-1 w-full rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 text-sm focus:border-teal-600 focus:outline-none">
+                    ${renderCategoryOptions(null)}
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-teal-900">Tidsfönster (dagar)</label>
+                  <input type="number" id="rule-pair-window-input" value="0" min="0" max="14"
+                    class="mt-1 w-full rounded-lg border border-teal-300 bg-white px-3 py-1.5 text-sm tabular-nums focus:border-teal-600 focus:outline-none">
+                </div>
+                <p class="col-span-3 text-[11px] text-teal-800">0 = samma datum, 3 = inom ±3 dagar. Om endast 1 eller fler än 2 rader matchar, eller om beloppen är lika stora, faller transaktionerna vidare.</p>
               </div>
 
               <div class="grid grid-cols-3 gap-3">
@@ -1307,14 +1330,48 @@ window.MinEkonomiTransactions = (() => {
       });
     });
 
+    document.getElementById('rule-mode-input')?.addEventListener('change', (e) => {
+      const isPair = e.target.value === 'PAIR_BY_AMOUNT';
+      const pairFields = document.getElementById('rule-pair-fields');
+      const primaryLabel = document.getElementById('rule-primary-cat-label');
+      const secSelect = document.getElementById('rule-secondary-category-input');
+      if (pairFields) pairFields.classList.toggle('hidden', !isPair);
+      if (primaryLabel) primaryLabel.textContent = isPair ? 'Kategori för största beloppet' : 'Målkategori';
+      if (secSelect) secSelect.required = isPair;
+    });
+
     document.getElementById('tx-create-rule-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       try {
         const applyExisting = Boolean(document.getElementById('rule-apply-existing-input')?.checked);
+        const ruleMode = document.getElementById('rule-mode-input')?.value || 'SINGLE';
+        const isPair = ruleMode === 'PAIR_BY_AMOUNT';
+        const targetCatId = Number(document.getElementById('rule-category-input')?.value || 0);
+        const secondaryCatId = isPair ? Number(document.getElementById('rule-secondary-category-input')?.value || 0) : null;
+        const pairWindowDays = isPair ? Number(document.getElementById('rule-pair-window-input')?.value || 0) : 0;
+
+        if (isPair) {
+          if (!secondaryCatId || secondaryCatId <= 0) {
+            window.MinEkonomiApp.toast('Välj en kategori för det lägre beloppet.', 'error');
+            return;
+          }
+          if (secondaryCatId === targetCatId) {
+            window.MinEkonomiApp.toast('Kategori för största och lägre beloppet måste vara olika.', 'error');
+            return;
+          }
+          if (!Number.isInteger(pairWindowDays) || pairWindowDays < 0 || pairWindowDays > 14) {
+            window.MinEkonomiApp.toast('Tidsfönster (dagar) måste vara mellan 0 och 14.', 'error');
+            return;
+          }
+        }
+
         const payload = {
           pattern: document.getElementById('rule-pattern-input')?.value || '',
           match_type: document.getElementById('rule-matchtype-input')?.value || 'CONTAINS',
-          target_category_id: Number(document.getElementById('rule-category-input')?.value || 0),
+          rule_mode: ruleMode,
+          target_category_id: targetCatId,
+          secondary_category_id: isPair ? secondaryCatId : null,
+          pair_window_days: isPair ? pairWindowDays : 0,
           min_amount: document.getElementById('rule-min-input')?.value || null,
           max_amount: document.getElementById('rule-max-input')?.value || null,
           priority: Number(document.getElementById('rule-prio-input')?.value || 100),

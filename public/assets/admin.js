@@ -2162,6 +2162,16 @@ window.MinEkonomiAdmin = (() => {
       render(container);
     });
 
+    container.querySelector('#admin-rule-mode-select')?.addEventListener('change', (e) => {
+      const isPair = e.target.value === 'PAIR_BY_AMOUNT';
+      const pairFields = container.querySelector('#admin-rule-pair-fields');
+      const primaryLabel = container.querySelector('#admin-rule-primary-cat-label');
+      const secSelect = container.querySelector('#admin-rule-secondary-cat-select');
+      if (pairFields) pairFields.classList.toggle('hidden', !isPair);
+      if (primaryLabel) primaryLabel.textContent = isPair ? 'Kategori för största beloppet' : 'Målkategori';
+      if (secSelect) secSelect.required = isPair;
+    });
+
     container.querySelector('#admin-rule-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       const form = e.target;
@@ -2170,11 +2180,35 @@ window.MinEkonomiAdmin = (() => {
         monthMask |= (1 << Number(cb.getAttribute('data-rule-month')));
       });
 
+      const ruleMode = form.querySelector('[name="rule_mode"]')?.value || 'SINGLE';
+      const isPair = ruleMode === 'PAIR_BY_AMOUNT';
+      const targetCatId = Number(form.querySelector('[name="target_category_id"]')?.value || 0);
+      const secondaryCatId = isPair ? Number(form.querySelector('[name="secondary_category_id"]')?.value || 0) : null;
+      const pairWindowDays = isPair ? Number(form.querySelector('[name="pair_window_days"]')?.value || 0) : 0;
+
+      if (isPair) {
+        if (!secondaryCatId || secondaryCatId <= 0) {
+          window.MinEkonomiApp.toast('Välj en kategori för det lägre beloppet.', 'error');
+          return;
+        }
+        if (secondaryCatId === targetCatId) {
+          window.MinEkonomiApp.toast('Kategori för största och lägre beloppet måste vara olika.', 'error');
+          return;
+        }
+        if (!Number.isInteger(pairWindowDays) || pairWindowDays < 0 || pairWindowDays > 14) {
+          window.MinEkonomiApp.toast('Tidsfönster (dagar) måste vara mellan 0 och 14.', 'error');
+          return;
+        }
+      }
+
       const payload = {
         priority: Number(form.querySelector('[name="priority"]')?.value || 100),
         match_type: form.querySelector('[name="match_type"]')?.value || 'CONTAINS',
         pattern: form.querySelector('[name="pattern"]')?.value || '',
-        target_category_id: Number(form.querySelector('[name="target_category_id"]')?.value || 0),
+        rule_mode: ruleMode,
+        target_category_id: targetCatId,
+        secondary_category_id: isPair ? secondaryCatId : null,
+        pair_window_days: isPair ? pairWindowDays : 0,
         account_id: form.querySelector('[name="account_id"]')?.value || null,
         min_amount: form.querySelector('[name="min_amount"]')?.value || null,
         max_amount: form.querySelector('[name="max_amount"]')?.value || null,
@@ -3672,12 +3706,24 @@ window.MinEkonomiAdmin = (() => {
               </thead>
               <tbody class="divide-y divide-slate-100">
                 ${state.rules.map((r) => {
+                  const isPair = r.rule_mode === 'PAIR_BY_AMOUNT';
+                  const winDays = Number(r.pair_window_days || 0);
                   const ctxParts = [];
+                  if (isPair) {
+                    ctxParts.push(winDays === 0 ? 'Samma dag' : `±${winDays} dagar`);
+                  }
                   if (r.account_display_name) ctxParts.push(r.account_display_name);
                   if (r.min_amount !== null || r.max_amount !== null) {
                     ctxParts.push(`${r.min_amount ?? '0'}–${r.max_amount ?? '∞'} kr`);
                   }
                   if (r.month_mask) ctxParts.push('Säsongsmask');
+                  const catCellHtml = isPair
+                    ? `<div class="space-y-0.5">
+                        <div><span class="font-semibold text-teal-800">Störst:</span> <span class="font-medium text-slate-900">${esc(r.category_name)}</span> <span class="text-slate-400">(${esc(r.group_name)})</span></div>
+                        <div><span class="font-semibold text-slate-700">Lägst:</span> <span class="font-medium text-slate-900">${esc(r.secondary_category_name || '—')}</span>${r.secondary_group_name ? ` <span class="text-slate-400">(${esc(r.secondary_group_name)})</span>` : ''}</div>
+                      </div>`
+                    : `<span class="font-medium text-slate-900">${esc(r.category_name)}</span>
+                       <span class="text-slate-400">(${esc(r.group_name)})</span>`;
                   return `
                     <tr class="hover:bg-slate-50/70 ${!r.is_active ? 'opacity-50' : ''}">
                       <td class="px-4 py-2.5 text-right text-xs font-semibold tabular-nums text-slate-600">${r.priority}</td>
@@ -3686,12 +3732,12 @@ window.MinEkonomiAdmin = (() => {
                         <span class="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">${esc(r.match_type)}</span>
                       </td>
                       <td class="px-4 py-2.5 text-xs text-slate-600 tabular-nums">${ctxParts.length ? esc(ctxParts.join(' · ')) : '<span class="text-slate-400">Statisk</span>'}</td>
-                      <td class="px-4 py-2.5 text-xs">
-                        <span class="font-medium text-slate-900">${esc(r.category_name)}</span>
-                        <span class="text-slate-400">(${esc(r.group_name)})</span>
-                      </td>
+                      <td class="px-4 py-2.5 text-xs">${catCellHtml}</td>
                       <td class="px-4 py-2.5">
-                        ${r.always_review ? '<span class="rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-[10px] font-semibold text-amber-800">always_review</span>' : ''}
+                        <div class="flex flex-wrap gap-1">
+                          ${isPair ? '<span class="rounded-full bg-teal-50 border border-teal-200 px-2 py-0.5 text-[10px] font-semibold text-teal-800">Parregel</span>' : ''}
+                          ${r.always_review ? '<span class="rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-[10px] font-semibold text-amber-800">always_review</span>' : ''}
+                        </div>
                       </td>
                       <td class="px-4 py-2.5 text-right text-xs tabular-nums text-slate-500">${r.hit_count}</td>
                       <td class="px-4 py-2.5 text-right whitespace-nowrap">
@@ -3715,12 +3761,28 @@ window.MinEkonomiAdmin = (() => {
     const r = m.rule || {};
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Maj', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dec'];
     const mask = Number(r.month_mask || 0);
+    const isPair = r.rule_mode === 'PAIR_BY_AMOUNT';
+    const catOptions = (selectedId) => state.categoriesTree.map((g) => `
+      <optgroup label="${esc(g.name)}">
+        ${(g.categories || []).map((c) => `
+          <option value="${c.id}" ${Number(selectedId) === Number(c.id) ? 'selected' : ''}>${esc(c.name)}</option>
+        `).join('')}
+      </optgroup>
+    `).join('');
 
     return `
       <div class="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
-        <div class="w-full max-w-xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+        <div class="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
           <h3 class="text-base font-semibold text-slate-900">${m.mode === 'edit' ? 'Redigera kategoriseringsregel' : 'Ny kategoriseringsregel'}</h3>
           <form id="admin-rule-form" class="mt-4 space-y-3.5">
+            <div>
+              <label class="block text-xs font-medium text-slate-600">Regeltyp</label>
+              <select name="rule_mode" id="admin-rule-mode-select" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                <option value="SINGLE" ${!isPair ? 'selected' : ''}>Enkel regel</option>
+                <option value="PAIR_BY_AMOUNT" ${isPair ? 'selected' : ''}>Parregel (största / lägre belopp)</option>
+              </select>
+            </div>
+
             <div class="grid grid-cols-4 gap-3">
               <div>
                 <label class="block text-xs font-medium text-slate-600">Prioritet (lägst först)</label>
@@ -3737,23 +3799,17 @@ window.MinEkonomiAdmin = (() => {
               </div>
               <div class="col-span-2">
                 <label class="block text-xs font-medium text-slate-600">Mönster / Nyckelord</label>
-                <input type="text" name="pattern" value="${esc(r.pattern || '')}" required placeholder="T.ex. Ellevio"
+                <input type="text" name="pattern" value="${esc(r.pattern || '')}" required placeholder="T.ex. Fortum Markets AB"
                   class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
               </div>
             </div>
 
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block text-xs font-medium text-slate-600">Målkategori</label>
+                <label id="admin-rule-primary-cat-label" class="block text-xs font-medium text-slate-600">${isPair ? 'Kategori för största beloppet' : 'Målkategori'}</label>
                 <select name="target_category_id" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
                   <option value="">Välj kategori…</option>
-                  ${state.categoriesTree.map((g) => `
-                    <optgroup label="${esc(g.name)}">
-                      ${(g.categories || []).map((c) => `
-                        <option value="${c.id}" ${Number(r.target_category_id) === Number(c.id) ? 'selected' : ''}>${esc(c.name)}</option>
-                      `).join('')}
-                    </optgroup>
-                  `).join('')}
+                  ${catOptions(r.target_category_id)}
                 </select>
               </div>
               <div>
@@ -3765,6 +3821,22 @@ window.MinEkonomiAdmin = (() => {
                   `).join('')}
                 </select>
               </div>
+            </div>
+
+            <div id="admin-rule-pair-fields" class="grid grid-cols-3 gap-3 rounded-lg border border-teal-200 bg-teal-50/50 p-3 ${isPair ? '' : 'hidden'}">
+              <div class="col-span-2">
+                <label class="block text-xs font-medium text-teal-900">Kategori för lägre beloppet</label>
+                <select name="secondary_category_id" id="admin-rule-secondary-cat-select" ${isPair ? 'required' : ''} class="mt-1 w-full rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 text-sm">
+                  <option value="">Välj kategori…</option>
+                  ${catOptions(r.secondary_category_id)}
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-teal-900">Tidsfönster (dagar)</label>
+                <input type="number" name="pair_window_days" id="admin-rule-pair-window-input" value="${esc(r.pair_window_days ?? 0)}" min="0" max="14"
+                  class="mt-1 w-full rounded-lg border border-teal-300 bg-white px-3 py-1.5 text-sm tabular-nums">
+              </div>
+              <p class="col-span-3 text-[11px] text-teal-800">0 = samma datum, 3 = inom ±3 dagar. Om endast 1 eller fler än 2 rader matchar, eller om beloppen är lika stora, faller transaktionerna vidare.</p>
             </div>
 
             <div class="grid grid-cols-2 gap-3">

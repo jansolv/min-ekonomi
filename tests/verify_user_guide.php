@@ -36,7 +36,7 @@ $service = new UserGuideService();
 $guide = $service->getGuide();
 
 assertTrue($guide['title'] !== '', 'Guide title is non-empty');
-assertTrue($guide['doc_version'] === 'v1.38', 'Guide doc_version is v1.38 (got: ' . $guide['doc_version'] . ')');
+assertTrue($guide['doc_version'] === 'v1.39', 'Guide doc_version is v1.39 (got: ' . $guide['doc_version'] . ')');
 assertTrue(preg_match('/^\d{4}-\d{2}-\d{2}$/', $guide['updated_at']) === 1, 'Guide updated_at has ISO date format');
 assertTrue(
     preg_match('/^[0-9]+\.[0-9]+\.[0-9]+/', $guide['app_version']) === 1,

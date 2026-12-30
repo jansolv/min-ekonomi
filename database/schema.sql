@@ -473,11 +473,14 @@ CREATE TABLE IF NOT EXISTS `categorization_rules` (
     `priority` SMALLINT UNSIGNED NOT NULL DEFAULT 100,
     `match_type` ENUM('CONTAINS', 'STARTS_WITH', 'EXACT', 'REGEX') NOT NULL DEFAULT 'CONTAINS',
     `pattern` VARCHAR(191) NOT NULL,
+    `rule_mode` ENUM('SINGLE', 'PAIR_BY_AMOUNT') NOT NULL DEFAULT 'SINGLE',
     `account_id` INT UNSIGNED NULL,
     `min_amount` DECIMAL(16,2) NULL,
     `max_amount` DECIMAL(16,2) NULL,
     `month_mask` SMALLINT UNSIGNED NULL COMMENT 'Bitmask 1..4095 (bit 0 = jan .. bit 11 = dec)',
     `target_category_id` INT UNSIGNED NOT NULL,
+    `secondary_category_id` INT UNSIGNED NULL COMMENT 'Kategori för lägre absolutbelopp vid PAIR_BY_AMOUNT',
+    `pair_window_days` TINYINT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'Tidsfönster i dagar (±0..14) vid PAIR_BY_AMOUNT',
     `always_review` TINYINT(1) NOT NULL DEFAULT 0,
     `is_active` TINYINT(1) NOT NULL DEFAULT 1,
     `hit_count` INT UNSIGNED NOT NULL DEFAULT 0,
@@ -485,10 +488,12 @@ CREATE TABLE IF NOT EXISTS `categorization_rules` (
     `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (`id`),
     KEY `idx_cat_rules_family_prio` (`family_id`, `is_active`, `priority`),
+    KEY `idx_cat_rules_family_mode` (`family_id`, `is_active`, `rule_mode`, `priority`),
     KEY `idx_cat_rules_family_account` (`family_id`, `account_id`),
     CONSTRAINT `fk_cat_rules_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_cat_rules_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE SET NULL,
-    CONSTRAINT `fk_cat_rules_target_cat` FOREIGN KEY (`target_category_id`) REFERENCES `categories` (`id`) ON DELETE CASCADE
+    CONSTRAINT `fk_cat_rules_target_cat` FOREIGN KEY (`target_category_id`) REFERENCES `categories` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_cat_rules_secondary_cat` FOREIGN KEY (`secondary_category_id`) REFERENCES `categories` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `ai_categorization_suggestions` (
