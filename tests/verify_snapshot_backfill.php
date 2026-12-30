@@ -319,6 +319,24 @@ $assert($res2['snapshots_updated'] === 90, 'Second run updates all 90 existing r
 $assert($countBefore === $countAfter && $countAfter === 90, 'Row count unchanged after second run (0 duplicates)');
 $assert(DecimalMath::compare($twrBefore, $twrAfter, 6) === 0, 'Final twr_index identical after second run');
 
+// ---------------------------------------------------------------------------
+// 4. Statisk kontroll av bootstrap-sökväg i backfill-snapshots.php
+// ---------------------------------------------------------------------------
+$endpointPath = dirname(__DIR__) . '/public/api/investments/backfill-snapshots.php';
+$endpointSrc = (string) file_get_contents($endpointPath);
+$assert(
+    str_contains($endpointSrc, "dirname(__DIR__, 3) . '/src/bootstrap.php'"),
+    'backfill-snapshots.php uses dirname(__DIR__, 3) for bootstrap.php'
+);
+$assert(
+    !str_contains($endpointSrc, "dirname(__DIR__) . '/src/bootstrap.php'"),
+    'backfill-snapshots.php does not use broken dirname(__DIR__) bootstrap path'
+);
+$assert(
+    str_contains($endpointSrc, 'Response::logError($e)'),
+    'backfill-snapshots.php logs exceptions with Response::logError()'
+);
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);
 

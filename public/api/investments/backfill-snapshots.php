@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-require_once dirname(__DIR__) . '/src/bootstrap.php';
+require_once dirname(__DIR__, 3) . '/src/bootstrap.php';
 
 use MinEkonomi\Core\Auth;
 use MinEkonomi\Core\Database;
@@ -74,5 +74,12 @@ try {
         'snapshots'      => $snapshots,
     ], [], 200);
 } catch (Throwable $e) {
-    Response::error('Kunde inte återskapa historisk portföljgraf: ' . $e->getMessage(), 500, 'SNAPSHOT_BACKFILL_ERROR');
+    $errorId = Response::logError($e);
+    Response::error(
+        'Kunde inte återskapa historisk portföljgraf: ' . $e->getMessage(),
+        500,
+        'SNAPSHOT_BACKFILL_ERROR',
+        [],
+        $errorId
+    );
 }
