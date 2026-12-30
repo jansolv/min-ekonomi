@@ -52,12 +52,13 @@ final class BudgetAndForecastEngine
         $catService = new CategoryService($pdo);
         $tree = $catService->listTree($familyId, false);
 
-        // Ladda tillgängliga budgetår
+        // Ladda tillgängliga budgetår (enbart år som faktiskt har minst en budget_version)
         $yrStmt = $pdo->prepare(
             'SELECT DISTINCT budget_year FROM budget_versions WHERE family_id = :fid ORDER BY budget_year DESC'
         );
         $yrStmt->execute([':fid' => $familyId]);
-        $availableYears = array_map(static fn (array $r): int => (int) $r['budget_year'], $yrStmt->fetchAll());
+        $availableBudgetYears = array_map(static fn (array $r): int => (int) $r['budget_year'], $yrStmt->fetchAll());
+        $availableYears = $availableBudgetYears;
         if (!in_array($year, $availableYears, true)) {
             $availableYears[] = $year;
             rsort($availableYears);
@@ -112,11 +113,12 @@ final class BudgetAndForecastEngine
         );
 
         return array_merge([
-            'budget_year'        => $year,
-            'available_years'    => $availableYears,
-            'extraordinary_mode' => $mode,
-            'ytd_month'          => $ytdMonth,
-            'has_budget'         => $versions !== [],
+            'budget_year'            => $year,
+            'available_years'        => $availableYears,
+            'available_budget_years' => $availableBudgetYears,
+            'extraordinary_mode'     => $mode,
+            'ytd_month'              => $ytdMonth,
+            'has_budget'             => $versions !== [],
         ], $computed);
     }
 
@@ -624,9 +626,10 @@ final class BudgetAndForecastEngine
     }
 
     /**
-     * Kopierar effektiv månadsbudget från föregående (eller valt) år till målårets v1 (FR-3.2).
+     * Kopierar effektiv månadsbudget från valfritt källår (framåt eller bakåt i tiden, t.ex. 2026 -> 2025)
+     * till en ny budget_version för målåret (v1 om året saknar budget, annars ny revidering med effective_from_month = 1).
      *
-     * @return array{source_year: int, target_year: int, copied_lines: int}
+     * @return array{source_year: int, target_year: int, version_id: int, version_no: int, created_revision: bool, copied_lines: int}
      */
     public function copyFromYear(TenantContext $ctx, int $targetYear, ?int $sourceYear = null): array
     {
@@ -641,42 +644,42 @@ final class BudgetAndForecastEngine
 
         $pdo = $this->pdo ?? Database::connection();
 
-        $copied = Database::transaction(function (PDO $tx) use ($familyId, $ctx, $srcYear, $targetYear): int {
+        $result = Database::transaction(function (PDO $tx) use ($familyId, $ctx, $srcYear, $targetYear): array {
             $srcVersions = $this->loadVersions($tx, $familyId, $srcYear);
             if ($srcVersions === []) {
                 throw new RuntimeException(sprintf('Ingen budget hittades för %d att kopiera ifrån.', $srcYear));
             }
 
-            // Säkerställ v1 för målåret
-            $vStmt = $tx->prepare(
-                'SELECT id FROM budget_versions WHERE family_id = :fid AND budget_year = :yr AND version_no = 1 LIMIT 1'
-            );
-            $vStmt->execute([':fid' => $familyId, ':yr' => $targetYear]);
-            $targetV1 = $vStmt->fetch();
+            $targetVersions = $this->loadVersions($tx, $familyId, $targetYear);
+            $createdRevision = $targetVersions !== [];
+            $nextVerNo = $createdRevision
+                ? ((int) $targetVersions[count($targetVersions) - 1]['version_no']) + 1
+                : 1;
+            $label = sprintf('Kopierad från %d', $srcYear);
+            $note = $createdRevision
+                ? sprintf('Ny revidering (v%d) kopierad från %d', $nextVerNo, $srcYear)
+                : null;
 
-            if (is_array($targetV1)) {
-                $targetVersionId = (int) $targetV1['id'];
-            } else {
-                $tx->prepare(
-                    'INSERT INTO budget_versions (family_id, budget_year, version_no, effective_from_month, label, created_by_user_id)
-                     VALUES (:fid, :yr, 1, 1, :label, :uid)'
-                )->execute([
-                    ':fid'   => $familyId,
-                    ':yr'    => $targetYear,
-                    ':label' => sprintf('Kopierad från %d', $srcYear),
-                    ':uid'   => $ctx->userId,
-                ]);
-                $targetVersionId = (int) $tx->lastInsertId();
-            }
+            $tx->prepare(
+                'INSERT INTO budget_versions (family_id, budget_year, version_no, effective_from_month, label, note, created_by_user_id)
+                 VALUES (:fid, :yr, :vno, 1, :label, :note, :uid)'
+            )->execute([
+                ':fid'   => $familyId,
+                ':yr'    => $targetYear,
+                ':vno'   => $nextVerNo,
+                ':label' => $label,
+                ':note'  => $note,
+                ':uid'   => $ctx->userId,
+            ]);
+            $targetVersionId = (int) $tx->lastInsertId();
 
             $selectMonth = $tx->prepare(
                 'SELECT category_id, amount_sek FROM budget_lines
                  WHERE family_id = :fid AND budget_version_id = :vid AND month_no = :m'
             );
-            $upsertLine = $tx->prepare(
+            $insertLine = $tx->prepare(
                 'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
-                 VALUES (:fid, :vid, :cid, :m, :amt)
-                 ON DUPLICATE KEY UPDATE amount_sek = VALUES(amount_sek)'
+                 VALUES (:fid, :vid, :cid, :m, :amt)'
             );
 
             $count = 0;
@@ -684,7 +687,7 @@ final class BudgetAndForecastEngine
                 $effSrcVid = $this->resolveEffectiveVersionIdForMonth($srcVersions, $m);
                 $selectMonth->execute([':fid' => $familyId, ':vid' => $effSrcVid, ':m' => $m]);
                 foreach ($selectMonth->fetchAll() as $row) {
-                    $upsertLine->execute([
+                    $insertLine->execute([
                         ':fid' => $familyId,
                         ':vid' => $targetVersionId,
                         ':cid' => (int) $row['category_id'],
@@ -695,7 +698,12 @@ final class BudgetAndForecastEngine
                 }
             }
 
-            return $count;
+            return [
+                'version_id'       => $targetVersionId,
+                'version_no'       => $nextVerNo,
+                'created_revision' => $createdRevision,
+                'copied_lines'     => $count,
+            ];
         });
 
         Auth::auditLog(
@@ -704,14 +712,23 @@ final class BudgetAndForecastEngine
             $ctx->actorRole(),
             'BUDGET_COPIED_FROM_YEAR',
             'budget_version',
-            (string) $targetYear,
-            ['source_year' => $srcYear, 'target_year' => $targetYear, 'copied_lines' => $copied]
+            (string) $result['version_id'],
+            [
+                'source_year'      => $srcYear,
+                'target_year'      => $targetYear,
+                'version_no'       => $result['version_no'],
+                'created_revision' => $result['created_revision'],
+                'copied_lines'     => $result['copied_lines'],
+            ]
         );
 
         return [
-            'source_year'  => $srcYear,
-            'target_year'  => $targetYear,
-            'copied_lines' => $copied,
+            'source_year'      => $srcYear,
+            'target_year'      => $targetYear,
+            'version_id'       => $result['version_id'],
+            'version_no'       => $result['version_no'],
+            'created_revision' => $result['created_revision'],
+            'copied_lines'     => $result['copied_lines'],
         ];
     }
 

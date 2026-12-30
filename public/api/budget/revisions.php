@@ -26,9 +26,9 @@ try {
         Response::ok(['revision' => $revision], [], 201);
     }
 
-    if ($action === 'copy_previous_year') {
+    if ($action === 'copy_year' || $action === 'copy_previous_year') {
         $targetYear = (int) ($body['target_year'] ?? date('Y'));
-        $sourceYear = isset($body['source_year']) && $body['source_year'] !== ''
+        $sourceYear = isset($body['source_year']) && $body['source_year'] !== '' && $body['source_year'] !== null
             ? (int) $body['source_year']
             : null;
 
@@ -36,7 +36,7 @@ try {
         Response::ok($result, [], 201);
     }
 
-    Response::error('Okänd åtgärd (ange create_revision eller copy_previous_year).', 400, 'INVALID_ACTION');
+    Response::error('Okänd åtgärd (ange create_revision, copy_year eller copy_previous_year).', 400, 'INVALID_ACTION');
 } catch (InvalidArgumentException $e) {
     Response::error($e->getMessage(), 400, 'VALIDATION_ERROR');
 } catch (RuntimeException $e) {

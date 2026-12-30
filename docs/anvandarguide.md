@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.44)
+# Användarguide: Min Ekonomi (v1.45)
 
-> **Version:** v1.44 | **Senast uppdaterad:** 2026-12-30
+> **Version:** v1.45 | **Senast uppdaterad:** 2026-12-30
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -71,7 +71,7 @@
 - **Arbeta i 12-månaders budgetmatrisen (`/budget` — redigering `FAMILY_ADMIN`, läsning `FAMILY_MEMBER`):**
   - Navigera mellan celler med piltangenter, `Tab` och `Enter`; ändringar sparas automatiskt när du lämnar cellen.
   - Klicka på radmenyn (`⋯`) bredvid en underkategori för snabbverktygen **Samma alla månader (Jan–Dec)** eller **Fördela kvartalsvis (Jan/Apr/Jul/Okt)**.
-  - Klicka på **Kopiera [föregående år]** för att snabbt skapa ett nytt budgetår baserat på fjolårets effektiva budget.
+  - Klicka på **Kopiera [år]** (om det finns ett annat budgetår) eller **Kopiera från år ▾** (om flera budgetår finns) för att kopiera valfritt budgetårs effektiva månadsbudget till det valda året — även **bakåt i tiden** (t.ex. `2026 → 2025`). Om målåret redan har en budget visas en bekräftelsedialog och en ny budgetrevidering skapas för alla 12 månader medan ursprunglig version (`v1`) bevaras för jämförelse.
 - **Löpande budgetrevidering & Helårsprognos (`FAMILY_ADMIN`, `FAMILY_MEMBER`):**
   - Klicka på **+ Skapa budgetrevidering** (`FAMILY_ADMIN`) och välj startmånad (t.ex. `Jul`) — historiska månader (`Jan–Jun`) förblir oförändrade medan framtida månader förifylls i den nya versionen (`v2`) och avgränsas visuellt med en vertikal streckad linje.
   - Växla mellan **Aktuell budget** och **Jämför med ursprunglig (v1)** samt styr om extraordinära poster ska ingå i **Utfall YTD** och **Helårsprognos** (`Utfall YTD + återstående budget`). Längst ned visas summor för intäkter, utgifter, resultat, sparande och sparkvot (%).
@@ -269,3 +269,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.42 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.9.0**): dokumenterade **Återskapa historisk portföljgraf** (`1 år` / `3 år`) under `/admin` → *Investeringsregister & Sektorer* → *Marknadsdatastatus* för historisk backfill av kurser, FX, OMXSPI och dagliga portföljsnapshots. |
 | v1.43 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.9.3**): grafen **Portföljutveckling vs. OMXSPI** omindexeras nu till **`0,00 %`** vid startdatum med `%`-axel, streckad `0 %`-referenslinje och svenskt procentformat i tooltip. |
 | v1.44 | 2026-12-30 | Uppdaterade Avsnitt 7 (**v2.9.4**): kursbackfill utökad från 90 dagar till **1 år** som standard (**Kör 1 års kursbackfill**), och **Kontomatrisens** periodavkastning räknas på totalt kontovärde (värdepapper + likvid) med exakt TWR-%-paritet mot grafen. |
+| v1.45 | 2026-12-30 | Uppdaterade Avsnitt 4 (**v2.9.7**): flexibel kopiering av budget från valfritt tillgängligt budgetår (både framåt och bakåt i tiden, t.ex. `2026 → 2025`), med direktknapp vid ett källår, **Kopiera från år ▾**-meny vid flera källår samt bekräftelsemodal som skapar en ny budgetrevidering om målåret redan har en budget. |

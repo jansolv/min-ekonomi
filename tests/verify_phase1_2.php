@@ -730,6 +730,154 @@ if (!in_array('sqlite', PDO::getAvailableDrivers(), true)) {
     Database::setConnection(null);
 }
 
+// -----------------------------------------------------------------------------
+// 6F. Flexibel budgetkopiering från valfritt år (även bakåt i tiden, v2.9.7)
+// -----------------------------------------------------------------------------
+if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+    $copyPdo = new PDO('sqlite::memory:', null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $copyPdo->exec('PRAGMA foreign_keys = ON');
+    $copyPdo->exec('CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+    $copyPdo->exec('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL)');
+    $copyPdo->exec("CREATE TABLE category_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, name TEXT NOT NULL, flow_type TEXT NOT NULL, color_hex TEXT NOT NULL DEFAULT '#0F766E', sort_order INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)");
+    $copyPdo->exec('CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, category_group_id INTEGER NOT NULL, name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)');
+    $copyPdo->exec("CREATE TABLE budget_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_year INTEGER NOT NULL, version_no INTEGER NOT NULL DEFAULT 1, effective_from_month INTEGER NOT NULL DEFAULT 1, label TEXT NOT NULL DEFAULT 'Ursprunglig budget', note TEXT NULL, created_by_user_id INTEGER NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, budget_year, version_no))");
+    $copyPdo->exec("CREATE TABLE budget_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_version_id INTEGER NOT NULL, category_id INTEGER NOT NULL, month_no INTEGER NOT NULL, amount_sek TEXT NOT NULL DEFAULT '0.00', UNIQUE(family_id, budget_version_id, category_id, month_no))");
+    $copyPdo->exec("CREATE TABLE bank_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL DEFAULT 1, booking_date TEXT NOT NULL, amount_sek TEXT NOT NULL, category_id INTEGER NULL, is_internal_transfer INTEGER NOT NULL DEFAULT 0, is_split INTEGER NOT NULL DEFAULT 0, is_extraordinary INTEGER NOT NULL DEFAULT 0, review_status TEXT NOT NULL DEFAULT 'APPROVED')");
+    $copyPdo->exec("CREATE TABLE transaction_splits (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, bank_transaction_id INTEGER NOT NULL, category_id INTEGER NOT NULL, amount_sek TEXT NOT NULL, is_extraordinary INTEGER NOT NULL DEFAULT 0)");
+    $copyPdo->exec('CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)');
+
+    $copyPdo->exec("INSERT INTO families (id, name) VALUES (1, 'Familj 1'), (2, 'Familj 2')");
+    $copyPdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@familj1.se')");
+    $copyPdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, color_hex, sort_order, is_active) VALUES (1, 1, 'Boende', 'EXPENSE', '#0F766E', 1, 1), (2, 2, 'Boende F2', 'EXPENSE', '#0F766E', 1, 1)");
+    $copyPdo->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order, is_active) VALUES (10, 1, 1, 'Hyra', 1, 1), (20, 2, 2, 'Hyra F2', 1, 1)");
+
+    // Familj 1 har endast 2026 (v1: 10 000 kr/mån, v2 fr.o.m. juli: 12 000 kr/mån)
+    // Familj 2 har 2024 (för cross-tenant-kontroll)
+    $copyPdo->exec("INSERT INTO budget_versions (id, family_id, budget_year, version_no, effective_from_month, label) VALUES
+        (1, 1, 2026, 1, 1, 'Ursprunglig 2026'),
+        (2, 1, 2026, 2, 7, 'Revidering juli 2026'),
+        (3, 2, 2024, 1, 1, 'Familj 2 2024')");
+    $insBl = $copyPdo->prepare('INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES (:fid, :vid, :cid, :m, :amt)');
+    for ($m = 1; $m <= 12; $m++) {
+        $insBl->execute([':fid' => 1, ':vid' => 1, ':cid' => 10, ':m' => $m, ':amt' => '10000.00']);
+        if ($m >= 7) {
+            $insBl->execute([':fid' => 1, ':vid' => 2, ':cid' => 10, ':m' => $m, ':amt' => '12000.00']);
+        }
+        $insBl->execute([':fid' => 2, ':vid' => 3, ':cid' => 20, ':m' => $m, ':amt' => '8000.00']);
+    }
+
+    Database::setConnection($copyPdo);
+    $copyEngine = new BudgetAndForecastEngine($copyPdo);
+    $ctxCopy1 = new TenantContext(
+        userId: 1,
+        email: 'admin@familj1.se',
+        displayName: 'Familjeadmin 1',
+        isSystemAdmin: false,
+        activeFamilyId: 1,
+        activeFamilyName: 'Familj 1',
+        familyRole: 'FAMILY_ADMIN',
+        idleTimeoutMinutes: 120,
+        csrfToken: 'test-csrf-token'
+    );
+
+    // 1. available_budget_years för 2025 utan budget ska enbart vara [2026]
+    $ov2025Before = $copyEngine->getBudgetOverview(1, 2025);
+    $assert(
+        $ov2025Before['has_budget'] === false
+        && $ov2025Before['available_budget_years'] === [2026]
+        && $ov2025Before['available_years'] === [2026, 2025],
+        'available_budget_years returnerar endast [2026] (exkl. tomt målår & annan familjs 2024)'
+    );
+
+    // 2. Bakåtkopiering 2026 -> 2025 skapar v1 och bevarar effektiv v1/v2-brytning
+    $backCopy = $copyEngine->copyFromYear($ctxCopy1, 2025, 2026);
+    $ov2025After = $copyEngine->getBudgetOverview(1, 2025);
+    $cat2025 = $ov2025After['groups'][0]['categories'][0];
+    $assert(
+        $backCopy['source_year'] === 2026
+        && $backCopy['target_year'] === 2025
+        && $backCopy['version_no'] === 1
+        && $backCopy['created_revision'] === false
+        && $backCopy['copied_lines'] === 12
+        && $cat2025['months'][6] === '10000.00'
+        && $cat2025['months'][7] === '12000.00'
+        && $ov2025After['has_budget'] === true
+        && $ov2025After['available_budget_years'] === [2026, 2025],
+        'Bakåtkopiering 2026 → 2025 skapade v1 med Jan–Jun (10 000) och Jul–Dec (12 000)'
+    );
+
+    // 3. Kopiering till målår som redan har budget skapar ny revidering v2 (bevarar v1)
+    $copyPdo->exec("UPDATE budget_lines SET amount_sek = '15000.00' WHERE family_id = 1 AND budget_version_id = 2 AND month_no >= 7");
+    $revCopy = $copyEngine->copyFromYear($ctxCopy1, 2025, 2026);
+    $ov2025Rev = $copyEngine->getBudgetOverview(1, 2025);
+    $cat2025Rev = $ov2025Rev['groups'][0]['categories'][0];
+    $assert(
+        $revCopy['version_no'] === 2
+        && $revCopy['created_revision'] === true
+        && $cat2025Rev['annual_budget_v1_sek'] === '132000.00'
+        && $cat2025Rev['annual_budget_sek'] === '150000.00'
+        && $cat2025Rev['months'][12] === '15000.00',
+        'Kopiering till befintligt målår (2025) skapade revidering v2 och bevarade ursprunglig v1 (132 000 kr)'
+    );
+
+    // 4. Framåtkopiering 2025 -> 2027 fungerar också
+    $fwdCopy = $copyEngine->copyFromYear($ctxCopy1, 2027, 2025);
+    $assert(
+        $fwdCopy['source_year'] === 2025 && $fwdCopy['target_year'] === 2027 && $fwdCopy['version_no'] === 1 && $fwdCopy['copied_lines'] === 12,
+        'Framåtkopiering 2025 → 2027 skapade v1 med 12 budgetceller'
+    );
+
+    // 5. Samma år nekas (InvalidArgumentException)
+    $sameYearRejected = false;
+    try {
+        $copyEngine->copyFromYear($ctxCopy1, 2026, 2026);
+    } catch (InvalidArgumentException) {
+        $sameYearRejected = true;
+    }
+    $assert($sameYearRejected, 'copyFromYear avvisar samma käll- och målår (InvalidArgumentException)');
+
+    // 6. Cross-tenant nekas (RuntimeException)
+    $crossTenantRejected = false;
+    try {
+        $copyEngine->copyFromYear($ctxCopy1, 2025, 2024);
+    } catch (RuntimeException) {
+        $crossTenantRejected = true;
+    }
+    $assert($crossTenantRejected, 'copyFromYear blockerar kopiering från annan familjs budgetår (2024)');
+
+    // 7. Statisk kontroll: declare(strict_types=1) & 0 dubbla :param i budgetfiler
+    $budgetFiles = [
+        dirname(__DIR__) . '/src/Services/Budget/BudgetAndForecastEngine.php',
+        dirname(__DIR__) . '/public/api/budget/index.php',
+        dirname(__DIR__) . '/public/api/budget/revisions.php',
+    ];
+    $dupParamsFound = [];
+    $allStrict = true;
+    foreach ($budgetFiles as $bf) {
+        $src = (string) file_get_contents($bf);
+        if (!str_contains($src, 'declare(strict_types=1);')) {
+            $allStrict = false;
+        }
+        if (preg_match_all("/->prepare\\s*\\(\\s*(['\"])((?:\\\\.|(?!\\1).)*)\\1/s", $src, $bm, PREG_SET_ORDER)) {
+            foreach ($bm as $m) {
+                if (preg_match_all('/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)\b/', $m[2], $pm)) {
+                    foreach (array_count_values($pm[1]) as $pName => $cnt) {
+                        if ($cnt > 1) {
+                            $dupParamsFound[] = basename($bf) . '::' . $pName;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    $assert($allStrict && $dupParamsFound === [], 'Samtliga budgetfiler har declare(strict_types=1) och 0 dubbla :param i PDO');
+
+    Database::setConnection(null);
+}
+
 echo "\nResultat Fas 1.2: {$passed} godkända, {$failed} misslyckade.\n";
 exit($failed > 0 ? 1 : 0);
 

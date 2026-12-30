@@ -14,10 +14,100 @@ window.MinEkonomiBudget = (() => {
     compareV1: false,
     loading: false,
     saving: false,
+    copying: false,
     data: null,
     activeMenuCatId: null,
     revisionModalOpen: false,
+    copyMenuOpen: false,
+    copyConfirmSourceYear: null,
   };
+
+  let activeContainer = null;
+  let globalListenersBound = false;
+
+  function ensureGlobalListeners() {
+    if (globalListenersBound) return;
+    globalListenersBound = true;
+
+    document.addEventListener('click', (e) => {
+      if (!activeContainer || !state.copyMenuOpen) return;
+      const wrap = activeContainer.querySelector('#copy-year-menu-wrap');
+      if (wrap && !wrap.contains(e.target)) {
+        state.copyMenuOpen = false;
+        render(activeContainer);
+      }
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !activeContainer) return;
+      if (state.copyConfirmSourceYear !== null) {
+        state.copyConfirmSourceYear = null;
+        render(activeContainer);
+      } else if (state.copyMenuOpen) {
+        state.copyMenuOpen = false;
+        render(activeContainer);
+      }
+    });
+  }
+
+  function getCopyableYears(data) {
+    const raw = Array.isArray(data?.available_budget_years) ? data.available_budget_years : [];
+    const seen = new Set();
+    const out = [];
+    for (const val of raw) {
+      const y = Number.parseInt(String(val), 10);
+      if (Number.isFinite(y) && y !== state.year && !seen.has(y)) {
+        seen.add(y);
+        out.push(y);
+      }
+    }
+    return out.sort((a, b) => b - a);
+  }
+
+  function requestCopyFromYear(container, sourceYear) {
+    const y = Number.parseInt(String(sourceYear), 10);
+    if (!Number.isFinite(y) || y === state.year || state.copying) return;
+    state.copyMenuOpen = false;
+
+    if (Boolean(state.data?.has_budget)) {
+      state.copyConfirmSourceYear = y;
+      render(container);
+      return;
+    }
+
+    executeCopyFromYear(container, y);
+  }
+
+  async function executeCopyFromYear(container, sourceYear) {
+    if (state.copying) return;
+    state.copying = true;
+    state.copyMenuOpen = false;
+    state.copyConfirmSourceYear = null;
+    render(container);
+
+    try {
+      const res = await window.MinEkonomiApp.apiFetch('/api/budget/revisions.php', {
+        method: 'POST',
+        body: {
+          action: 'copy_year',
+          source_year: sourceYear,
+          target_year: state.year,
+        },
+      });
+      state.compareV1 = false;
+      const linesCount = res?.data?.copied_lines ?? 0;
+      const toastMsg = res?.data?.created_revision
+        ? `Budget kopierad från ${sourceYear} till ${state.year} som revidering v${res.data.version_no} (${linesCount} celler).`
+        : `Budget kopierad från ${sourceYear} till ${state.year} (${linesCount} celler).`;
+      await loadBudget(container);
+      window.MinEkonomiApp.toast(toastMsg, 'success');
+    } catch (err) {
+      window.MinEkonomiApp.toast(err.message || `Kunde inte kopiera budget från ${sourceYear}.`, 'error');
+    } finally {
+      state.copying = false;
+      render(container);
+    }
+  }
 
   function esc(val) {
     return window.MinEkonomiApp.escapeHtml(val);
@@ -123,6 +213,79 @@ window.MinEkonomiBudget = (() => {
       .sort((a, b) => b - a)
       .map((y) => `<option value="${y}" ${y === state.year ? 'selected' : ''}>${y}</option>`)
       .join('');
+
+    const copyableYears = getCopyableYears(d);
+    let copyControlHtml = '';
+    if (canManage) {
+      if (copyableYears.length === 0) {
+        copyControlHtml = `
+          <button
+            type="button"
+            id="copy-year-disabled-btn"
+            disabled
+            aria-disabled="true"
+            title="Inga andra budgetår att kopiera ifrån"
+            class="min-h-[40px] sm:min-h-0 cursor-not-allowed rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-400"
+          >
+            Kopiera från år
+          </button>`;
+      } else if (copyableYears.length === 1) {
+        const onlyYear = copyableYears[0];
+        copyControlHtml = `
+          <button
+            type="button"
+            id="copy-budget-single-btn"
+            data-copy-source-year="${onlyYear}"
+            ${state.copying ? 'disabled' : ''}
+            class="min-h-[40px] sm:min-h-0 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium tabular-nums text-slate-700 hover:bg-slate-50 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+          >
+            ${state.copying ? 'Kopierar…' : `Kopiera ${onlyYear}`}
+          </button>`;
+      } else {
+        copyControlHtml = `
+          <div id="copy-year-menu-wrap" class="relative">
+            <button
+              type="button"
+              id="copy-year-menu-btn"
+              aria-haspopup="menu"
+              aria-expanded="${state.copyMenuOpen ? 'true' : 'false'}"
+              ${state.copying ? 'disabled' : ''}
+              class="inline-flex min-h-[40px] sm:min-h-0 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+            >
+              <span>${state.copying ? 'Kopierar…' : 'Kopiera från år'}</span>
+              <span class="text-[10px] text-slate-400" aria-hidden="true">▾</span>
+            </button>
+            ${
+              state.copyMenuOpen
+                ? `
+              <div
+                role="menu"
+                aria-label="Välj budgetår att kopiera ifrån"
+                class="absolute left-0 sm:left-auto sm:right-0 top-full mt-1.5 z-30 w-52 max-w-[calc(100vw-2rem)] rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg"
+              >
+                <div class="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Kopiera till ${state.year}
+                </div>
+                ${copyableYears
+                  .map(
+                    (y) => `
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-copy-source-year="${y}"
+                    class="flex min-h-[44px] sm:min-h-[36px] w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs font-medium tabular-nums text-slate-700 hover:bg-teal-50 hover:text-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+                  >
+                    <span>Kopiera ${y}</span>
+                    <span class="text-[11px] text-slate-400">→ ${state.year}</span>
+                  </button>`
+                  )
+                  .join('')}
+              </div>`
+                : ''
+            }
+          </div>`;
+      }
+    }
 
     const versionBadge = latestVer
       ? hasRevisions
@@ -369,6 +532,29 @@ window.MinEkonomiBudget = (() => {
       `
       : '';
 
+    const copyConfirmModal =
+      state.copyConfirmSourceYear !== null
+        ? `
+        <div id="copy-confirm-modal-overlay" class="fixed inset-0 z-50 flex items-center justify-center drawer-backdrop p-4">
+          <div role="dialog" aria-modal="true" aria-labelledby="copy-confirm-title" class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 sm:p-6 shadow-xl">
+            <div class="flex items-start justify-between gap-3">
+              <h3 id="copy-confirm-title" class="text-base font-semibold text-slate-900">Kopiera budget från ${state.copyConfirmSourceYear} till ${state.year}?</h3>
+              <button type="button" id="close-copy-confirm-modal" aria-label="Stäng" class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700">✕</button>
+            </div>
+            <p class="mt-2 text-xs leading-relaxed text-slate-600">
+              ${state.year} har redan en budget (<span class="font-medium tabular-nums">v${latestVer?.version_no || 1}</span>). När du fortsätter skapas en ny budgetrevidering för samtliga 12 månader baserad på den effektiva budgeten från <span class="font-medium tabular-nums">${state.copyConfirmSourceYear}</span>, medan ursprunglig version (v1) bevaras för jämförelse.
+            </p>
+            <div class="mt-5 flex flex-wrap justify-end gap-2">
+              <button type="button" id="cancel-copy-confirm-btn" class="min-h-[44px] sm:min-h-[38px] rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">Avbryt</button>
+              <button type="button" id="confirm-copy-year-btn" ${state.copying ? 'disabled' : ''} class="min-h-[44px] sm:min-h-[38px] rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60">
+                ${state.copying ? 'Kopierar…' : 'Kopiera & skapa revidering'}
+              </button>
+            </div>
+          </div>
+        </div>
+      `
+        : '';
+
     container.innerHTML = `
       <div class="space-y-4">
         <!-- Kontrollrad -->
@@ -414,10 +600,8 @@ window.MinEkonomiBudget = (() => {
             ${
               canManage
                 ? `
-              <button type="button" id="copy-prev-year-btn" class="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600">
-                Kopiera ${state.year - 1}
-              </button>
-              <button type="button" id="open-revision-modal-btn" class="rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600">
+              ${copyControlHtml}
+              <button type="button" id="open-revision-modal-btn" class="min-h-[40px] sm:min-h-0 rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600">
                 + Skapa budgetrevidering
               </button>`
                 : ''
@@ -457,6 +641,7 @@ window.MinEkonomiBudget = (() => {
         </div>
       </div>
       ${revisionModal}
+      ${copyConfirmModal}
     `;
 
     bindEvents(container);
@@ -494,6 +679,8 @@ window.MinEkonomiBudget = (() => {
       state.year = Number.parseInt(e.target.value, 10);
       state.compareV1 = false;
       state.activeMenuCatId = null;
+      state.copyMenuOpen = false;
+      state.copyConfirmSourceYear = null;
       loadBudget(container);
     });
 
@@ -511,24 +698,32 @@ window.MinEkonomiBudget = (() => {
       });
     });
 
-    container.querySelector('#copy-prev-year-btn')?.addEventListener('click', async () => {
-      const prevYear = state.year - 1;
-      if (!window.confirm(`Kopiera effektiv månadsbudget från ${prevYear} till ${state.year} (v1)?`)) {
-        return;
-      }
-      try {
-        const res = await window.MinEkonomiApp.apiFetch('/api/budget/revisions.php', {
-          method: 'POST',
-          body: {
-            action: 'copy_previous_year',
-            source_year: prevYear,
-            target_year: state.year,
-          },
-        });
-        window.MinEkonomiApp.toast(`Kopierade ${res.data.copied_lines} budgetceller från ${prevYear}.`, 'success');
-        await loadBudget(container);
-      } catch (err) {
-        window.MinEkonomiApp.toast(err.message || 'Kunde inte kopiera föregående års budget.', 'error');
+    container.querySelector('#copy-year-menu-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.copyMenuOpen = !state.copyMenuOpen;
+      render(container);
+    });
+
+    container.querySelectorAll('[data-copy-source-year]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const srcYear = Number.parseInt(btn.getAttribute('data-copy-source-year') || '', 10);
+        requestCopyFromYear(container, srcYear);
+      });
+    });
+
+    const closeCopyConfirm = () => {
+      state.copyConfirmSourceYear = null;
+      render(container);
+    };
+    container.querySelector('#close-copy-confirm-modal')?.addEventListener('click', closeCopyConfirm);
+    container.querySelector('#cancel-copy-confirm-btn')?.addEventListener('click', closeCopyConfirm);
+    container.querySelector('#copy-confirm-modal-overlay')?.addEventListener('click', (e) => {
+      if (e.target.id === 'copy-confirm-modal-overlay') closeCopyConfirm();
+    });
+    container.querySelector('#confirm-copy-year-btn')?.addEventListener('click', () => {
+      if (state.copyConfirmSourceYear !== null) {
+        executeCopyFromYear(container, state.copyConfirmSourceYear);
       }
     });
 
@@ -655,8 +850,12 @@ window.MinEkonomiBudget = (() => {
 
   return {
     mount(container) {
+      activeContainer = container;
+      ensureGlobalListeners();
       state.activeMenuCatId = null;
       state.revisionModalOpen = false;
+      state.copyMenuOpen = false;
+      state.copyConfirmSourceYear = null;
       loadBudget(container);
     },
   };
