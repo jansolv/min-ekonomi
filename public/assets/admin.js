@@ -73,6 +73,7 @@ window.MinEkonomiAdmin = (() => {
     invSectorModal: null,
     invKpiModal: null,
     invBusy: false,
+    invSnapshotBackfillRange: '1Y',
     newsSources: [],
     newsSettings: null,
     newsFamilyMembers: [],
@@ -2525,10 +2526,19 @@ window.MinEkonomiAdmin = (() => {
             <div><strong class="text-slate-900">${sum.total_assets || 0}</strong> aktiva/bevakade tillgångar · <strong class="${(sum.missing_price || 0) > 0 ? 'text-rose-600' : 'text-emerald-700'}">${sum.missing_price || 0}</strong> saknar kurs · <strong class="${(sum.stale_price || 0) > 0 ? 'text-amber-700' : 'text-emerald-700'}">${sum.stale_price || 0}</strong> äldre än 5 d</div>
             <div>OMXSPI: ${omx ? `<strong>${esc(String(omx.latest_price).replace('.', ','))}</strong> (${esc(omx.latest_date)}, ${esc(omx.source)})` : '<span class="text-slate-400">Ingen kurs synkad ännu</span>'}</div>
           </div>
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <button type="button" id="inv-mkt-backfill-btn" ${state.invBusy ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
               ${state.invBusy ? 'Arbetar…' : 'Kör 90d historikbackfill'}
             </button>
+            <div class="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-1.5 py-1">
+              <select id="inv-mkt-snap-range" aria-label="Historikperiod för portföljgraf" ${state.invBusy ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 disabled:opacity-50">
+                <option value="1Y" ${state.invSnapshotBackfillRange === '1Y' ? 'selected' : ''}>1 år</option>
+                <option value="3Y" ${state.invSnapshotBackfillRange === '3Y' ? 'selected' : ''}>3 år</option>
+              </select>
+              <button type="button" id="inv-mkt-snap-backfill-btn" ${state.invBusy ? 'disabled' : ''} class="rounded-md bg-slate-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-900 disabled:opacity-50">
+                ${state.invBusy ? 'Arbetar…' : 'Återskapa historisk portföljgraf'}
+              </button>
+            </div>
             <button type="button" id="inv-mkt-sync-btn" ${state.invBusy ? 'disabled' : ''} class="rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
               ${state.invBusy ? 'Arbetar…' : 'Synka kurser nu'}
             </button>
@@ -3088,6 +3098,40 @@ window.MinEkonomiAdmin = (() => {
         await loadTabData(container);
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Historikbackfill misslyckades.', 'error');
+      } finally {
+        state.invBusy = false;
+        render(container);
+      }
+    });
+
+    container.querySelector('#inv-mkt-snap-range')?.addEventListener('change', (ev) => {
+      state.invSnapshotBackfillRange = ev.target.value === '3Y' ? '3Y' : '1Y';
+    });
+
+    container.querySelector('#inv-mkt-snap-backfill-btn')?.addEventListener('click', async () => {
+      const range = state.invSnapshotBackfillRange === '3Y' ? '3Y' : '1Y';
+      const label = range === '3Y' ? '3 år' : '1 år';
+      state.invBusy = true;
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/investments/backfill-snapshots.php', {
+          method: 'POST',
+          body: { range, sync_history: true },
+        });
+        const d = res.data || {};
+        const snap = d.snapshots || {};
+        const days = snap.days_processed || 0;
+        const written = (snap.snapshots_inserted || 0) + (snap.snapshots_updated || 0);
+        const mkt = d.market_history || {};
+        const omxDays = mkt.omxspi_days_inserted || 0;
+        const fxDays = mkt.fx_days_inserted || 0;
+        window.MinEkonomiApp.toast(
+          `Portföljgraf (${label}) återskapad: ${days} dagar (${written} snapshots), ${omxDays} OMXSPI-kurser och ${fxDays} FX-kurser.`,
+          'success'
+        );
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte återskapa historisk portföljgraf.', 'error');
       } finally {
         state.invBusy = false;
         render(container);

@@ -19,6 +19,7 @@ use Throwable;
 final class PriceSyncService
 {
     public const SYNC_CURRENCIES = ['USD', 'EUR', 'NOK', 'DKK', 'GBP', 'CAD'];
+    public const VALID_HISTORY_RANGES = ['3mo', '1y', '3y'];
 
     private PDO $pdo;
 
@@ -35,12 +36,26 @@ final class PriceSyncService
     }
 
     /**
+     * Normaliserar historikintervall till en av VALID_HISTORY_RANGES ('3mo', '1y', '3y').
+     */
+    public static function normalizeHistoryRange(?string $range): string
+    {
+        $r = strtolower(trim((string) ($range ?? '3mo')));
+        return match ($r) {
+            '1y', '1yr', '1år', '1ar', 'one_year'       => '1y',
+            '3y', '3yr', '3år', '3ar', 'three_years'    => '3y',
+            default                                     => '3mo',
+        };
+    }
+
+    /**
      * Synkar valutakurser mot SEK och senaste stängningskurs/NAV för aktiva global_assets (inkl. OMXSPI).
      *
      * @return array<string, mixed>
      */
-    public function syncAll(bool $force = false, ?string $targetDate = null): array
+    public function syncAll(bool $force = false, ?string $targetDate = null, string $historyRange = '3mo'): array
     {
+        $normalizedRange = self::normalizeHistoryRange($historyRange);
         $date = ($targetDate !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($targetDate)) === 1)
             ? trim($targetDate)
             : date('Y-m-d');
@@ -155,9 +170,15 @@ final class PriceSyncService
                     $this->upsertDailyPrice($gid, $date, $quote['price'], $quote['currency'], $quote['source']);
                 }
 
-                // Auto-backfill 90 dagars historik om kurshistoriken är tunn (< 15 dagar) så RSI(14) fylls direkt
-                if ($this->countPriceDays($gid) < 15 && $assetType !== 'FUND') {
-                    $this->backfillHistoryForAsset($gid, $familySym !== '' ? $familySym : $yahooSym, $defaultCcy);
+                // Auto-backfill historik om kurshistoriken är tunn (< 15 dagar) eller om djupare intervall begärts
+                if ($assetType !== 'FUND' && ($this->countPriceDays($gid) < 15 || $normalizedRange !== '3mo')) {
+                    $this->backfillHistoryForAsset(
+                        $gid,
+                        $familySym !== '' ? $familySym : $yahooSym,
+                        $defaultCcy,
+                        $normalizedRange,
+                        $normalizedRange !== '3mo'
+                    );
                 } else {
                     $this->recalculateIndicatorsForAsset($gid, $priceDate);
                 }
@@ -309,17 +330,29 @@ final class PriceSyncService
     }
 
     /**
-     * Hämtar 90 dagars historiska stängningskurser (Avanza price-chart eller Yahoo 3mo)
+     * Hämtar historiska stängningskurser (Avanza price-chart eller Yahoo 3mo/1y/3y)
      * och räknar om Wilder's RSI_14 + 1V/1M-indikatorer.
      */
-    public function backfillHistoryForAsset(int $globalAssetId, ?string $priceSymbol = null, string $defaultCurrency = 'SEK'): int
-    {
+    public function backfillHistoryForAsset(
+        int $globalAssetId,
+        ?string $priceSymbol = null,
+        string $defaultCurrency = 'SEK',
+        string $historyRange = '3mo',
+        bool $preserveExisting = false
+    ): int {
+        $range = self::normalizeHistoryRange($historyRange);
+        $avanzaPeriod = match ($range) {
+            '1y'    => 'one_year',
+            '3y'    => 'three_years',
+            default => 'three_months',
+        };
+
         $avanzaId = self::extractAvanzaOrderbookId($priceSymbol);
         $inserted = 0;
         $minDate = null;
 
         if ($avanzaId !== null) {
-            $url = 'https://www.avanza.se/_api/price-chart/stock/' . rawurlencode($avanzaId) . '?timePeriod=three_months';
+            $url = 'https://www.avanza.se/_api/price-chart/stock/' . rawurlencode($avanzaId) . '?timePeriod=' . $avanzaPeriod;
             $raw = ($this->httpGet)($url);
             $json = is_string($raw) ? json_decode($raw, true) : null;
             $ohlc = is_array($json['ohlc'] ?? null) ? $json['ohlc'] : [];
@@ -329,9 +362,10 @@ final class PriceSyncService
                 }
                 $dt = date('Y-m-d', (int) floor(((float) $bar['timestamp']) / 1000));
                 $price = DecimalMath::normalize((string) $bar['close'], 6);
-                $this->upsertDailyPrice($globalAssetId, $dt, $price, $defaultCurrency, 'AVANZA_API');
-                $minDate = ($minDate === null || $dt < $minDate) ? $dt : $minDate;
-                $inserted++;
+                if ($this->upsertDailyPrice($globalAssetId, $dt, $price, $defaultCurrency, 'AVANZA_API', $preserveExisting)) {
+                    $minDate = ($minDate === null || $dt < $minDate) ? $dt : $minDate;
+                    $inserted++;
+                }
             }
         } else {
             if (!$this->isYahooEnabled()) {
@@ -349,7 +383,7 @@ final class PriceSyncService
             if ($ySym === null || $ySym === '') {
                 return 0;
             }
-            $url = 'https://query1.finance.yahoo.com/v8/finance/chart/' . rawurlencode($ySym) . '?interval=1d&range=3mo';
+            $url = 'https://query1.finance.yahoo.com/v8/finance/chart/' . rawurlencode($ySym) . '?interval=1d&range=' . rawurlencode($range);
             $raw = ($this->httpGet)($url);
             $json = is_string($raw) ? json_decode($raw, true) : null;
             $res = $json['chart']['result'][0] ?? null;
@@ -364,9 +398,10 @@ final class PriceSyncService
                     }
                     $dt = date('Y-m-d', (int) $ts);
                     $price = DecimalMath::normalize((string) $c, 6);
-                    $this->upsertDailyPrice($globalAssetId, $dt, $price, mb_substr($ccy, 0, 3), 'YAHOO');
-                    $minDate = ($minDate === null || $dt < $minDate) ? $dt : $minDate;
-                    $inserted++;
+                    if ($this->upsertDailyPrice($globalAssetId, $dt, $price, mb_substr($ccy, 0, 3), 'YAHOO', $preserveExisting)) {
+                        $minDate = ($minDate === null || $dt < $minDate) ? $dt : $minDate;
+                        $inserted++;
+                    }
                 }
             }
         }
@@ -376,6 +411,155 @@ final class PriceSyncService
         }
 
         return $inserted;
+    }
+
+    /**
+     * Hämtar historiska dagliga valutakurser mot SEK från Yahoo Finance (t.ex. USDSEK=X).
+     * Med preserveExisting = true skrivs aldrig befintliga riktiga kurser över.
+     */
+    public function backfillFxHistory(string $currency, string $historyRange = '1y', bool $preserveExisting = true): int
+    {
+        $ccy = strtoupper(trim($currency));
+        if ($ccy === '' || $ccy === 'SEK' || preg_match('/^[A-Z]{3}$/', $ccy) !== 1) {
+            return 0;
+        }
+        if (!$this->isYahooEnabled()) {
+            return 0;
+        }
+
+        $range = self::normalizeHistoryRange($historyRange);
+        $url = 'https://query1.finance.yahoo.com/v8/finance/chart/' . rawurlencode($ccy . 'SEK=X') . '?interval=1d&range=' . rawurlencode($range);
+        $raw = ($this->httpGet)($url);
+        $json = is_string($raw) ? json_decode($raw, true) : null;
+        $res = $json['chart']['result'][0] ?? null;
+        if (!is_array($res)) {
+            return 0;
+        }
+
+        $timestamps = is_array($res['timestamp'] ?? null) ? $res['timestamp'] : [];
+        $closes = is_array($res['indicators']['quote'][0]['close'] ?? null) ? $res['indicators']['quote'][0]['close'] : [];
+        $written = 0;
+
+        foreach ($timestamps as $idx => $ts) {
+            $c = $closes[$idx] ?? null;
+            if (!is_numeric($ts) || !is_numeric($c) || (float) $c <= 0) {
+                continue;
+            }
+            $dt = date('Y-m-d', (int) $ts);
+            $rate = DecimalMath::normalize((string) $c, 6);
+            if ($this->upsertFxRate($ccy, $dt, $rate, 'YAHOO_FX', $preserveExisting)) {
+                $written++;
+            }
+        }
+
+        return $written;
+    }
+
+    /**
+     * Hämtar historiska kurser för FX, OMXSPI och familjens aktiva värdepapper utan att skriva över nyare kurser.
+     *
+     * @return array<string, mixed>
+     */
+    public function backfillMarketHistoryForFamily(int $familyId, string $historyRange = '1y', bool $preserveExisting = true): array
+    {
+        $range = self::normalizeHistoryRange($historyRange);
+        $currencies = $this->resolveTargetCurrencies();
+        $fxInserted = 0;
+        $fxByCurrency = [];
+
+        foreach ($currencies as $ccy) {
+            $cnt = $this->backfillFxHistory($ccy, $range, $preserveExisting);
+            $fxByCurrency[$ccy] = $cnt;
+            $fxInserted += $cnt;
+        }
+
+        $omxInserted = 0;
+        $omxIds = [];
+        try {
+            $omxStmt = $this->pdo->query(
+                "SELECT id, yahoo_symbol, currency
+                 FROM global_assets
+                 WHERE (ticker = 'OMXSPI' OR isin = 'SE0000744195')
+                 ORDER BY id ASC
+                 LIMIT 1"
+            );
+            $omxRow = $omxStmt !== false ? $omxStmt->fetch() : false;
+            if (is_array($omxRow)) {
+                $omxId = (int) $omxRow['id'];
+                $omxIds[$omxId] = true;
+                $omxSym = trim((string) ($omxRow['yahoo_symbol'] ?? '^OMXSPI')) ?: '^OMXSPI';
+                $omxInserted = $this->backfillHistoryForAsset(
+                    $omxId,
+                    $omxSym,
+                    (string) ($omxRow['currency'] ?? 'SEK'),
+                    $range,
+                    $preserveExisting
+                );
+            }
+        } catch (Throwable) {
+            // Ignorera om global_assets saknas
+        }
+
+        $hasStatus = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'status');
+        $hasSym = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'price_symbol');
+        $symCol = $hasSym ? 'fa.price_symbol' : 'NULL AS price_symbol';
+        $statusFilter = $hasStatus
+            ? "fa.status <> 'DELISTED_FROZEN'"
+            : 'fa.is_active = 1';
+
+        $stmt = $this->pdo->prepare(
+            "SELECT fa.id, fa.global_asset_id, fa.name, fa.currency, fa.asset_type, {$symCol}, ga.yahoo_symbol
+             FROM family_assets fa
+             LEFT JOIN global_assets ga ON ga.id = fa.global_asset_id
+             WHERE fa.family_id = :fid
+               AND fa.global_asset_id IS NOT NULL
+               AND fa.parent_asset_id IS NULL
+               AND fa.asset_type NOT IN ('FUND', 'CORPORATE_ACTION_SUB')
+               AND {$statusFilter}
+             ORDER BY fa.id ASC"
+        );
+        $stmt->execute([':fid' => $familyId]);
+        $rows = $stmt->fetchAll() ?: [];
+
+        $seenGids = $omxIds;
+        $assetsProcessed = 0;
+        $assetDaysInserted = 0;
+        $details = [];
+
+        foreach ($rows as $row) {
+            $gid = (int) ($row['global_asset_id'] ?? 0);
+            if ($gid <= 0 || isset($seenGids[$gid])) {
+                continue;
+            }
+            $seenGids[$gid] = true;
+            $sym = trim((string) ($row['price_symbol'] ?: ($row['yahoo_symbol'] ?? '')));
+            $cnt = $this->backfillHistoryForAsset(
+                $gid,
+                $sym !== '' ? $sym : null,
+                (string) ($row['currency'] ?? 'SEK'),
+                $range,
+                $preserveExisting
+            );
+            $assetsProcessed++;
+            $assetDaysInserted += $cnt;
+            $details[] = [
+                'family_asset_id' => (int) $row['id'],
+                'global_asset_id' => $gid,
+                'name'            => (string) $row['name'],
+                'inserted_days'   => $cnt,
+            ];
+        }
+
+        return [
+            'range'               => $range,
+            'fx_currencies'       => $currencies,
+            'fx_by_currency'      => $fxByCurrency,
+            'fx_days_inserted'    => $fxInserted,
+            'omxspi_days_inserted' => $omxInserted,
+            'assets_processed'    => $assetsProcessed,
+            'asset_days_inserted' => $assetDaysInserted,
+            'details'             => $details,
+        ];
     }
 
     /**
@@ -822,25 +1006,36 @@ final class PriceSyncService
         return null;
     }
 
-    private function upsertFxRate(string $baseCurrency, string $date, string $rate, string $source): void
-    {
+    private function upsertFxRate(
+        string $baseCurrency,
+        string $date,
+        string $rate,
+        string $source,
+        bool $preserveExisting = false
+    ): bool {
         $find = $this->pdo->prepare(
-            "SELECT id FROM fx_rates WHERE base_currency = :ccy AND quote_currency = 'SEK' AND rate_date = :dt LIMIT 1"
+            "SELECT id, rate, source FROM fx_rates WHERE base_currency = :ccy AND quote_currency = 'SEK' AND rate_date = :dt LIMIT 1"
         );
         $find->execute([':ccy' => $baseCurrency, ':dt' => $date]);
-        $existingId = $find->fetchColumn();
+        $existing = $find->fetch();
 
-        if ($existingId !== false) {
+        if (is_array($existing)) {
+            $existingSource = strtoupper(trim((string) ($existing['source'] ?? '')));
+            $existingRate = DecimalMath::normalize((string) ($existing['rate'] ?? '0'), 6);
+            if ($preserveExisting && $existingSource !== 'FALLBACK_PREVIOUS' && DecimalMath::compare($existingRate, '0', 6) > 0) {
+                return false;
+            }
             $this->pdo->prepare(
                 'UPDATE fx_rates SET rate = :rate, source = :src, fetched_at = CURRENT_TIMESTAMP WHERE id = :id'
-            )->execute([':rate' => $rate, ':src' => $source, ':id' => (int) $existingId]);
-            return;
+            )->execute([':rate' => $rate, ':src' => $source, ':id' => (int) $existing['id']]);
+            return true;
         }
 
         $this->pdo->prepare(
             "INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate, source)
              VALUES (:ccy, 'SEK', :dt, :rate, :src)"
         )->execute([':ccy' => $baseCurrency, ':dt' => $date, ':rate' => $rate, ':src' => $source]);
+        return true;
     }
 
     private function hasNonFallbackPriceForDate(int $globalAssetId, string $date): bool
@@ -917,23 +1112,35 @@ final class PriceSyncService
         return null;
     }
 
-    private function upsertDailyPrice(int $globalAssetId, string $date, string $price, string $currency, string $source): void
-    {
+    private function upsertDailyPrice(
+        int $globalAssetId,
+        string $date,
+        string $price,
+        string $currency,
+        string $source,
+        bool $preserveExisting = false
+    ): bool {
         if (DecimalMath::compare($price, '0', 6) <= 0) {
-            return;
+            return false;
         }
 
         $find = $this->pdo->prepare(
-            'SELECT id FROM daily_prices WHERE global_asset_id = :gid AND price_date = :dt LIMIT 1'
+            'SELECT id, close_price, source FROM daily_prices WHERE global_asset_id = :gid AND price_date = :dt LIMIT 1'
         );
         $find->execute([':gid' => $globalAssetId, ':dt' => $date]);
-        $existingId = $find->fetchColumn();
+        $existing = $find->fetch();
 
-        if ($existingId !== false) {
+        if (is_array($existing)) {
+            $existingSource = strtoupper(trim((string) ($existing['source'] ?? '')));
+            $existingPrice = DecimalMath::normalize((string) ($existing['close_price'] ?? '0'), 6);
+            $isFallback = in_array($existingSource, ['FALLBACK_LAST_KNOWN', 'AVANZA_SNAPSHOT', 'AVANZA_POSITION'], true);
+            if ($preserveExisting && !$isFallback && DecimalMath::compare($existingPrice, '0', 6) > 0) {
+                return false;
+            }
             $this->pdo->prepare(
                 'UPDATE daily_prices SET close_price = :p, currency = :ccy, source = :src, fetched_at = CURRENT_TIMESTAMP WHERE id = :id'
-            )->execute([':p' => $price, ':ccy' => $currency, ':src' => $source, ':id' => (int) $existingId]);
-            return;
+            )->execute([':p' => $price, ':ccy' => $currency, ':src' => $source, ':id' => (int) $existing['id']]);
+            return true;
         }
 
         $this->pdo->prepare(
@@ -946,6 +1153,7 @@ final class PriceSyncService
             ':ccy' => $currency,
             ':src' => $source,
         ]);
+        return true;
     }
 
     private function isYahooEnabled(): bool

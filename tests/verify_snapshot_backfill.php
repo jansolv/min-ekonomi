@@ -1,0 +1,468 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Verifieringsskript för historisk backfill av portföljsnapshots & kurshistorik (v2.9.0):
+ *  1. PriceSyncService: history_range ('1y'/'3y'/'3mo'), preserveExisting för daily_prices & fx_rates,
+ *     backfillFxHistory och backfillMarketHistoryForFamily.
+ *  2. SnapshotBackfillService: 30-dagars uppspelning över helger med köp, utdelning (antal oförändrat),
+ *     USD-tillgång + FX-kurser, DELISTED_FROZEN (= 0.00 SEK), privat PENSION (exkl. ur account_id IS NULL),
+ *     samt +50 000 kr insättning mitt i perioden (0.00 % falsk spik i twr_index & Index = 100).
+ *  3. Idempotens: andra körningen skapar 0 dubbletter och ger exakt identiska twr_index-värden.
+ *
+ * Körs via CLI: php -d extension=pdo_sqlite tests/verify_snapshot_backfill.php
+ */
+
+if (!empty($_SERVER['REQUEST_METHOD']) || !empty($_SERVER['HTTP_HOST'])) {
+    http_response_code(403);
+    exit("Forbidden: CLI only.\n");
+}
+
+define('MIN_EKONOMI_SKIP_ENV_LOAD', true);
+require_once dirname(__DIR__) . '/src/bootstrap.php';
+
+use MinEkonomi\Core\Config;
+use MinEkonomi\Core\Database;
+use MinEkonomi\Core\DecimalMath;
+use MinEkonomi\Services\Investments\PortfolioOverviewService;
+use MinEkonomi\Services\Investments\PriceSyncService;
+use MinEkonomi\Services\Investments\SnapshotBackfillService;
+
+$passed = 0;
+$failed = 0;
+
+$assert = static function (bool $condition, string $label) use (&$passed, &$failed): void {
+    if ($condition) {
+        $passed++;
+        echo "[PASS] {$label}\n";
+    } else {
+        $failed++;
+        $line = "[FAIL] {$label}\n";
+        if (defined('STDERR')) {
+            fwrite(STDERR, $line);
+        } else {
+            echo $line;
+        }
+    }
+};
+
+if (!in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+    fwrite(STDERR, "[FAIL] PDO SQLite-drivrutin krävs för verify_snapshot_backfill.php\n");
+    exit(1);
+}
+
+Config::loadArray([
+    'app' => ['timezone' => 'Europe/Stockholm'],
+    'market_data' => [
+        'enable_yahoo_fallback' => true,
+        'enable_ft_fallback'    => false,
+    ],
+]);
+
+$pdo = createInMemoryBackfillDb();
+Database::setConnection($pdo);
+
+// ---------------------------------------------------------------------------
+// 1. PriceSyncService: history_range ('1y'/'3y'), FX-backfill & preserveExisting
+// ---------------------------------------------------------------------------
+$assert(PriceSyncService::normalizeHistoryRange('1Y') === '1y', 'normalizeHistoryRange(1Y) -> 1y');
+$assert(PriceSyncService::normalizeHistoryRange('3yr') === '3y', 'normalizeHistoryRange(3yr) -> 3y');
+$assert(PriceSyncService::normalizeHistoryRange('90d') === '3mo', 'normalizeHistoryRange(90d) -> 3mo');
+$assert(PriceSyncService::normalizeHistoryRange(null) === '3mo', 'normalizeHistoryRange(null) -> 3mo');
+
+// Seed global_assets: OMXSPI (1), Svensk Aktie (2), US Aktie (3)
+$pdo->exec("INSERT INTO global_assets (id, isin, ticker, yahoo_symbol, name, asset_type, currency, is_active) VALUES
+    (1, 'SE0000744195', 'OMXSPI', '^OMXSPI', 'OMX Stockholm PI', 'BENCHMARK', 'SEK', 1),
+    (2, 'SE0000108656', 'ERIC-B', 'ERIC-B.ST', 'Ericsson B', 'STOCK', 'SEK', 1),
+    (3, 'US0378331005', 'AAPL', 'AAPL', 'Apple Inc', 'STOCK', 'USD', 1)");
+
+// Befintlig färsk YAHOO-kurs (ska INTE skrivas över när preserveExisting = true)
+// och en FALLBACK_LAST_KNOWN-kurs (SKA skrivas över av riktig historik)
+$pdo->exec("INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES
+    (2, '2026-10-05', '105.000000', 'SEK', 'YAHOO'),
+    (2, '2026-10-02', '99.000000', 'SEK', 'FALLBACK_LAST_KNOWN')");
+$pdo->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate, source) VALUES
+    ('USD', 'SEK', '2026-10-05', '10.250000', 'YAHOO_FX'),
+    ('USD', 'SEK', '2026-10-02', '9.500000', 'FALLBACK_PREVIOUS')");
+
+$capturedUrls = [];
+$tsOct01 = strtotime('2026-10-01 16:00:00 UTC');
+$tsOct02 = strtotime('2026-10-02 16:00:00 UTC');
+$tsOct05 = strtotime('2026-10-05 16:00:00 UTC');
+
+$mockHttp = static function (string $url) use (&$capturedUrls, $tsOct01, $tsOct02, $tsOct05): ?string {
+    $capturedUrls[] = $url;
+    $decodedUrl = rawurldecode($url);
+    if (str_contains($decodedUrl, 'USDSEK=X')) {
+        return json_encode([
+            'chart' => [
+                'result' => [[
+                    'meta' => ['currency' => 'SEK'],
+                    'timestamp' => [$tsOct01, $tsOct02, $tsOct05],
+                    'indicators' => ['quote' => [['close' => [10.00, 10.10, 99.99]]]],
+                ]],
+            ],
+        ]);
+    }
+    if (str_contains($url, 'ERIC-B.ST')) {
+        return json_encode([
+            'chart' => [
+                'result' => [[
+                    'meta' => ['currency' => 'SEK'],
+                    'timestamp' => [$tsOct01, $tsOct02, $tsOct05],
+                    'indicators' => ['quote' => [['close' => [100.00, 101.00, 888.88]]]],
+                ]],
+            ],
+        ]);
+    }
+    return json_encode(['chart' => ['result' => []]]);
+};
+
+$priceSync = new PriceSyncService($pdo, $mockHttp);
+$writtenAsset = $priceSync->backfillHistoryForAsset(2, 'ERIC-B.ST', 'SEK', '1y', true);
+$writtenFx = $priceSync->backfillFxHistory('USD', '1y', true);
+
+$assert(
+    count(array_filter($capturedUrls, static fn (string $u): bool => str_contains($u, 'ERIC-B.ST?interval=1d&range=1y'))) === 1,
+    'Yahoo asset backfill URL contains range=1y'
+);
+$assert(
+    count(array_filter($capturedUrls, static fn (string $u): bool => str_contains(rawurldecode($u), 'USDSEK=X?interval=1d&range=1y'))) === 1,
+    'Yahoo FX backfill URL contains range=1y'
+);
+$assert($writtenAsset === 2, 'Asset backfill inserted 1 missing + replaced 1 fallback, skipped 1 real YAHOO price (got ' . $writtenAsset . ')');
+$assert($writtenFx === 2, 'FX backfill inserted 1 missing + replaced 1 fallback, skipped 1 real YAHOO_FX rate (got ' . $writtenFx . ')');
+
+$oct05Price = (string) $pdo->query("SELECT close_price FROM daily_prices WHERE global_asset_id = 2 AND price_date = '2026-10-05'")->fetchColumn();
+$oct02Price = (string) $pdo->query("SELECT close_price FROM daily_prices WHERE global_asset_id = 2 AND price_date = '2026-10-02'")->fetchColumn();
+$oct05Fx = (string) $pdo->query("SELECT rate FROM fx_rates WHERE base_currency = 'USD' AND rate_date = '2026-10-05'")->fetchColumn();
+$oct02Fx = (string) $pdo->query("SELECT rate FROM fx_rates WHERE base_currency = 'USD' AND rate_date = '2026-10-02'")->fetchColumn();
+
+$assert(DecimalMath::compare($oct05Price, '105.000000', 6) === 0, 'Existing YAHOO price preserved on 2026-10-05');
+$assert(DecimalMath::compare($oct02Price, '101.000000', 6) === 0, 'FALLBACK_LAST_KNOWN price replaced on 2026-10-02');
+$assert(DecimalMath::compare($oct05Fx, '10.250000', 6) === 0, 'Existing YAHOO_FX rate preserved on 2026-10-05');
+$assert(DecimalMath::compare($oct02Fx, '10.100000', 6) === 0, 'FALLBACK_PREVIOUS FX rate replaced on 2026-10-02');
+
+// Avanza 3y URL check
+$capturedUrls = [];
+$mockAvanza = static function (string $url) use (&$capturedUrls): ?string {
+    $capturedUrls[] = $url;
+    return json_encode(['ohlc' => []]);
+};
+(new PriceSyncService($pdo, $mockAvanza))->backfillHistoryForAsset(2, 'AVANZA:12345', 'SEK', '3y', true);
+$assert(
+    count(array_filter($capturedUrls, static fn (string $u): bool => str_contains($u, 'timePeriod=three_years'))) === 1,
+    'Avanza asset backfill URL contains timePeriod=three_years'
+);
+
+// ---------------------------------------------------------------------------
+// 2. SnapshotBackfillService: 30-dagars uppspelning inkl. helg, FX, utdelning,
+//    DELISTED_FROZEN, privat PENSION och +50 000 kr insättning mitt i perioden
+// ---------------------------------------------------------------------------
+$pdo->exec('DELETE FROM daily_prices');
+$pdo->exec('DELETE FROM fx_rates');
+
+$pdo->exec("INSERT INTO families (id, name) VALUES (1, 'Backfillfamiljen')");
+$pdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@test.se')");
+$pdo->exec("INSERT INTO family_members (family_id, user_id, role) VALUES (1, 1, 'FAMILY_ADMIN')");
+
+// Konto 10 = ISK (INVESTMENT), Konto 20 = Privat Pension (PENSION)
+$pdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, owner_user_id, is_active) VALUES
+    (10, 1, 'INVESTMENT', 'Avanza', 'Familjens ISK', '****1010', 1, 1),
+    (20, 1, 'PENSION', 'Avanza', 'Privat Pension', '****2020', 1, 1)");
+
+// Tillgångar:
+// 101 = Svensk aktie (ACTIVE)
+// 102 = US aktie (ACTIVE, USD)
+// 103 = Konkursbolag (DELISTED_FROZEN -> 0.00 SEK!)
+$pdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, parent_asset_id, isin, ticker, name, asset_type, currency, is_active, status) VALUES
+    (101, 1, 2, NULL, 'SE0000108656', 'ERIC-B', 'Ericsson B', 'STOCK', 'SEK', 1, 'ACTIVE'),
+    (102, 1, 3, NULL, 'US0378331005', 'AAPL', 'Apple Inc', 'STOCK', 'USD', 1, 'ACTIVE'),
+    (103, 1, NULL, NULL, 'SE0009999999', 'BROKE', 'Konkursbolag AB', 'STOCK', 'SEK', 1, 'DELISTED_FROZEN')");
+
+// 30-dagars fönster: 2026-10-01 (tors) -> 2026-10-30 (fre)
+// Kurser enbart på vardagar (helgerna lör/sön saknar rader för att verifiera framåt-pekare)
+$insPrice = $pdo->prepare('INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES (?, ?, ?, ?, ?)');
+$insFx = $pdo->prepare('INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate, source) VALUES (?, ?, ?, ?, ?)');
+
+$cur = new DateTimeImmutable('2026-10-01');
+$end = new DateTimeImmutable('2026-10-30');
+while ($cur <= $end) {
+    $dow = (int) $cur->format('N');
+    if ($dow <= 5) { // Mån-Fre
+        $dt = $cur->format('Y-m-d');
+        // Håll kursen helt platt 100.00 t.o.m. 2026-10-16 för att isolera +50 000 kr-insättningen på 2026-10-15!
+        $ericPrice = $dt <= '2026-10-16' ? '100.000000' : '110.000000';
+        $usdFx = $dt <= '2026-10-16' ? '10.000000' : '10.500000';
+        $omxPrice = $dt <= '2026-10-16' ? '1000.000000' : '1050.000000';
+        $insPrice->execute([1, $dt, $omxPrice, 'SEK', 'YAHOO']);
+        $insPrice->execute([2, $dt, $ericPrice, 'SEK', 'YAHOO']);
+        $insPrice->execute([3, $dt, '10.000000', 'USD', 'YAHOO']);
+        $insFx->execute(['USD', 'SEK', $dt, $usdFx, 'YAHOO_FX']);
+    }
+    $cur = $cur->modify('+1 day');
+}
+
+// Transaktioner:
+$insTx = $pdo->prepare(
+    'INSERT INTO investment_transactions
+        (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code,
+         quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate, currency, intra_day_seq, row_hash, is_quarantined)
+     VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)'
+);
+
+// 2026-10-01: ISK insättning +10 000, köp 100 ERIC-B @ 100 = -10 000
+$insTx->execute([10, null, '2026-10-01', 'Insättning', 'CASH_DEPOSIT', '0', null, '10000.00', '0', '0', '1', 'SEK', 1, 'h1']);
+$insTx->execute([10, 101, '2026-10-01', 'Köp', 'BUY', '100', '100', '-10000.00', '0', '0', '1', 'SEK', 2, 'h2']);
+// 2026-10-01: Privat Pension insättning +5 000, köp 50 ERIC-B @ 100 = -5 000 (SKA EXKLUDERAS ur family total!)
+$insTx->execute([20, null, '2026-10-01', 'Insättning', 'CASH_DEPOSIT', '0', null, '5000.00', '0', '0', '1', 'SEK', 1, 'h3']);
+$insTx->execute([20, 101, '2026-10-01', 'Köp', 'BUY', '50', '100', '-5000.00', '0', '0', '1', 'SEK', 2, 'h4']);
+// 2026-10-05: ISK insättning +1 000, köp 10 AAPL @ 10 USD (FX 10) = -1 000 SEK
+$insTx->execute([10, null, '2026-10-05', 'Insättning', 'CASH_DEPOSIT', '0', null, '1000.00', '0', '0', '1', 'SEK', 1, 'h5']);
+$insTx->execute([10, 102, '2026-10-05', 'Köp', 'BUY', '10', '10', '-1000.00', '0', '0', '10', 'USD', 2, 'h6']);
+// 2026-10-08: Utdelning +500 kr på ERIC-B (med quantity = 100 som Avanza anger — får INTE öka antal andelar!)
+$insTx->execute([10, 101, '2026-10-08', 'Utdelning', 'DIVIDEND', '100', '5', '500.00', '0', '0', '1', 'SEK', 1, 'h7']);
+// 2026-10-12: Köp 50 DELISTED_FROZEN @ 20 = -1 000 kr + insättning +1 000 kr (marknadsvärde ska alltid bli 0.00 SEK)
+$insTx->execute([10, null, '2026-10-12', 'Insättning', 'CASH_DEPOSIT', '0', null, '1000.00', '0', '0', '1', 'SEK', 1, 'h8']);
+$insTx->execute([10, 103, '2026-10-12', 'Köp', 'BUY', '50', '20', '-1000.00', '0', '0', '1', 'SEK', 2, 'h9']);
+// 2026-10-15: STOR insättning +50 000 kr mitt i perioden (får INTE ge falsk spik i twr_index!)
+$insTx->execute([10, null, '2026-10-15', 'Insättning', 'CASH_DEPOSIT', '0', null, '50000.00', '0', '0', '1', 'SEK', 1, 'h10']);
+
+$service = new SnapshotBackfillService($pdo);
+$res1 = $service->backfillForFamily(1, '2026-10-01', '2026-10-30', '3M');
+
+$assert($res1['days_processed'] === 30, 'Backfill processed exactly 30 calendar days');
+$assert($res1['snapshots_inserted'] === 90, 'Backfill inserted 30 days x (ISK + Pension + ALL) = 90 rows');
+$assert($res1['snapshots_updated'] === 0, 'First run had 0 updates');
+$assert($res1['duplicates_removed'] === 0, 'First run had 0 duplicate removals');
+
+$getAllSnap = static function (string $date) use ($pdo): array {
+    $st = $pdo->prepare('SELECT * FROM investment_performance_snapshots WHERE family_id = 1 AND account_id IS NULL AND snapshot_date = ?');
+    $st->execute([$date]);
+    return $st->fetch() ?: [];
+};
+$getAccSnap = static function (int $aid, string $date) use ($pdo): array {
+    $st = $pdo->prepare('SELECT * FROM investment_performance_snapshots WHERE family_id = 1 AND account_id = ? AND snapshot_date = ?');
+    $st->execute([$aid, $date]);
+    return $st->fetch() ?: [];
+};
+
+// Dag 1: Familjetotal = 10 000 (exkl. Pension 5 000!)
+$s01 = $getAllSnap('2026-10-01');
+$p01 = $getAccSnap(20, '2026-10-01');
+$assert(DecimalMath::compare((string) $s01['total_market_value_sek'], '10000.00', 2) === 0, 'Family total excludes PENSION on 2026-10-01 (10000.00 SEK)');
+$assert(DecimalMath::compare((string) $p01['total_market_value_sek'], '5000.00', 2) === 0, 'PENSION account has its own snapshot (5000.00 SEK)');
+
+// Helg (2026-10-03 lördag, 2026-10-04 söndag): ingen kursrad, ska behålla fredagens 10 000 kr!
+$sSat = $getAllSnap('2026-10-03');
+$assert(DecimalMath::compare((string) $sSat['total_market_value_sek'], '10000.00', 2) === 0, 'Weekend Saturday retains Friday price (10000.00 SEK)');
+
+// Dag 2026-10-05: USD-tillgång tillagd (100*100 + 10*10*10 = 11 000)
+$s05 = $getAllSnap('2026-10-05');
+$assert(DecimalMath::compare((string) $s05['total_market_value_sek'], '11000.00', 2) === 0, 'USD asset valued with FX on 2026-10-05 (11000.00 SEK)');
+
+// Dag 2026-10-12: DELISTED_FROZEN köpt för 1 000 kr men ska bidra med 0.00 kr i marknadsvärde -> fortfarande 11 000 kr
+$s12 = $getAllSnap('2026-10-12');
+$assert(DecimalMath::compare((string) $s12['total_market_value_sek'], '11000.00', 2) === 0, 'DELISTED_FROZEN contributes 0.00 SEK market value on 2026-10-12');
+
+// Dag 2026-10-14 vs 2026-10-15: +50 000 kr insättning får INTE ge falsk spik i twr_index!
+$s14 = $getAllSnap('2026-10-14');
+$s15 = $getAllSnap('2026-10-15');
+$assert(
+    DecimalMath::compare((string) $s14['twr_index'], (string) $s15['twr_index'], 4) === 0,
+    '+50 000 kr mid-period deposit produces 0.00% fake spike in twr_index (' . $s14['twr_index'] . ' -> ' . $s15['twr_index'] . ')'
+);
+
+// Dag 2026-10-30: ERIC-B = 100 * 110 = 11 000 (inte 200*110 efter utdelning!), AAPL = 10 * 10 * 10.50 = 1 050, DELISTED = 0 -> 12 050 kr
+$s30 = $getAllSnap('2026-10-30');
+$assert(
+    DecimalMath::compare((string) $s30['total_market_value_sek'], '12050.00', 2) === 0,
+    'End market value verifies dividend did not alter qty, FX updated to 10.50, DELISTED_FROZEN = 0.00 (12050.00 SEK)'
+);
+$assert(
+    DecimalMath::compare((string) $s30['net_deposits_sek'], '62000.00', 2) === 0,
+    'Family net_deposits_sek excludes PENSION deposit (62000.00 SEK)'
+);
+
+// Verifiera PortfolioOverviewService (Index = 100)
+$overview = (new PortfolioOverviewService($pdo))->getOverview(
+    familyId: 1,
+    accountId: null,
+    includeExited: false,
+    statusFilter: null,
+    userId: 1,
+    pensionMode: 'exclude',
+    period: 'ALL'
+);
+$ps = $overview['performance_series'];
+$assert(count($ps['labels']) === 30, 'PortfolioOverviewService returns all 30 rebased points');
+$assert(abs($ps['portfolio_index'][0] - 100.0) < 0.001, 'Portfolio series starts at exactly Index = 100.00');
+$assert(abs($ps['omxspi_index'][0] - 100.0) < 0.001, 'OMXSPI series starts at exactly Index = 100.00');
+$idx14 = $ps['portfolio_index'][13]; // 2026-10-14
+$idx15 = $ps['portfolio_index'][14]; // 2026-10-15 (+50 000 kr deposit)
+$assert(abs($idx14 - $idx15) < 0.01, 'Portfolio Index = 100 shows 0.00% fake spike on +50 000 kr deposit day (' . $idx14 . ' vs ' . $idx15 . ')');
+
+// ---------------------------------------------------------------------------
+// 3. Idempotens: andra körningen skapar 0 dubbletter & identiska värden
+// ---------------------------------------------------------------------------
+$twrBefore = (string) $s30['twr_index'];
+$countBefore = (int) $pdo->query('SELECT COUNT(*) FROM investment_performance_snapshots WHERE family_id = 1')->fetchColumn();
+
+$res2 = $service->backfillForFamily(1, '2026-10-01', '2026-10-30', '3M');
+$countAfter = (int) $pdo->query('SELECT COUNT(*) FROM investment_performance_snapshots WHERE family_id = 1')->fetchColumn();
+$twrAfter = (string) $getAllSnap('2026-10-30')['twr_index'];
+
+$assert($res2['snapshots_inserted'] === 0, 'Second run inserts 0 new rows');
+$assert($res2['snapshots_updated'] === 90, 'Second run updates all 90 existing rows');
+$assert($countBefore === $countAfter && $countAfter === 90, 'Row count unchanged after second run (0 duplicates)');
+$assert(DecimalMath::compare($twrBefore, $twrAfter, 6) === 0, 'Final twr_index identical after second run');
+
+echo "\nSummary: {$passed} passed, {$failed} failed\n";
+exit($failed > 0 ? 1 : 0);
+
+function createInMemoryBackfillDb(): PDO
+{
+    $pdo = new PDO('sqlite::memory:', null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        PDO::ATTR_EMULATE_PREPARES   => false,
+    ]);
+
+    $pdo->exec('CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+    $pdo->exec('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, display_name TEXT NULL)');
+    $pdo->exec('CREATE TABLE family_members (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL)');
+    $pdo->exec("CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_category TEXT NOT NULL,
+        institution TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        account_number_masked TEXT NOT NULL,
+        owner_user_id INTEGER NULL,
+        opening_balance_sek TEXT NULL,
+        opening_balance_date TEXT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1
+    )");
+    $pdo->exec("CREATE TABLE account_access_grants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        granted_to_user_id INTEGER NOT NULL,
+        granted_by_user_id INTEGER NOT NULL DEFAULT 1,
+        access_level TEXT NOT NULL DEFAULT 'READ_ONLY'
+    )");
+    $pdo->exec("CREATE TABLE account_balance_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        snapshot_date TEXT NOT NULL,
+        balance_sek TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'MANUAL'
+    )");
+    $pdo->exec("CREATE TABLE global_assets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        isin TEXT NULL UNIQUE,
+        ticker TEXT NULL,
+        yahoo_symbol TEXT NULL,
+        ft_symbol TEXT NULL,
+        name TEXT NOT NULL,
+        asset_type TEXT NOT NULL DEFAULT 'STOCK',
+        currency TEXT NOT NULL DEFAULT 'SEK',
+        is_active INTEGER NOT NULL DEFAULT 1
+    )");
+    $pdo->exec("CREATE TABLE daily_prices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        global_asset_id INTEGER NOT NULL,
+        price_date TEXT NOT NULL,
+        close_price TEXT NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'SEK',
+        source TEXT NOT NULL DEFAULT 'YAHOO',
+        rsi_14 TEXT NULL,
+        change_1v_pct TEXT NULL,
+        change_1m_pct TEXT NULL,
+        fetched_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (global_asset_id, price_date)
+    )");
+    $pdo->exec("CREATE TABLE fx_rates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        base_currency TEXT NOT NULL,
+        quote_currency TEXT NOT NULL DEFAULT 'SEK',
+        rate_date TEXT NOT NULL,
+        rate TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'YAHOO_FX',
+        fetched_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (base_currency, quote_currency, rate_date)
+    )");
+    $pdo->exec("CREATE TABLE family_assets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        global_asset_id INTEGER NULL,
+        parent_asset_id INTEGER NULL,
+        underlying_asset_id INTEGER NULL,
+        exposure_direction TEXT NULL,
+        isin TEXT NULL,
+        ticker TEXT NULL,
+        name TEXT NOT NULL,
+        asset_type TEXT NOT NULL DEFAULT 'STOCK',
+        sector_id INTEGER NULL,
+        currency TEXT NOT NULL DEFAULT 'SEK',
+        market_mic TEXT NULL,
+        country TEXT NULL,
+        price_symbol TEXT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'ACTIVE'
+    )");
+    $pdo->exec("CREATE TABLE investment_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        family_asset_id INTEGER NULL,
+        transaction_date TEXT NOT NULL,
+        broker_type_raw TEXT NOT NULL,
+        canonical_behavior_code TEXT NOT NULL,
+        quantity TEXT NOT NULL DEFAULT '0.000000',
+        price_native TEXT NULL,
+        amount_sek TEXT NOT NULL DEFAULT '0.00',
+        fee_sek TEXT NOT NULL DEFAULT '0.00',
+        tax_sek TEXT NOT NULL DEFAULT '0.00',
+        fx_rate TEXT NOT NULL DEFAULT '1.000000',
+        currency TEXT NOT NULL DEFAULT 'SEK',
+        intra_day_seq INTEGER NOT NULL DEFAULT 1,
+        row_hash TEXT NOT NULL,
+        is_quarantined INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (family_id, row_hash)
+    )");
+    $pdo->exec("CREATE TABLE position_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        family_asset_id INTEGER NOT NULL,
+        snapshot_date TEXT NOT NULL,
+        quantity TEXT NOT NULL DEFAULT '0.000000',
+        avg_cost_sek TEXT NOT NULL DEFAULT '0.000000',
+        market_price_native TEXT NOT NULL DEFAULT '0.000000',
+        fx_rate TEXT NOT NULL DEFAULT '1.000000',
+        market_value_sek TEXT NOT NULL DEFAULT '0.00',
+        unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00',
+        UNIQUE (family_id, account_id, family_asset_id, snapshot_date)
+    )");
+    $pdo->exec("CREATE TABLE investment_performance_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NULL,
+        snapshot_date TEXT NOT NULL,
+        total_market_value_sek TEXT NOT NULL DEFAULT '0.00',
+        total_cost_basis_sek TEXT NOT NULL DEFAULT '0.00',
+        net_deposits_sek TEXT NOT NULL DEFAULT '0.00',
+        realized_pnl_sek TEXT NOT NULL DEFAULT '0.00',
+        unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00',
+        dividends_sek TEXT NOT NULL DEFAULT '0.00',
+        fees_sek TEXT NOT NULL DEFAULT '0.00',
+        taxes_sek TEXT NOT NULL DEFAULT '0.00',
+        twr_index TEXT NOT NULL DEFAULT '100.000000'
+    )");
+
+    return $pdo;
+}
