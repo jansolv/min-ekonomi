@@ -23,7 +23,17 @@ window.MinEkonomiInvestments = (() => {
     accountId: '',
     pensionMode: 'exclude', // exclude | include | only
     statusFilter: 'ACTIVE', // ACTIVE | WATCHLIST | INDIRECT_HOLDING | EXITED | DELISTED_FROZEN | ALL
-    periodFilter: 'ALL', // 1M | 3M | 6M | YTD | 1Y | 3Y | ALL | CUSTOM
+    periodFilter: 'ALL', // 1D | 1V | 1M | YTD | 1Y | ALL | CUSTOM
+    compareDate: '',
+    valueDate: '',
+    perfCurveMode: 'rebased', // 'rebased' | 'cumulative'
+    chartPreset: 'ALL',
+    chartStartDate: '',
+    chartEndDate: '',
+    chartDetached: false,
+    accountsViewMode: (typeof window !== 'undefined' && window.innerWidth < 768) ? 'cards' : 'table',
+    mobileFilterExpanded: false,
+    mobileChartFilterExpanded: false,
     customFromDate: '',
     customToDate: '',
     search: '',
@@ -63,15 +73,15 @@ window.MinEkonomiInvestments = (() => {
   }
 
   const PERIOD_OPTIONS = [
+    ['1D', '1D'],
+    ['1V', '1V'],
     ['1M', '1M'],
-    ['3M', '3M'],
-    ['6M', '6M'],
     ['YTD', 'YTD'],
     ['1Y', '1Å'],
-    ['3Y', '3Å'],
-    ['ALL', 'Alla'],
-    ['CUSTOM', 'Eget intervall'],
+    ['ALL', 'Allt'],
   ];
+
+  let sliderFetchTimer = null;
 
   function todayIso() {
     const d = new Date();
@@ -81,8 +91,230 @@ window.MinEkonomiInvestments = (() => {
     return `${y}-${m}-${day}`;
   }
 
-  function startOfYearIso() {
-    return `${new Date().getFullYear()}-01-01`;
+  function shiftDateIso(isoDate, deltaDays, minBound, maxBound) {
+    const baseMs = Date.parse(`${isoDate}T12:00:00Z`);
+    if (Number.isNaN(baseMs)) return isoDate;
+    let ms = baseMs + deltaDays * 86400000;
+    if (minBound) {
+      const minMs = Date.parse(`${minBound}T12:00:00Z`);
+      if (Number.isFinite(minMs) && ms < minMs) ms = minMs;
+    }
+    if (maxBound) {
+      const maxMs = Date.parse(`${maxBound}T12:00:00Z`);
+      if (Number.isFinite(maxMs) && ms > maxMs) ms = maxMs;
+    }
+    return new Date(ms).toISOString().slice(0, 10);
+  }
+
+  function getHistoryBounds(data) {
+    const tm = data?.timeline_meta || {};
+    const perfLabels = data?.performance_series?.full_series?.labels || data?.performance_series?.labels || [];
+    const fallbackMax = perfLabels.length > 0 ? perfLabels[perfLabels.length - 1] : todayIso();
+    const fallbackMin = perfLabels.length > 0 ? perfLabels[0] : fallbackMax;
+    const min = tm.min_history_date || fallbackMin || todayIso();
+    const maxRaw = tm.max_history_date || tm.latest_available_date || fallbackMax || min;
+    const max = maxRaw >= min ? maxRaw : min;
+    return { min, max };
+  }
+
+  function getTimelinePresets(data, valDateOverride) {
+    const bounds = getHistoryBounds(data);
+    const valDate = valDateOverride || state.valueDate || data?.timeline_meta?.value_date || bounds.max;
+    const serverPresets = data?.timeline_meta?.presets;
+    if (Array.isArray(serverPresets) && serverPresets.length > 0 && !valDateOverride) {
+      return serverPresets;
+    }
+    const yr = String(valDate).slice(0, 4);
+    const clamp = (dt) => (dt < bounds.min ? bounds.min : (dt > valDate ? valDate : dt));
+    return [
+      { id: '1D', label: '1D', compare_date: clamp(shiftDateIso(valDate, -1, bounds.min, valDate)) },
+      { id: '1V', label: '1V', compare_date: clamp(shiftDateIso(valDate, -7, bounds.min, valDate)) },
+      { id: '1M', label: '1M', compare_date: clamp(shiftDateIso(valDate, -30, bounds.min, valDate)) },
+      { id: 'YTD', label: 'YTD', compare_date: clamp(`${yr}-01-01`) },
+      { id: '1Y', label: '1Å', compare_date: clamp(shiftDateIso(valDate, -365, bounds.min, valDate)) },
+      { id: 'ALL', label: 'Allt', compare_date: bounds.min },
+    ];
+  }
+
+  function getTimelineScale(data) {
+    const bounds = getHistoryBounds(data);
+    const minIso = bounds.min;
+    const maxIso = bounds.max;
+    const minMs = Date.parse(`${minIso}T12:00:00Z`);
+    const maxMs = Date.parse(`${maxIso}T12:00:00Z`);
+    const totalDays = Number.isFinite(minMs) && Number.isFinite(maxMs) && maxMs > minMs
+      ? Math.round((maxMs - minMs) / 86400000)
+      : 0;
+
+    const dateToDay = (isoDate) => {
+      if (totalDays <= 0 || !isoDate) return 0;
+      const ms = Date.parse(`${isoDate}T12:00:00Z`);
+      if (!Number.isFinite(ms)) return 0;
+      return Math.max(0, Math.min(totalDays, Math.round((ms - minMs) / 86400000)));
+    };
+
+    const dayToDate = (dayOffset) => {
+      if (totalDays <= 0) return minIso;
+      const clamped = Math.max(0, Math.min(totalDays, Math.round(Number(dayOffset) || 0)));
+      return new Date(minMs + clamped * 86400000).toISOString().slice(0, 10);
+    };
+
+    const cmpDate = state.compareDate || data?.timeline_meta?.compare_date || minIso;
+    const valDate = state.valueDate || data?.timeline_meta?.value_date || maxIso;
+    const startDay = dateToDay(cmpDate);
+    const endDay = Math.max(startDay, dateToDay(valDate));
+    const startPct = totalDays > 0 ? (startDay / totalDays) * 100 : 0;
+    const endPct = totalDays > 0 ? (endDay / totalDays) * 100 : 100;
+
+    return { minIso, maxIso, cmpDate, valDate, totalDays, startDay, endDay, startPct, endPct, dateToDay, dayToDate };
+  }
+
+  function applyDualSliderVisuals(container, startDay, endDay, totalDays, activeThumb) {
+    if (!container) return;
+    const startPct = totalDays > 0 ? (startDay / totalDays) * 100 : 0;
+    const endPct = totalDays > 0 ? (endDay / totalDays) * 100 : 100;
+    const widthPct = Math.max(0, endPct - startPct);
+
+    const fill = container.querySelector('#inv-timeline-active-range');
+    if (fill) {
+      fill.style.left = `${startPct.toFixed(4)}%`;
+      fill.style.width = `${widthPct.toFixed(4)}%`;
+      fill.style.minWidth = widthPct > 0 ? '4px' : '0px';
+    }
+
+    const startInp = container.querySelector('#inv-timeline-slider-start');
+    const endInp = container.querySelector('#inv-timeline-slider-end');
+    if (startInp && endInp) {
+      let startZ = 20;
+      let endZ = 25;
+      if (startPct >= 90) {
+        startZ = 35;
+        endZ = 25;
+      } else if (endPct <= 10) {
+        startZ = 20;
+        endZ = 35;
+      }
+      if (activeThumb === 'start') {
+        startZ = 40;
+        endZ = 25;
+      } else if (activeThumb === 'end') {
+        endZ = 40;
+        startZ = 25;
+      }
+      startInp.style.zIndex = String(startZ);
+      endInp.style.zIndex = String(endZ);
+    }
+  }
+
+  function slicePerformanceSeries(series, startDate, endDate, curveMode) {
+    const empty = {
+      labels: [],
+      portfolio_pct: [],
+      omxspi_pct: [],
+      portfolio_return_pct: null,
+      omxspi_return_pct: null,
+      start_date: null,
+      end_date: null,
+    };
+    if (!series) return empty;
+
+    const full = series.full_series && Array.isArray(series.full_series.labels) && series.full_series.labels.length > 0
+      ? series.full_series
+      : series;
+
+    const toPctArr = (pctArr, idxArr) => {
+      if (Array.isArray(pctArr) && pctArr.length > 0) {
+        return pctArr.map((v) => (v !== null && Number.isFinite(Number(v)) ? Number(v) : 0));
+      }
+      return (Array.isArray(idxArr) ? idxArr : []).map((v) =>
+        (v !== null && Number.isFinite(Number(v)) ? Number((Number(v) - 100).toFixed(2)) : 0)
+      );
+    };
+
+    if (curveMode === 'cumulative') {
+      const labels = Array.isArray(full.labels) ? full.labels : [];
+      const pArr = toPctArr(full.portfolio_pct, full.portfolio_index);
+      const oArr = toPctArr(full.omxspi_pct, full.omxspi_index);
+      return {
+        labels,
+        portfolio_pct: pArr,
+        omxspi_pct: oArr,
+        portfolio_return_pct: labels.length >= 2 ? String(pArr[pArr.length - 1].toFixed(2)) : null,
+        omxspi_return_pct: labels.length >= 2 ? String(oArr[oArr.length - 1].toFixed(2)) : null,
+        start_date: labels[0] || null,
+        end_date: labels.length > 0 ? labels[labels.length - 1] : null,
+      };
+    }
+
+    if (!state.chartDetached && Array.isArray(series.labels) && series.labels.length > 0) {
+      return {
+        labels: series.labels,
+        portfolio_pct: toPctArr(series.portfolio_pct, series.portfolio_index),
+        omxspi_pct: toPctArr(series.omxspi_pct, series.omxspi_index),
+        portfolio_return_pct: series.portfolio_return_pct ?? null,
+        omxspi_return_pct: series.omxspi_return_pct ?? null,
+        start_date: series.start_date || series.labels[0] || null,
+        end_date: series.end_date || series.labels[series.labels.length - 1] || null,
+      };
+    }
+
+    const fullLabels = Array.isArray(full.labels) ? full.labels : [];
+    const fullPort = toPctArr(full.portfolio_pct, full.portfolio_index);
+    const fullOmx = toPctArr(full.omxspi_pct, full.omxspi_index);
+    if (fullLabels.length === 0) return empty;
+
+    let startIdx = 0;
+    for (let i = 0; i < fullLabels.length; i++) {
+      if (!startDate || fullLabels[i] <= startDate) {
+        startIdx = i;
+      } else {
+        break;
+      }
+    }
+    let endIdx = fullLabels.length - 1;
+    if (endDate) {
+      for (let i = fullLabels.length - 1; i >= 0; i--) {
+        if (fullLabels[i] <= endDate) {
+          endIdx = i;
+          break;
+        }
+      }
+    }
+    if (endIdx < startIdx) endIdx = startIdx;
+
+    const labels = fullLabels.slice(startIdx, endIdx + 1);
+    const basePortFactor = 1 + (fullPort[startIdx] / 100);
+    const baseOmxFactor = 1 + (fullOmx[startIdx] / 100);
+
+    const rebase = (arr, baseFactor) => arr.slice(startIdx, endIdx + 1).map((val) => {
+      if (!(baseFactor > 0)) return 0;
+      const pct = (((1 + (val / 100)) / baseFactor) - 1) * 100;
+      return Number(pct.toFixed(2));
+    });
+
+    const pArr = rebase(fullPort, basePortFactor);
+    const oArr = rebase(fullOmx, baseOmxFactor);
+    return {
+      labels,
+      portfolio_pct: pArr,
+      omxspi_pct: oArr,
+      portfolio_return_pct: labels.length >= 2 ? String(pArr[pArr.length - 1].toFixed(2)) : null,
+      omxspi_return_pct: labels.length >= 2 ? String(oArr[oArr.length - 1].toFixed(2)) : null,
+      start_date: labels[0] || null,
+      end_date: labels.length > 0 ? labels[labels.length - 1] : null,
+    };
+  }
+
+  function findSelectedAccount(accounts) {
+    if (!state.accountId) return null;
+    return (accounts || []).find((a) => String(a.id) === String(state.accountId)) || null;
+  }
+
+  function formatAccountLabel(acc) {
+    if (!acc) return '';
+    return acc.account_number_masked
+      ? `${acc.display_name} (${acc.account_number_masked})`
+      : String(acc.display_name || '');
   }
 
   function formatPerformanceMeta(series) {
@@ -100,44 +332,537 @@ window.MinEkonomiInvestments = (() => {
     };
   }
 
-  function renderPeriodSelectorBar(compact = false) {
-    const showCustom = state.periodFilter === 'CUSTOM';
-    const pillCls = (active) => compact
-      ? `shrink-0 min-h-[36px] rounded-full border px-2.5 text-xs font-semibold transition-colors ${active ? 'border-teal-700 bg-teal-700 text-white' : 'border-slate-200 bg-white text-slate-600'}`
-      : `rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${active ? 'bg-teal-700 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900'}`;
-    const wrapperCls = compact
-      ? 'flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5'
-      : 'inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-slate-200 bg-slate-50 p-0.5';
+  function renderReconciledBadgeHtml(status, note) {
+    const title = note ? ` title="${esc(note)}"` : '';
+    if (status === 'OK') {
+      return `<span${title} class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold badge-positive whitespace-nowrap">✓ Avstämd</span>`;
+    }
+    if (status === 'DISCREPANCY') {
+      return `<span${title} class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold badge-negative whitespace-nowrap">Avvikelse</span>`;
+    }
+    return `<span${title} class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold badge-neutral whitespace-nowrap">Kontroll</span>`;
+  }
+
+  function formatSignedPts(value, decimals = 1) {
+    if (value === null || value === undefined || value === '') return '—';
+    const num = Number.parseFloat(String(value));
+    if (!Number.isFinite(num)) return '—';
+    const rounded = Number(num.toFixed(decimals));
+    const norm = Math.abs(rounded) === 0 ? 0 : rounded;
+    const sign = norm > 0 ? '+' : (norm < 0 ? '\u2212' : '');
+    return `${sign}${Math.abs(norm).toFixed(decimals).replace('.', ',')} %-enh`;
+  }
+
+  function renderTimelinePanel(data, compact) {
+    const scale = getTimelineScale(data);
+    const presets = getTimelinePresets(data);
+    const widthPct = Math.max(0, scale.endPct - scale.startPct);
+    const summaryText = `Jmf: ${scale.cmpDate} · Värde: ${scale.valDate}`;
+
+    const presetBtns = presets.map((p) => {
+      const active = state.periodFilter === p.id;
+      const cls = active
+        ? 'bg-teal-700 text-white border-teal-700 shadow-sm'
+        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50 hover:text-slate-900';
+      return `<button type="button" data-inv-period="${esc(p.id)}" data-compare-date="${esc(p.compare_date)}"
+        class="${compact ? 'min-h-[38px] px-2.5' : 'min-h-[36px] px-3'} py-1 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap ${cls}">
+        ${esc(p.label)}
+      </button>`;
+    }).join('');
 
     return `
-      <div class="${compact ? 'space-y-2' : 'flex flex-wrap items-center justify-between gap-3'}">
-        <div class="${compact ? 'flex flex-col gap-2' : 'flex flex-wrap items-center gap-2.5'}">
-          ${compact ? '' : '<span class="text-xs font-medium text-slate-500">Tidsspann:</span>'}
-          <div class="${wrapperCls}" role="group" aria-label="Tidsspann för graf och kontomatris">
-            ${PERIOD_OPTIONS.map(([key, lbl]) => `
-              <button type="button" data-inv-period="${key}" class="${pillCls(state.periodFilter === key)}">${esc(lbl)}</button>
-            `).join('')}
+      <div class="rounded-xl border border-slate-200 bg-white ${compact ? 'p-3' : 'p-4 sm:p-5'} min-w-0 max-w-full">
+        ${compact ? `
+          <button type="button" id="inv-toggle-mobile-period" aria-expanded="${state.mobileFilterExpanded ? 'true' : 'false'}"
+            class="w-full min-h-[42px] flex items-center justify-between gap-2 text-left rounded-lg px-1 py-0.5 hover:bg-slate-50">
+            <span class="text-xs text-slate-600 tabular-nums truncate">${esc(summaryText)}</span>
+            <span class="shrink-0 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-semibold text-teal-700 whitespace-nowrap">
+              ${state.mobileFilterExpanded ? 'Dölj ▴' : 'Ändra period ▾'}
+            </span>
+          </button>
+        ` : ''}
+
+        <div id="inv-period-controls" class="${compact && !state.mobileFilterExpanded ? 'hidden' : 'flex'} ${compact ? 'pt-3 mt-2 border-t border-slate-100' : ''} flex-col xl:flex-row xl:items-end justify-between gap-4 min-w-0">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 flex-1 max-w-md min-w-0">
+            <div class="min-w-0">
+              <label for="inv-compare-date" class="block text-[11px] font-medium uppercase tracking-wider text-slate-500 mb-1">Jmf datum</label>
+              <input id="inv-compare-date" type="date" value="${esc(scale.cmpDate)}" min="${esc(scale.minIso)}" max="${esc(scale.valDate)}"
+                class="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm tabular-nums text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/15">
+            </div>
+            <div class="min-w-0">
+              <label for="inv-value-date" class="block text-[11px] font-medium uppercase tracking-wider text-slate-500 mb-1">Värde datum</label>
+              <input id="inv-value-date" type="date" value="${esc(scale.valDate)}" min="${esc(scale.cmpDate)}" max="${esc(scale.maxIso)}"
+                class="w-full min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm tabular-nums text-slate-900 focus:border-teal-600 focus:outline-none focus:ring-2 focus:ring-teal-600/15">
+            </div>
           </div>
-          ${showCustom ? `
+
+          <div class="min-w-0">
+            <span class="block text-[11px] font-medium uppercase tracking-wider text-slate-500 mb-1">Snabbval period</span>
+            <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Snabbval period">
+              ${presetBtns}
+            </div>
+          </div>
+        </div>
+
+        ${compact ? '' : `
+          <div class="hidden md:block md:mt-4 rounded-xl bg-slate-50/90 border border-slate-200/70 px-3.5 py-2.5 space-y-1.5 min-w-0 max-w-full">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-xs min-w-0">
+              <div class="flex flex-wrap items-center gap-2 min-w-0">
+                <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Tidslinje (Jmf → Värde)</span>
+                <span id="inv-timeline-range-readout" class="font-semibold tabular-nums text-slate-800">
+                  ${esc(scale.cmpDate)} – ${esc(scale.valDate)}
+                </span>
+              </div>
+              <span class="text-[11px] text-slate-400">Dra i handtagen för att ändra jämförelseperiod</span>
+            </div>
+            <div class="flex items-center gap-3 min-w-0">
+              <span class="text-[10.5px] text-slate-400 tabular-nums shrink-0">${esc(scale.minIso)}</span>
+              <div class="dual-range-wrap flex-1 min-w-0">
+                <div class="dual-range-track">
+                  <div id="inv-timeline-active-range" class="dual-range-fill"
+                    style="left: ${scale.startPct.toFixed(4)}%; width: ${widthPct.toFixed(4)}%; min-width: ${widthPct > 0 ? '4px' : '0px'};"></div>
+                </div>
+                <input id="inv-timeline-slider-start" type="range" min="0" max="${scale.totalDays}" step="1" value="${scale.startDay}"
+                  ${scale.totalDays === 0 ? 'disabled' : ''} aria-label="Jmf datum (vänster handtag)" title="Jmf datum: ${esc(scale.cmpDate)}" class="dual-range-input">
+                <input id="inv-timeline-slider-end" type="range" min="0" max="${scale.totalDays}" step="1" value="${scale.endDay}"
+                  ${scale.totalDays === 0 ? 'disabled' : ''} aria-label="Värde datum (höger handtag)" title="Värde datum: ${esc(scale.valDate)}" class="dual-range-input">
+              </div>
+              <span class="text-[10.5px] text-slate-400 tabular-nums shrink-0">${esc(scale.maxIso)}</span>
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderFiveKpiCards(data, compact) {
+    const kpis = data.kpis || {};
+    const accounts = data.accounts_matrix || [];
+    const scale = getTimelineScale(data);
+    const cmpShort = scale.cmpDate;
+    const valShort = scale.valDate;
+
+    const totalDeltaSek = kpis.portfolio_value_delta_sek;
+    const totalDeltaPct = kpis.portfolio_value_delta_pct;
+    const holdDeltaSek = kpis.holdings_value_delta_sek;
+    const holdDeltaPct = kpis.holdings_value_delta_pct;
+    const cashDeltaSek = kpis.cash_delta_sek;
+    const accumSek = kpis.total_return_accum_sek ?? kpis.unrealized_pnl_sek ?? '0.00';
+    const accumPct = kpis.total_return_accum_pct ?? kpis.unrealized_pnl_pct ?? '0.00';
+    const periodRetSek = kpis.period_return_sek ?? '0.00';
+    const periodRetPct = kpis.period_return_pct ?? data.performance_series?.portfolio_return_pct ?? null;
+    const omxRetPct = kpis.period_omxspi_return_pct ?? data.performance_series?.omxspi_return_pct ?? null;
+    const alphaPts = kpis.alpha_vs_omxspi_pct_pts ?? null;
+
+    const alphaNum = alphaPts !== null && alphaPts !== undefined ? Number.parseFloat(String(alphaPts)) : null;
+    const alphaBadgeCls = alphaNum === null ? 'badge-neutral' : (alphaNum > 0.2 ? 'badge-positive' : (alphaNum < -0.2 ? 'badge-negative' : 'badge-neutral'));
+    const alphaBadgeLbl = alphaNum === null ? 'Neutral' : (alphaNum > 0.2 ? 'Positiv' : (alphaNum < -0.2 ? 'Negativ' : 'Neutral'));
+
+    const holdPctNum = holdDeltaPct !== null && holdDeltaPct !== undefined ? Number.parseFloat(String(holdDeltaPct)) : null;
+    const holdBadgeCls = holdPctNum === null ? 'badge-neutral' : (holdPctNum > 0 ? 'badge-positive' : (holdPctNum < 0 ? 'badge-negative' : 'badge-neutral'));
+
+    const accumNum = Number.parseFloat(String(accumSek || '0'));
+    const accumBadgeCls = accumNum > 0 ? 'badge-positive' : (accumNum < 0 ? 'badge-negative' : 'badge-neutral');
+
+    const deltaLine = (sekVal, pctVal) => {
+      if (sekVal === null || sekVal === undefined) {
+        return `<span class="text-slate-400">Saknar jmf-punkt</span>`;
+      }
+      const cls = pctClass(sekVal);
+      const pctSuffix = pctVal !== null && pctVal !== undefined ? ` (${formatPct(pctVal, 1)})` : '';
+      return `<span class="${cls}">Sedan ${esc(cmpShort)}: ${formatSignedKr(sekVal, 0)}${pctSuffix}</span>`;
+    };
+
+    const gridCls = compact ? 'grid grid-cols-2 gap-2.5' : 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5';
+    const cardPad = compact ? 'rounded-2xl p-3.5' : 'rounded-xl p-4 sm:p-5';
+    const valSize = compact ? 'text-lg' : 'text-[22px]';
+
+    return `
+      <div class="${gridCls}">
+        <!-- 1. TOTALT PORTFÖLJVÄRDE -->
+        <article class="${cardPad} border border-slate-200 bg-white flex flex-col justify-between gap-2 min-w-0">
+          <div class="flex items-start justify-between gap-2 min-w-0">
+            <span class="text-[11px] font-medium uppercase tracking-wider text-slate-500 leading-snug">Totalt portföljvärde</span>
+            ${kpis.all_reconciled
+              ? '<span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold badge-positive whitespace-nowrap">Avstämd</span>'
+              : '<span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold badge-neutral whitespace-nowrap">Kontroll</span>'}
+          </div>
+          <div class="${valSize} font-bold tracking-tight tabular-nums text-slate-900 truncate">${formatKr(kpis.total_portfolio_value_sek || 0, 0)}</div>
+          <div class="space-y-0.5 min-w-0">
+            <p class="text-[11px] font-medium tabular-nums truncate">${deltaLine(totalDeltaSek, totalDeltaPct)}</p>
+            <p class="text-[11px] text-slate-500 truncate tabular-nums">Innehav + kassa · ${esc(valShort)}</p>
+          </div>
+        </article>
+
+        <!-- 2. INNEHAVSVÄRDE -->
+        <article class="${cardPad} border border-slate-200 bg-white flex flex-col justify-between gap-2 min-w-0">
+          <div class="flex items-start justify-between gap-2 min-w-0">
+            <span class="text-[11px] font-medium uppercase tracking-wider text-slate-500 leading-snug">Innehavsvärde</span>
+            ${holdPctNum !== null
+              ? `<span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold tabular-nums whitespace-nowrap ${holdBadgeCls}">${formatPct(holdDeltaPct, 1)}</span>`
+              : ''}
+          </div>
+          <div class="${valSize} font-bold tracking-tight tabular-nums text-slate-900 truncate">${formatKr(kpis.total_market_value_sek || 0, 0)}</div>
+          <div class="space-y-0.5 min-w-0">
+            <p class="text-[11px] font-medium tabular-nums truncate">${deltaLine(holdDeltaSek, null)}</p>
+            <p class="text-[11px] text-slate-500 truncate tabular-nums">${esc(String(kpis.invested_share_pct ?? '0.0').replace('.', ','))} % av totalt · ${kpis.active_holdings_count || 0} aktiva innehav</p>
+          </div>
+        </article>
+
+        <!-- 3. KASSA / KONTOSALDO -->
+        <article class="${cardPad} border border-slate-200 bg-white flex flex-col justify-between gap-2 min-w-0">
+          <div class="flex items-start justify-between gap-2 min-w-0">
+            <span class="text-[11px] font-medium uppercase tracking-wider text-slate-500 leading-snug">Kassa / Kontosaldo</span>
+          </div>
+          <div class="${valSize} font-bold tracking-tight tabular-nums text-slate-900 truncate">${formatKr(kpis.cash_balance_sek || 0, 0)}</div>
+          <div class="space-y-0.5 min-w-0">
+            <p class="text-[11px] font-medium tabular-nums truncate">${deltaLine(cashDeltaSek, null)}</p>
+            <p class="text-[11px] text-slate-500 truncate tabular-nums">${esc(String(kpis.cash_share_pct ?? '0.0').replace('.', ','))} % likviditet · ${accounts.length} konton</p>
+          </div>
+        </article>
+
+        <!-- 4. TOTAL AVKASTNING SEK -->
+        <article class="${cardPad} border border-slate-200 bg-white flex flex-col justify-between gap-2 min-w-0">
+          <div class="flex items-start justify-between gap-2 min-w-0">
+            <span class="text-[11px] font-medium uppercase tracking-wider text-slate-500 leading-snug">Total avkastning SEK</span>
+            <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold tabular-nums whitespace-nowrap ${accumBadgeCls}">${formatPct(accumPct, 1)}</span>
+          </div>
+          <div class="${valSize} font-bold tracking-tight tabular-nums truncate ${pctClass(accumSek)}">${formatSignedKr(accumSek, 0)}</div>
+          <div class="space-y-0.5 min-w-0">
+            <p class="text-[11px] font-medium tabular-nums truncate ${pctClass(periodRetSek)}">
+              Period: ${formatSignedKr(periodRetSek, 0)}${periodRetPct !== null ? ` (${formatPct(periodRetPct, 1)})` : ''}
+            </p>
+            <p class="text-[11px] text-slate-500 truncate tabular-nums">Realiserat + orealiserat + utdelning</p>
+          </div>
+        </article>
+
+        <!-- 5. BENCHMARK ALPHA VS. OMXSPI -->
+        <article class="${cardPad} ${compact ? 'col-span-2' : ''} border border-slate-200 bg-white flex flex-col justify-between gap-2 min-w-0">
+          <div class="flex items-start justify-between gap-2 min-w-0">
+            <span class="text-[11px] font-medium uppercase tracking-wider text-slate-500 leading-snug">Benchmark Alpha vs. OMXSPI</span>
+            <span class="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap ${alphaBadgeCls}">${esc(alphaBadgeLbl)}</span>
+          </div>
+          <div class="${valSize} font-bold tracking-tight tabular-nums truncate ${alphaNum !== null ? pctClass(alphaNum) : 'text-slate-600'}">
+            ${alphaNum !== null ? formatSignedPts(alphaNum, 1) : '—'}
+          </div>
+          <div class="space-y-0.5 min-w-0">
+            <p class="text-[11px] font-medium tabular-nums truncate ${periodRetPct !== null ? pctClass(periodRetPct) : 'text-slate-500'}">
+              Portfölj: ${periodRetPct !== null ? formatPct(periodRetPct, 1) : '—'}
+            </p>
+            <p class="text-[11px] text-slate-500 truncate tabular-nums">
+              OMXSPI (${esc(cmpShort)}–nu): ${omxRetPct !== null ? formatPct(omxRetPct, 1) : 'Saknar data'}
+            </p>
+          </div>
+        </article>
+      </div>
+    `;
+  }
+
+  function renderPerformanceSection(data, compact) {
+    const accounts = data.accounts_matrix || [];
+    const selectedAcc = findSelectedAccount(accounts);
+    const bounds = getHistoryBounds(data);
+    const scale = getTimelineScale(data);
+    const isCumulative = state.perfCurveMode === 'cumulative';
+    const chartStart = state.chartDetached && state.chartStartDate ? state.chartStartDate : scale.cmpDate;
+    const chartEnd = state.chartDetached && state.chartEndDate ? state.chartEndDate : scale.valDate;
+    const sliced = slicePerformanceSeries(data.performance_series, chartStart, chartEnd, state.perfCurveMode);
+    const perfMeta = formatPerformanceMeta(sliced);
+    const chartPresets = getTimelinePresets(data);
+
+    const statusBadgeHtml = isCumulative
+      ? '<span class="rounded-full border border-teal-200 bg-teal-50 px-2.5 py-0.5 text-[11px] font-medium text-teal-800 whitespace-nowrap">Ackumulerad sedan start</span>'
+      : state.chartDetached
+        ? `<div class="inline-flex items-center gap-1.5">
+             <span class="rounded-full px-2.5 py-0.5 text-[11px] font-medium badge-neutral whitespace-nowrap">Egen period</span>
+             <button type="button" id="inv-chart-sync-btn" class="rounded-md px-2 py-0.5 text-[11px] font-semibold text-teal-700 hover:bg-teal-50 whitespace-nowrap">Synka</button>
+           </div>`
+        : '<span class="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-500 whitespace-nowrap">Synkad med sidfilter (0 % vid Jmf)</span>';
+
+    const accountPillHtml = selectedAcc
+      ? `<button type="button" id="chart-clear-account-pill"
+           class="inline-flex items-center gap-1.5 rounded-full border border-teal-300 bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-900 hover:bg-teal-100 whitespace-nowrap"
+           title="Klicka för att visa alla familjekonton i graf och tabell">
+           <span>Konto: ${esc(formatAccountLabel(selectedAcc))}</span>
+           <span aria-hidden="true" class="text-teal-700">✕</span>
+         </button>`
+      : '';
+
+    const presetButtonsHtml = chartPresets.map((p) => {
+      const active = !isCumulative && state.chartPreset === p.id;
+      const cls = active
+        ? 'bg-teal-700 text-white border-teal-700'
+        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900';
+      return `<button type="button" data-chart-preset="${esc(p.id)}" data-chart-compare="${esc(p.compare_date)}"
+        class="min-h-[34px] px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors whitespace-nowrap ${cls}">
+        ${esc(p.label)}
+      </button>`;
+    }).join('');
+
+    const subtitle = perfMeta.startDate && perfMeta.endDate
+      ? `${perfMeta.startDate} – ${perfMeta.endDate}${isCumulative ? ' · Ackumulerad utveckling' : ' · Omindexerad till 0,0 % vid startdatum'}`
+      : 'Omindexerad till 0,0 % vid startdatum.';
+
+    return `
+      <section class="${compact ? 'rounded-2xl p-3.5' : 'rounded-xl p-5'} border border-slate-200 bg-white overflow-hidden min-w-0">
+        <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 mb-3 min-w-0">
+          <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-2">
-              <label class="inline-flex items-center gap-1.5 text-xs text-slate-600">
-                <span>Från</span>
-                <input type="date" id="inv-custom-from" value="${esc(state.customFromDate)}"
-                  class="${compact ? 'min-h-[38px] text-xs' : 'py-1 text-xs'} rounded-lg border border-slate-300 bg-white px-2 text-slate-900 tabular-nums focus:border-teal-600 focus:outline-none">
-              </label>
-              <label class="inline-flex items-center gap-1.5 text-xs text-slate-600">
-                <span>Till</span>
-                <input type="date" id="inv-custom-to" value="${esc(state.customToDate)}"
-                  class="${compact ? 'min-h-[38px] text-xs' : 'py-1 text-xs'} rounded-lg border border-slate-300 bg-white px-2 text-slate-900 tabular-nums focus:border-teal-600 focus:outline-none">
-              </label>
-              <button type="button" id="inv-custom-apply-btn"
-                class="${compact ? 'min-h-[38px]' : 'py-1'} rounded-lg bg-teal-700 px-3 text-xs font-semibold text-white hover:bg-teal-800">
-                Visa
+              <h2 class="${compact ? 'text-sm' : 'text-base'} font-semibold text-slate-900 tracking-tight">Historisk utveckling vs. OMXSPI</h2>
+              ${statusBadgeHtml}
+              ${accountPillHtml}
+            </div>
+            <p class="mt-0.5 text-xs text-slate-500 tabular-nums">${esc(subtitle)}</p>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-3 shrink-0">
+            ${perfMeta.portReturnPct !== null ? `
+              <div class="hidden sm:flex items-center gap-3 text-xs tabular-nums">
+                <span class="font-semibold ${pctClass(perfMeta.portReturnPct)}">${esc(selectedAcc ? selectedAcc.display_name : 'Portfölj')}: ${formatPct(perfMeta.portReturnPct)}</span>
+                <span class="font-medium text-slate-500">OMXSPI: <span class="${pctClass(perfMeta.omxReturnPct)}">${formatPct(perfMeta.omxReturnPct)}</span></span>
+              </div>
+            ` : ''}
+            <div class="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5" role="group" aria-label="Kurvläge">
+              <button type="button" data-perf-mode="rebased"
+                class="min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${!isCumulative ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+                Vald period
+              </button>
+              <button type="button" data-perf-mode="cumulative"
+                class="min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${isCumulative ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+                Sedan start
+              </button>
+            </div>
+          </div>
+        </div>
+
+        ${!isCumulative ? `
+          ${compact ? `
+            <div class="mb-2.5">
+              <button type="button" id="inv-toggle-mobile-chart-period" aria-expanded="${state.mobileChartFilterExpanded ? 'true' : 'false'}"
+                class="inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1 rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700">
+                ${state.mobileChartFilterExpanded ? 'Dölj filter ▴' : 'Ändra grafperiod ▾'}
               </button>
             </div>
           ` : ''}
-        </div>
+          <div id="inv-chart-period-panel" class="${compact && !state.mobileChartFilterExpanded ? 'hidden' : 'flex'} rounded-xl bg-slate-50/90 border border-slate-200/70 p-2.5 mb-3 flex-col lg:flex-row lg:items-center justify-between gap-2.5 min-w-0">
+            <div class="flex flex-wrap items-center gap-1 min-w-0">${presetButtonsHtml}</div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 lg:w-[340px] shrink-0">
+              <label class="flex items-center gap-2 min-w-0">
+                <span class="text-[11px] font-medium text-slate-500 uppercase tracking-wider shrink-0 w-9">Från</span>
+                <input type="date" id="inv-chart-from" value="${esc(chartStart)}" min="${esc(bounds.min)}" max="${esc(chartEnd)}"
+                  class="w-full min-h-[36px] rounded-md border border-slate-200 bg-white px-2 py-1 text-xs tabular-nums text-slate-800 focus:border-teal-600 focus:outline-none">
+              </label>
+              <label class="flex items-center gap-2 min-w-0">
+                <span class="text-[11px] font-medium text-slate-500 uppercase tracking-wider shrink-0 w-9">Till</span>
+                <input type="date" id="inv-chart-to" value="${esc(chartEnd)}" min="${esc(chartStart)}" max="${esc(bounds.max)}"
+                  class="w-full min-h-[36px] rounded-md border border-slate-200 bg-white px-2 py-1 text-xs tabular-nums text-slate-800 focus:border-teal-600 focus:outline-none">
+              </label>
+            </div>
+          </div>
+        ` : ''}
+
+        ${compact && perfMeta.portReturnPct !== null ? `
+          <div class="mb-2 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] tabular-nums">
+            <span class="font-semibold ${pctClass(perfMeta.portReturnPct)}">${esc(selectedAcc ? selectedAcc.display_name : 'Portfölj')}: ${formatPct(perfMeta.portReturnPct)}</span>
+            <span class="font-medium text-slate-500">OMXSPI: <span class="${pctClass(perfMeta.omxReturnPct)}">${formatPct(perfMeta.omxReturnPct)}</span></span>
+          </div>
+        ` : ''}
+
+        <div id="portfolio-omxspi-chart" class="${compact ? 'h-56' : 'h-72'} w-full min-w-0"></div>
+      </section>
+    `;
+  }
+
+  function renderAccountsMatrixSection(data, compact) {
+    const accounts = data.accounts_matrix || [];
+    const totals = data.accounts_matrix_totals || {};
+    const viewMode = state.accountsViewMode === 'cards' ? 'cards' : 'table';
+    const hasFilter = Boolean(state.accountId);
+    const valColor = (v) => {
+      const n = Number.parseFloat(String(v ?? '0'));
+      if (!Number.isFinite(n) || n === 0) return 'text-slate-600';
+      return n > 0 ? 'text-emerald-700' : 'text-rose-700';
+    };
+
+    const tableRowsHtml = accounts.map((a) => {
+      const selected = String(state.accountId) === String(a.id);
+      return `
+        <tr data-select-account="${a.id}" tabindex="0" role="button" aria-pressed="${selected ? 'true' : 'false'}"
+          class="cursor-pointer border-b border-slate-100 transition-colors ${selected ? 'row-selected bg-teal-50/70' : 'hover:bg-slate-50/80'}">
+          <td class="sticky-col py-3 pl-3 pr-2.5 text-left whitespace-nowrap">
+            <div class="flex items-center gap-1.5">
+              ${selected ? '<span class="h-2 w-2 rounded-full bg-teal-600 shrink-0" aria-hidden="true"></span>' : ''}
+              <div class="min-w-0">
+                <div class="text-[12.5px] font-semibold ${selected ? 'text-teal-900' : 'text-slate-900'}">
+                  ${esc(a.display_name)}
+                  ${a.account_category === 'PENSION' ? `<span class="ml-1 inline-flex rounded-full border px-1.5 py-0.5 text-[9px] font-semibold ${a.is_owner ? 'border-teal-200 bg-teal-50 text-teal-800' : 'border-indigo-200 bg-indigo-50 text-indigo-800'}">${a.is_owner ? 'Pension · Mitt' : `Pension · ${esc(a.owner_name || 'Delat')}`}</span>` : ''}
+                </div>
+                <div class="text-[10.5px] text-slate-500 tabular-nums">
+                  ${esc(a.institution || 'Avanza')}${a.account_number_masked ? ` · ${esc(a.account_number_masked)}` : ''} · ${a.holdings_count || 0} innehav
+                </div>
+              </div>
+            </div>
+          </td>
+          <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap text-slate-800">${formatKr(a.deposited_sek || 0, 0)}</td>
+          <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap text-slate-800">${formatKr(a.withdrawn_sek || 0, 0)}</td>
+          <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap text-slate-700">${formatSignedKr(a.transferred_sek || 0, 0)}</td>
+          <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap ${valColor(a.realized_sek ?? a.realized_pnl_sek)}">${formatSignedKr(a.realized_sek ?? a.realized_pnl_sek ?? 0, 0)}</td>
+          <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap ${valColor(a.dividends_sek)}">${formatSignedKr(a.dividends_sek || 0, 0)}</td>
+          <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap ${valColor(a.tax_fees_sek)}">${formatSignedKr(a.tax_fees_sek || 0, 0)}</td>
+          <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap ${valColor(a.interest_sek)}">${formatSignedKr(a.interest_sek || 0, 0)}</td>
+          <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap ${valColor(a.other_sek)}">${formatSignedKr(a.other_sek || 0, 0)}</td>
+          <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap text-slate-700">${formatKr(a.invested_sek ?? a.cost_basis_sek ?? 0, 0)}</td>
+          <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap">
+            <div class="inline-flex flex-col items-end gap-0.5">
+              <span class="font-medium text-slate-900">${formatKr(a.cash_balance_sek || 0, 0)}</span>
+              ${renderReconciledBadgeHtml(a.reconciled_status || (a.is_reconciled ? 'OK' : 'WARNING'), a.reconciled_note || '')}
+            </div>
+          </td>
+          <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap font-medium text-slate-900">${formatKr(a.market_value_sek || 0, 0)}</td>
+          <td class="py-3 pl-2 pr-3 text-right text-[12px] tabular-nums whitespace-nowrap font-bold text-slate-900">${formatKr(a.total_value_sek || 0, 0)}</td>
+        </tr>
+      `;
+    }).join('');
+
+    const totalRowHtml = `
+      <tr data-clear-account-filter class="row-total bg-slate-100/90 font-semibold text-slate-900 border-t border-slate-200 ${hasFilter ? 'cursor-pointer hover:bg-slate-200/70' : ''}"
+        ${hasFilter ? 'title="Klicka för att återställa till alla familjekonton"' : ''}>
+        <td class="sticky-col py-3 pl-3 pr-2.5 text-left whitespace-nowrap">
+          <div class="text-[12.5px] font-semibold text-slate-900">Totalt</div>
+          <div class="text-[10px] font-normal text-slate-500">Alla ${totals.account_count ?? accounts.length} konton${hasFilter ? ' · Klicka för alla' : ''}</div>
+        </td>
+        <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap">${formatKr(totals.deposited_sek || 0, 0)}</td>
+        <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap">${formatKr(totals.withdrawn_sek || 0, 0)}</td>
+        <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap">${formatSignedKr(totals.transferred_sek || 0, 0)}</td>
+        <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap ${valColor(totals.realized_sek)}">${formatSignedKr(totals.realized_sek || 0, 0)}</td>
+        <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap ${valColor(totals.dividends_sek)}">${formatSignedKr(totals.dividends_sek || 0, 0)}</td>
+        <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap ${valColor(totals.tax_fees_sek)}">${formatSignedKr(totals.tax_fees_sek || 0, 0)}</td>
+        <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap ${valColor(totals.interest_sek)}">${formatSignedKr(totals.interest_sek || 0, 0)}</td>
+        <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap ${valColor(totals.other_sek)}">${formatSignedKr(totals.other_sek || 0, 0)}</td>
+        <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap">${formatKr(totals.invested_sek || 0, 0)}</td>
+        <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap">
+          <div class="inline-flex flex-col items-end gap-0.5">
+            <span>${formatKr(totals.cash_balance_sek || 0, 0)}</span>
+            ${renderReconciledBadgeHtml(totals.all_reconciled ? 'OK' : 'WARNING', totals.all_reconciled ? 'Samtliga konton avstämda' : 'Minst ett konto saknar avstämningspunkt eller har avvikelse')}
+          </div>
+        </td>
+        <td class="py-3 px-2 text-right text-[12px] tabular-nums whitespace-nowrap">${formatKr(totals.market_value_sek || 0, 0)}</td>
+        <td class="py-3 pl-2 pr-3 text-right text-[12px] tabular-nums whitespace-nowrap font-bold text-teal-800">${formatKr(totals.total_value_sek || 0, 0)}</td>
+      </tr>
+    `;
+
+    const cardsHtml = `
+      <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 p-4 min-w-0">
+        ${accounts.map((a) => {
+          const selected = String(state.accountId) === String(a.id);
+          return `
+            <button type="button" data-select-account="${a.id}"
+              class="rounded-xl border p-3.5 text-left transition-colors min-w-0 ${selected ? 'border-teal-600 bg-teal-50/60 ring-1 ring-teal-500/30' : 'border-slate-200 bg-white hover:bg-slate-50'}">
+              <div class="flex items-start justify-between gap-2 mb-2.5">
+                <div class="min-w-0">
+                  <div class="text-sm font-semibold text-slate-900 truncate">${esc(a.display_name)}</div>
+                  <div class="text-[11px] text-slate-500 tabular-nums truncate">
+                    ${esc(a.institution || 'Avanza')}${a.account_number_masked ? ` · ${esc(a.account_number_masked)}` : ''}
+                    ${a.account_category === 'PENSION' ? ` · ${a.is_owner ? 'Pension' : esc(a.owner_name || 'Delat')}` : ''}
+                  </div>
+                </div>
+                <div class="text-right shrink-0">
+                  <div class="text-[10px] uppercase tracking-wider text-slate-400">Totalt</div>
+                  <div class="text-sm font-bold tabular-nums text-slate-900">${formatKr(a.total_value_sek || 0, 0)}</div>
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs border-t border-slate-100 pt-2.5">
+                <div class="flex justify-between gap-1"><span class="text-slate-500">Kontosaldo</span><span class="font-medium tabular-nums text-slate-900">${formatKr(a.cash_balance_sek || 0, 0)}</span></div>
+                <div class="flex justify-between gap-1"><span class="text-slate-500">Värde</span><span class="font-medium tabular-nums text-slate-900">${formatKr(a.market_value_sek || 0, 0)}</span></div>
+                <div class="flex justify-between gap-1"><span class="text-slate-500">Insatt</span><span class="tabular-nums text-slate-700">${formatKr(a.deposited_sek || 0, 0)}</span></div>
+                <div class="flex justify-between gap-1"><span class="text-slate-500">Realiserat</span><span class="tabular-nums ${valColor(a.realized_sek ?? a.realized_pnl_sek)}">${formatSignedKr(a.realized_sek ?? a.realized_pnl_sek ?? 0, 0)}</span></div>
+                <div class="flex justify-between gap-1"><span class="text-slate-500">Utdelning</span><span class="tabular-nums ${valColor(a.dividends_sek)}">${formatSignedKr(a.dividends_sek || 0, 0)}</span></div>
+                <div class="flex justify-between gap-1"><span class="text-slate-500">Skatt/kostn.</span><span class="tabular-nums ${valColor(a.tax_fees_sek)}">${formatSignedKr(a.tax_fees_sek || 0, 0)}</span></div>
+              </div>
+              <div class="flex items-center justify-between gap-2 mt-2.5 pt-2 border-t border-slate-100 text-[11px]">
+                <span class="text-slate-500 tabular-nums">${a.holdings_count || 0} innehav</span>
+                ${renderReconciledBadgeHtml(a.reconciled_status || (a.is_reconciled ? 'OK' : 'WARNING'), a.reconciled_note || '')}
+              </div>
+            </button>
+          `;
+        }).join('')}
+        <button type="button" data-clear-account-filter
+          class="rounded-xl border border-slate-200 bg-slate-100/90 p-3.5 text-left min-w-0 ${hasFilter ? 'cursor-pointer hover:bg-slate-200/70' : ''}">
+          <div class="flex items-center justify-between gap-2 mb-2">
+            <div>
+              <div class="text-sm font-semibold text-slate-900">Totalt (${totals.account_count ?? accounts.length} konton)</div>
+              <div class="text-[11px] text-slate-500">${hasFilter ? 'Tryck för att visa alla konton' : 'Summerat kapital'}</div>
+            </div>
+            <div class="text-right shrink-0">
+              <div class="text-[10px] uppercase tracking-wider text-slate-500">Totalt</div>
+              <div class="text-base font-bold tabular-nums text-teal-800">${formatKr(totals.total_value_sek || 0, 0)}</div>
+            </div>
+          </div>
+          <div class="grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs pt-2 border-t border-slate-200/80">
+            <div class="flex justify-between gap-1"><span class="text-slate-600">Kontosaldo</span><strong class="tabular-nums">${formatKr(totals.cash_balance_sek || 0, 0)}</strong></div>
+            <div class="flex justify-between gap-1"><span class="text-slate-600">Värde</span><strong class="tabular-nums">${formatKr(totals.market_value_sek || 0, 0)}</strong></div>
+            <div class="flex justify-between gap-1"><span class="text-slate-600">Insatt</span><strong class="tabular-nums">${formatKr(totals.deposited_sek || 0, 0)}</strong></div>
+            <div class="flex justify-between gap-1"><span class="text-slate-600">Utdelning</span><strong class="tabular-nums ${valColor(totals.dividends_sek)}">${formatSignedKr(totals.dividends_sek || 0, 0)}</strong></div>
+          </div>
+        </button>
       </div>
+    `;
+
+    const tableHtml = `
+      <div class="table-scroll-wrap thin-scrollbar">
+        <table class="sticky-col-table w-full border-collapse text-left min-w-[1040px]">
+          <thead>
+            <tr class="bg-slate-50 border-y border-slate-200 text-[10px] font-medium uppercase tracking-wide text-slate-500">
+              <th class="sticky-col py-2.5 pl-3 pr-2.5 text-left">Konto</th>
+              <th class="py-2.5 px-2 text-right">Insatt</th>
+              <th class="py-2.5 px-2 text-right">Uttaget</th>
+              <th class="py-2.5 px-2 text-right">Överfört</th>
+              <th class="py-2.5 px-2 text-right">Realiserat</th>
+              <th class="py-2.5 px-2 text-right">Utdelning</th>
+              <th class="py-2.5 px-2 text-right">Skatt/kostn.</th>
+              <th class="py-2.5 px-2 text-right">Ränta</th>
+              <th class="py-2.5 px-2 text-right">Övrigt</th>
+              <th class="py-2.5 px-2 text-right">Investerat</th>
+              <th class="py-2.5 px-2 text-right">Kontosaldo</th>
+              <th class="py-2.5 px-2 text-right">Värde</th>
+              <th class="py-2.5 pl-2 pr-3 text-right">Totalt</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${tableRowsHtml}
+            ${totalRowHtml}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    return `
+      <section class="${compact ? 'rounded-2xl' : 'rounded-xl'} border border-slate-200 bg-white overflow-hidden min-w-0">
+        <div class="${compact ? 'p-3.5' : 'p-4 sm:p-5'} flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="${compact ? 'text-sm' : 'text-base'} font-semibold text-slate-900 tracking-tight">Konton – Kassa &amp; Kapitalmatris</h2>
+              ${hasFilter ? '<button type="button" id="clear-acc-filter-btn" class="rounded-full border border-teal-200 bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-800 hover:bg-teal-100">Visa alla konton</button>' : ''}
+            </div>
+            <p class="text-xs text-slate-500 mt-0.5">Klicka på en kontorad för att filtrera grafen och innehavstabellen.</p>
+          </div>
+          <div class="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 self-start sm:self-auto shrink-0" role="group" aria-label="Visningsläge kontomatris">
+            <button type="button" data-acc-view="cards"
+              class="min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md transition-colors ${viewMode === 'cards' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+              Mobilkort
+            </button>
+            <button type="button" data-acc-view="table"
+              class="min-h-[34px] px-3 py-1 text-xs font-semibold rounded-md transition-colors ${viewMode === 'table' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+              Tabell
+            </button>
+          </div>
+        </div>
+        ${accounts.length === 0 ? `
+          <div class="py-8 px-4 text-center text-xs text-slate-500">
+            Inga investeringskonton tillagda ännu. Ladda upp en fil under <a href="/import" data-spa-link class="text-teal-700 underline">Import &amp; Avstämning</a>.
+          </div>
+        ` : (viewMode === 'cards' ? cardsHtml : tableHtml)}
+      </section>
     `;
   }
 
@@ -297,6 +1022,8 @@ window.MinEkonomiInvestments = (() => {
         qs.set('status', state.statusFilter);
         qs.set('pension_mode', state.pensionMode || 'exclude');
         qs.set('period', state.periodFilter || 'ALL');
+        if (state.compareDate) qs.set('compare_date', state.compareDate);
+        if (state.valueDate) qs.set('value_date', state.valueDate);
         if (state.periodFilter === 'CUSTOM' && state.customFromDate && state.customToDate) {
           qs.set('from_date', state.customFromDate);
           qs.set('to_date', state.customToDate);
@@ -307,6 +1034,14 @@ window.MinEkonomiInvestments = (() => {
         const res = await window.MinEkonomiApp.apiFetch(`/api/investments/overview.php?${qs.toString()}`);
         state.overview = res.data;
         state.detail = null;
+        const tm = res.data?.timeline_meta || {};
+        if (tm.compare_date && !state.compareDate) state.compareDate = tm.compare_date;
+        if (tm.value_date && !state.valueDate) state.valueDate = tm.value_date;
+        if (!state.chartDetached) {
+          state.chartPreset = state.periodFilter;
+          state.chartStartDate = state.compareDate || tm.compare_date || '';
+          state.chartEndDate = state.valueDate || tm.value_date || '';
+        }
       }
     } catch (err) {
       console.error('[MinEkonomiInvestments] loadView error:', err);
@@ -377,7 +1112,7 @@ window.MinEkonomiInvestments = (() => {
     if (!c) return;
 
     if (state.loading) {
-      const skelCols = isMobile() ? 'grid-cols-2 gap-2.5' : 'grid-cols-4 gap-4';
+      const skelCols = isMobile() ? 'grid-cols-2 gap-2.5' : 'grid-cols-5 gap-3.5';
       c.innerHTML = `
         <div class="space-y-4 animate-pulse">
           <div class="grid ${skelCols}">
@@ -385,6 +1120,7 @@ window.MinEkonomiInvestments = (() => {
             <div class="h-24 rounded-xl bg-white border border-slate-200"></div>
             <div class="h-24 rounded-xl bg-white border border-slate-200"></div>
             <div class="h-24 rounded-xl bg-white border border-slate-200"></div>
+            ${isMobile() ? '' : '<div class="h-24 rounded-xl bg-white border border-slate-200"></div>'}
           </div>
           <div class="h-64 rounded-xl bg-white border border-slate-200"></div>
         </div>
@@ -492,112 +1228,19 @@ window.MinEkonomiInvestments = (() => {
           </div>
         </div>
 
-        <!-- 4 KPI-kort -->
-        <div class="grid grid-cols-4 gap-4">
-          <div class="rounded-xl border border-slate-200 bg-white p-5">
-            <div class="text-xs font-medium uppercase tracking-wider text-slate-500">Totalt portföljvärde</div>
-            <div class="mt-2 text-2xl font-bold tabular-nums text-slate-900">${formatKr(kpis.total_portfolio_value_sek || 0, 0)}</div>
-            <div class="mt-1 text-xs tabular-nums text-slate-500">Innehav: ${formatKr(kpis.total_market_value_sek || 0, 0)} · Anskaffat: ${formatKr(kpis.total_cost_basis_sek || 0, 0)}</div>
-          </div>
-          <div class="rounded-xl border border-slate-200 bg-white p-5">
-            <div class="text-xs font-medium uppercase tracking-wider text-slate-500">Orealiserat resultat</div>
-            <div class="mt-2 text-2xl font-bold tabular-nums ${unrealCls}">${formatSignedKr(kpis.unrealized_pnl_sek || 0, 0)}</div>
-            <div class="mt-1 text-xs font-semibold tabular-nums ${unrealCls}">${formatPct(kpis.unrealized_pnl_pct || 0)}</div>
-          </div>
-          <div class="rounded-xl border border-slate-200 bg-white p-5">
-            <div class="text-xs font-medium uppercase tracking-wider text-slate-500">Realiserat + Utdelningar</div>
-            <div class="mt-2 text-2xl font-bold tabular-nums ${realCls}">${formatSignedKr(kpis.realized_plus_dividends_sek || 0, 0)}</div>
-            <div class="mt-1 text-xs tabular-nums text-slate-500">Realiserat: ${formatSignedKr(kpis.realized_pnl_sek || 0, 0)} · Utdelning: ${formatKr(kpis.dividends_sek || 0, 0)}</div>
-          </div>
-          <div class="rounded-xl border border-slate-200 bg-white p-5">
-            <div class="text-xs font-medium uppercase tracking-wider text-slate-500">Kontant saldo</div>
-            <div class="mt-2 text-2xl font-bold tabular-nums text-slate-900">${formatKr(kpis.cash_balance_sek || 0, 0)}</div>
-            <div class="mt-1 text-xs tabular-nums text-slate-500">${kpis.active_holdings_count || 0} aktiva innehav i ${accounts.length} konton</div>
-          </div>
-        </div>
+        <!-- B. Datum- & Tidslinjepanel (Okalen-layout) -->
+        ${renderTimelinePanel(data, false)}
 
-        <!-- Tidsspannsfilter för Kontomatris & Graf -->
-        <div class="rounded-xl border border-slate-200 bg-white px-4 py-2.5">
-          ${renderPeriodSelectorBar(false)}
-        </div>
+        <!-- C. 5 KPI-kort -->
+        ${renderFiveKpiCards(data, false)}
 
-        <!-- Kontomatris & Avkastningsgraf mot OMXSPI -->
-        <div class="grid grid-cols-12 gap-5">
-          <div class="col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-3">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex flex-wrap items-center gap-2">
-                <h2 class="text-sm font-semibold text-slate-900">Kontomatris (Familjens Avanza)</h2>
-                <span class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-600 tabular-nums">${esc(periodInfo.label || 'Totalt')}</span>
-              </div>
-              ${state.accountId ? `<button type="button" id="clear-acc-filter-btn" class="text-xs font-medium text-teal-700 hover:underline">Visa alla</button>` : ''}
-            </div>
-            ${accounts.length === 0 ? `
-              <div class="py-8 text-center text-xs text-slate-500">
-                Inga investeringskonton tillagda ännu. Ladda upp en Avanza-fil under <a href="/import" data-spa-link class="text-teal-700 underline">Import &amp; Avstämning</a>.
-              </div>
-            ` : `
-              <div class="space-y-2.5">
-                ${accounts.map((a) => {
-                  const selected = String(state.accountId) === String(a.id);
-                  const isAllPeriod = (periodInfo.period || 'ALL') === 'ALL';
-                  const hasPeriodHist = isAllPeriod ? (a.has_imported_data !== false) : Boolean(a.period_has_history);
-                  const pSek = a.period_return_sek ?? a.unrealized_pnl_sek ?? '0.00';
-                  const pPct = a.period_return_pct ?? a.unrealized_pnl_pct ?? '0.00';
-                  const uNum = Number.parseFloat(String(pSek || '0'));
-                  const uCls = uNum > 0 ? 'text-emerald-600' : (uNum < 0 ? 'text-rose-600' : 'text-slate-600');
-                  return `
-                    <button type="button" data-select-account="${a.id}"
-                      class="w-full rounded-xl border p-3.5 text-left transition-colors ${
-                        selected ? 'border-teal-600 bg-teal-50/50' : 'border-slate-200 bg-white hover:bg-slate-50'
-                      }">
-                      <div class="flex items-center justify-between">
-                        <div>
-                          <span class="text-sm font-semibold text-slate-900">${esc(a.display_name)}</span>
-                          ${a.account_number_masked ? `<span class="ml-1.5 text-xs text-slate-400 tabular-nums">(${esc(a.account_number_masked)})</span>` : ''}
-                          ${a.account_category === 'PENSION' ? `<span class="ml-1.5 inline-flex rounded-full border px-1.5 py-0.5 text-[9px] font-semibold ${a.is_owner ? 'border-teal-200 bg-teal-50 text-teal-800' : 'border-indigo-200 bg-indigo-50 text-indigo-800'}">${a.is_owner ? 'Pension · Mitt' : `Pension · ${esc(a.owner_name || 'Delat')}`}</span>` : ''}
-                        </div>
-                        <span class="text-sm font-bold tabular-nums text-slate-900">${formatKr(a.total_value_sek, 0)}</span>
-                      </div>
-                      <div class="mt-1.5 flex items-center justify-between text-xs text-slate-500 tabular-nums">
-                        ${a.has_imported_data === false ? `
-                          <span>Manuellt saldo (ej importerat)${a.last_activity_date ? ` · ${esc(a.last_activity_date)}` : ''}</span>
-                          <span class="text-slate-400">Väntar på Avanza-import</span>
-                        ` : `
-                          <span>${a.holdings_count} innehav · Likvid ${formatKr(a.cash_balance_sek, 0)}${a.last_activity_date ? ` · ${esc(a.last_activity_date)}` : ''}</span>
-                          ${hasPeriodHist
-                            ? `<span class="font-semibold ${uCls}">${formatSignedKr(pSek, 0)} (${formatPct(pPct)})</span>`
-                            : `<span class="text-slate-400" title="Färre än 2 snapshots i valt intervall">0 kr (0,00 %)</span>`}
-                        `}
-                      </div>
-                    </button>
-                  `;
-                }).join('')}
-              </div>
-            `}
-          </div>
+        <!-- D. Fullbreddsgraf: Historisk utveckling vs. OMXSPI -->
+        ${renderPerformanceSection(data, false)}
 
-          <div class="col-span-7 rounded-xl border border-slate-200 bg-white p-5">
-            <div class="mb-2 flex flex-wrap items-start justify-between gap-2">
-              <div>
-                <h2 class="text-sm font-semibold text-slate-900">Portföljutveckling vs. OMXSPI</h2>
-                <p class="text-xs text-slate-500 tabular-nums">
-                  ${perfMeta.startDate && perfMeta.endDate
-                    ? `${esc(perfMeta.startDate)} – ${esc(perfMeta.endDate)} · Omindexerad till 0,0 % vid startdatum`
-                    : 'Omindexerad till 0,0 % vid startdatum.'}
-                </p>
-              </div>
-              ${perfMeta.portReturnPct !== null ? `
-                <div class="flex items-center gap-3 text-xs tabular-nums">
-                  <span class="font-semibold ${pctClass(perfMeta.portReturnPct)}">Portfölj: ${formatPct(perfMeta.portReturnPct)}</span>
-                  <span class="font-medium text-slate-500">OMXSPI: <span class="${pctClass(perfMeta.omxReturnPct)}">${formatPct(perfMeta.omxReturnPct)}</span></span>
-                </div>
-              ` : ''}
-            </div>
-            <div id="portfolio-omxspi-chart" class="h-64"></div>
-          </div>
-        </div>
+        <!-- E. Fullbreddstabell: Konton – Kassa & Kapitalmatris -->
+        ${renderAccountsMatrixSection(data, false)}
 
-        <!-- Innehavstabell med statusfilter & kolumnsortering -->
+        <!-- F. Innehavstabell med statusfilter & kolumnsortering -->
         <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
           <div class="border-b border-slate-200 bg-slate-50/70 px-4 py-3 space-y-2.5">
             <div class="flex flex-wrap items-center justify-between gap-3">
@@ -1243,17 +1886,6 @@ window.MinEkonomiInvestments = (() => {
             `).join('')}
           </div>
 
-          ${renderPeriodSelectorBar(true)}
-
-          <select id="inv-account-filter" class="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-slate-900">
-            <option value="">Alla familjekonton</option>
-            ${accounts.map((a) => `
-              <option value="${a.id}" ${String(state.accountId) === String(a.id) ? 'selected' : ''}>
-                ${esc(a.display_name)}${a.account_number_masked ? ' (' + esc(a.account_number_masked) + ')' : ''}
-              </option>
-            `).join('')}
-          </select>
-
           <div class="flex items-center gap-2">
             <button type="button" id="new-watchlist-btn"
               class="flex-1 min-h-[44px] rounded-xl border border-teal-200 bg-teal-50 px-3 text-xs font-semibold text-teal-800">
@@ -1268,93 +1900,17 @@ window.MinEkonomiInvestments = (() => {
           </div>
         </div>
 
-        <!-- 2x2 KPI-kort -->
-        <div class="grid grid-cols-2 gap-2.5">
-          <div class="rounded-2xl border border-slate-200 bg-white p-3.5 min-w-0">
-            <div class="text-[11px] font-medium text-slate-500">Totalt marknadsvärde</div>
-            <div class="mt-1 text-lg font-bold tabular-nums text-slate-900 truncate">${formatKr(kpis.total_portfolio_value_sek || 0, 0)}</div>
-            <div class="mt-0.5 text-[11px] tabular-nums text-slate-500 truncate">Innehav: ${formatKr(kpis.total_market_value_sek || 0, 0)}</div>
-          </div>
-          <div class="rounded-2xl border border-slate-200 bg-white p-3.5 min-w-0">
-            <div class="text-[11px] font-medium text-slate-500">Total avkastning</div>
-            <div class="mt-1 text-lg font-bold tabular-nums ${unrealCls} truncate">${formatSignedKr(kpis.unrealized_pnl_sek || 0, 0)}</div>
-            <div class="mt-0.5 text-[11px] font-semibold tabular-nums ${unrealCls}">${formatPct(kpis.unrealized_pnl_pct || 0)}</div>
-          </div>
-          <div class="rounded-2xl border border-slate-200 bg-white p-3.5 min-w-0">
-            <div class="text-[11px] font-medium text-slate-500">${hasPeriodCmp ? `Period (${esc(periodInfo.label || 'Alla')}) vs. OMXSPI` : 'Realiserat + Utd.'}</div>
-            ${hasPeriodCmp ? `
-              <div class="mt-1 text-lg font-bold tabular-nums ${pctClass(perfMeta.portReturnPct)} truncate">${formatPct(perfMeta.portReturnPct, 1)}</div>
-              <div class="mt-0.5 text-[11px] tabular-nums text-slate-500 truncate">OMX: ${formatPct(perfMeta.omxReturnPct, 1)}${periodDiff !== null ? ` (${formatPct(periodDiff, 1)})` : ''}</div>
-            ` : `
-              <div class="mt-1 text-lg font-bold tabular-nums ${Number.parseFloat(kpis.realized_plus_dividends_sek || '0') >= 0 ? 'text-emerald-700' : 'text-rose-700'} truncate">${formatSignedKr(kpis.realized_plus_dividends_sek || 0, 0)}</div>
-              <div class="mt-0.5 text-[11px] tabular-nums text-slate-500 truncate">Utd: ${formatKr(kpis.dividends_sek || 0, 0)}</div>
-            `}
-          </div>
-          <div class="rounded-2xl border border-slate-200 bg-white p-3.5 min-w-0">
-            <div class="text-[11px] font-medium text-slate-500">Kassa / Likviditet</div>
-            <div class="mt-1 text-lg font-bold tabular-nums text-slate-900 truncate">${formatKr(kpis.cash_balance_sek || 0, 0)}</div>
-            <div class="mt-0.5 text-[11px] tabular-nums text-slate-500 truncate">${kpis.active_holdings_count || 0} innehav · ${accounts.length} konton</div>
-          </div>
-        </div>
+        <!-- Datum- & Periodpanel -->
+        ${renderTimelinePanel(data, true)}
+
+        <!-- 5 KPI-kort (2x2 + fullbredd) -->
+        ${renderFiveKpiCards(data, true)}
 
         <!-- Responsiv OMXSPI-graf -->
-        <div class="rounded-2xl border border-slate-200 bg-white p-3.5 overflow-hidden">
-          <div class="mb-1.5 space-y-1">
-            <h2 class="text-sm font-semibold text-slate-900">Portföljutveckling vs. OMXSPI</h2>
-            <p class="text-[11px] text-slate-500 tabular-nums">
-              ${perfMeta.startDate && perfMeta.endDate
-                ? `${esc(perfMeta.startDate)} – ${esc(perfMeta.endDate)} · Omindexerad till 0,0 % vid startdatum`
-                : `Omindexerad till 0,0 % vid startdatum (${esc(periodInfo.label || 'Totalt')})`}
-            </p>
-            ${perfMeta.portReturnPct !== null ? `
-              <div class="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] tabular-nums">
-                <span class="font-semibold ${pctClass(perfMeta.portReturnPct)}">Portfölj: ${formatPct(perfMeta.portReturnPct)}</span>
-                <span class="font-medium text-slate-500">OMXSPI: <span class="${pctClass(perfMeta.omxReturnPct)}">${formatPct(perfMeta.omxReturnPct)}</span></span>
-              </div>
-            ` : ''}
-          </div>
-          <div id="portfolio-omxspi-chart" class="h-52 w-full min-w-0"></div>
-        </div>
+        ${renderPerformanceSection(data, true)}
 
-        <!-- Konton (kompakta tryckbara kort) -->
-        ${accounts.length > 0 ? `
-          <div class="rounded-2xl border border-slate-200 bg-white p-3.5 space-y-2">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-1.5">
-                <h2 class="text-sm font-semibold text-slate-900">Konton (${accounts.length})</h2>
-                <span class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-600">${esc(periodInfo.label || 'Totalt')}</span>
-              </div>
-              ${state.accountId ? '<button type="button" id="clear-acc-filter-btn" class="text-xs font-semibold text-teal-700">Visa alla</button>' : ''}
-            </div>
-            <div class="space-y-2">
-              ${accounts.map((a) => {
-                const selected = String(state.accountId) === String(a.id);
-                const pSek = a.period_return_sek ?? a.unrealized_pnl_sek ?? '0.00';
-                const pPct = a.period_return_pct ?? a.unrealized_pnl_pct ?? '0.00';
-                const uNum = Number.parseFloat(String(pSek || '0'));
-                return `
-                  <button type="button" data-select-account="${a.id}"
-                    class="w-full min-h-[52px] rounded-xl border p-3 text-left ${selected ? 'border-teal-600 bg-teal-50/50' : 'border-slate-200 bg-slate-50/50'}">
-                    <div class="flex items-center justify-between gap-2">
-                      <div class="min-w-0">
-                        <div class="truncate text-sm font-semibold text-slate-900">${esc(a.display_name)}</div>
-                        <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 tabular-nums">
-                          ${a.account_number_masked ? `<span>${esc(a.account_number_masked)}</span>` : ''}
-                          ${a.account_category === 'PENSION' ? `<span class="rounded-full border px-1.5 py-0.5 text-[10px] font-semibold ${a.is_owner ? 'border-teal-200 bg-teal-50 text-teal-800' : 'border-indigo-200 bg-indigo-50 text-indigo-800'}">Pension</span>` : ''}
-                          ${a.has_imported_data === false ? '<span>Manuellt saldo</span>' : `<span>${a.holdings_count} innehav</span>`}
-                        </div>
-                      </div>
-                      <div class="shrink-0 text-right tabular-nums">
-                        <div class="text-sm font-bold text-slate-900">${formatKr(a.total_value_sek, 0)}</div>
-                        ${a.has_imported_data !== false ? `<div class="text-[11px] font-semibold ${uNum > 0 ? 'text-emerald-700' : (uNum < 0 ? 'text-rose-700' : 'text-slate-500')}">${formatPct(pPct)}</div>` : ''}
-                      </div>
-                    </div>
-                  </button>
-                `;
-              }).join('')}
-            </div>
-          </div>
-        ` : ''}
+        <!-- Konton – Kassa & Kapitalmatris -->
+        ${renderAccountsMatrixSection(data, true)}
 
         <!-- Statusfilter, sök & sortering -->
         <div class="space-y-2">
@@ -1372,6 +1928,14 @@ window.MinEkonomiInvestments = (() => {
           <div class="grid grid-cols-1 gap-2">
             <input type="text" id="inv-search-input" value="${esc(state.search)}" placeholder="Sök bolag, sektor, ISIN…"
               class="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3.5 text-slate-900">
+            <select id="inv-account-filter" aria-label="Filtrera konto" class="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-slate-900">
+              <option value="">Alla familjekonton</option>
+              ${accounts.map((a) => `
+                <option value="${a.id}" ${String(state.accountId) === String(a.id) ? 'selected' : ''}>
+                  ${esc(a.display_name)}${a.account_number_masked ? ' (' + esc(a.account_number_masked) + ')' : ''}
+                </option>
+              `).join('')}
+            </select>
             <select id="inv-mobile-sort" aria-label="Sortera innehav" class="w-full min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-slate-900">
               ${sortOptions.map(([val, lbl]) => `<option value="${val}" ${currentSortVal === val ? 'selected' : ''}>Sortera: ${esc(lbl)}</option>`).join('')}
             </select>
@@ -1838,7 +2402,13 @@ window.MinEkonomiInvestments = (() => {
   function renderOverviewChart(data) {
     const el = document.getElementById('portfolio-omxspi-chart');
     if (!el) return;
-    const series = data.performance_series || {};
+    destroyChart();
+    const accounts = data.accounts_matrix || [];
+    const selectedAcc = findSelectedAccount(accounts);
+    const scale = getTimelineScale(data);
+    const chartStart = state.chartDetached && state.chartStartDate ? state.chartStartDate : scale.cmpDate;
+    const chartEnd = state.chartDetached && state.chartEndDate ? state.chartEndDate : scale.valDate;
+    const series = slicePerformanceSeries(data.performance_series, chartStart, chartEnd, state.perfCurveMode);
     const mobile = isMobile();
     const labels = series.labels || [];
     if (labels.length === 0 || typeof window.ApexCharts === 'undefined') {
@@ -1846,16 +2416,9 @@ window.MinEkonomiInvestments = (() => {
       return;
     }
 
-    const toPctSeries = (pctArr, idxArr) => {
-      if (Array.isArray(pctArr) && pctArr.length > 0) {
-        return pctArr.map((v) => (v !== null && Number.isFinite(Number(v)) ? Number(v) : 0));
-      }
-      return (Array.isArray(idxArr) ? idxArr : []).map((v) =>
-        (v !== null && Number.isFinite(Number(v)) ? Number((Number(v) - 100).toFixed(2)) : 0)
-      );
-    };
-    const portData = toPctSeries(series.portfolio_pct, series.portfolio_index);
-    const omxData = toPctSeries(series.omxspi_pct, series.omxspi_index);
+    const portData = series.portfolio_pct || [];
+    const omxData = series.omxspi_pct || [];
+    const primaryLabel = selectedAcc ? formatAccountLabel(selectedAcc) : 'Familjens portfölj';
 
     const allVals = [0, ...portData, ...omxData].filter((v) => Number.isFinite(v));
     const minVal = Math.min(...allVals);
@@ -1865,12 +2428,12 @@ window.MinEkonomiInvestments = (() => {
     state.chartInstance = new window.ApexCharts(el, {
       chart: {
         type: 'line',
-        height: mobile ? 205 : 245,
+        height: mobile ? 220 : 280,
         toolbar: { show: false },
         fontFamily: 'Inter, sans-serif',
       },
       series: [
-        { name: 'Familjens portfölj', data: portData },
+        { name: primaryLabel, data: portData },
         { name: 'OMXSPI', data: omxData },
       ],
       colors: ['#0F766E', '#64748B'],
@@ -1888,7 +2451,7 @@ window.MinEkonomiInvestments = (() => {
       },
       xaxis: {
         categories: labels,
-        tickAmount: mobile ? 4 : undefined,
+        tickAmount: mobile ? 4 : 8,
         labels: {
           hideOverlappingLabels: true,
           rotate: mobile ? -25 : 0,
@@ -1965,16 +2528,38 @@ window.MinEkonomiInvestments = (() => {
     document.getElementById('new-watchlist-btn')?.addEventListener('click', openCreateModal);
     document.getElementById('empty-new-watchlist-btn')?.addEventListener('click', openCreateModal);
 
-    document.getElementById('clear-acc-filter-btn')?.addEventListener('click', () => {
+    const clearAccountFilter = () => {
+      if (!state.accountId) return;
       state.accountId = '';
       loadView();
+    };
+    document.getElementById('clear-acc-filter-btn')?.addEventListener('click', clearAccountFilter);
+    document.getElementById('chart-clear-account-pill')?.addEventListener('click', clearAccountFilter);
+    c.querySelectorAll('[data-clear-account-filter]').forEach((el) => {
+      el.addEventListener('click', clearAccountFilter);
     });
 
-    c.querySelectorAll('[data-select-account]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const aid = btn.getAttribute('data-select-account') || '';
+    c.querySelectorAll('[data-select-account]').forEach((el) => {
+      const toggleAcc = () => {
+        const aid = el.getAttribute('data-select-account') || '';
         state.accountId = state.accountId === aid ? '' : aid;
         loadView();
+      };
+      el.addEventListener('click', toggleAcc);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleAcc();
+        }
+      });
+    });
+
+    c.querySelectorAll('[data-acc-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.getAttribute('data-acc-view') === 'cards' ? 'cards' : 'table';
+        if (state.accountsViewMode === nextMode) return;
+        state.accountsViewMode = nextMode;
+        render();
       });
     });
 
@@ -1984,56 +2569,170 @@ window.MinEkonomiInvestments = (() => {
         if (state.pensionMode === nextMode) return;
         state.pensionMode = nextMode;
         state.accountId = '';
+        state.compareDate = '';
+        state.valueDate = '';
+        state.chartDetached = false;
         loadView();
       });
+    });
+
+    document.getElementById('inv-toggle-mobile-period')?.addEventListener('click', () => {
+      state.mobileFilterExpanded = !state.mobileFilterExpanded;
+      render();
+    });
+
+    document.getElementById('inv-toggle-mobile-chart-period')?.addEventListener('click', () => {
+      state.mobileChartFilterExpanded = !state.mobileChartFilterExpanded;
+      render();
     });
 
     c.querySelectorAll('[data-inv-period]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextPeriod = btn.getAttribute('data-inv-period') || 'ALL';
-        if (nextPeriod === 'CUSTOM') {
-          if (!state.customFromDate) state.customFromDate = startOfYearIso();
-          if (!state.customToDate) state.customToDate = todayIso();
-          state.periodFilter = 'CUSTOM';
-          if (state.customFromDate && state.customToDate && state.customFromDate <= state.customToDate) {
-            loadView();
-          } else {
-            render();
-          }
-          return;
-        }
-        if (state.periodFilter === nextPeriod) return;
+        const cmpDt = btn.getAttribute('data-compare-date') || '';
+        const bounds = getHistoryBounds(state.overview);
         state.periodFilter = nextPeriod;
+        state.compareDate = cmpDt || bounds.min;
+        state.valueDate = bounds.max;
+        state.chartDetached = false;
+        state.chartPreset = nextPeriod;
+        state.chartStartDate = state.compareDate;
+        state.chartEndDate = state.valueDate;
         loadView();
       });
     });
 
-    const applyCustomPeriod = () => {
-      const fromVal = (document.getElementById('inv-custom-from')?.value || '').trim();
-      const toVal = (document.getElementById('inv-custom-to')?.value || '').trim();
-      if (!fromVal || !toVal) {
-        window.MinEkonomiApp.toast('Välj både från-datum och till-datum.', 'error');
-        return;
+    const applyGlobalDateChange = (nextCmp, nextVal, debounced, activeThumb) => {
+      const bounds = getHistoryBounds(state.overview);
+      let cmpDt = nextCmp < bounds.min ? bounds.min : (nextCmp > bounds.max ? bounds.max : nextCmp);
+      let valDt = nextVal < bounds.min ? bounds.min : (nextVal > bounds.max ? bounds.max : nextVal);
+      if (cmpDt > valDt) {
+        if (activeThumb === 'end') valDt = cmpDt;
+        else cmpDt = valDt;
       }
-      if (fromVal > toVal) {
-        window.MinEkonomiApp.toast('Från-datum får inte vara senare än till-datum.', 'error');
-        return;
-      }
+      state.compareDate = cmpDt;
+      state.valueDate = valDt;
       state.periodFilter = 'CUSTOM';
-      state.customFromDate = fromVal;
-      state.customToDate = toVal;
+      state.chartDetached = false;
+      state.chartPreset = 'CUSTOM';
+      state.chartStartDate = cmpDt;
+      state.chartEndDate = valDt;
+
+      if (sliderFetchTimer) {
+        window.clearTimeout(sliderFetchTimer);
+        sliderFetchTimer = null;
+      }
+
+      if (debounced) {
+        const scale = getTimelineScale(state.overview);
+        const readout = document.getElementById('inv-timeline-range-readout');
+        if (readout) readout.textContent = `${cmpDt} – ${valDt}`;
+        const cmpInp = document.getElementById('inv-compare-date');
+        if (cmpInp) { cmpInp.value = cmpDt; cmpInp.max = valDt; }
+        const valInp = document.getElementById('inv-value-date');
+        if (valInp) { valInp.value = valDt; valInp.min = cmpDt; }
+        applyDualSliderVisuals(c, scale.startDay, scale.endDay, scale.totalDays, activeThumb);
+        renderOverviewChart(state.overview || {});
+        sliderFetchTimer = window.setTimeout(() => loadView(), 220);
+        return;
+      }
+
       loadView();
     };
-    document.getElementById('inv-custom-apply-btn')?.addEventListener('click', applyCustomPeriod);
-    ['inv-custom-from', 'inv-custom-to'].forEach((id) => {
-      document.getElementById(id)?.addEventListener('change', (e) => {
-        if (id === 'inv-custom-from') state.customFromDate = e.target.value;
-        else state.customToDate = e.target.value;
-        if (state.customFromDate && state.customToDate && state.customFromDate <= state.customToDate) {
-          state.periodFilter = 'CUSTOM';
-          loadView();
-        }
+
+    document.getElementById('inv-compare-date')?.addEventListener('change', (e) => {
+      const val = e.target.value;
+      if (!val) return;
+      applyGlobalDateChange(val, state.valueDate || getHistoryBounds(state.overview).max, false, 'start');
+    });
+
+    document.getElementById('inv-value-date')?.addEventListener('change', (e) => {
+      const val = e.target.value;
+      if (!val) return;
+      applyGlobalDateChange(state.compareDate || getHistoryBounds(state.overview).min, val, false, 'end');
+    });
+
+    const startSlider = document.getElementById('inv-timeline-slider-start');
+    const endSlider = document.getElementById('inv-timeline-slider-end');
+    if (startSlider && endSlider) {
+      const scale = getTimelineScale(state.overview);
+      applyDualSliderVisuals(c, scale.startDay, scale.endDay, scale.totalDays, null);
+      startSlider.addEventListener('pointerdown', () => {
+        applyDualSliderVisuals(c, Number(startSlider.value), Number(endSlider.value), scale.totalDays, 'start');
       });
+      endSlider.addEventListener('pointerdown', () => {
+        applyDualSliderVisuals(c, Number(startSlider.value), Number(endSlider.value), scale.totalDays, 'end');
+      });
+      startSlider.addEventListener('input', () => {
+        let sVal = Number(startSlider.value);
+        const eVal = Number(endSlider.value);
+        if (sVal > eVal) { sVal = eVal; startSlider.value = String(sVal); }
+        const chosen = scale.dayToDate(sVal);
+        startSlider.title = `Jmf datum: ${chosen}`;
+        applyGlobalDateChange(chosen, state.valueDate || scale.maxIso, true, 'start');
+      });
+      endSlider.addEventListener('input', () => {
+        const sVal = Number(startSlider.value);
+        let eVal = Number(endSlider.value);
+        if (eVal < sVal) { eVal = sVal; endSlider.value = String(eVal); }
+        const chosen = scale.dayToDate(eVal);
+        endSlider.title = `Värde datum: ${chosen}`;
+        applyGlobalDateChange(state.compareDate || scale.minIso, chosen, true, 'end');
+      });
+    }
+
+    // Grafens egna kontroller
+    c.querySelectorAll('[data-perf-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.getAttribute('data-perf-mode') === 'cumulative' ? 'cumulative' : 'rebased';
+        if (state.perfCurveMode === nextMode) return;
+        state.perfCurveMode = nextMode;
+        render();
+      });
+    });
+
+    c.querySelectorAll('[data-chart-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const pid = btn.getAttribute('data-chart-preset') || 'ALL';
+        const cmpDt = btn.getAttribute('data-chart-compare') || '';
+        const bounds = getHistoryBounds(state.overview);
+        state.perfCurveMode = 'rebased';
+        state.chartPreset = pid;
+        state.chartStartDate = cmpDt || bounds.min;
+        state.chartEndDate = bounds.max;
+        state.chartDetached = state.chartStartDate !== state.compareDate || state.chartEndDate !== state.valueDate;
+        render();
+      });
+    });
+
+    document.getElementById('inv-chart-from')?.addEventListener('change', (e) => {
+      const val = e.target.value;
+      if (!val) return;
+      const bounds = getHistoryBounds(state.overview);
+      state.chartStartDate = val < bounds.min ? bounds.min : val;
+      if (state.chartEndDate && state.chartStartDate > state.chartEndDate) state.chartEndDate = state.chartStartDate;
+      state.chartPreset = 'CUSTOM';
+      state.chartDetached = state.chartStartDate !== state.compareDate || state.chartEndDate !== state.valueDate;
+      render();
+    });
+
+    document.getElementById('inv-chart-to')?.addEventListener('change', (e) => {
+      const val = e.target.value;
+      if (!val) return;
+      const bounds = getHistoryBounds(state.overview);
+      state.chartEndDate = val > bounds.max ? bounds.max : val;
+      if (state.chartStartDate && state.chartEndDate < state.chartStartDate) state.chartStartDate = state.chartEndDate;
+      state.chartPreset = 'CUSTOM';
+      state.chartDetached = state.chartStartDate !== state.compareDate || state.chartEndDate !== state.valueDate;
+      render();
+    });
+
+    document.getElementById('inv-chart-sync-btn')?.addEventListener('click', () => {
+      state.chartDetached = false;
+      state.chartPreset = state.periodFilter;
+      state.chartStartDate = state.compareDate;
+      state.chartEndDate = state.valueDate;
+      render();
     });
 
     document.getElementById('inv-mobile-sort')?.addEventListener('change', (e) => {

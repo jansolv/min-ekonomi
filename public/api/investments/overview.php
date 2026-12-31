@@ -36,6 +36,13 @@ $fromDate = isset($_GET['from_date']) && trim((string) $_GET['from_date']) !== '
 $toDate = isset($_GET['to_date']) && trim((string) $_GET['to_date']) !== ''
     ? trim((string) $_GET['to_date'])
     : null;
+$compareDate = isset($_GET['compare_date']) && trim((string) $_GET['compare_date']) !== ''
+    ? trim((string) $_GET['compare_date'])
+    : null;
+$rawValueDate = $_GET['value_date'] ?? $_GET['valuation_date'] ?? '';
+$valueDate = trim((string) $rawValueDate) !== ''
+    ? trim((string) $rawValueDate)
+    : null;
 
 $service = new PortfolioOverviewService();
 try {
@@ -49,7 +56,9 @@ try {
         null,
         $period,
         $fromDate,
-        $toDate
+        $toDate,
+        $compareDate,
+        $valueDate
     );
     Response::ok($overview);
 } catch (InvalidArgumentException $e) {

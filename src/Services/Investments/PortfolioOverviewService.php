@@ -18,7 +18,7 @@ use RuntimeException;
  */
 final class PortfolioOverviewService
 {
-    public const VALID_PERIODS = ['1M', '3M', '6M', 'YTD', '1Y', '3Y', 'ALL', 'CUSTOM'];
+    public const VALID_PERIODS = ['1D', '1V', '1W', '1M', '3M', '6M', 'YTD', '1Y', '3Y', 'ALL', 'CUSTOM'];
 
     private PDO $pdo;
 
@@ -32,9 +32,16 @@ final class PortfolioOverviewService
      *
      * @return array{period: string, from_date: ?string, to_date: ?string, label: string}
      */
-    public static function resolvePeriodRange(string $period = 'ALL', ?string $fromDate = null, ?string $toDate = null): array
-    {
+    public static function resolvePeriodRange(
+        string $period = 'ALL',
+        ?string $fromDate = null,
+        ?string $toDate = null,
+        ?string $anchorDate = null
+    ): array {
         $p = strtoupper(trim($period));
+        if ($p === '1W') {
+            $p = '1V';
+        }
         if (!in_array($p, self::VALID_PERIODS, true)) {
             $p = 'ALL';
         }
@@ -65,16 +72,20 @@ final class PortfolioOverviewService
             ];
         }
 
-        $today = new DateTimeImmutable('today');
-        $to = $today->format('Y-m-d');
+        $anchor = ($anchorDate !== null && self::isValidIsoDate($anchorDate))
+            ? new DateTimeImmutable($anchorDate)
+            : new DateTimeImmutable('today');
+        $to = $anchor->format('Y-m-d');
         [$from, $label] = match ($p) {
-            '1M'  => [$today->modify('-1 month')->format('Y-m-d'), '1M'],
-            '3M'  => [$today->modify('-3 months')->format('Y-m-d'), '3M'],
-            '6M'  => [$today->modify('-6 months')->format('Y-m-d'), '6M'],
-            'YTD' => [$today->format('Y') . '-01-01', 'YTD'],
-            '1Y'  => [$today->modify('-1 year')->format('Y-m-d'), '1Å'],
-            '3Y'  => [$today->modify('-3 years')->format('Y-m-d'), '3Å'],
-            default => [$today->format('Y') . '-01-01', 'YTD'],
+            '1D'  => [$anchor->modify('-1 day')->format('Y-m-d'), '1D'],
+            '1V'  => [$anchor->modify('-7 days')->format('Y-m-d'), '1V'],
+            '1M'  => [$anchor->modify('-1 month')->format('Y-m-d'), '1M'],
+            '3M'  => [$anchor->modify('-3 months')->format('Y-m-d'), '3M'],
+            '6M'  => [$anchor->modify('-6 months')->format('Y-m-d'), '6M'],
+            'YTD' => [$anchor->format('Y') . '-01-01', 'YTD'],
+            '1Y'  => [$anchor->modify('-1 year')->format('Y-m-d'), '1Å'],
+            '3Y'  => [$anchor->modify('-3 years')->format('Y-m-d'), '3Å'],
+            default => [$anchor->format('Y') . '-01-01', 'YTD'],
         };
 
         return [
@@ -110,9 +121,22 @@ final class PortfolioOverviewService
         ?array $explicitAccountIds = null,
         string $period = 'ALL',
         ?string $fromDate = null,
-        ?string $toDate = null
+        ?string $toDate = null,
+        ?string $compareDate = null,
+        ?string $valueDate = null
     ): array {
-        $periodInfo = self::resolvePeriodRange($period, $fromDate, $toDate);
+        $cleanCompare = $compareDate !== null && trim($compareDate) !== '' ? trim($compareDate) : null;
+        $cleanValue = $valueDate !== null && trim($valueDate) !== '' ? trim($valueDate) : null;
+        if ($cleanCompare !== null && !self::isValidIsoDate($cleanCompare)) {
+            throw new InvalidArgumentException('Ange giltigt jämförelsedatum (ÅÅÅÅ-MM-DD).');
+        }
+        if ($cleanValue !== null && !self::isValidIsoDate($cleanValue)) {
+            throw new InvalidArgumentException('Ange giltigt värdedatum (ÅÅÅÅ-MM-DD).');
+        }
+        if ($cleanCompare !== null && $cleanValue !== null && $cleanCompare > $cleanValue) {
+            throw new InvalidArgumentException('Jämförelsedatum får inte vara senare än värdedatum.');
+        }
+
         $visibility = new AccountVisibilityService($this->pdo);
         $normalizedPensionMode = AccountVisibilityService::normalizePensionMode($pensionMode);
 
@@ -121,14 +145,46 @@ final class PortfolioOverviewService
             throw new RuntimeException('Åtkomst nekad till detta privata pensionskonto.', 403);
         }
 
-        $engine = new CorporateActionEngine($this->pdo);
-        $calc = $engine->recalculateForFamily($familyId, false);
-
         $accounts = $this->loadInvestmentAccounts($familyId, $userId, $normalizedPensionMode, $explicitAccountIds);
         $allowedAccSet = [];
         foreach ($accounts as $acc) {
             $allowedAccSet[(int) $acc['id']] = true;
         }
+        $allowedAccIds = array_keys($allowedAccSet);
+
+        $historyBounds = $this->loadHistoryBounds($familyId, $accountId, $normalizedPensionMode, $allowedAccIds);
+        $minHistoryDate = $historyBounds['min_history_date'];
+        $maxHistoryDate = $historyBounds['max_history_date'];
+        $latestAvailableDate = $historyBounds['latest_available_date'];
+
+        $todayStr = date('Y-m-d');
+        $anchorForPresets = ($cleanValue !== null)
+            ? $cleanValue
+            : ($maxHistoryDate !== '' && $maxHistoryDate <= $todayStr ? $maxHistoryDate : $todayStr);
+        $periodInfo = self::resolvePeriodRange($period, $fromDate, $toDate, $anchorForPresets);
+
+        $effectiveValueDate = $cleanValue ?? ($periodInfo['to_date'] ?? $maxHistoryDate);
+        if ($cleanCompare !== null || $cleanValue !== null) {
+            $rangeToDate = $effectiveValueDate;
+            $rangeFromDate = $cleanCompare ?? ($periodInfo['from_date'] ?? $minHistoryDate);
+            if ($rangeFromDate > $rangeToDate) {
+                throw new InvalidArgumentException('Jämförelsedatum får inte vara senare än värdedatum.');
+            }
+            $effectiveCompareDate = $rangeFromDate;
+            $periodInfo['from_date'] = $rangeFromDate;
+            $periodInfo['to_date'] = $rangeToDate;
+            if ($periodInfo['period'] === 'ALL') {
+                $periodInfo['label'] = $rangeFromDate . ' – ' . $rangeToDate;
+            }
+        } else {
+            $rangeFromDate = $periodInfo['from_date'];
+            $rangeToDate = $periodInfo['to_date'];
+            $effectiveCompareDate = $periodInfo['from_date'] ?? $minHistoryDate;
+        }
+
+        $recalcDate = ($cleanValue !== null && $cleanValue < $todayStr) ? $cleanValue : null;
+        $engine = new CorporateActionEngine($this->pdo);
+        $calc = $engine->recalculateForFamily($familyId, false, $recalcDate);
 
         $assets = $this->loadFamilyAssets($familyId);
         $rootMap = $this->buildRootMap($assets);
@@ -167,6 +223,7 @@ final class PortfolioOverviewService
         $snapRows = $this->loadLatestPositionSnapshots($familyId);
         $latestBalSnaps = $this->loadLatestAccountBalanceSnapshots($familyId);
         $lastTxDates = $this->loadLastActivityDates($familyId);
+        $latestCheckpoints = $this->loadLatestReconciliationCheckpoints($familyId);
 
         // Slå samman (account_id, root_asset_id) från transaktionsmotorn med eventuella rena snapshot-innehav
         // Strikt begränsat till tillåtna/synliga konton enligt $pensionMode & fullmakt
@@ -253,6 +310,26 @@ final class PortfolioOverviewService
                 ? trim((string) $acc['owner_display_name'])
                 : ($acc['owner_email'] ?? null);
 
+            $cp = $latestCheckpoints[$aid] ?? null;
+            if (is_array($cp)) {
+                $cpStat = strtoupper((string) ($cp['status'] ?? ''));
+                $cpDate = (string) ($cp['checkpoint_date'] ?? '');
+                $cpDiff = DecimalMath::normalize((string) ($cp['difference_sek'] ?? '0'), 2);
+                if ($cpStat === 'MATCHED') {
+                    $isReconciled = true;
+                    $reconStatus = 'OK';
+                    $reconNote = "Kontrollpunkt {$cpDate}: 0 kr diff";
+                } else {
+                    $isReconciled = false;
+                    $reconStatus = 'DISCREPANCY';
+                    $reconNote = "Avvikelse {$cpDiff} kr ({$cpDate})";
+                }
+            } else {
+                $isReconciled = false;
+                $reconStatus = 'WARNING';
+                $reconNote = 'Ingen avstämningspunkt registrerad ännu';
+            }
+
             $accStats[$aid] = [
                 'id'                    => $aid,
                 'account_category'      => $cat,
@@ -263,11 +340,19 @@ final class PortfolioOverviewService
                 'institution'           => (string) ($acc['institution'] ?? ''),
                 'display_name'          => (string) $acc['display_name'],
                 'account_number_masked' => (string) ($acc['account_number_masked'] ?? ''),
+                'deposited_sek'         => DecimalMath::normalize((string) ($sum['deposited_sek'] ?? '0.00'), 2),
+                'withdrawn_sek'         => DecimalMath::normalize((string) ($sum['withdrawn_sek'] ?? '0.00'), 2),
+                'transferred_sek'       => DecimalMath::normalize((string) ($sum['transferred_sek'] ?? '0.00'), 2),
+                'realized_sek'          => DecimalMath::normalize((string) ($sum['realized_pnl_sek'] ?? '0.00'), 2),
+                'realized_pnl_sek'      => DecimalMath::normalize((string) ($sum['realized_pnl_sek'] ?? '0.00'), 2),
+                'dividends_sek'         => DecimalMath::normalize((string) ($sum['dividends_sek'] ?? '0.00'), 2),
+                'tax_fees_sek'          => DecimalMath::normalize((string) ($sum['tax_fees_sek'] ?? '0.00'), 2),
+                'interest_sek'          => DecimalMath::normalize((string) ($sum['interest_sek'] ?? '0.00'), 2),
+                'other_sek'             => DecimalMath::normalize((string) ($sum['other_sek'] ?? '0.00'), 2),
                 'market_value_sek'      => '0.00',
                 'cost_basis_sek'        => '0.00',
+                'invested_sek'          => '0.00',
                 'cash_balance_sek'      => $cashSek,
-                'realized_pnl_sek'      => (string) ($sum['realized_pnl_sek'] ?? '0.00'),
-                'dividends_sek'         => (string) ($sum['dividends_sek'] ?? '0.00'),
                 'unrealized_pnl_sek'    => '0.00',
                 'unrealized_pnl_pct'    => '0.00',
                 'total_value_sek'       => '0.00',
@@ -275,6 +360,9 @@ final class PortfolioOverviewService
                 'has_imported_data'     => $hasImportedData,
                 'valuation_source'      => $valuationSource,
                 'last_activity_date'    => $lastActivity,
+                'is_reconciled'         => $isReconciled,
+                'reconciled_status'     => $reconStatus,
+                'reconciled_note'       => $reconNote,
             ];
         }
 
@@ -360,21 +448,48 @@ final class PortfolioOverviewService
         $totalCash = '0.00';
         $totalRealized = '0.00';
         $totalDividends = '0.00';
+        $scopedDeposited = '0.00';
+        $scopedWithdrawn = '0.00';
+        $scopedTaxFees = '0.00';
+        $scopedInterest = '0.00';
+        $scopedOther = '0.00';
+        $scopedPeriodReturn = '0.00';
+        $scopedHasPeriodHist = false;
+        $scopedAllReconciled = true;
+        $scopedAccCount = 0;
         $accountsMatrix = [];
+        $accountsMatrixTotals = [
+            'deposited_sek'    => '0.00',
+            'withdrawn_sek'    => '0.00',
+            'transferred_sek'  => '0.00',
+            'realized_sek'     => '0.00',
+            'dividends_sek'    => '0.00',
+            'tax_fees_sek'     => '0.00',
+            'interest_sek'     => '0.00',
+            'other_sek'        => '0.00',
+            'invested_sek'     => '0.00',
+            'cash_balance_sek' => '0.00',
+            'market_value_sek' => '0.00',
+            'total_value_sek'  => '0.00',
+            'all_reconciled'   => true,
+            'account_count'    => 0,
+        ];
 
+        $cashTimelineByAccount = is_array($calc['account_cash_timeline'] ?? null) ? $calc['account_cash_timeline'] : [];
         $accountPeriodReturns = [];
         if ($accStats !== []) {
             $accountPeriodReturns = $this->computeAccountPeriodReturns(
                 $familyId,
                 array_keys($accStats),
-                $periodInfo['period'] === 'ALL' ? null : $periodInfo['from_date'],
-                $periodInfo['period'] === 'ALL' ? null : $periodInfo['to_date'],
-                $periodInfo['period'] === 'ALL' ? 'Totalt' : $periodInfo['label'],
-                is_array($calc['account_cash_timeline'] ?? null) ? $calc['account_cash_timeline'] : []
+                $rangeFromDate,
+                $rangeToDate,
+                $periodInfo['period'] === 'ALL' && $cleanCompare === null && $cleanValue === null ? 'Totalt' : $periodInfo['label'],
+                $cashTimelineByAccount
             );
         }
 
         foreach ($accStats as $aid => $st) {
+            $st['invested_sek'] = $st['cost_basis_sek'];
             $st['unrealized_pnl_sek'] = DecimalMath::sub($st['market_value_sek'], $st['cost_basis_sek'], 2);
             $pct = DecimalMath::percent($st['unrealized_pnl_sek'], $st['cost_basis_sek'], 2);
             $st['unrealized_pnl_pct'] = $pct ?? '0.00';
@@ -386,7 +501,7 @@ final class PortfolioOverviewService
                 $st['period_return_pct'] = $pr['period_return_pct'];
                 $st['period_label'] = $pr['period_label'];
                 $st['period_has_history'] = true;
-            } elseif ($periodInfo['period'] === 'ALL') {
+            } elseif ($periodInfo['period'] === 'ALL' && $cleanCompare === null && $cleanValue === null) {
                 $st['period_return_sek'] = $st['unrealized_pnl_sek'];
                 $st['period_return_pct'] = $st['unrealized_pnl_pct'];
                 $st['period_label'] = 'Totalt';
@@ -400,11 +515,47 @@ final class PortfolioOverviewService
 
             $accountsMatrix[] = $st;
 
+            $accountsMatrixTotals['deposited_sek'] = DecimalMath::add($accountsMatrixTotals['deposited_sek'], $st['deposited_sek'], 2);
+            $accountsMatrixTotals['withdrawn_sek'] = DecimalMath::add($accountsMatrixTotals['withdrawn_sek'], $st['withdrawn_sek'], 2);
+            $accountsMatrixTotals['transferred_sek'] = DecimalMath::add($accountsMatrixTotals['transferred_sek'], $st['transferred_sek'], 2);
+            $accountsMatrixTotals['realized_sek'] = DecimalMath::add($accountsMatrixTotals['realized_sek'], $st['realized_sek'], 2);
+            $accountsMatrixTotals['dividends_sek'] = DecimalMath::add($accountsMatrixTotals['dividends_sek'], $st['dividends_sek'], 2);
+            $accountsMatrixTotals['tax_fees_sek'] = DecimalMath::add($accountsMatrixTotals['tax_fees_sek'], $st['tax_fees_sek'], 2);
+            $accountsMatrixTotals['interest_sek'] = DecimalMath::add($accountsMatrixTotals['interest_sek'], $st['interest_sek'], 2);
+            $accountsMatrixTotals['other_sek'] = DecimalMath::add($accountsMatrixTotals['other_sek'], $st['other_sek'], 2);
+            $accountsMatrixTotals['invested_sek'] = DecimalMath::add($accountsMatrixTotals['invested_sek'], $st['invested_sek'], 2);
+            $accountsMatrixTotals['cash_balance_sek'] = DecimalMath::add($accountsMatrixTotals['cash_balance_sek'], $st['cash_balance_sek'], 2);
+            $accountsMatrixTotals['market_value_sek'] = DecimalMath::add($accountsMatrixTotals['market_value_sek'], $st['market_value_sek'], 2);
+            $accountsMatrixTotals['total_value_sek'] = DecimalMath::add($accountsMatrixTotals['total_value_sek'], $st['total_value_sek'], 2);
+            $accountsMatrixTotals['account_count']++;
+            if (empty($st['is_reconciled'])) {
+                $accountsMatrixTotals['all_reconciled'] = false;
+            }
+
             if ($accountId === null || $accountId <= 0 || $aid === $accountId) {
                 $totalCash = DecimalMath::add($totalCash, $st['cash_balance_sek'], 2);
                 $totalRealized = DecimalMath::add($totalRealized, $st['realized_pnl_sek'], 2);
                 $totalDividends = DecimalMath::add($totalDividends, $st['dividends_sek'], 2);
+                $scopedDeposited = DecimalMath::add($scopedDeposited, $st['deposited_sek'], 2);
+                $scopedWithdrawn = DecimalMath::add($scopedWithdrawn, $st['withdrawn_sek'], 2);
+                $scopedTaxFees = DecimalMath::add($scopedTaxFees, $st['tax_fees_sek'], 2);
+                $scopedInterest = DecimalMath::add($scopedInterest, $st['interest_sek'], 2);
+                $scopedOther = DecimalMath::add($scopedOther, $st['other_sek'], 2);
+                $scopedAccCount++;
+                if (empty($st['is_reconciled'])) {
+                    $scopedAllReconciled = false;
+                }
+                if (!empty($st['period_has_history'])) {
+                    $scopedHasPeriodHist = true;
+                    $scopedPeriodReturn = DecimalMath::add($scopedPeriodReturn, $st['period_return_sek'], 2);
+                }
             }
+        }
+        if ($accountsMatrixTotals['account_count'] === 0) {
+            $accountsMatrixTotals['all_reconciled'] = false;
+        }
+        if ($scopedAccCount === 0) {
+            $scopedAllReconciled = false;
         }
 
         // Beräkna totalt marknadsvärde & anskaffningsvärde (exkludera DELISTED_FROZEN och dubbelräknade INDIRECT_HOLDING)
@@ -553,6 +704,91 @@ final class PortfolioOverviewService
             unset($hEnrich);
         }
 
+        $perfSeries = $this->loadPerformanceSeries(
+            $familyId,
+            $accountId,
+            $normalizedPensionMode,
+            $allowedAccIds,
+            $rangeFromDate,
+            $rangeToDate
+        );
+
+        $investedSharePct = DecimalMath::percent($totalMarket, $totalPortfolioValue, 1) ?? '0.0';
+        $cashSharePct = DecimalMath::percent($totalCash, $totalPortfolioValue, 1) ?? '0.0';
+
+        // Förändringar sedan JMF-datum (compare_date)
+        $cmpBase = $this->resolveComparisonSnapshot(
+            $familyId,
+            $accountId,
+            $normalizedPensionMode,
+            $allowedAccIds,
+            $effectiveCompareDate,
+            $cashTimelineByAccount
+        );
+        $portValDeltaSek = null;
+        $portValDeltaPct = null;
+        $holdingsValDeltaSek = null;
+        $holdingsValDeltaPct = null;
+        $cashDeltaSek = null;
+        $cashDeltaPct = null;
+
+        if ($cmpBase !== null) {
+            $cmpMarket = $cmpBase['market_value_sek'];
+            $cmpCash = $cmpBase['cash_balance_sek'];
+            $cmpTotal = $cmpBase['total_value_sek'];
+            $portValDeltaSek = DecimalMath::sub($totalPortfolioValue, $cmpTotal, 2);
+            $portValDeltaPct = DecimalMath::compare($cmpTotal, '0', 2) > 0
+                ? DecimalMath::percent($portValDeltaSek, $cmpTotal, 1)
+                : null;
+            $holdingsValDeltaSek = DecimalMath::sub($totalMarket, $cmpMarket, 2);
+            $holdingsValDeltaPct = DecimalMath::compare($cmpMarket, '0', 2) > 0
+                ? DecimalMath::percent($holdingsValDeltaSek, $cmpMarket, 1)
+                : null;
+            $cashDeltaSek = DecimalMath::sub($totalCash, $cmpCash, 2);
+            $absCmpCash = DecimalMath::abs($cmpCash, 2);
+            $cashDeltaPct = DecimalMath::compare($absCmpCash, '0', 2) > 0
+                ? DecimalMath::percent($cashDeltaSek, $absCmpCash, 1)
+                : null;
+        }
+
+        // Ackumulerad totalavkastning & periodavkastning / benchmark alpha
+        $totalReturnAccumSek = DecimalMath::add($totalUnrealized, $totalRealized, 2);
+        $totalReturnAccumSek = DecimalMath::add($totalReturnAccumSek, $totalDividends, 2);
+        $totalReturnAccumSek = DecimalMath::add($totalReturnAccumSek, $scopedTaxFees, 2);
+        $totalReturnAccumSek = DecimalMath::add($totalReturnAccumSek, $scopedInterest, 2);
+        $totalReturnAccumSek = DecimalMath::add($totalReturnAccumSek, $scopedOther, 2);
+
+        $fullPctArr = $perfSeries['full_series']['portfolio_pct'] ?? [];
+        $scopedNetCapital = DecimalMath::add($scopedDeposited, $scopedWithdrawn, 2);
+        $accumDenom = DecimalMath::compare($scopedNetCapital, '0', 2) > 0 ? $scopedNetCapital : $totalCost;
+        if (is_array($fullPctArr) && count($fullPctArr) >= 2) {
+            $totalReturnAccumPct = DecimalMath::normalize((string) $fullPctArr[count($fullPctArr) - 1], 2);
+        } else {
+            $totalReturnAccumPct = DecimalMath::percent($totalReturnAccumSek, $accumDenom, 2) ?? '0.00';
+        }
+
+        $periodReturnSek = $scopedHasPeriodHist
+            ? $scopedPeriodReturn
+            : (($periodInfo['period'] === 'ALL' && $cleanCompare === null && $cleanValue === null) ? $totalReturnAccumSek : '0.00');
+        $periodPortPct = $perfSeries['portfolio_return_pct'];
+        $periodOmxPct = $perfSeries['omxspi_return_pct'];
+        $alphaVsOmx = ($periodPortPct !== null && $periodOmxPct !== null)
+            ? DecimalMath::sub($periodPortPct, $periodOmxPct, 2)
+            : null;
+
+        $presetAnchor = new DateTimeImmutable($effectiveValueDate);
+        $clampPresetDate = static function (string $dt) use ($minHistoryDate, $effectiveValueDate): string {
+            return $dt < $minHistoryDate ? $minHistoryDate : ($dt > $effectiveValueDate ? $effectiveValueDate : $dt);
+        };
+        $timelinePresets = [
+            ['id' => '1D',  'label' => '1D',   'compare_date' => $clampPresetDate($presetAnchor->modify('-1 day')->format('Y-m-d'))],
+            ['id' => '1V',  'label' => '1V',   'compare_date' => $clampPresetDate($presetAnchor->modify('-7 days')->format('Y-m-d'))],
+            ['id' => '1M',  'label' => '1M',   'compare_date' => $clampPresetDate($presetAnchor->modify('-1 month')->format('Y-m-d'))],
+            ['id' => 'YTD', 'label' => 'YTD',  'compare_date' => $clampPresetDate($presetAnchor->format('Y') . '-01-01')],
+            ['id' => '1Y',  'label' => '1Å',   'compare_date' => $clampPresetDate($presetAnchor->modify('-1 year')->format('Y-m-d'))],
+            ['id' => 'ALL', 'label' => 'Allt', 'compare_date' => $minHistoryDate],
+        ];
+
         return [
             'kpis' => [
                 'total_market_value_sek'      => $totalMarket,
@@ -565,21 +801,38 @@ final class PortfolioOverviewService
                 'realized_plus_dividends_sek' => $realizedPlusDividends,
                 'cash_balance_sek'            => $totalCash,
                 'active_holdings_count'       => $statusCounts['ACTIVE'],
+                'invested_share_pct'          => $investedSharePct,
+                'cash_share_pct'              => $cashSharePct,
+                'all_reconciled'              => $scopedAllReconciled,
+                'portfolio_value_delta_sek'   => $portValDeltaSek,
+                'portfolio_value_delta_pct'   => $portValDeltaPct,
+                'holdings_value_delta_sek'    => $holdingsValDeltaSek,
+                'holdings_value_delta_pct'    => $holdingsValDeltaPct,
+                'cash_delta_sek'              => $cashDeltaSek,
+                'cash_delta_pct'              => $cashDeltaPct,
+                'total_return_accum_sek'      => $totalReturnAccumSek,
+                'total_return_accum_pct'      => $totalReturnAccumPct,
+                'period_return_sek'           => $periodReturnSek,
+                'period_return_pct'           => $periodPortPct,
+                'period_omxspi_return_pct'    => $periodOmxPct,
+                'alpha_vs_omxspi_pct_pts'     => $alphaVsOmx,
             ],
-            'pension_mode'       => $normalizedPensionMode,
-            'period_info'        => $periodInfo,
-            'status_counts'      => $statusCounts,
-            'accounts_matrix'    => $accountsMatrix,
-            'holdings'           => $holdings,
-            'performance_series' => $this->loadPerformanceSeries(
-                $familyId,
-                $accountId,
-                $normalizedPensionMode,
-                array_keys($allowedAccSet),
-                $periodInfo['from_date'],
-                $periodInfo['to_date']
-            ),
-            'recent_news'        => $this->loadRecentNews($familyId, 6, array_keys($hiddenAssetIds)),
+            'pension_mode'           => $normalizedPensionMode,
+            'period_info'            => $periodInfo,
+            'timeline_meta'          => [
+                'compare_date'          => $effectiveCompareDate,
+                'value_date'            => $effectiveValueDate,
+                'min_history_date'      => $minHistoryDate,
+                'max_history_date'      => $maxHistoryDate,
+                'latest_available_date' => $latestAvailableDate,
+                'presets'               => $timelinePresets,
+            ],
+            'status_counts'          => $statusCounts,
+            'accounts_matrix'        => $accountsMatrix,
+            'accounts_matrix_totals' => $accountsMatrixTotals,
+            'holdings'               => $holdings,
+            'performance_series'     => $perfSeries,
+            'recent_news'            => $this->loadRecentNews($familyId, 6, array_keys($hiddenAssetIds)),
         ];
     }
 
@@ -1504,6 +1757,228 @@ final class PortfolioOverviewService
     }
 
     /**
+     * Hämtar senaste avstämningskontrollpunkt per konto för familjen.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function loadLatestReconciliationCheckpoints(int $familyId): array
+    {
+        if (!CorporateActionEngine::hasTable($this->pdo, 'reconciliation_checkpoints')) {
+            return [];
+        }
+        $stmt = $this->pdo->prepare(
+            'SELECT account_id, checkpoint_date, difference_sek, status
+             FROM reconciliation_checkpoints
+             WHERE family_id = :fid
+             ORDER BY checkpoint_date DESC, id DESC'
+        );
+        $stmt->execute([':fid' => $familyId]);
+        $map = [];
+        foreach ($stmt->fetchAll() ?: [] as $row) {
+            $aid = (int) $row['account_id'];
+            if (!isset($map[$aid])) {
+                $map[$aid] = $row;
+            }
+        }
+        return $map;
+    }
+
+    /**
+     * Beräknar tidigaste och senaste tillgängliga historikdatum för tidslinje-slidern.
+     *
+     * @param list<int> $allowedAccountIds
+     * @return array{min_history_date: string, max_history_date: string, latest_available_date: string}
+     */
+    private function loadHistoryBounds(
+        int $familyId,
+        ?int $accountId,
+        string $pensionMode,
+        array $allowedAccountIds
+    ): array {
+        $today = date('Y-m-d');
+        $minDt = null;
+        $maxDt = null;
+
+        if (CorporateActionEngine::hasTable($this->pdo, 'investment_performance_snapshots')) {
+            if ($accountId !== null && $accountId > 0) {
+                $stmt = $this->pdo->prepare(
+                    'SELECT MIN(snapshot_date) AS min_dt, MAX(snapshot_date) AS max_dt
+                     FROM investment_performance_snapshots
+                     WHERE family_id = :fid AND account_id = :aid'
+                );
+                $stmt->execute([':fid' => $familyId, ':aid' => $accountId]);
+                $row = $stmt->fetch();
+                $minDt = !empty($row['min_dt']) ? (string) $row['min_dt'] : null;
+                $maxDt = !empty($row['max_dt']) ? (string) $row['max_dt'] : null;
+            } elseif ($pensionMode === 'exclude') {
+                $stmt = $this->pdo->prepare(
+                    'SELECT MIN(snapshot_date) AS min_dt, MAX(snapshot_date) AS max_dt
+                     FROM investment_performance_snapshots
+                     WHERE family_id = :fid AND account_id IS NULL'
+                );
+                $stmt->execute([':fid' => $familyId]);
+                $row = $stmt->fetch();
+                $minDt = !empty($row['min_dt']) ? (string) $row['min_dt'] : null;
+                $maxDt = !empty($row['max_dt']) ? (string) $row['max_dt'] : null;
+            } elseif ($allowedAccountIds !== []) {
+                $ids = array_values(array_unique(array_map('intval', $allowedAccountIds)));
+                $ph = implode(',', array_fill(0, count($ids), '?'));
+                $stmt = $this->pdo->prepare(
+                    "SELECT MIN(snapshot_date) AS min_dt, MAX(snapshot_date) AS max_dt
+                     FROM investment_performance_snapshots
+                     WHERE family_id = ? AND account_id IN ({$ph})"
+                );
+                $stmt->execute(array_merge([$familyId], $ids));
+                $row = $stmt->fetch();
+                $minDt = !empty($row['min_dt']) ? (string) $row['min_dt'] : null;
+                $maxDt = !empty($row['max_dt']) ? (string) $row['max_dt'] : null;
+            }
+        }
+
+        if ($minDt === null && CorporateActionEngine::hasTable($this->pdo, 'investment_transactions')) {
+            $txStmt = $this->pdo->prepare(
+                'SELECT MIN(transaction_date) AS min_dt, MAX(transaction_date) AS max_dt
+                 FROM investment_transactions
+                 WHERE family_id = :fid AND is_quarantined = 0'
+            );
+            $txStmt->execute([':fid' => $familyId]);
+            $txRow = $txStmt->fetch();
+            $minDt = !empty($txRow['min_dt']) ? (string) $txRow['min_dt'] : null;
+            $maxDt = !empty($txRow['max_dt']) ? (string) $txRow['max_dt'] : null;
+        }
+
+        $safeMax = ($maxDt !== null && self::isValidIsoDate($maxDt)) ? $maxDt : $today;
+        $safeMin = ($minDt !== null && self::isValidIsoDate($minDt)) ? $minDt : $safeMax;
+        if ($safeMin > $safeMax) {
+            $safeMin = $safeMax;
+        }
+
+        return [
+            'min_history_date'      => $safeMin,
+            'max_history_date'      => $safeMax,
+            'latest_available_date' => $safeMax,
+        ];
+    }
+
+    /**
+     * Hämtar baslinjevärden (marknadsvärde, kassa, totalt) på eller före jämförelsedatum.
+     *
+     * @param list<int> $allowedAccountIds
+     * @param array<int, array<string, string>> $cashTimelineByAccount
+     * @return array{date: string, market_value_sek: string, cash_balance_sek: string, total_value_sek: string}|null
+     */
+    private function resolveComparisonSnapshot(
+        int $familyId,
+        ?int $accountId,
+        string $pensionMode,
+        array $allowedAccountIds,
+        string $compareDate,
+        array $cashTimelineByAccount
+    ): ?array {
+        if (!CorporateActionEngine::hasTable($this->pdo, 'investment_performance_snapshots')) {
+            return null;
+        }
+
+        $scopeIds = ($accountId !== null && $accountId > 0)
+            ? [$accountId]
+            : array_values(array_unique(array_map('intval', $allowedAccountIds)));
+
+        if ($scopeIds === []) {
+            return null;
+        }
+
+        $marketSek = '0.00';
+        $cashSek = '0.00';
+        $foundDate = null;
+        $anyFound = false;
+
+        $priorStmt = $this->pdo->prepare(
+            'SELECT snapshot_date, total_market_value_sek
+             FROM investment_performance_snapshots
+             WHERE family_id = :fid AND account_id = :aid AND snapshot_date <= :dt
+             ORDER BY snapshot_date DESC, id DESC
+             LIMIT 1'
+        );
+        $firstStmt = $this->pdo->prepare(
+            'SELECT snapshot_date, total_market_value_sek
+             FROM investment_performance_snapshots
+             WHERE family_id = :fid AND account_id = :aid
+             ORDER BY snapshot_date ASC, id ASC
+             LIMIT 1'
+        );
+
+        foreach ($scopeIds as $aid) {
+            $priorStmt->execute([':fid' => $familyId, ':aid' => $aid, ':dt' => $compareDate]);
+            $row = $priorStmt->fetch();
+            if (!is_array($row)) {
+                $firstStmt->execute([':fid' => $familyId, ':aid' => $aid]);
+                $row = $firstStmt->fetch();
+            }
+            if (is_array($row)) {
+                $anyFound = true;
+                $rowDt = (string) ($row['snapshot_date'] ?? $compareDate);
+                if ($foundDate === null || $rowDt > $foundDate) {
+                    $foundDate = $rowDt;
+                }
+                $marketSek = DecimalMath::add($marketSek, DecimalMath::normalize((string) ($row['total_market_value_sek'] ?? '0'), 2), 2);
+                $cashTimeline = $cashTimelineByAccount[$aid] ?? [];
+                if ($cashTimeline !== []) {
+                    $cashSek = DecimalMath::add($cashSek, $this->resolveCashOnTimeline($cashTimeline, $rowDt), 2);
+                }
+            }
+        }
+
+        if (!$anyFound) {
+            // Fallback till familjetotal-rad (account_id IS NULL) om kontospecifika snapshots saknas
+            if ($accountId === null && $pensionMode === 'exclude') {
+                $totPrior = $this->pdo->prepare(
+                    'SELECT snapshot_date, total_market_value_sek
+                     FROM investment_performance_snapshots
+                     WHERE family_id = :fid AND account_id IS NULL AND snapshot_date <= :dt
+                     ORDER BY snapshot_date DESC, id DESC
+                     LIMIT 1'
+                );
+                $totPrior->execute([':fid' => $familyId, ':dt' => $compareDate]);
+                $row = $totPrior->fetch();
+                if (!is_array($row)) {
+                    $totFirst = $this->pdo->prepare(
+                        'SELECT snapshot_date, total_market_value_sek
+                         FROM investment_performance_snapshots
+                         WHERE family_id = :fid AND account_id IS NULL
+                         ORDER BY snapshot_date ASC, id ASC
+                         LIMIT 1'
+                    );
+                    $totFirst->execute([':fid' => $familyId]);
+                    $row = $totFirst->fetch();
+                }
+                if (is_array($row)) {
+                    $rowDt = (string) ($row['snapshot_date'] ?? $compareDate);
+                    $marketSek = DecimalMath::normalize((string) ($row['total_market_value_sek'] ?? '0'), 2);
+                    foreach ($scopeIds as $aid) {
+                        $cashTimeline = $cashTimelineByAccount[$aid] ?? [];
+                        if ($cashTimeline !== []) {
+                            $cashSek = DecimalMath::add($cashSek, $this->resolveCashOnTimeline($cashTimeline, $rowDt), 2);
+                        }
+                    }
+                    $foundDate = $rowDt;
+                    $anyFound = true;
+                }
+            }
+        }
+
+        if (!$anyFound) {
+            return null;
+        }
+
+        return [
+            'date'             => $foundDate ?? $compareDate,
+            'market_value_sek' => $marketSek,
+            'cash_balance_sek' => $cashSek,
+            'total_value_sek'  => DecimalMath::add($marketSek, $cashSek, 2),
+        ];
+    }
+
+    /**
      * Bygger portföljens avkastningshistorik omindexerad till exakt 0,00 % (samt bakåtkompatibelt Index = 100.00)
      * på första visade datum (t0) inom det valda tidsintervallet, jämförd mot OMXSPI.
      *
@@ -1538,108 +2013,25 @@ final class PortfolioOverviewService
             'omxspi_return_pct'    => null,
             'start_date'           => null,
             'end_date'             => null,
+            'full_series'          => [
+                'labels'        => [],
+                'portfolio_pct' => [],
+                'omxspi_pct'    => [],
+                'start_date'    => null,
+                'end_date'      => null,
+            ],
         ];
 
         if (!CorporateActionEngine::hasTable($this->pdo, 'investment_performance_snapshots')) {
             return $empty;
         }
 
-        $snaps = [];
-        if ($accountId !== null && $accountId > 0) {
-            $where = ['family_id = :fid', 'account_id = :aid'];
-            $params = [':fid' => $familyId, ':aid' => $accountId];
-            if ($fromDate !== null) {
-                $where[] = 'snapshot_date >= :dfrom';
-                $params[':dfrom'] = $fromDate;
-            }
-            if ($toDate !== null) {
-                $where[] = 'snapshot_date <= :dto';
-                $params[':dto'] = $toDate;
-            }
-            $stmt = $this->pdo->prepare(
-                'SELECT snapshot_date, twr_index, total_market_value_sek, total_cost_basis_sek
-                 FROM investment_performance_snapshots
-                 WHERE ' . implode(' AND ', $where) . '
-                 ORDER BY snapshot_date ASC, id ASC'
-            );
-            $stmt->execute($params);
-            $snaps = $stmt->fetchAll() ?: [];
-        } elseif ($pensionMode === 'exclude') {
-            $where = ['family_id = :fid', 'account_id IS NULL'];
-            $params = [':fid' => $familyId];
-            if ($fromDate !== null) {
-                $where[] = 'snapshot_date >= :dfrom';
-                $params[':dfrom'] = $fromDate;
-            }
-            if ($toDate !== null) {
-                $where[] = 'snapshot_date <= :dto';
-                $params[':dto'] = $toDate;
-            }
-            $stmt = $this->pdo->prepare(
-                'SELECT snapshot_date, twr_index, total_market_value_sek, total_cost_basis_sek
-                 FROM investment_performance_snapshots
-                 WHERE ' . implode(' AND ', $where) . '
-                 ORDER BY snapshot_date ASC, id ASC'
-            );
-            $stmt->execute($params);
-            $snaps = $stmt->fetchAll() ?: [];
-        } else {
-            // pensionMode = 'include' eller 'only': aggregera synliga konton per datum
-            if ($allowedAccountIds !== []) {
-                $ids = array_values(array_unique(array_map('intval', $allowedAccountIds)));
-                $ph = implode(',', array_fill(0, count($ids), '?'));
-                $where = ['family_id = ?', "account_id IN ({$ph})"];
-                $params = array_merge([$familyId], $ids);
-                if ($fromDate !== null) {
-                    $where[] = 'snapshot_date >= ?';
-                    $params[] = $fromDate;
-                }
-                if ($toDate !== null) {
-                    $where[] = 'snapshot_date <= ?';
-                    $params[] = $toDate;
-                }
-                $stmt = $this->pdo->prepare(
-                    'SELECT snapshot_date,
-                            SUM(total_market_value_sek) AS total_market_value_sek,
-                            SUM(total_cost_basis_sek) AS total_cost_basis_sek,
-                            NULL AS twr_index
-                     FROM investment_performance_snapshots
-                     WHERE ' . implode(' AND ', $where) . '
-                     GROUP BY snapshot_date
-                     ORDER BY snapshot_date ASC'
-                );
-                $stmt->execute($params);
-                $snaps = $stmt->fetchAll() ?: [];
-            }
-
-            // Fallback för 'include' om enbart familjetotal-snapshots finns
-            if ($snaps === [] && $pensionMode === 'include') {
-                $where = ['family_id = :fid', 'account_id IS NULL'];
-                $params = [':fid' => $familyId];
-                if ($fromDate !== null) {
-                    $where[] = 'snapshot_date >= :dfrom';
-                    $params[':dfrom'] = $fromDate;
-                }
-                if ($toDate !== null) {
-                    $where[] = 'snapshot_date <= :dto';
-                    $params[':dto'] = $toDate;
-                }
-                $stmt = $this->pdo->prepare(
-                    'SELECT snapshot_date, twr_index, total_market_value_sek, total_cost_basis_sek
-                     FROM investment_performance_snapshots
-                     WHERE ' . implode(' AND ', $where) . '
-                     ORDER BY snapshot_date ASC, id ASC'
-                );
-                $stmt->execute($params);
-                $snaps = $stmt->fetchAll() ?: [];
-            }
-        }
-
-        if ($snaps === []) {
+        $allSnaps = $this->fetchPerformanceSnapshotRows($familyId, $accountId, $pensionMode, $allowedAccountIds);
+        if ($allSnaps === []) {
             return $empty;
         }
 
-        // Hämta OMXSPI-kurser för samma period
+        // Hämta OMXSPI-kurser för hela perioden
         $omxByDate = [];
         if (CorporateActionEngine::hasTable($this->pdo, 'daily_prices') && CorporateActionEngine::hasTable($this->pdo, 'global_assets')) {
             $omxRows = $this->pdo->query(
@@ -1656,6 +2048,133 @@ final class PortfolioOverviewService
             }
         }
 
+        // Fullständig serie (omindexerad till 0,0 % vid första historiska datapunkt)
+        $fullRebased = $this->rebaseSnapshotRows($allSnaps, $omxByDate);
+
+        // Filtrera till valt intervall [fromDate .. toDate]
+        $snaps = [];
+        foreach ($allSnaps as $row) {
+            $dt = (string) $row['snapshot_date'];
+            if ($fromDate !== null && $dt < $fromDate) {
+                continue;
+            }
+            if ($toDate !== null && $dt > $toDate) {
+                continue;
+            }
+            $snaps[] = $row;
+        }
+
+        // Om intervallet gav färre än 2 punkter (t.ex. 1D/1V över helg), ankra mot närmaste punkt före fromDate
+        if ($fromDate !== null && count($snaps) < 2) {
+            $prior = null;
+            foreach ($allSnaps as $row) {
+                $dt = (string) $row['snapshot_date'];
+                if ($dt < $fromDate) {
+                    $prior = $row;
+                } else {
+                    break;
+                }
+            }
+            if ($prior !== null) {
+                array_unshift($snaps, $prior);
+            }
+        }
+
+        if ($snaps === []) {
+            $empty['full_series'] = [
+                'labels'        => $fullRebased['labels'],
+                'portfolio_pct' => $fullRebased['portfolio_pct'],
+                'omxspi_pct'    => $fullRebased['omxspi_pct'],
+                'start_date'    => $fullRebased['start_date'],
+                'end_date'      => $fullRebased['end_date'],
+            ];
+            return $empty;
+        }
+
+        $rebased = $this->rebaseSnapshotRows($snaps, $omxByDate);
+        $rebased['full_series'] = [
+            'labels'        => $fullRebased['labels'],
+            'portfolio_pct' => $fullRebased['portfolio_pct'],
+            'omxspi_pct'    => $fullRebased['omxspi_pct'],
+            'start_date'    => $fullRebased['start_date'],
+            'end_date'      => $fullRebased['end_date'],
+        ];
+
+        return $rebased;
+    }
+
+    /**
+     * @param list<int> $allowedAccountIds
+     * @return list<array<string, mixed>>
+     */
+    private function fetchPerformanceSnapshotRows(
+        int $familyId,
+        ?int $accountId,
+        string $pensionMode,
+        array $allowedAccountIds
+    ): array {
+        if ($accountId !== null && $accountId > 0) {
+            $stmt = $this->pdo->prepare(
+                'SELECT snapshot_date, twr_index, total_market_value_sek, total_cost_basis_sek
+                 FROM investment_performance_snapshots
+                 WHERE family_id = :fid AND account_id = :aid
+                 ORDER BY snapshot_date ASC, id ASC'
+            );
+            $stmt->execute([':fid' => $familyId, ':aid' => $accountId]);
+            return $stmt->fetchAll() ?: [];
+        }
+
+        if ($pensionMode === 'exclude') {
+            $stmt = $this->pdo->prepare(
+                'SELECT snapshot_date, twr_index, total_market_value_sek, total_cost_basis_sek
+                 FROM investment_performance_snapshots
+                 WHERE family_id = :fid AND account_id IS NULL
+                 ORDER BY snapshot_date ASC, id ASC'
+            );
+            $stmt->execute([':fid' => $familyId]);
+            return $stmt->fetchAll() ?: [];
+        }
+
+        // pensionMode = 'include' eller 'only': aggregera synliga konton per datum
+        $snaps = [];
+        if ($allowedAccountIds !== []) {
+            $ids = array_values(array_unique(array_map('intval', $allowedAccountIds)));
+            $ph = implode(',', array_fill(0, count($ids), '?'));
+            $stmt = $this->pdo->prepare(
+                "SELECT snapshot_date,
+                        SUM(total_market_value_sek) AS total_market_value_sek,
+                        SUM(total_cost_basis_sek) AS total_cost_basis_sek,
+                        NULL AS twr_index
+                 FROM investment_performance_snapshots
+                 WHERE family_id = ? AND account_id IN ({$ph})
+                 GROUP BY snapshot_date
+                 ORDER BY snapshot_date ASC"
+            );
+            $stmt->execute(array_merge([$familyId], $ids));
+            $snaps = $stmt->fetchAll() ?: [];
+        }
+
+        if ($snaps === [] && $pensionMode === 'include') {
+            $stmt = $this->pdo->prepare(
+                'SELECT snapshot_date, twr_index, total_market_value_sek, total_cost_basis_sek
+                 FROM investment_performance_snapshots
+                 WHERE family_id = :fid AND account_id IS NULL
+                 ORDER BY snapshot_date ASC, id ASC'
+            );
+            $stmt->execute([':fid' => $familyId]);
+            $snaps = $stmt->fetchAll() ?: [];
+        }
+
+        return $snaps;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $snaps
+     * @param array<string, string> $omxByDate
+     * @return array<string, mixed>
+     */
+    private function rebaseSnapshotRows(array $snaps, array $omxByDate): array
+    {
         $labels = [];
         $portfolioPct = [];
         $omxPct = [];
@@ -1670,7 +2189,6 @@ final class PortfolioOverviewService
             $dt = (string) $s['snapshot_date'];
             $labels[] = $dt;
 
-            // Välj råvärde för portföljen: twr_index om positivt, annars (mkt / cost * 100) eller mkt
             $rawPort = '0.000000';
             if ($s['twr_index'] !== null && $s['twr_index'] !== '') {
                 $rawPort = DecimalMath::normalize((string) $s['twr_index'], 6);
@@ -1704,7 +2222,6 @@ final class PortfolioOverviewService
                 $portfolioIndex[] = 100.0;
             }
 
-            // Omindexera OMXSPI till 0,00 % vid första tillgängliga kurs inom intervallet (t0)
             $omxClose = $omxByDate[$dt] ?? $this->findNearestPriorClose($omxByDate, $dt);
             if ($omxClose !== null && DecimalMath::compare($omxClose, '0', 6) > 0) {
                 if ($omxBase === null) {
@@ -1721,12 +2238,8 @@ final class PortfolioOverviewService
             }
         }
 
-        $portReturnPct = (count($labels) >= 2 && $lastPortPct !== null)
-            ? $lastPortPct
-            : null;
-        $omxReturnPct = (count($labels) >= 2 && $lastOmxPct !== null)
-            ? $lastOmxPct
-            : null;
+        $portReturnPct = (count($labels) >= 2 && $lastPortPct !== null) ? $lastPortPct : null;
+        $omxReturnPct = (count($labels) >= 2 && $lastOmxPct !== null) ? $lastOmxPct : null;
 
         return [
             'labels'               => $labels,
@@ -1736,8 +2249,8 @@ final class PortfolioOverviewService
             'omxspi_index'         => $omxIndex,
             'portfolio_return_pct' => $portReturnPct,
             'omxspi_return_pct'    => $omxReturnPct,
-            'start_date'           => $labels[0],
-            'end_date'             => $labels[count($labels) - 1],
+            'start_date'           => $labels[0] ?? null,
+            'end_date'             => $labels !== [] ? $labels[count($labels) - 1] : null,
         ];
     }
 

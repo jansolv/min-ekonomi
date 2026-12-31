@@ -337,10 +337,16 @@ final class CorporateActionEngine
                 'tx_count'         => 0,
                 'cash_balance_sek' => '0.00',
                 'net_deposits_sek' => '0.00',
+                'deposited_sek'    => '0.00',
+                'withdrawn_sek'    => '0.00',
+                'transferred_sek'  => '0.00',
                 'realized_pnl_sek' => '0.00',
                 'dividends_sek'    => '0.00',
                 'fees_sek'         => '0.00',
                 'taxes_sek'        => '0.00',
+                'tax_fees_sek'     => '0.00',
+                'interest_sek'     => '0.00',
+                'other_sek'        => '0.00',
             ];
         }
 
@@ -443,10 +449,16 @@ final class CorporateActionEngine
                     'tx_count'         => 0,
                     'cash_balance_sek' => '0.00',
                     'net_deposits_sek' => '0.00',
+                    'deposited_sek'    => '0.00',
+                    'withdrawn_sek'    => '0.00',
+                    'transferred_sek'  => '0.00',
                     'realized_pnl_sek' => '0.00',
                     'dividends_sek'    => '0.00',
                     'fees_sek'         => '0.00',
                     'taxes_sek'        => '0.00',
+                    'tax_fees_sek'     => '0.00',
+                    'interest_sek'     => '0.00',
+                    'other_sek'        => '0.00',
                 ];
             }
             $accountSummaries[$accountId]['tx_count']++;
@@ -885,6 +897,10 @@ final class CorporateActionEngine
                     } else {
                         $accountSummaries[$accountId]['taxes_sek'] = DecimalMath::add($accountSummaries[$accountId]['taxes_sek'], $taxVal, 2);
                     }
+                    $taxFeeCashDelta = DecimalMath::compare($amtSek, '0', 2) !== 0
+                        ? $amtSek
+                        : ($isTaxRefund ? $taxVal : DecimalMath::negate($taxVal, 2));
+                    $accountSummaries[$accountId]['tax_fees_sek'] = DecimalMath::add($accountSummaries[$accountId]['tax_fees_sek'], $taxFeeCashDelta, 2);
                     $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
                     break;
 
@@ -899,11 +915,17 @@ final class CorporateActionEngine
 
                 case 'CASH_DEPOSIT':
                 case 'CASH_WITHDRAWAL':
+                    if (DecimalMath::compare($amtSek, '0', 2) >= 0) {
+                        $accountSummaries[$accountId]['deposited_sek'] = DecimalMath::add($accountSummaries[$accountId]['deposited_sek'], $amtSek, 2);
+                    } else {
+                        $accountSummaries[$accountId]['withdrawn_sek'] = DecimalMath::add($accountSummaries[$accountId]['withdrawn_sek'], $amtSek, 2);
+                    }
                     $accountSummaries[$accountId]['net_deposits_sek'] = DecimalMath::add($accountSummaries[$accountId]['net_deposits_sek'], $amtSek, 2);
                     $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
                     break;
 
                 case 'INTERNAL_TRANSFER':
+                    $accountSummaries[$accountId]['transferred_sek'] = DecimalMath::add($accountSummaries[$accountId]['transferred_sek'], $amtSek, 2);
                     $accountSummaries[$accountId]['net_deposits_sek'] = DecimalMath::add($accountSummaries[$accountId]['net_deposits_sek'], $amtSek, 2);
                     $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
                     if ($key !== null && DecimalMath::compare($absQty, '0', 6) > 0) {
@@ -938,8 +960,16 @@ final class CorporateActionEngine
 
                 case 'INTEREST_INCOME':
                 case 'MARGIN_INTEREST':
+                    $accountSummaries[$accountId]['interest_sek'] = DecimalMath::add($accountSummaries[$accountId]['interest_sek'], $amtSek, 2);
+                    $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
+                    if (DecimalMath::compare($absFee, '0', 2) > 0) {
+                        $accountSummaries[$accountId]['fees_sek'] = DecimalMath::add($accountSummaries[$accountId]['fees_sek'], $absFee, 2);
+                    }
+                    break;
+
                 case 'OTHER_FEE_OR_ADJUSTMENT':
                 default:
+                    $accountSummaries[$accountId]['other_sek'] = DecimalMath::add($accountSummaries[$accountId]['other_sek'], $amtSek, 2);
                     $accountSummaries[$accountId]['cash_balance_sek'] = DecimalMath::add($accountSummaries[$accountId]['cash_balance_sek'], $amtSek, 2);
                     if (DecimalMath::compare($absFee, '0', 2) > 0) {
                         $accountSummaries[$accountId]['fees_sek'] = DecimalMath::add($accountSummaries[$accountId]['fees_sek'], $absFee, 2);

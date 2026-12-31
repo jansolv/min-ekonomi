@@ -703,6 +703,151 @@ try {
 }
 $assert($badPeriodThrew, 'Ogiltigt CUSTOM-intervall (from_date > to_date) kastar InvalidArgumentException');
 
+// =============================================================================
+// 8. Okalen-layout på /investments: 5 KPI-kort, 12-kolumners Kapitalmatris,
+//    compare_date/value_date & klickbar kontofiltrering (v2.12.0)
+// =============================================================================
+$v212Ov = $overviewSvc->getOverview(1, null, false, null, 1, 'exclude', null, 'ALL', null, null, '2026-11-15', '2026-12-15');
+$k12 = $v212Ov['kpis'];
+$tm12 = $v212Ov['timeline_meta'] ?? [];
+$matTotals = $v212Ov['accounts_matrix_totals'] ?? [];
+
+$requiredKpiKeys = [
+    'total_portfolio_value_sek', 'total_market_value_sek', 'cash_balance_sek',
+    'invested_share_pct', 'cash_share_pct', 'all_reconciled',
+    'portfolio_value_delta_sek', 'portfolio_value_delta_pct',
+    'holdings_value_delta_sek', 'holdings_value_delta_pct',
+    'cash_delta_sek', 'cash_delta_pct',
+    'total_return_accum_sek', 'total_return_accum_pct',
+    'period_return_sek', 'period_return_pct', 'period_omxspi_return_pct',
+    'alpha_vs_omxspi_pct_pts',
+];
+$allKpisPresent = true;
+foreach ($requiredKpiKeys as $kk) {
+    if (!array_key_exists($kk, $k12)) {
+        $allKpisPresent = false;
+    }
+}
+$assert(
+    $allKpisPresent
+    && $k12['period_return_pct'] === '10.00'
+    && $k12['period_omxspi_return_pct'] === '10.00'
+    && $k12['alpha_vs_omxspi_pct_pts'] === '0.00',
+    'PortfolioOverviewService returnerar alla 5 KPI-kortets fält inkl. alpha_vs_omxspi_pct_pts (0,00 %-enh)'
+);
+
+$requiredMatCols = [
+    'deposited_sek', 'withdrawn_sek', 'transferred_sek', 'realized_sek',
+    'dividends_sek', 'tax_fees_sek', 'interest_sek', 'other_sek',
+    'invested_sek', 'cash_balance_sek', 'market_value_sek', 'total_value_sek',
+];
+$matColsOk = count($v212Ov['accounts_matrix']) >= 1;
+foreach ($v212Ov['accounts_matrix'] as $mr) {
+    foreach ($requiredMatCols as $mc) {
+        if (!array_key_exists($mc, $mr)) {
+            $matColsOk = false;
+        }
+    }
+    if (!array_key_exists('is_reconciled', $mr) || !array_key_exists('reconciled_status', $mr)) {
+        $matColsOk = false;
+    }
+}
+foreach ($requiredMatCols as $mc) {
+    if (!array_key_exists($mc, $matTotals)) {
+        $matColsOk = false;
+    }
+}
+$assert(
+    $matColsOk && (int) ($matTotals['account_count'] ?? 0) === count($v212Ov['accounts_matrix']),
+    'Kontomatrisen och accounts_matrix_totals innehåller samtliga 12 kapitalkolumner + avstämningsstatus'
+);
+
+$presetIds = array_map(static fn (array $p): string => (string) ($p['id'] ?? ''), $tm12['presets'] ?? []);
+$assert(
+    ($tm12['compare_date'] ?? '') === '2026-11-15'
+    && ($tm12['value_date'] ?? '') === '2026-12-15'
+    && $presetIds === ['1D', '1V', '1M', 'YTD', '1Y', 'ALL']
+    && !in_array('BOARD_MEETING', $presetIds, true),
+    'timeline_meta returnerar compare_date/value_date och snabbval 1D–Allt utan BOARD_MEETING'
+);
+
+$v212Acc = $overviewSvc->getOverview(1, 30, false, null, 1, 'exclude', null, 'ALL', null, null, '2026-11-15', '2026-12-15');
+$assert(
+    $v212Acc['performance_series']['portfolio_pct'][0] === 0.0
+    && $v212Acc['performance_series']['omxspi_pct'][0] === 0.0
+    && $v212Acc['performance_series']['portfolio_return_pct'] === '10.00'
+    && count($v212Acc['performance_series']['full_series']['labels'] ?? []) === 4,
+    'Kontofiltrerad overview (account_id=30, compare_date=2026-11-15) omindexerar till 0,0 % och skickar full_series (4 pkt)'
+);
+
+$badCmpThrew = false;
+try {
+    $overviewSvc->getOverview(1, null, false, null, 1, 'exclude', null, 'ALL', null, null, '2026-12-20', '2026-12-01');
+} catch (InvalidArgumentException) {
+    $badCmpThrew = true;
+}
+$assert($badCmpThrew, 'Ogiltig compare_date > value_date kastar InvalidArgumentException');
+
+// Statisk kontroll av public/assets/investments.js
+$invJsSrc = (string) file_get_contents(dirname(__DIR__) . '/public/assets/investments.js');
+$assert(
+    str_contains($invJsSrc, 'window.MinEkonomiInvestments')
+    && !preg_match('/^\s*(import|export)\s/m', $invJsSrc),
+    'investments.js använder strikt Vanilla JS IIFE utan ES-moduler'
+);
+$assert(
+    str_contains($invJsSrc, 'Exkl. pension') && str_contains($invJsSrc, 'Inkl. pension') && str_contains($invJsSrc, 'Endast pension')
+    && str_contains($invJsSrc, '+ Ny köpkandidat') && str_contains($invJsSrc, 'Importera fil (CSV / PDF)')
+    && str_contains($invJsSrc, 'Synka kurser nu') && str_contains($invJsSrc, 'Alla familjekonton')
+    && str_contains($invJsSrc, 'Sök bolag, sektor, ISIN'),
+    'investments.js behåller översta kontrollraden och innehavstabellens huvud intakta'
+);
+$assert(
+    str_contains($invJsSrc, 'inv-compare-date') && str_contains($invJsSrc, 'inv-value-date')
+    && str_contains($invJsSrc, 'inv-timeline-slider-start') && str_contains($invJsSrc, 'inv-timeline-slider-end')
+    && str_contains($invJsSrc, 'Totalt portföljvärde') && str_contains($invJsSrc, 'Innehavsvärde')
+    && str_contains($invJsSrc, 'Kassa / Kontosaldo') && str_contains($invJsSrc, 'Total avkastning SEK')
+    && str_contains($invJsSrc, 'Benchmark Alpha vs. OMXSPI')
+    && str_contains($invJsSrc, 'Historisk utveckling vs. OMXSPI') && str_contains($invJsSrc, 'chart-clear-account-pill')
+    && str_contains($invJsSrc, 'Konton – Kassa &amp; Kapitalmatris') && str_contains($invJsSrc, 'data-acc-view="cards"')
+    && str_contains($invJsSrc, 'data-select-account') && str_contains($invJsSrc, 'data-clear-account-filter'),
+    'investments.js innehåller tidslinjepanel, 5 KPI-kort, fullbreddsgraf med kontofilter-pill och klickbar kapitalmatris'
+);
+$assert(
+    stripos($invJsSrc, 'styrelsemöte') === false
+    && stripos($invJsSrc, 'board_meeting') === false
+    && stripos($invJsSrc, 'SHB 260') === false
+    && stripos($invJsSrc, 'bolagskostnader') === false,
+    'investments.js innehåller inga styrelsemötes-, SHB- eller bolagskostnadsrester från Okalen'
+);
+
+// Statisk kontroll: declare(strict_types=1) & 0 dubbla :param i ändrade PHP-filer
+$p212Files = [
+    dirname(__DIR__) . '/src/Services/Investments/CorporateActionEngine.php',
+    dirname(__DIR__) . '/src/Services/Investments/PortfolioOverviewService.php',
+    dirname(__DIR__) . '/public/api/investments/overview.php',
+];
+$p212Strict = true;
+$p212Dups = [];
+foreach ($p212Files as $pf) {
+    $ps = (string) file_get_contents($pf);
+    if (!str_contains($ps, 'declare(strict_types=1);')) {
+        $p212Strict = false;
+    }
+    if (preg_match_all("/->prepare\\s*\\(\\s*(['\"])((?:\\\\.|(?!\\1).)*)\\1/s", $ps, $pmAll, PREG_SET_ORDER)) {
+        foreach ($pmAll as $m) {
+            if (preg_match_all('/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)\b/', $m[2], $pm)) {
+                foreach (array_count_values($pm[1]) as $pName => $cnt) {
+                    if ($cnt > 1) {
+                        $p212Dups[] = basename($pf) . '::' . $pName;
+                    }
+                }
+            }
+        }
+    }
+}
+$assert($p212Strict && $p212Dups === [], 'CorporateActionEngine, PortfolioOverviewService och overview.php har declare(strict_types=1) och 0 dubbla :param');
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.4: {$passed} godkända, {$failed} misslyckade.\n";
