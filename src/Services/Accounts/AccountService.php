@@ -710,38 +710,69 @@ final class AccountService
         $balance = DecimalMath::normalize($balanceSek, 2);
         $cleanNote = $note !== null && trim($note) !== '' ? mb_substr(trim($note), 0, 255) : null;
 
-        $stmt = $this->pdo->prepare(
-            'INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source, note)
-             VALUES (:fid, :aid, :sdate, :bal, :src, :note)'
+        $existingStmt = $this->pdo->prepare(
+            'SELECT id FROM account_balance_snapshots
+             WHERE family_id = :fid AND account_id = :aid AND snapshot_date = :sdate
+             ORDER BY id DESC LIMIT 1'
         );
-        $stmt->execute([
+        $existingStmt->execute([
             ':fid'   => $familyId,
             ':aid'   => $accountId,
             ':sdate' => $date,
-            ':bal'   => $balance,
-            ':src'   => $source,
-            ':note'  => $cleanNote,
         ]);
+        $existingId = $existingStmt->fetchColumn();
 
-        $id = (int) $this->pdo->lastInsertId();
+        if ($existingId !== false) {
+            $id = (int) $existingId;
+            $updated = true;
+            $updateStmt = $this->pdo->prepare(
+                'UPDATE account_balance_snapshots
+                 SET balance_sek = :bal, source = :src, note = :note
+                 WHERE id = :id AND family_id = :fid AND account_id = :aid'
+            );
+            $updateStmt->execute([
+                ':bal'  => $balance,
+                ':src'  => $source,
+                ':note' => $cleanNote,
+                ':id'   => $id,
+                ':fid'  => $familyId,
+                ':aid'  => $accountId,
+            ]);
+        } else {
+            $updated = false;
+            $stmt = $this->pdo->prepare(
+                'INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source, note)
+                 VALUES (:fid, :aid, :sdate, :bal, :src, :note)'
+            );
+            $stmt->execute([
+                ':fid'   => $familyId,
+                ':aid'   => $accountId,
+                ':sdate' => $date,
+                ':bal'   => $balance,
+                ':src'   => $source,
+                ':note'  => $cleanNote,
+            ]);
+            $id = (int) $this->pdo->lastInsertId();
+        }
 
         Auth::auditLog(
             $familyId,
             $ctx->userId,
             $ctx->actorRole(),
-            'ACCOUNT_SNAPSHOT_RECORDED',
+            $updated ? 'ACCOUNT_SNAPSHOT_UPDATED' : 'ACCOUNT_SNAPSHOT_RECORDED',
             'account',
             (string) $accountId,
-            ['snapshot_id' => $id, 'snapshot_date' => $date]
+            ['snapshot_id' => $id, 'snapshot_date' => $date, 'updated_existing' => $updated]
         );
 
         return [
-            'id'            => $id,
-            'account_id'    => $accountId,
-            'snapshot_date' => $date,
-            'balance_sek'   => $balance,
-            'source'        => $source,
-            'note'          => $cleanNote,
+            'id'               => $id,
+            'account_id'       => $accountId,
+            'snapshot_date'    => $date,
+            'balance_sek'      => $balance,
+            'source'           => $source,
+            'note'             => $cleanNote,
+            'updated_existing' => $updated,
         ];
     }
 
@@ -831,6 +862,113 @@ final class AccountService
     }
 
     /**
+     * Raderar en enskild saldosnapshot eller avstämningskontrollpunkt för ett konto.
+     *
+     * @return array<string, mixed>
+     */
+    public function deleteSnapshotOrCheckpoint(
+        TenantContext $ctx,
+        int $accountId,
+        string $type,
+        int $recordId
+    ): array {
+        $familyId = $ctx->requireFamilyId();
+        $normalizedType = strtolower(trim($type));
+
+        if (!in_array($normalizedType, ['snapshot', 'checkpoint'], true)) {
+            throw new InvalidArgumentException('Ogiltig typ. Ange snapshot eller checkpoint.', 400);
+        }
+        if ($accountId <= 0 || $recordId <= 0) {
+            throw new InvalidArgumentException('Ogiltigt konto- eller post-ID.', 400);
+        }
+
+        $this->findRawAccount($familyId, $accountId);
+        if (!$this->visibility->canManageAccount($familyId, $ctx->userId, $ctx->actorRole(), $accountId)) {
+            throw new RuntimeException('Åtkomst nekad. Du har inte behörighet att radera poster för detta konto.', 403);
+        }
+
+        if ($normalizedType === 'snapshot') {
+            $findStmt = $this->pdo->prepare(
+                'SELECT id, snapshot_date, balance_sek
+                 FROM account_balance_snapshots
+                 WHERE id = :id AND account_id = :aid AND family_id = :fid
+                 LIMIT 1'
+            );
+            $findStmt->execute([':id' => $recordId, ':aid' => $accountId, ':fid' => $familyId]);
+            $row = $findStmt->fetch();
+            if (!is_array($row)) {
+                throw new RuntimeException('Saldosnapshoten hittades inte på detta konto.', 404);
+            }
+
+            $delStmt = $this->pdo->prepare(
+                'DELETE FROM account_balance_snapshots
+                 WHERE id = :id AND account_id = :aid AND family_id = :fid'
+            );
+            $delStmt->execute([':id' => $recordId, ':aid' => $accountId, ':fid' => $familyId]);
+
+            Auth::auditLog(
+                $familyId,
+                $ctx->userId,
+                $ctx->actorRole(),
+                'ACCOUNT_SNAPSHOT_DELETED',
+                'account',
+                (string) $accountId,
+                [
+                    'snapshot_id'   => $recordId,
+                    'snapshot_date' => (string) $row['snapshot_date'],
+                    'balance_sek'   => (string) $row['balance_sek'],
+                ]
+            );
+        } else {
+            $findStmt = $this->pdo->prepare(
+                'SELECT id, checkpoint_date, actual_balance_sek, status
+                 FROM reconciliation_checkpoints
+                 WHERE id = :id AND account_id = :aid AND family_id = :fid
+                 LIMIT 1'
+            );
+            $findStmt->execute([':id' => $recordId, ':aid' => $accountId, ':fid' => $familyId]);
+            $row = $findStmt->fetch();
+            if (!is_array($row)) {
+                throw new RuntimeException('Avstämningspunkten hittades inte på detta konto.', 404);
+            }
+
+            $delStmt = $this->pdo->prepare(
+                'DELETE FROM reconciliation_checkpoints
+                 WHERE id = :id AND account_id = :aid AND family_id = :fid'
+            );
+            $delStmt->execute([':id' => $recordId, ':aid' => $accountId, ':fid' => $familyId]);
+
+            Auth::auditLog(
+                $familyId,
+                $ctx->userId,
+                $ctx->actorRole(),
+                'ACCOUNT_CHECKPOINT_DELETED',
+                'account',
+                (string) $accountId,
+                [
+                    'checkpoint_id'      => $recordId,
+                    'checkpoint_date'    => (string) $row['checkpoint_date'],
+                    'actual_balance_sek' => (string) $row['actual_balance_sek'],
+                    'status'             => (string) $row['status'],
+                ]
+            );
+        }
+
+        $refreshed = $this->getSnapshotsAndCheckpoints($familyId, $accountId, $ctx->userId);
+
+        return [
+            'deleted'     => [
+                'type'       => $normalizedType,
+                'id'         => $recordId,
+                'account_id' => $accountId,
+            ],
+            'account'     => $refreshed['account'],
+            'snapshots'   => $refreshed['snapshots'],
+            'checkpoints' => $refreshed['checkpoints'],
+        ];
+    }
+
+    /**
      * Krypterar kontonummer, skapar Blind Index och maskat suffix (t.ex. "****-4" eller "****-8912").
      *
      * @return array{0: string, 1: string, 2: string} [enc, bidx, masked]
@@ -870,7 +1008,7 @@ final class AccountService
         $row = $stmt->fetch();
 
         if (!is_array($row)) {
-            throw new RuntimeException('Kontot hittades inte i din familj.');
+            throw new RuntimeException('Kontot hittades inte i din familj.', 404);
         }
 
         return $row;

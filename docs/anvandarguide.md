@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.47)
+# Användarguide: Min Ekonomi (v1.48)
 
-> **Version:** v1.47 | **Senast uppdaterad:** 2026-12-30
+> **Version:** v1.48 | **Senast uppdaterad:** 2026-12-31
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -49,8 +49,9 @@
   1. Klicka på **+ Lägg till konto**, välj kontoklass, ange bank/institut, visningsnamn, eventuellt konto-/kort-/lånenummer (krypteras direkt med AES-256-GCM) samt ingående saldo och datum.
   2. Använd **Inkludera i nettoförmögenhet** för att styra t.ex. manuella fastighetsvärderingar.
   3. För avslutade konton: klicka på **Redigera** och avmarkera *Aktivt konto* — kontot arkiveras med all historik bevarad. Helt tomma konton (0 transaktioner, snapshots och avstämningar, t.ex. efter en batch-rollback) kan även tas bort permanent via knappen **Radera**.
-- **Saldosnapshots & avstämningspunkter (`FAMILY_ADMIN`):**
-  - Klicka på **Saldo / Avstämning** på valfritt konto för att registrera ett aktuellt saldosnapshot (särskilt användbart för bolån, fordringar och manuella tillgångar) eller en avstämningskontrollpunkt som deterministiskt beräknar eventuell differens.
+- **Saldosnapshots & avstämningspunkter (`FAMILY_ADMIN` samt ägare av eget `PENSION`-konto):**
+  - Klicka på **Saldo / Avstämning** på valfritt konto för att registrera ett aktuellt saldosnapshot (särskilt användbart för bolån, fordringar och manuella tillgångar) eller en avstämningskontrollpunkt som deterministiskt beräknar eventuell differens. Registreras ett nytt snapshot på samma datum som ett befintligt uppdateras den befintliga raden automatiskt så att inga nya dubbletter skapas.
+  - Under **Senaste saldosnapshots** och **Avstämningspunkter** (scrollbara listor, upp till 50 rader) kan du ta bort enskilda felregistrerade poster eller äldre dubbletter via papperskorgsikonen (**Ta bort**) efter en kort bekräftelsedialog; kontots aktuella saldo och avstämningsstatus räknas om direkt.
 - **Familjemedlemmar & inbjudningar (`FAMILY_ADMIN`):**
   - Under **Inställningar → Familjemedlemmar** ser du alla medlemmar i din familj och kan bjuda in nya `FAMILY_MEMBER` eller `FAMILY_ADMIN` via e-post (länken gäller i 72 timmar) samt återkalla väntande inbjudningar.
 
@@ -273,3 +274,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.45 | 2026-12-30 | Uppdaterade Avsnitt 4 (**v2.9.7**): flexibel kopiering av budget från valfritt tillgängligt budgetår (både framåt och bakåt i tiden, t.ex. `2026 → 2025`), med direktknapp vid ett källår, **Kopiera från år ▾**-meny vid flera källår samt bekräftelsemodal som skapar en ny budgetrevidering om målåret redan har en budget. |
 | v1.46 | 2026-12-30 | Uppdaterade Avsnitt 2 (**v2.10.0**): gemensam kontrollrad för **Kassaflöde** och **Likviditet & Nettoförmögenhet** på både PC och mobil med valbart 12-månadersfönster (`end_month`, `‹`/`›`, **Nu**), årsskiftesetiketter (`Jul 25`–`Jun 26`) samt växel mellan **Månadsvis** och **Rullande 12-mån snitt (R12)** med `Snitt X mån` i tooltip. |
 | v1.47 | 2026-12-30 | Synkroniserade **Att göra & Avstämning** (**v2.10.1**): **Okategoriserade transaktioner** använder nu samma SQL-villkor som `/transactions` (exkl. splittade poster, interna överföringar, karantän och arkiverade konton) och länkar direkt till filtret `Okategoriserad`; **Konton & Saldon** visar tydliga **Behöver stämma av** / **Avvikelse — stäm av**-badges med förklaringstext och snabbknapp **Stäm av** som förväljer *Avstämningskontrollpunkt*. |
+| v1.48 | 2026-12-31 | Uppdaterade Avsnitt 3 (**v2.11.0**): radering av enskilda saldosnapshots och avstämningspunkter (med bekräftelsedialog och scrollbar 50-raderslista) i modalen **Saldosnapshots & Avstämning** för `FAMILY_ADMIN` och ägare av egna `PENSION`-konton, samt automatisk uppdatering av befintligt snapshot vid registrering på samma datum. |

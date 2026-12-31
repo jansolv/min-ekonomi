@@ -686,6 +686,135 @@ if (preg_match_all("/->prepare\\s*\\(\\s*(['\"])((?:\\\\.|(?!\\1).)*)\\1/s", $da
 }
 $assert($dashDupParams === [], 'DashboardAnalyticsService.php saknar dubbla :param-platshållare i PDO-frågor');
 
+// -----------------------------------------------------------------------------
+// v2.11.0: Radering av enskilda saldosnapshots & kontrollpunkter + dubblettskydd
+// -----------------------------------------------------------------------------
+$snapPdo = createPhase15TestDb();
+Database::setConnection($snapPdo);
+$snapPdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'SnapFam1', 'snapfam1'), (2, 'SnapFam2', 'snapfam2')");
+$snapPdo->exec("INSERT INTO users (id, email, display_name) VALUES (1, 'admin1@test.se', 'Admin 1'), (2, 'member1@test.se', 'Member 1'), (3, 'admin2@test.se', 'Admin 2')");
+$snapPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, opening_balance_sek, include_in_net_worth, is_active, owner_user_id) VALUES
+    (10, 1, 'LOAN', 'SBAB', 'Bolån', '0.00', 1, 1, NULL),
+    (11, 1, 'PENSION', 'Avanza', 'Member Pensionskonto', '0.00', 1, 1, 2),
+    (20, 2, 'LIQUID_BANK', 'Skandia', 'Annan familj', '0.00', 1, 1, NULL)");
+$snapPdo->exec("INSERT INTO account_access_grants (family_id, account_id, granted_to_user_id, granted_by_user_id, access_level) VALUES (1, 11, 1, 2, 'READ_ONLY')");
+
+$snapSvc = new \MinEkonomi\Services\Accounts\AccountService($snapPdo);
+$ctxAdmin1 = new TenantContext(1, 'admin1@test.se', 'Admin 1', false, 1, 'SnapFam1', 'FAMILY_ADMIN', 120, 'csrf1');
+$ctxMember1 = new TenantContext(2, 'member1@test.se', 'Member 1', false, 1, 'SnapFam1', 'FAMILY_MEMBER', 120, 'csrf2');
+$ctxAdmin2 = new TenantContext(3, 'admin2@test.se', 'Admin 2', false, 2, 'SnapFam2', 'FAMILY_ADMIN', 120, 'csrf3');
+
+// 1) Dubblettskydd på samma (family_id, account_id, snapshot_date)
+$sOld = $snapSvc->recordBalanceSnapshot($ctxAdmin1, 10, '2025-12-01', '-1500000.00', 'Gammalt', 'MANUAL');
+$sFirst = $snapSvc->recordBalanceSnapshot($ctxAdmin1, 10, '2026-01-01', '-1477130.00', 'Första', 'MANUAL');
+$sSecond = $snapSvc->recordBalanceSnapshot($ctxAdmin1, 10, '2026-01-01', '-1475000.00', 'Rättad', 'MANUAL');
+$cntJan1 = (int) $snapPdo->query("SELECT COUNT(*) FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 10 AND snapshot_date = '2026-01-01'")->fetchColumn();
+$assert(
+    $sFirst['updated_existing'] === false
+    && $sSecond['updated_existing'] === true
+    && $sSecond['id'] === $sFirst['id']
+    && $cntJan1 === 1
+    && $sSecond['balance_sek'] === '-1475000.00'
+    && $sSecond['note'] === 'Rättad',
+    'recordBalanceSnapshot() uppdaterar befintlig rad på samma datum utan att skapa dubblett'
+);
+
+// 2) Cross-tenant radering nekas (404) & posten ligger kvar
+$crossStatus = 0;
+try {
+    $snapSvc->deleteSnapshotOrCheckpoint($ctxAdmin2, 10, 'snapshot', (int) $sSecond['id']);
+} catch (RuntimeException $e) {
+    $crossStatus = $e->getCode();
+}
+$assert(
+    $crossStatus === 404
+    && (int) $snapPdo->query("SELECT COUNT(*) FROM account_balance_snapshots WHERE id = " . (int) $sSecond['id'])->fetchColumn() === 1,
+    'Cross-tenant radering av saldosnapshot blockeras med 404 och raden behålls'
+);
+
+// 3) Obehörig FAMILY_MEMBER nekas radering på familjekonto (403)
+$memberStatus = 0;
+try {
+    $snapSvc->deleteSnapshotOrCheckpoint($ctxMember1, 10, 'snapshot', (int) $sSecond['id']);
+} catch (RuntimeException $e) {
+    $memberStatus = $e->getCode();
+}
+$assert(
+    $memberStatus === 403
+    && (int) $snapPdo->query("SELECT COUNT(*) FROM account_balance_snapshots WHERE id = " . (int) $sSecond['id'])->fetchColumn() === 1,
+    'FAMILY_MEMBER nekas radering av snapshot på familjekonto (403)'
+);
+
+// 4) Radering av snapshot uppdaterar aktuellt saldo & loggar ACCOUNT_SNAPSHOT_DELETED
+$delSnapRes = $snapSvc->deleteSnapshotOrCheckpoint($ctxAdmin1, 10, 'snapshot', (int) $sSecond['id']);
+$auditSnapDel = (int) $snapPdo->query("SELECT COUNT(*) FROM audit_logs WHERE family_id = 1 AND action = 'ACCOUNT_SNAPSHOT_DELETED' AND entity_id = '10'")->fetchColumn();
+$assert(
+    $delSnapRes['deleted']['type'] === 'snapshot'
+    && (int) $delSnapRes['deleted']['id'] === (int) $sSecond['id']
+    && $delSnapRes['account']['current_balance_sek'] === '-1500000.00'
+    && count($delSnapRes['snapshots']) === 1
+    && (int) $delSnapRes['snapshots'][0]['id'] === (int) $sOld['id']
+    && $auditSnapDel === 1,
+    'Radering av saldosnapshot räknar om current_balance_sek, returnerar kvarvarande snapshots med id och loggar i audit_logs'
+);
+
+// 5) Radering av avstämningskontrollpunkt uppdaterar needs_reconciliation & loggar ACCOUNT_CHECKPOINT_DELETED
+$cp = $snapSvc->recordReconciliationCheckpoint($ctxAdmin1, 10, date('Y-m-d'), '-1490000.00', '-1500000.00', 'Avvikelse', false);
+$beforeCpDel = $snapSvc->getSnapshotsAndCheckpoints(1, 10, 1);
+$delCpRes = $snapSvc->deleteSnapshotOrCheckpoint($ctxAdmin1, 10, 'checkpoint', (int) $cp['id']);
+$auditCpDel = (int) $snapPdo->query("SELECT COUNT(*) FROM audit_logs WHERE family_id = 1 AND action = 'ACCOUNT_CHECKPOINT_DELETED' AND entity_id = '10'")->fetchColumn();
+$assert(
+    $beforeCpDel['account']['needs_reconciliation'] === true
+    && $delCpRes['deleted']['type'] === 'checkpoint'
+    && (int) $delCpRes['deleted']['id'] === (int) $cp['id']
+    && count($delCpRes['checkpoints']) === 0
+    && $auditCpDel === 1
+    && str_contains((string) $delCpRes['account']['reconciliation_reason'], 'Avvikelse') === false,
+    'Radering av avstämningspunkt tar bort raden, rensar avvikelseorsak och loggar i audit_logs'
+);
+
+// 6) Pensionskonto: READ_ONLY-fullmakt (FAMILY_ADMIN) nekas radering (403), men ägaren (FAMILY_MEMBER) får radera
+$pSnap = $snapSvc->recordBalanceSnapshot($ctxMember1, 11, '2026-01-15', '250000.00', 'Pensionssaldo', 'MANUAL');
+$granteeStatus = 0;
+try {
+    $snapSvc->deleteSnapshotOrCheckpoint($ctxAdmin1, 11, 'snapshot', (int) $pSnap['id']);
+} catch (RuntimeException $e) {
+    $granteeStatus = $e->getCode();
+}
+$ownerDelRes = $snapSvc->deleteSnapshotOrCheckpoint($ctxMember1, 11, 'snapshot', (int) $pSnap['id']);
+$assert(
+    $granteeStatus === 403
+    && count($ownerDelRes['snapshots']) === 0
+    && (int) $ownerDelRes['deleted']['id'] === (int) $pSnap['id'],
+    'READ_ONLY-fullmakt nekas radering på annans PENSION-konto (403), men ägaren kan radera'
+);
+
+// 7) Statisk kontroll: snapshots.php och AccountService.php har declare(strict_types=1) & 0 dubbla :param
+$snapCheckFiles = [
+    dirname(__DIR__) . '/public/api/accounts/snapshots.php',
+    dirname(__DIR__) . '/src/Services/Accounts/AccountService.php',
+];
+$snapDups = [];
+$snapStrict = true;
+foreach ($snapCheckFiles as $scf) {
+    $scs = (string) file_get_contents($scf);
+    if (!str_contains($scs, 'declare(strict_types=1);')) {
+        $snapStrict = false;
+    }
+    if (preg_match_all("/->prepare\\s*\\(\\s*(['\"])((?:\\\\.|(?!\\1).)*)\\1/s", $scs, $scmAll, PREG_SET_ORDER)) {
+        foreach ($scmAll as $m) {
+            if (preg_match_all('/(?<!:):([a-zA-Z_][a-zA-Z0-9_]*)\b/', $m[2], $pm)) {
+                foreach (array_count_values($pm[1]) as $pName => $cnt) {
+                    if ($cnt > 1) {
+                        $snapDups[] = basename($scf) . '::' . $pName;
+                    }
+                }
+            }
+        }
+    }
+}
+$assert($snapStrict && $snapDups === [], 'snapshots.php och AccountService.php har declare(strict_types=1) och 0 dubbla :param');
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.5 (v1.0.0): {$passed} godkända, {$failed} misslyckade.\n";
@@ -726,12 +855,15 @@ function createPhase15TestDb(): PDO
         interest_rate_pct TEXT NULL,
         include_in_net_worth INTEGER NOT NULL DEFAULT 1,
         is_active INTEGER NOT NULL DEFAULT 1,
+        owner_user_id INTEGER NULL,
         archived_at TEXT NULL,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
         updated_at TEXT DEFAULT CURRENT_TIMESTAMP
     )");
+    $pdo->exec("CREATE TABLE account_access_grants (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL, access_level TEXT NOT NULL DEFAULT 'READ_ONLY', created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+    $pdo->exec("CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NOT NULL DEFAULT 'SYSTEM', action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
     $pdo->exec("CREATE TABLE account_balance_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, balance_sek TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'MANUAL', import_batch_id INTEGER NULL, note TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
-    $pdo->exec("CREATE TABLE reconciliation_checkpoints (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, checkpoint_date TEXT NOT NULL, expected_balance_sek TEXT NOT NULL, actual_balance_sek TEXT NOT NULL, difference_sek TEXT NOT NULL DEFAULT '0.00', status TEXT NOT NULL DEFAULT 'MATCHED', note TEXT NULL)");
+    $pdo->exec("CREATE TABLE reconciliation_checkpoints (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, checkpoint_date TEXT NOT NULL, expected_balance_sek TEXT NOT NULL, actual_balance_sek TEXT NOT NULL, difference_sek TEXT NOT NULL DEFAULT '0.00', status TEXT NOT NULL DEFAULT 'MATCHED', note TEXT NULL, created_by_user_id INTEGER NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
     $pdo->exec("CREATE TABLE bank_transactions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         family_id INTEGER NOT NULL,

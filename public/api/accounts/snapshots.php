@@ -8,7 +8,7 @@ use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantGuard;
 use MinEkonomi\Services\Accounts\AccountService;
 
-$method = Response::requireMethod(['GET', 'POST']);
+$method = Response::requireMethod(['GET', 'POST', 'DELETE']);
 $service = new AccountService();
 
 if ($method === 'GET') {
@@ -27,6 +27,35 @@ if ($method === 'GET') {
     } catch (RuntimeException $e) {
         $status = $e->getCode() === 403 ? 403 : 404;
         Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'ACCOUNT_NOT_FOUND');
+    }
+}
+
+if ($method === 'DELETE') {
+    $ctx = TenantGuard::requireFamilyContext(true);
+    $body = Response::readJsonBody();
+
+    $accountId = (int) ($body['account_id'] ?? $_GET['account_id'] ?? 0);
+    $recordId = (int) ($body['id'] ?? $_GET['id'] ?? 0);
+    $type = strtolower(trim((string) ($body['type'] ?? $_GET['type'] ?? '')));
+
+    if ($accountId <= 0) {
+        Response::error('Ange ett giltigt konto.', 400, 'INVALID_ACCOUNT_ID');
+    }
+    if ($recordId <= 0) {
+        Response::error('Ange ett giltigt post-ID.', 400, 'INVALID_RECORD_ID');
+    }
+    if (!in_array($type, ['snapshot', 'checkpoint'], true)) {
+        Response::error('Ogiltig typ. Ange snapshot eller checkpoint.', 400, 'INVALID_SNAPSHOT_TYPE');
+    }
+
+    try {
+        $result = $service->deleteSnapshotOrCheckpoint($ctx, $accountId, $type, $recordId);
+        Response::ok($result, [], 200);
+    } catch (InvalidArgumentException $e) {
+        Response::error($e->getMessage(), 400, 'VALIDATION_ERROR');
+    } catch (RuntimeException $e) {
+        $status = $e->getCode() === 403 ? 403 : 404;
+        Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'NOT_FOUND');
     }
 }
 

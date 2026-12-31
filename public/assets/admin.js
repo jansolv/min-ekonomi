@@ -1411,20 +1411,22 @@ window.MinEkonomiAdmin = (() => {
     const acc = sm.data?.account;
     const snapshots = sm.data?.snapshots || [];
     const checkpoints = sm.data?.checkpoints || [];
+    const canManageAcc = Boolean(acc) && (acc.account_category === 'PENSION' ? Boolean(acc.is_owner) : Boolean(admin));
+    const trashSvg = '<svg class="h-3.5 w-3.5" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M8.75 1A2.75 2.75 0 006 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 10.23 1.482l.149-.022.841 10.518A2.75 2.75 0 007.596 19h4.807a2.75 2.75 0 002.742-2.53l.841-10.52.149.023a.75.75 0 00.23-1.482A41.03 41.03 0 0014 4.193V3.75A2.75 2.75 0 0011.25 1h-2.5zM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4zM8.58 7.72a.75.75 0 00-1.5.06l.3 7.5a.75.75 0 101.5-.06l-.3-7.5zm4.34.06a.75.75 0 10-1.5-.06l-.3 7.5a.75.75 0 101.5.06l.3-7.5z" clip-rule="evenodd"/></svg>';
 
     return `
       <div id="snapshot-modal-overlay" class="fixed inset-0 z-40 flex items-center justify-center drawer-backdrop p-4">
-        <div class="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
-          <div class="flex items-center justify-between">
-            <div>
+        <div class="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xl">
+          <div class="flex items-center justify-between gap-3">
+            <div class="min-w-0">
               <h3 class="text-base font-semibold text-slate-900">Saldosnapshots &amp; Avstämning</h3>
-              <p class="text-xs text-slate-500">${acc ? `${esc(acc.display_name)} (${esc(acc.institution)}) · Aktuellt: ${formatKr(acc.current_balance_sek, 2)}` : 'Laddar…'}</p>
+              <p class="text-xs text-slate-500 break-words">${acc ? `${esc(acc.display_name)} (${esc(acc.institution)}) · Aktuellt: <span class="tabular-nums font-medium text-slate-700">${formatKr(acc.current_balance_sek, 2)}</span>` : 'Laddar…'}</p>
             </div>
-            <button type="button" data-close-modals class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700">✕</button>
+            <button type="button" data-close-modals class="shrink-0 rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label="Stäng">✕</button>
           </div>
 
           ${
-            admin && acc
+            canManageAcc
               ? `
             <form id="snapshot-form" class="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
               <input type="hidden" name="account_id" value="${acc.id}">
@@ -1445,31 +1447,51 @@ window.MinEkonomiAdmin = (() => {
                   <input type="text" inputmode="decimal" name="balance_sek" required placeholder="t.ex. 45 200,00" class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums">
                 </div>
               </div>
-              <div class="flex gap-2">
-                <input type="text" name="note" placeholder="Anteckning (t.ex. Månadsslut december)" class="flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                <button type="submit" class="rounded-md bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">Registrera</button>
+              <div class="flex flex-col sm:flex-row gap-2">
+                <input type="text" name="note" placeholder="Anteckning (t.ex. Månadsslut december)" class="flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                <button type="submit" class="shrink-0 rounded-md bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">Registrera</button>
               </div>
             </form>`
               : ''
           }
 
           <div class="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Senaste saldosnapshots</h4>
-              <div class="rounded-lg border border-slate-200 divide-y divide-slate-100">
+            <div class="min-w-0">
+              <div class="flex items-center justify-between mb-2">
+                <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Senaste saldosnapshots</h4>
+                <span class="text-[11px] text-slate-400 tabular-nums">${Math.min(snapshots.length, 50)}${snapshots.length > 50 ? '+' : ''} st</span>
+              </div>
+              <div class="rounded-lg border border-slate-200 divide-y divide-slate-100 max-h-72 overflow-y-auto">
                 ${
                   snapshots.length === 0
                     ? '<div class="p-3 text-xs text-slate-400">Inga snapshots registrerade.</div>'
                     : snapshots
-                        .slice(0, 8)
+                        .slice(0, 50)
                         .map(
                           (s) => `
-                        <div class="flex items-center justify-between px-3 py-2 text-xs">
-                          <div>
+                        <div class="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                          <div class="min-w-0 flex-1">
                             <div class="font-medium tabular-nums text-slate-800">${esc(s.snapshot_date)}</div>
-                            ${s.note ? `<div class="text-[11px] text-slate-400">${esc(s.note)}</div>` : ''}
+                            ${s.note ? `<div class="text-[11px] text-slate-400 break-words">${esc(s.note)}</div>` : ''}
                           </div>
-                          <div class="font-semibold tabular-nums text-slate-900">${formatKr(s.balance_sek, 2)}</div>
+                          <div class="flex items-center gap-1.5 shrink-0">
+                            <div class="font-semibold tabular-nums text-slate-900 whitespace-nowrap">${formatKr(s.balance_sek, 2)}</div>
+                            ${
+                              canManageAcc
+                                ? `<button
+                                    type="button"
+                                    data-delete-snapshot-type="snapshot"
+                                    data-delete-snapshot-id="${s.id}"
+                                    data-delete-snapshot-account="${acc.id}"
+                                    data-delete-snapshot-date="${esc(s.snapshot_date)}"
+                                    data-delete-snapshot-amount="${esc(formatKr(s.balance_sek, 2))}"
+                                    title="Ta bort"
+                                    aria-label="Ta bort saldosnapshot ${esc(s.snapshot_date)}"
+                                    class="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-rose-50 hover:text-rose-600 transition-colors"
+                                  >${trashSvg}</button>`
+                                : ''
+                            }
+                          </div>
                         </div>`
                         )
                         .join('')
@@ -1477,24 +1499,44 @@ window.MinEkonomiAdmin = (() => {
               </div>
             </div>
 
-            <div>
-              <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2">Avstämningspunkter</h4>
-              <div class="rounded-lg border border-slate-200 divide-y divide-slate-100">
+            <div class="min-w-0">
+              <div class="flex items-center justify-between mb-2">
+                <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-500">Avstämningspunkter</h4>
+                <span class="text-[11px] text-slate-400 tabular-nums">${Math.min(checkpoints.length, 50)}${checkpoints.length > 50 ? '+' : ''} st</span>
+              </div>
+              <div class="rounded-lg border border-slate-200 divide-y divide-slate-100 max-h-72 overflow-y-auto">
                 ${
                   checkpoints.length === 0
                     ? '<div class="p-3 text-xs text-slate-400">Inga kontrollpunkter ännu.</div>'
                     : checkpoints
-                        .slice(0, 8)
+                        .slice(0, 50)
                         .map(
                           (cp) => `
-                        <div class="flex items-center justify-between px-3 py-2 text-xs">
-                          <div>
+                        <div class="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                          <div class="min-w-0 flex-1">
                             <div class="font-medium tabular-nums text-slate-800">${esc(cp.checkpoint_date)}</div>
-                            <div class="text-[11px] ${cp.status === 'MATCHED' ? 'text-emerald-700' : 'text-amber-700'}">
+                            <div class="text-[11px] ${cp.status === 'MATCHED' ? 'text-emerald-700' : 'text-amber-700'} break-words">
                               ${cp.status === 'MATCHED' ? '✓ Stämmer' : `Diff: ${formatKr(cp.difference_sek, 2)}`}
                             </div>
                           </div>
-                          <div class="font-semibold tabular-nums text-slate-900">${formatKr(cp.actual_balance_sek, 2)}</div>
+                          <div class="flex items-center gap-1.5 shrink-0">
+                            <div class="font-semibold tabular-nums text-slate-900 whitespace-nowrap">${formatKr(cp.actual_balance_sek, 2)}</div>
+                            ${
+                              canManageAcc
+                                ? `<button
+                                    type="button"
+                                    data-delete-snapshot-type="checkpoint"
+                                    data-delete-snapshot-id="${cp.id}"
+                                    data-delete-snapshot-account="${acc.id}"
+                                    data-delete-snapshot-date="${esc(cp.checkpoint_date)}"
+                                    data-delete-snapshot-amount="${esc(formatKr(cp.actual_balance_sek, 2))}"
+                                    title="Ta bort"
+                                    aria-label="Ta bort avstämningspunkt ${esc(cp.checkpoint_date)}"
+                                    class="inline-flex h-7 w-7 items-center justify-center rounded-md text-slate-400 hover:bg-rose-50 hover:text-rose-600 transition-colors"
+                                  >${trashSvg}</button>`
+                                : ''
+                            }
+                          </div>
                         </div>`
                         )
                         .join('')
@@ -1794,8 +1836,9 @@ window.MinEkonomiAdmin = (() => {
       e.preventDefault();
       const fd = new FormData(e.target);
       const accountId = Number.parseInt(String(fd.get('account_id') || '0'), 10);
+      const currentDefaultType = state.snapshotModal?.defaultType || 'SNAPSHOT';
       try {
-        await window.MinEkonomiApp.apiFetch('/api/accounts/snapshots.php', {
+        const postRes = await window.MinEkonomiApp.apiFetch('/api/accounts/snapshots.php', {
           method: 'POST',
           body: {
             account_id: accountId,
@@ -1805,15 +1848,76 @@ window.MinEkonomiAdmin = (() => {
             note: String(fd.get('note') || '').trim(),
           },
         });
-        window.MinEkonomiApp.toast('Saldo/kontrollpunkt registrerad.', 'success');
+        window.MinEkonomiApp.toast(
+          postRes?.data?.snapshot?.updated_existing
+            ? 'Befintlig saldosnapshot uppdaterad.'
+            : 'Saldo/kontrollpunkt registrerad.',
+          'success'
+        );
         const res = await window.MinEkonomiApp.apiFetch(`/api/accounts/snapshots.php?account_id=${accountId}`);
-        state.snapshotModal = { accountId, loading: false, data: res.data };
+        state.snapshotModal = { accountId, loading: false, data: res.data, defaultType: currentDefaultType };
         const accRes = await window.MinEkonomiApp.apiFetch('/api/accounts/index.php?include_archived=1');
         state.accounts = accRes.data.accounts || [];
         render(container);
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Kunde inte registrera snapshot.', 'error');
       }
+    });
+
+    container.querySelectorAll('[data-delete-snapshot-id]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const type = btn.getAttribute('data-delete-snapshot-type') === 'checkpoint' ? 'checkpoint' : 'snapshot';
+        const recordId = Number.parseInt(btn.getAttribute('data-delete-snapshot-id') || '0', 10);
+        const accountId = Number.parseInt(btn.getAttribute('data-delete-snapshot-account') || '0', 10);
+        const dateLabel = btn.getAttribute('data-delete-snapshot-date') || '';
+        const amountLabel = btn.getAttribute('data-delete-snapshot-amount') || '';
+        if (recordId <= 0 || accountId <= 0) return;
+
+        const confirmMsg = type === 'checkpoint'
+          ? `Ta bort avstämningspunkt för ${dateLabel} (${amountLabel})?`
+          : `Ta bort saldosnapshot för ${dateLabel} (${amountLabel})?`;
+        if (!window.confirm(confirmMsg)) return;
+
+        const currentDefaultType = state.snapshotModal?.defaultType || 'SNAPSHOT';
+        btn.disabled = true;
+        btn.classList.add('opacity-50');
+        try {
+          const res = await window.MinEkonomiApp.apiFetch('/api/accounts/snapshots.php', {
+            method: 'DELETE',
+            body: { account_id: accountId, type, id: recordId },
+          });
+          const updatedAccount = res?.data?.account || null;
+          state.snapshotModal = {
+            accountId,
+            loading: false,
+            data: {
+              account: updatedAccount,
+              snapshots: res?.data?.snapshots || [],
+              checkpoints: res?.data?.checkpoints || [],
+            },
+            defaultType: currentDefaultType,
+          };
+          if (updatedAccount && Array.isArray(state.accounts)) {
+            state.accounts = state.accounts.map((a) => (Number(a.id) === accountId ? updatedAccount : a));
+          }
+          render(container);
+          window.MinEkonomiApp.toast(
+            type === 'checkpoint' ? 'Avstämningspunkt borttagen.' : 'Saldosnapshot borttagen.',
+            'success'
+          );
+          try {
+            const accRes = await window.MinEkonomiApp.apiFetch('/api/accounts/index.php?include_archived=1');
+            state.accounts = accRes.data.accounts || [];
+            render(container);
+          } catch (_refreshErr) {
+            // Ignorera bakgrundsfel; modalen och lokalt uppdaterat konto är redan synkade
+          }
+        } catch (err) {
+          btn.disabled = false;
+          btn.classList.remove('opacity-50');
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte ta bort posten.', 'error');
+        }
+      });
     });
 
     // Kategorier
