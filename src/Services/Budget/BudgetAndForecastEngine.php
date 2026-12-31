@@ -369,8 +369,8 @@ final class BudgetAndForecastEngine
         $savingsRateBudgetPct = DecimalMath::percent($totalSavingAnnual, $totalIncomeAnnual, 1);
         $savingsRateForecastPct = DecimalMath::percent($totalSavingForecast, $totalIncomeForecast, 1);
 
-        // Hitta aktiv revideringsgräns (månad där högsta versionen träder i kraft om version_no > 1)
-        $activeRevisionSplitMonth = ($latestVersion !== null && (int) $latestVersion['version_no'] > 1)
+        // Hitta aktiv revideringsgräns (månad där högsta versionen träder i kraft om version_no > 1 och effective_from_month > 1)
+        $activeRevisionSplitMonth = ($latestVersion !== null && (int) $latestVersion['version_no'] > 1 && (int) $latestVersion['effective_from_month'] > 1)
             ? (int) $latestVersion['effective_from_month']
             : null;
 
@@ -470,11 +470,15 @@ final class BudgetAndForecastEngine
                 $validCatIds[(int) $r['id']] = true;
             }
 
-            $upsert = $tx->prepare(
-                'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
-                 VALUES (:fid, :vid, :cid, :month, :amt)
-                 ON DUPLICATE KEY UPDATE amount_sek = VALUES(amount_sek)'
-            );
+            $isSqlite = $tx->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
+            $upsertSql = $isSqlite
+                ? 'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
+                   VALUES (:fid, :vid, :cid, :month, :amt)
+                   ON CONFLICT(family_id, budget_version_id, category_id, month_no) DO UPDATE SET amount_sek = excluded.amount_sek'
+                : 'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
+                   VALUES (:fid, :vid, :cid, :month, :amt)
+                   ON DUPLICATE KEY UPDATE amount_sek = VALUES(amount_sek)';
+            $upsert = $tx->prepare($upsertSql);
 
             $count = 0;
             foreach ($cells as $cell) {
@@ -523,8 +527,9 @@ final class BudgetAndForecastEngine
     }
 
     /**
-     * Skapar en ny budgetrevidering (t.ex. v2 fr.o.m. juli) och förifyller framtida månader
-     * från nuvarande effektiva värden utan att ändra historiska månader (FR-3.3).
+     * Skapar en ny budgetrevidering (startmånad 1–12, t.ex. januari eller juli) och förifyller
+     * månader fr.o.m. startmånaden från nuvarande effektiva värden utan att ändra tidigare månader
+     * eller ursprunglig v1 (FR-3.3).
      *
      * @return array<string, mixed>
      */
@@ -538,8 +543,8 @@ final class BudgetAndForecastEngine
         $familyId = $ctx->requireFamilyId();
         $this->assertValidYear($year);
 
-        if ($effectiveFromMonth < 2 || $effectiveFromMonth > 12) {
-            throw new InvalidArgumentException('En budgetrevidering måste gälla från månad 2 (feb) till 12 (dec).');
+        if ($effectiveFromMonth < 1 || $effectiveFromMonth > 12) {
+            throw new InvalidArgumentException('En budgetrevidering måste gälla från månad 1 (jan) till 12 (dec).');
         }
 
         $pdo = $this->pdo ?? Database::connection();
@@ -576,11 +581,15 @@ final class BudgetAndForecastEngine
                 'SELECT category_id, amount_sek FROM budget_lines
                  WHERE family_id = :fid AND budget_version_id = :vid AND month_no = :m'
             );
-            $insertLine = $tx->prepare(
-                'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
-                 VALUES (:fid, :vid, :cid, :m, :amt)
-                 ON DUPLICATE KEY UPDATE amount_sek = VALUES(amount_sek)'
-            );
+            $isSqlite = $tx->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
+            $insertLineSql = $isSqlite
+                ? 'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
+                   VALUES (:fid, :vid, :cid, :m, :amt)
+                   ON CONFLICT(family_id, budget_version_id, category_id, month_no) DO UPDATE SET amount_sek = excluded.amount_sek'
+                : 'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
+                   VALUES (:fid, :vid, :cid, :m, :amt)
+                   ON DUPLICATE KEY UPDATE amount_sek = VALUES(amount_sek)';
+            $insertLine = $tx->prepare($insertLineSql);
 
             for ($m = $effectiveFromMonth; $m <= 12; $m++) {
                 $sourceVid = $this->resolveEffectiveVersionIdForMonth($versions, $m);

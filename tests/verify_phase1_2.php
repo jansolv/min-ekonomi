@@ -848,6 +848,72 @@ if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
     }
     $assert($crossTenantRejected, 'copyFromYear blockerar kopiering från annan familjs budgetår (2024)');
 
+    // 6b. Direktredigering av kopierad v1 (2027) över alla 12 månader utan att skapa v2
+    $quickFillCells = [];
+    for ($m = 1; $m <= 12; $m++) {
+        $quickFillCells[] = ['category_id' => 10, 'month_no' => $m, 'amount_sek' => '11000.00'];
+    }
+    $copyEngine->saveCells($ctxCopy1, 2027, $quickFillCells);
+    $copyEngine->saveCells($ctxCopy1, 2027, [
+        ['category_id' => 10, 'month_no' => 1, 'amount_sek' => '11500.00'],
+        ['category_id' => 10, 'month_no' => 12, 'amount_sek' => '12500.00'],
+    ]);
+    $ov2027V1 = $copyEngine->getBudgetOverview(1, 2027);
+    $cat2027V1 = $ov2027V1['groups'][0]['categories'][0];
+    $assert(
+        count($ov2027V1['versions']) === 1
+        && (int) $ov2027V1['latest_version']['version_no'] === 1
+        && $ov2027V1['active_revision_split_month'] === null
+        && $cat2027V1['months'][1] === '11500.00'
+        && $cat2027V1['months'][6] === '11000.00'
+        && $cat2027V1['months'][12] === '12500.00'
+        && $cat2027V1['annual_budget_sek'] === '134000.00',
+        'Direktredigering av kopierad v1 (2027) uppdaterar Jan–Dec direkt utan att skapa v2'
+    );
+
+    // 6c. Revidering fr.o.m. januari (månad 1) skapar v2, döljer split-linje och bevarar v1 orörd
+    $janRev = $copyEngine->createRevision($ctxCopy1, 2027, 1, 'Helårsrevidering januari');
+    $ov2027JanRev = $copyEngine->getBudgetOverview(1, 2027);
+    $copyEngine->saveCells($ctxCopy1, 2027, [
+        ['category_id' => 10, 'month_no' => 1, 'amount_sek' => '14000.00'],
+        ['category_id' => 10, 'month_no' => 12, 'amount_sek' => '16000.00'],
+    ]);
+    $ov2027AfterV2Edit = $copyEngine->getBudgetOverview(1, 2027);
+    $cat2027V2 = $ov2027AfterV2Edit['groups'][0]['categories'][0];
+    $assert(
+        $janRev['version_no'] === 2
+        && $janRev['effective_from_month'] === 1
+        && $janRev['copied_lines'] === 12
+        && $ov2027JanRev['active_revision_split_month'] === null
+        && $ov2027AfterV2Edit['active_revision_split_month'] === null
+        && $cat2027V2['months'][1] === '14000.00'
+        && $cat2027V2['months'][12] === '16000.00'
+        && $cat2027V2['months_v1'][1] === '11500.00'
+        && $cat2027V2['months_v1'][12] === '12500.00'
+        && $cat2027V2['annual_budget_v1_sek'] === '134000.00'
+        && $cat2027V2['annual_budget_sek'] === '140000.00',
+        'Revidering fr.o.m. januari (mån 1) skapar v2 utan split-linje och bevarar v1 orörd'
+    );
+
+    // 6d. Gränskontroll för revideringens startmånad samt regressionstest för juli-split-linje
+    $month0Rejected = false;
+    $month13Rejected = false;
+    try {
+        $copyEngine->createRevision($ctxCopy1, 2027, 0, 'Ogiltig månad 0');
+    } catch (InvalidArgumentException) {
+        $month0Rejected = true;
+    }
+    try {
+        $copyEngine->createRevision($ctxCopy1, 2027, 13, 'Ogiltig månad 13');
+    } catch (InvalidArgumentException) {
+        $month13Rejected = true;
+    }
+    $ov2026Split = $copyEngine->getBudgetOverview(1, 2026);
+    $assert(
+        $month0Rejected && $month13Rejected && $ov2026Split['active_revision_split_month'] === 7,
+        'createRevision avvisar månad 0 och 13, och juli-revidering (2026) behåller active_revision_split_month = 7'
+    );
+
     // 7. Statisk kontroll: declare(strict_types=1) & 0 dubbla :param i budgetfiler
     $budgetFiles = [
         dirname(__DIR__) . '/src/Services/Budget/BudgetAndForecastEngine.php',

@@ -201,7 +201,10 @@ window.MinEkonomiBudget = (() => {
   function render(container) {
     const d = state.data;
     const canManage = Boolean(d?.can_manage);
-    const splitMonth = d?.active_revision_split_month || null;
+    const splitMonth =
+      d?.active_revision_split_month && d.active_revision_split_month > 1
+        ? d.active_revision_split_month
+        : null;
     const latestVer = d?.latest_version || null;
     const hasRevisions = Boolean(latestVer && latestVer.version_no > 1);
     const groups = d?.groups || [];
@@ -503,15 +506,13 @@ window.MinEkonomiBudget = (() => {
               <button type="button" id="close-revision-modal" class="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700">✕</button>
             </div>
             <p class="mt-1.5 text-xs leading-relaxed text-slate-600">
-              Historiska månader före startmånaden behåller sin tidigare budget oförändrad. Framtida månader förifylls från nuvarande värden så du bara behöver justera det som ändras.
+              Vill du bara justera din ursprungliga årsbudget (v1)? Redigera cellerna direkt i tabellen utan att skapa en revidering. En budgetrevidering skapar en ny version (v2+) från vald startmånad medan tidigare månader och ursprunglig v1 bevaras för jämförelse.
             </p>
             <form id="create-revision-form" class="mt-4 space-y-3.5">
               <div>
                 <label for="rev-start-month" class="block text-xs font-medium uppercase tracking-wider text-slate-600">Gäller fr.o.m. månad</label>
                 <select id="rev-start-month" name="effective_from_month" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:outline-none">
-                  ${MONTHS.slice(1)
-                    .map((mName, i) => `<option value="${i + 2}" ${i + 2 === 7 ? 'selected' : ''}>${mName} (${state.year})</option>`)
-                    .join('')}
+                  ${MONTHS.map((mName, i) => `<option value="${i + 1}" ${i + 1 === 7 ? 'selected' : ''}>${mName} (${state.year})</option>`).join('')}
                 </select>
               </div>
               <div>
@@ -608,6 +609,16 @@ window.MinEkonomiBudget = (() => {
             }
           </div>
         </div>
+
+        ${
+          canManage && latestVer && !hasRevisions
+            ? `
+        <div id="budget-v1-hint" class="flex items-start gap-2 rounded-xl border border-teal-200/70 bg-teal-50/50 px-3.5 py-2 text-xs text-teal-900">
+          <span class="mt-0.5 text-teal-700" aria-hidden="true">ℹ</span>
+          <span>Du redigerar den ursprungliga budgeten (<strong>v1</strong>). Ändringar sparas direkt — använd bara <strong>+ Skapa budgetrevidering</strong> om du vill spara en ny version senare under året och behålla v1 som referens.</span>
+        </div>`
+            : ''
+        }
 
         <!-- 12-månaders Budgetmatris -->
         <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
