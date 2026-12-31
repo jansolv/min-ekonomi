@@ -47,7 +47,8 @@ final class BudgetAndForecastEngine
         int $year,
         string $extraordinaryMode = self::EXTRAORDINARY_EXCLUDE,
         ?int $asOfMonth = null,
-        ?DateTimeImmutable $today = null
+        ?DateTimeImmutable $today = null,
+        ?int $maxVersionNo = null
     ): array {
         $pdo = $this->pdo ?? Database::connection();
         $this->assertValidYear($year);
@@ -110,14 +111,23 @@ final class BudgetAndForecastEngine
         $actualsByCategoryMonth = $this->loadActualsByCategoryMonth($pdo, $familyId, $year, $mode);
         $txCountByCategory = $this->loadTransactionCountsByCategory($pdo, $familyId, $year);
 
+        $versionsForCalc = $maxVersionNo !== null
+            ? array_values(array_filter(
+                $versions,
+                static fn (array $v): bool => (int) $v['version_no'] <= $maxVersionNo
+            ))
+            : $versions;
+
         $computed = self::computeMatrixAndForecast(
             $tree,
-            $versions,
+            $versionsForCalc,
             $linesByVersion,
             $actualsByCategoryMonth,
             $ytdMonth,
             $txCountByCategory
         );
+        // Behåll alltid fullständig versionslista för året även när en mellanversion beräknas
+        $computed['versions'] = $versions;
 
         $priorData = $this->generateSuggestionsFromActuals($familyId, $year, 1, $today);
 

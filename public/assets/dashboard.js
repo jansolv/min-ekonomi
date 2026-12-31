@@ -30,6 +30,10 @@ window.MinEkonomiDashboard = (() => {
     return `${ny}-${String(nm).padStart(2, '0')}`;
   }
 
+  function defaultEndMonth() {
+    return shiftYearMonth(currentYearMonth(), 6);
+  }
+
   function formatRangeFallback(endYm) {
     const startYm = shiftYearMonth(endYm, -11);
     const [sy, sm] = startYm.split('-').map((v) => Number.parseInt(v, 10));
@@ -44,7 +48,7 @@ window.MinEkonomiDashboard = (() => {
     data: null,
     expandedGroups: new Set(),
     chartMode: 'monthly', // monthly | r12
-    endMonth: currentYearMonth(),
+    endMonth: defaultEndMonth(),
     filters: {
       year: new Date().getFullYear(),
       period_mode: 'YTD', // YTD | MONTH | FULL_YEAR
@@ -70,6 +74,12 @@ window.MinEkonomiDashboard = (() => {
     const grouped = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '\u00A0');
     const sign = isNeg ? '\u2212' : '';
     return decimals > 0 ? `${sign}${grouped},${decPart} kr` : `${sign}${grouped} kr`;
+  }
+
+  function formatSignedKr(value, decimals = 0) {
+    const num = Number.parseFloat(String(value ?? '0'));
+    if (!Number.isFinite(num) || num === 0) return formatKr(0, decimals);
+    return num > 0 ? `+${formatKr(num, decimals)}` : formatKr(num, decimals);
   }
 
   function formatPct(value, decimals = 1) {
@@ -98,6 +108,11 @@ window.MinEkonomiDashboard = (() => {
       });
       const res = await window.MinEkonomiApp.apiFetch(`/api/dashboard/overview.php?${qs.toString()}`);
       state.data = res.data || null;
+      if (state.data && state.data.filters && state.data.filters.budget_version) {
+        state.filters.budget_version = String(state.data.filters.budget_version);
+      } else {
+        state.filters.budget_version = 'current';
+      }
     } catch (err) {
       window.MinEkonomiApp.toast(err.message || 'Kunde inte ladda ekonomiöversikten.', 'error');
     } finally {
@@ -116,37 +131,12 @@ window.MinEkonomiDashboard = (() => {
     return `<span class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums ${map[tone] || map.neutral}">${esc(text)}</span>`;
   }
 
-  function renderControlsBar() {
-    const availableYears = state.data?.filters?.available_years || [state.filters.year];
+  function renderGlobalControlsBar() {
     const f = state.filters;
 
     return `
       <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3">
         <div class="flex flex-wrap items-center gap-2.5 text-xs">
-          <select id="dash-year" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium tabular-nums text-slate-900">
-            ${availableYears.map((y) => `<option value="${y}" ${Number(f.year) === Number(y) ? 'selected' : ''}>${y}</option>`).join('')}
-          </select>
-
-          <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
-            ${[['YTD', 'YTD'], ['MONTH', 'Månad'], ['FULL_YEAR', 'Helår']].map(([code, lbl]) => `
-              <button type="button" data-dash-period="${code}"
-                class="rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${f.period_mode === code ? 'bg-teal-700 text-white' : 'text-slate-600 hover:text-slate-900'}">
-                ${lbl}
-              </button>
-            `).join('')}
-          </div>
-
-          ${f.period_mode === 'MONTH' ? `
-            <select id="dash-month" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900">
-              ${MONTHS_SV.map(([m, name]) => `<option value="${m}" ${Number(f.month) === m ? 'selected' : ''}>${name}</option>`).join('')}
-            </select>
-          ` : ''}
-
-          <select id="dash-budget-version" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900">
-            <option value="current" ${f.budget_version === 'current' ? 'selected' : ''}>Aktuell budget</option>
-            <option value="initial" ${f.budget_version === 'initial' ? 'selected' : ''}>Ursprunglig (v1)</option>
-          </select>
-
           <label class="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-medium text-slate-700 cursor-pointer">
             <input type="checkbox" id="dash-extraordinary" ${f.include_extraordinary ? 'checked' : ''} class="rounded border-slate-300 text-violet-600">
             <span>⚡ Inkl. extraordinära</span>
@@ -174,63 +164,143 @@ window.MinEkonomiDashboard = (() => {
     `;
   }
 
-  function renderKpis(kpis) {
+  function renderPeriodControlsBar() {
+    const df = state.data?.filters || {};
+    const availableYears = df.available_years || [state.filters.year];
+    const versions = Array.isArray(df.available_budget_versions) ? df.available_budget_versions : [];
+    const hasRevisions = Boolean(df.has_revisions) && versions.length > 1;
+    const f = state.filters;
+
+    let budgetControlHtml = '';
+    if (versions.length === 0) {
+      budgetControlHtml = '<span class="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-400">Ingen budget</span>';
+    } else if (!hasRevisions) {
+      const onlyVer = versions[0];
+      const onlyNo = Number(onlyVer?.version_no || 1);
+      budgetControlHtml = `
+        <select id="dash-budget-version" disabled aria-label="Budgetversion"
+          class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-500 cursor-not-allowed"
+          title="Inga budgetrevideringar finns för valt år">
+          <option value="current" selected>Ursprunglig (v${onlyNo})</option>
+        </select>
+      `;
+    } else {
+      const sortedDesc = [...versions].sort((a, b) => Number(b.version_no) - Number(a.version_no));
+      const latestVer = sortedDesc[0];
+      const latestNo = Number(latestVer.version_no);
+      const intermediates = sortedDesc.filter((v) => {
+        const no = Number(v.version_no);
+        return no > 1 && no < latestNo;
+      });
+      const optionsHtml = [
+        `<option value="current" ${f.budget_version === 'current' ? 'selected' : ''}>Aktuell budget (v${latestNo})</option>`,
+        ...intermediates.map((v) => {
+          const no = Number(v.version_no);
+          const effM = Number(v.effective_from_month || 1);
+          const mLabel = MONTHS_SHORT_SV[Math.max(0, Math.min(11, effM - 1))];
+          const val = `v${no}`;
+          return `<option value="${val}" ${f.budget_version === val ? 'selected' : ''}>Revidering v${no} (fr.o.m. ${esc(mLabel)})</option>`;
+        }),
+        `<option value="initial" ${f.budget_version === 'initial' ? 'selected' : ''}>Ursprunglig (v1)</option>`,
+      ].join('');
+
+      budgetControlHtml = `
+        <select id="dash-budget-version" aria-label="Budgetversion"
+          class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900">
+          ${optionsHtml}
+        </select>
+      `;
+    }
+
+    return `
+      <div class="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200 bg-white px-4 py-3">
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <select id="dash-year" aria-label="Budgetår" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium tabular-nums text-slate-900">
+            ${availableYears.map((y) => `<option value="${y}" ${Number(f.year) === Number(y) ? 'selected' : ''}>${y}</option>`).join('')}
+          </select>
+
+          <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5" role="group" aria-label="Tidsperiod">
+            ${[['YTD', 'YTD'], ['MONTH', 'Månad'], ['FULL_YEAR', 'Helår']].map(([code, lbl]) => `
+              <button type="button" data-dash-period="${code}"
+                class="rounded-md px-2.5 py-1 text-xs font-semibold transition-colors ${f.period_mode === code ? 'bg-teal-700 text-white' : 'text-slate-600 hover:text-slate-900'}">
+                ${lbl}
+              </button>
+            `).join('')}
+          </div>
+
+          ${f.period_mode === 'MONTH' ? `
+            <select id="dash-month" aria-label="Månad" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-900">
+              ${MONTHS_SV.map(([m, name]) => `<option value="${m}" ${Number(f.month) === m ? 'selected' : ''}>${name}</option>`).join('')}
+            </select>
+          ` : ''}
+        </div>
+
+        <div class="flex items-center gap-2 text-xs">
+          ${budgetControlHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSummaryTable(kpis) {
     const inc = kpis.income || {};
     const exp = kpis.expenses || {};
     const fc = kpis.full_year_forecast || {};
     const sav = kpis.savings_rate || {};
-    const nw = kpis.net_worth || {};
+
+    const varText = (val, pct) => {
+      const krPart = formatSignedKr(val, 0);
+      return pct !== null && pct !== undefined ? `${krPart} (${formatPct(pct)})` : krPart;
+    };
+    const savDiffBadge = (sav.diff_pct !== null && sav.diff_pct !== undefined)
+      ? `${Number(sav.diff_pct) > 0 ? '+' : ''}${formatPct(sav.diff_pct)}`
+      : '—';
 
     return `
-      <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
-        <!-- 1. Inkomster -->
-        <div class="rounded-xl border border-slate-200 bg-white p-4">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-slate-500">Inkomster</span>
-            ${toneBadge(inc.favorable ? 'favorable' : 'unfavorable', `${Number(inc.variance_sek || 0) >= 0 ? '+' : ''}${formatKr(inc.variance_sek, 0)}`)}
-          </div>
-          <div class="mt-2 text-2xl font-bold tracking-tight tabular-nums text-slate-900">${formatKr(inc.actual_sek, 0)}</div>
-          <div class="mt-1 text-[11px] tabular-nums text-slate-500">Budget: ${formatKr(inc.budget_sek, 0)} (${formatPct(inc.variance_pct)})</div>
-        </div>
-
-        <!-- 2. Utgifter -->
-        <div class="rounded-xl border border-slate-200 bg-white p-4">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-slate-500">Utgifter &amp; Amortering</span>
-            ${toneBadge(exp.favorable ? 'favorable' : 'unfavorable', `${exp.favorable ? '+' : ''}${formatKr(exp.variance_sek, 0)}`)}
-          </div>
-          <div class="mt-2 text-2xl font-bold tracking-tight tabular-nums text-slate-900">${formatKr(exp.actual_sek, 0)}</div>
-          <div class="mt-1 text-[11px] tabular-nums text-slate-500">Budget: ${formatKr(exp.budget_sek, 0)}${Number(exp.reimbursable_actual_sek || 0) !== 0 ? ` · Utlägg: ${formatKr(exp.reimbursable_actual_sek, 0)}` : ''}</div>
-        </div>
-
-        <!-- 3. Helårsprognos resultat -->
-        <div class="rounded-xl border border-slate-200 bg-white p-4">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-slate-500">Helårsprognos resultat</span>
-            ${toneBadge(fc.favorable ? 'favorable' : 'unfavorable', formatPct(fc.variance_pct))}
-          </div>
-          <div class="mt-2 text-2xl font-bold tracking-tight tabular-nums ${Number(fc.forecast_net_sek || 0) < 0 ? 'text-rose-700' : 'text-slate-900'}">${formatKr(fc.forecast_net_sek, 0)}</div>
-          <div class="mt-1 text-[11px] tabular-nums text-slate-500">Helårsbudget: ${formatKr(fc.budget_net_sek, 0)}</div>
-        </div>
-
-        <!-- 4. Sparkvot -->
-        <div class="rounded-xl border border-slate-200 bg-white p-4">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-slate-500">Sparkvot</span>
-            ${toneBadge(sav.favorable ? 'favorable' : 'warning', sav.diff_pct !== null && sav.diff_pct !== undefined ? `${Number(sav.diff_pct) >= 0 ? '+' : ''}${formatPct(sav.diff_pct)}` : '—')}
-          </div>
-          <div class="mt-2 text-2xl font-bold tracking-tight tabular-nums text-teal-800">${formatPct(sav.actual_pct)}</div>
-          <div class="mt-1 text-[11px] tabular-nums text-slate-500">Budget: ${formatPct(sav.budget_pct)} · Sparat: ${formatKr(sav.saving_actual_sek, 0)}</div>
-        </div>
-
-        <!-- 5. Nettoförmögenhet & Likviditet -->
-        <div class="rounded-xl border border-teal-200 bg-teal-50/40 p-4">
-          <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-teal-900">Nettoförmögenhet</span>
-            <span class="text-[10px] font-medium text-teal-700">${nw.include_real_estate ? 'Inkl. fastigh.' : 'Exkl. fastigh.'}</span>
-          </div>
-          <div class="mt-2 text-2xl font-bold tracking-tight tabular-nums text-slate-900">${formatKr(nw.net_worth_sek, 0)}</div>
-          <div class="mt-1 text-[11px] tabular-nums text-teal-800">Likviditet: <strong>${formatKr(nw.available_liquidity_sek, 0)}</strong></div>
+      <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="min-w-full divide-y divide-slate-200 text-xs">
+            <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+              <tr>
+                <th class="px-4 py-2.5 text-left">Nyckeltal</th>
+                <th class="px-3 py-2.5 text-right">Utfall / Prognos</th>
+                <th class="px-3 py-2.5 text-right">Budget</th>
+                <th class="px-4 py-2.5 text-right">Avvikelse</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+              <tr class="hover:bg-slate-50/70">
+                <td class="px-4 py-2.5 font-semibold text-slate-900">Inkomster</td>
+                <td class="px-3 py-2.5 text-right text-sm font-bold tabular-nums text-slate-900">${formatKr(inc.actual_sek, 0)}</td>
+                <td class="px-3 py-2.5 text-right tabular-nums text-slate-600">${formatKr(inc.budget_sek, 0)}</td>
+                <td class="px-4 py-2.5 text-right">${toneBadge(inc.favorable ? 'favorable' : 'unfavorable', varText(inc.variance_sek, inc.variance_pct))}</td>
+              </tr>
+              <tr class="hover:bg-slate-50/70">
+                <td class="px-4 py-2.5">
+                  <div class="font-semibold text-slate-900">Utgifter &amp; Amortering</div>
+                  ${Number(exp.reimbursable_actual_sek || 0) !== 0 ? `<div class="text-[10px] tabular-nums text-slate-500">Utlägg: ${formatKr(exp.reimbursable_actual_sek, 0)}</div>` : ''}
+                </td>
+                <td class="px-3 py-2.5 text-right text-sm font-bold tabular-nums text-slate-900">${formatKr(exp.actual_sek, 0)}</td>
+                <td class="px-3 py-2.5 text-right tabular-nums text-slate-600">${formatKr(exp.budget_sek, 0)}</td>
+                <td class="px-4 py-2.5 text-right">${toneBadge(exp.favorable ? 'favorable' : 'unfavorable', varText(exp.variance_sek, exp.variance_pct))}</td>
+              </tr>
+              <tr class="hover:bg-slate-50/70">
+                <td class="px-4 py-2.5 font-semibold text-slate-900">Helårsprognos resultat</td>
+                <td class="px-3 py-2.5 text-right text-sm font-bold tabular-nums ${Number(fc.forecast_net_sek || 0) < 0 ? 'text-rose-700' : 'text-slate-900'}">${formatKr(fc.forecast_net_sek, 0)}</td>
+                <td class="px-3 py-2.5 text-right tabular-nums text-slate-600">${formatKr(fc.budget_net_sek, 0)}</td>
+                <td class="px-4 py-2.5 text-right">${toneBadge(fc.favorable ? 'favorable' : 'unfavorable', varText(fc.variance_sek, fc.variance_pct))}</td>
+              </tr>
+              <tr class="hover:bg-slate-50/70">
+                <td class="px-4 py-2.5">
+                  <div class="font-semibold text-slate-900">Sparkvot</div>
+                  <div class="text-[10px] tabular-nums text-slate-500">Sparat: ${formatKr(sav.saving_actual_sek, 0)}</div>
+                </td>
+                <td class="px-3 py-2.5 text-right text-sm font-bold tabular-nums text-teal-800">${formatPct(sav.actual_pct)}</td>
+                <td class="px-3 py-2.5 text-right tabular-nums text-slate-600">${formatPct(sav.budget_pct)}</td>
+                <td class="px-4 py-2.5 text-right">${toneBadge(sav.favorable ? 'favorable' : 'warning', savDiffBadge)}</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
     `;
@@ -359,12 +429,25 @@ window.MinEkonomiDashboard = (() => {
     `;
   }
 
-  function renderAccountsCard(classes) {
+  function renderAccountsCard(classes, netWorth) {
+    const nw = netWorth || {};
+    const nwScopeLabel = `${nw.include_real_estate ? 'Inkl. fastigh.' : 'Exkl. fastigh.'}${nw.include_pension ? ' · Inkl. pension' : ''}`;
+
     return `
       <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
         <div class="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
           <h2 class="text-sm font-semibold text-slate-900">Balans- &amp; Kontostatus</h2>
           <a href="/admin" data-spa-link class="text-xs font-semibold text-teal-700 hover:text-teal-800">Hantera konton →</a>
+        </div>
+        <div class="border-b border-teal-200/70 bg-teal-50/50 px-5 py-4">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-xs font-semibold text-teal-900">Nettoförmögenhet</span>
+            <span class="inline-flex items-center rounded-full border border-teal-200 bg-white/80 px-2 py-0.5 text-[10px] font-medium text-teal-800">${esc(nwScopeLabel)}</span>
+          </div>
+          <div class="mt-1.5 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+            <div class="text-2xl font-bold tracking-tight tabular-nums ${Number(nw.net_worth_sek || 0) < 0 ? 'text-rose-700' : 'text-slate-900'}">${formatKr(nw.net_worth_sek, 0)}</div>
+            <div class="text-xs tabular-nums text-teal-900">Likviditet: <strong class="font-semibold">${formatKr(nw.available_liquidity_sek, 0)}</strong></div>
+          </div>
         </div>
         <div class="divide-y divide-slate-200">
           ${(classes || []).map((cls) => `
@@ -405,14 +488,14 @@ window.MinEkonomiDashboard = (() => {
   }
 
   function renderChartsToolbar(win) {
-    const curYm = currentYearMonth();
+    const defYm = (win && win.default_end_month) ? String(win.default_end_month) : defaultEndMonth();
     const endYm = (win && win.end_month) ? String(win.end_month) : state.endMonth;
     const minYm = (win && win.available_months && win.available_months.min) ? String(win.available_months.min) : '';
     const maxYm = (win && win.available_months && win.available_months.max) ? String(win.available_months.max) : '';
     const rangeLabel = (win && win.range_label) ? String(win.range_label) : formatRangeFallback(endYm);
     const atMin = Boolean(minYm && endYm <= minYm);
     const atMax = Boolean(maxYm && endYm >= maxYm);
-    const isNow = endYm === curYm;
+    const isNow = endYm === defYm;
 
     return `
       <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-2.5">
@@ -461,11 +544,22 @@ window.MinEkonomiDashboard = (() => {
     if (state.loading && !state.data) {
       c.innerHTML = `
         <div class="space-y-5">
-          ${renderControlsBar()}
-          <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-4">
-            ${Array.from({ length: 5 }).map(() => '<div class="h-24 animate-pulse rounded-xl border border-slate-200 bg-white"></div>').join('')}
+          ${renderGlobalControlsBar()}
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div class="h-72 animate-pulse rounded-xl border border-slate-200 bg-white"></div>
+            <div class="h-72 animate-pulse rounded-xl border border-slate-200 bg-white"></div>
           </div>
-          <div class="h-64 animate-pulse rounded-xl border border-slate-200 bg-white"></div>
+          <div class="grid grid-cols-12 gap-5 items-start">
+            <div class="col-span-12 xl:col-span-7 space-y-5">
+              <div class="h-14 animate-pulse rounded-xl border border-slate-200 bg-white"></div>
+              <div class="h-44 animate-pulse rounded-xl border border-slate-200 bg-white"></div>
+              <div class="h-64 animate-pulse rounded-xl border border-slate-200 bg-white"></div>
+            </div>
+            <div class="col-span-12 xl:col-span-5 space-y-5">
+              <div class="h-48 animate-pulse rounded-xl border border-slate-200 bg-white"></div>
+              <div class="h-64 animate-pulse rounded-xl border border-slate-200 bg-white"></div>
+            </div>
+          </div>
         </div>
       `;
       bindEvents();
@@ -487,10 +581,10 @@ window.MinEkonomiDashboard = (() => {
 
     c.innerHTML = `
       <div class="space-y-5">
-        ${renderControlsBar()}
-        ${renderKpis(d.kpis || {})}
+        <!-- 1. Global kontrollrad (påverkar hela sidan) -->
+        ${renderGlobalControlsBar()}
 
-        <!-- Gemensam diagramsektion med valbart 12-månadersfönster & R12-växel -->
+        <!-- 2. Gemensam diagramsektion (full bredd) -->
         <section class="space-y-3">
           ${renderChartsToolbar(d.charts?.window || null)}
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -507,13 +601,16 @@ window.MinEkonomiDashboard = (() => {
           </div>
         </section>
 
+        <!-- 3. 2-kolumnslayout under diagrammen -->
         <div class="grid grid-cols-12 gap-5 items-start">
           <div class="col-span-12 xl:col-span-7 space-y-5">
+            ${renderPeriodControlsBar()}
+            ${renderSummaryTable(d.kpis || {})}
             ${renderBudgetGroupsCard(d.budget_groups || [])}
           </div>
           <div class="col-span-12 xl:col-span-5 space-y-5">
             ${renderActionItemsCard(d.action_items || [])}
-            ${renderAccountsCard(d.accounts_by_class || [])}
+            ${renderAccountsCard(d.accounts_by_class || [], d.kpis?.net_worth || {})}
           </div>
         </div>
       </div>
@@ -543,6 +640,7 @@ window.MinEkonomiDashboard = (() => {
 
     document.getElementById('dash-year')?.addEventListener('change', (e) => {
       state.filters.year = Number(e.target.value);
+      state.filters.budget_version = 'current';
       loadOverview();
     });
     c.querySelectorAll('[data-dash-period]').forEach((btn) => {
@@ -602,7 +700,7 @@ window.MinEkonomiDashboard = (() => {
       }
     });
     document.getElementById('dash-chart-now')?.addEventListener('click', () => {
-      state.endMonth = currentYearMonth();
+      state.endMonth = defaultEndMonth();
       loadOverview();
     });
     document.getElementById('dash-ask-ai-btn')?.addEventListener('click', () => {

@@ -371,7 +371,7 @@ $nwPdo->exec("INSERT INTO position_snapshots (family_id, account_id, family_asse
     (1, 13, 1, '2026-12-29', '3000.000000', '80.000000', '100.000000', '300000.00')");
 
 $nwDash = new DashboardAnalyticsService($nwPdo);
-$nwOv = $nwDash->getOverview(1, ['year' => 2026, 'period_mode' => 'FULL_YEAR', 'as_of_month' => 12, 'include_real_estate' => 1]);
+$nwOv = $nwDash->getOverview(1, ['year' => 2026, 'period_mode' => 'FULL_YEAR', 'as_of_month' => 12, 'end_month' => '2026-12', 'include_real_estate' => 1]);
 $nwS = $nwOv['charts']['net_worth_series'];
 
 $assert(
@@ -444,7 +444,7 @@ $nw2Pdo->exec("INSERT INTO position_snapshots (family_id, account_id, family_ass
     (1, 44, 1, '2026-12-27', '2000.000000', '100.000000', '100.000000', '200000.00')");
 
 $nw2Dash = new DashboardAnalyticsService($nw2Pdo);
-$nw2Ov = $nw2Dash->getOverview(1, ['year' => 2026, 'period_mode' => 'FULL_YEAR', 'as_of_month' => 12, 'include_real_estate' => 0]);
+$nw2Ov = $nw2Dash->getOverview(1, ['year' => 2026, 'period_mode' => 'FULL_YEAR', 'as_of_month' => 12, 'end_month' => '2026-12', 'include_real_estate' => 0]);
 $nw2S = $nw2Ov['charts']['net_worth_series'];
 
 $assert(
@@ -501,15 +501,20 @@ for ($m = 1; $m <= 6; $m++) {
 }
 $r12Dash = new DashboardAnalyticsService($r12Pdo);
 
-// Default end_month ska vara innevarande månad
+// Default diagramspann ska vara innevarande månad −5 till innevarande månad +6 (v2.18.1)
+$expectedDefStart = (new DateTimeImmutable('first day of this month'))->modify('-5 months')->format('Y-m');
+$expectedDefEnd = (new DateTimeImmutable('first day of this month'))->modify('+6 months')->format('Y-m');
 $r12Def = $r12Dash->getOverview(1, ['year' => 2026, 'period_mode' => 'YTD']);
 $assert(
-    $r12Def['charts']['window']['end_month'] === date('Y-m')
+    $r12Def['charts']['window']['start_month'] === $expectedDefStart
+    && $r12Def['charts']['window']['end_month'] === $expectedDefEnd
+    && $r12Def['charts']['window']['default_end_month'] === $expectedDefEnd
     && count($r12Def['charts']['monthly_cashflow']) === 12
     && count($r12Def['charts']['cashflow_r12']) === 12
     && isset($r12Def['charts']['window']['available_months']['min'], $r12Def['charts']['window']['available_months']['max'])
-    && $r12Def['charts']['window']['available_months']['min'] <= '2025-01',
-    'Default end_month är innevarande månad och available_months täcker historik från 2025-01'
+    && $r12Def['charts']['window']['available_months']['min'] <= '2025-01'
+    && $r12Def['charts']['window']['available_months']['max'] >= $expectedDefEnd,
+    'Default diagramspann är innevarande månad −5 till +6 och available_months täcker både historik och +6 mån prognos'
 );
 
 // Explicit end_month=2026-06 (korsar årsskifte: Jul 25 .. Jun 26)
@@ -926,6 +931,58 @@ $assert(
     && abs($futNw['investments'][11] - 336000.0) < 0.01
     && abs($futNw['net_worth'][11] - 640000.0) < 0.01,
     'Framtida år (Jan 2027 – Dec 2027, as_of=2026-10, exkl. bolån): bryggar 2026-11/12 och projicerar alla 12 månader exakt'
+);
+
+// -----------------------------------------------------------------------------
+// v2.18.1: Årsspecifika budgetversioner (available_budget_versions / has_revisions)
+// -----------------------------------------------------------------------------
+$bvPdo = createPhase15TestDb();
+Database::setConnection($bvPdo);
+$bvPdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'BvFam', 'bvfam')");
+$bvPdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, sort_order) VALUES (1, 1, 'Inkomster', 'INCOME', 1)");
+$bvPdo->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order) VALUES (1, 1, 1, 'Lön', 1)");
+$bvPdo->exec("INSERT INTO budget_versions (id, family_id, budget_year, version_no, effective_from_month, label) VALUES
+    (1, 1, 2026, 1, 1, 'Budget 2026 v1'),
+    (2, 1, 2026, 2, 4, 'Revidering apr'),
+    (3, 1, 2026, 3, 7, 'Revidering jul'),
+    (4, 1, 2027, 1, 1, 'Budget 2027 v1')");
+$insBvLine = $bvPdo->prepare('INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES (1, ?, 1, ?, ?)');
+for ($m = 1; $m <= 12; $m++) {
+    $insBvLine->execute([1, $m, '10000.00']); // v1: 120 000/år
+    if ($m >= 4) {
+        $insBvLine->execute([2, $m, '11000.00']); // v2: 3×10k + 9×11k = 129 000/år
+    }
+    if ($m >= 7) {
+        $insBvLine->execute([3, $m, '12000.00']); // v3: 3×10k + 3×11k + 6×12k = 135 000/år
+    }
+    $insBvLine->execute([4, $m, '15000.00']); // 2027 v1: 180 000/år
+}
+
+$bvSvc = new DashboardAnalyticsService($bvPdo);
+$bv2027 = $bvSvc->getOverview(1, ['year' => 2027, 'period_mode' => 'FULL_YEAR', 'budget_version' => 'initial']);
+$bv2026Init = $bvSvc->getOverview(1, ['year' => 2026, 'period_mode' => 'FULL_YEAR', 'budget_version' => 'initial']);
+$bv2026Mid = $bvSvc->getOverview(1, ['year' => 2026, 'period_mode' => 'FULL_YEAR', 'budget_version' => 'v2']);
+$bv2026Cur = $bvSvc->getOverview(1, ['year' => 2026, 'period_mode' => 'FULL_YEAR', 'budget_version' => 'current']);
+
+$assert(
+    count($bv2027['filters']['available_budget_versions']) === 1
+    && (int) $bv2027['filters']['available_budget_versions'][0]['version_no'] === 1
+    && $bv2027['filters']['has_revisions'] === false
+    && $bv2027['filters']['budget_version'] === 'current'
+    && $bv2027['kpis']['income']['budget_sek'] === '180000.00',
+    'År utan revideringar (2027) returnerar endast v1, has_revisions=false och normaliserar budget_version till current'
+);
+$assert(
+    count($bv2026Init['filters']['available_budget_versions']) === 3
+    && $bv2026Init['filters']['has_revisions'] === true
+    && $bv2026Init['filters']['budget_version'] === 'initial'
+    && $bv2026Init['kpis']['income']['budget_sek'] === '120000.00'
+    && $bv2026Mid['filters']['budget_version'] === 'v2'
+    && count($bv2026Mid['filters']['available_budget_versions']) === 3
+    && $bv2026Mid['kpis']['income']['budget_sek'] === '129000.00'
+    && $bv2026Cur['filters']['budget_version'] === 'current'
+    && $bv2026Cur['kpis']['income']['budget_sek'] === '135000.00',
+    'År med revideringar (2026: v1/v2/v3) returnerar exakt årsspecifik versionslista och rätt belopp för initial, mellanversion v2 och current'
 );
 
 Database::setConnection(null);

@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.15)
+# UI Design Guidelines: Min Ekonomi (v1.16)
 
-> **Version:** v1.15 | **Senast uppdaterad:** 2026-12-31
+> **Version:** v1.16 | **Senast uppdaterad:** 2026-12-31
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -78,16 +78,18 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
 ## 5. Kärnkomponenter & Interaktionsmönster
 
 ### 5.1 Landningssida — PC-Dashboard (`/` via `dashboard.js` & `js/charts.js`)
-0. **Global kontrollrad:** Årsväljare, Period (`Hittills i år (YTD)` | `Vald månad` | `Helår`), Budgetversion (`Aktuell` | `Ursprunglig v1`), toggles för **Exkl./Inkl. extraordinära ⚡** och **Inkl. fastigheter & bolån**, samt snabbknapp **Fråga AI om denna vy** (öppnar AI-drawer med aktuella filter).
-1. **KPI-rad (5 lika breda kort i `grid-cols-5 gap-4`):**
-   * *Inkomster*, *Utgifter*, *Helårsprognos resultat*, *Sparkvot (%)* samt *Nettoförmögenhet & Likviditet*.
-   * Varje kort har: Etikett (överst), huvudvärde (`tabular-nums`), en sekundär jämförelserad med semantisk färgkodning (`emerald`/`rose`) och avvikelse i kr / %.
-2. **Huvudyta (2-kolumnslayout):**
-   * **Vänster (bredare):** *Budget vs. Utfall & Helårsprognos per huvudkategori* — tabell med horisontella förbrukningsstaplar och inline-expandering (Nivå 1 → Nivå 2).
-   * **Höger:**
-     * **Åtgärdskort:** antal okategoriserade, granskningsflaggade (`always_review`), karantänrader, väntande `import_staging_sessions` samt saknade avstämningar med direktlänkar.
-     * **Kassaflöde & Ackumulerad prognos** (ApexCharts via `js/charts.js`).
-3. **Bottenrad:** **Balans- & Kontostatus** grupperad i de 7 kontoklasserna (inkl. valbar `Pensionssparande` med ägar-/fullmaktsbadge när `Inkl. pension` är aktiv) med maskade suffix och grön/gul avstämningsprick samt **Likviditets- & Nettoförmögenhetskurva** (ApexCharts, violett `Pension`-serie `#7C3AED` när aktiv).
+0. **Global kontrollrad (full bredd, överst):** Innehåller enbart reglage som påverkar hela sidan — toggles för **Inkl. extraordinära ⚡**, **Inkl. fastigheter & bolån** och **Inkl. pension**, samt snabbknappen **Fråga AI om denna vy** längst till höger.
+1. **Diagramsektion (full bredd, direkt under globala kontrollraden):**
+   * Gemensam kontrollrad (`Månadsvis | Rullande 12-mån snitt`, `12 mån t.o.m.`, `‹`/`›`, snabbknapp **Nu** och datumspann). Standardspann vid start och **Nu** är **innevarande månad −5 till +6** (t.ex. `Jul 2026 – Jun 2027`).
+   * Två likstora ApexCharts-kort sida vid sida (`grid-cols-2 gap-5`): **Kassaflöde & Ackumulerad prognos** och **Likviditet & Nettoförmögenhet** med aktivt datumspann i underrubriken och streckade/prickade prognoslinjer + `(Prognos)`-tooltip för framtida månader.
+2. **2-kolumnslayout under diagrammen (`grid-cols-12 gap-5`):**
+   * **Vänster kolumn (`xl:col-span-7`, tidsberoende budget- och utfallssektion):**
+     * **Kontrollrad för tidsperiod:** Årsväljare, `YTD | Månad | Helår` (inkl. månadsväljare) samt årsspecifik **budgetversionsväljare** (inaktiverad *Ursprunglig (v1)* när endast `v1` finns; *Aktuell budget (vN)*, ev. mellanversioner och *Ursprunglig (v1)* vid revideringar).
+     * **Kompakt Summeringstabell:** Ersätter de tidigare separata kassaflödes-/budget-KPI-korten. 4 rader (*Inkomster*, *Utgifter & Amortering*, *Helårsprognos resultat*, *Sparkvot* inkl. sparat belopp) med kolumnerna *Nyckeltal*, *Utfall / Prognos*, *Budget* och färgkodad *Avvikelse* (`tabular-nums`, högerjusterade belopp).
+     * **Budget vs. Utfall & Helårsprognos:** Tabell per huvudkategori med horisontella förbrukningsstaplar och inline-expandering (Nivå 1 → Nivå 2).
+   * **Höger kolumn (`xl:col-span-5`, oberoende av tidsvalet i vänsterkolumnen):**
+     * **Att göra & Avstämning:** Antal okategoriserade, granskningsflaggade, karantänrader, väntande `import_staging_sessions` samt saknade avstämningar med direktlänkar.
+     * **Balans- & Kontostatus:** Framhävd sammanfattningsheader överst i kortet för **Nettoförmögenhet** (`Inkl./Exkl. fastigh.`) och **Likviditet**, följt av familjens kontoklasser (inkl. valbar `Pensionssparande` med ägar-/fullmaktsbadge när `Inkl. pension` är aktiv) med maskade suffix och grön/gul/röd avstämningsprick.
 
 ### 5.2 3-nivåers Drill-down
 * **Nivå 1 (Dashboard):** Klick på en huvudkategori (t.ex. *Hus kostnader*) fäller ut Nivå 2 inline i samma tabell.
@@ -195,3 +197,4 @@ Aktiveras automatiskt under `768px` (eller via `?view=mobile` på PC för testni
 | v1.13 | 2026-12-30 | Uppdaterade Avsnitt 5.6 (**v2.9.3**): grafen **Portföljutveckling vs. OMXSPI** visar procentuell förändring från startdatum (`0,0 %`-baslinje, streckad `0 %`-referenslinje, svensk `%`-formatering på Y-axel och 2-decimals tooltip med `tabular-nums`). |
 | v1.14 | 2026-12-31 | Uppdaterade Avsnitt 5.6 (**v2.12.0**): Okalen-inspirerad layout på `/investments` med datum- & tidslinjepanel (utan styrelsemöten), 5 KPI-kort (inkl. Benchmark Alpha vs. OMXSPI), fullbreddsgraf med `Vald period \| Sedan start` och kontofilter-pill, fullbreddstabell **Konton – Kassa & Kapitalmatris** (`Mobilkort \| Tabell`, 13 kolumner) med klickbar kontofiltrering, samt bibehållen toppkontrollrad och innehavstabellhuvud. |
 | v1.15 | 2026-12-31 | Kompletterade Avsnitt 5.6 (**v2.13.0**): Okalens 10-kolumners innehavstabell (lokal kurs/GAV + FX, kompakt `1V / 1M / RSI`, `JMF`, `Mobilkort \| Tabell`) samt två bottendiagram sida vid sida (**Portföljallokering** och **Totalt värdeskapande**). |
+| v1.16 | 2026-12-31 | Uppdaterade Avsnitt 5.1 (**v2.18.1**): ny PC-dashboardlayout — global kontrollrad överst, fullbreddsdiagram (`−5 / +6 mån` standardspann) följt av 2-kolumnslayout med tidsperiod/årsspecifik budgetväljare + kompakt summeringstabell i vänsterkolumnen och **Nettoförmögenhet & Likviditet** integrerat överst i **Balans- & Kontostatus** i högerkolumnen. |

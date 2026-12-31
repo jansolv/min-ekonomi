@@ -76,7 +76,7 @@ final class DashboardAnalyticsService
         $includePension = self::parseBool($params['include_pension'] ?? false);
 
         $budgetVersion = strtolower(trim((string) ($params['budget_version'] ?? 'current')));
-        if (!in_array($budgetVersion, ['current', 'initial'], true)) {
+        if ($budgetVersion !== 'current' && $budgetVersion !== 'initial' && preg_match('/^v[1-9][0-9]*$/', $budgetVersion) !== 1) {
             $budgetVersion = 'current';
         }
 
@@ -101,6 +101,7 @@ final class DashboardAnalyticsService
             : BudgetAndForecastEngine::EXTRAORDINARY_EXCLUDE;
 
         $currentYm = date('Y-m');
+        $defaultEndMonth = $this->shiftYearMonth($currentYm, 6);
         $endMonth = $this->resolveEndMonth($params);
         $months23 = $this->buildMonthSequence($endMonth, 23);
         $months12 = array_slice($months23, 11);
@@ -117,9 +118,41 @@ final class DashboardAnalyticsService
             ? sprintf('%04d-%02d', $year, $ytdMonth)
             : $currentYm;
 
-        // 1. Budget & utfall från befintlig motor (100 % bcmath)
+        // 1. Budget & utfall från befintlig motor (100 % bcmath) — strikt per valt år
         $budgetEngine = new BudgetAndForecastEngine($this->pdo);
         $budgetData = $budgetEngine->getBudgetOverview($familyId, $year, $extraMode, $ytdMonth);
+
+        $availableBudgetVersions = [];
+        $versionNos = [];
+        foreach (is_array($budgetData['versions'] ?? null) ? $budgetData['versions'] : [] as $bv) {
+            $vNo = (int) ($bv['version_no'] ?? 0);
+            if ($vNo <= 0) {
+                continue;
+            }
+            $versionNos[] = $vNo;
+            $availableBudgetVersions[] = [
+                'version_no'           => $vNo,
+                'effective_from_month' => (int) ($bv['effective_from_month'] ?? 1),
+                'label'                => (string) ($bv['label'] ?? ('v' . $vNo)),
+            ];
+        }
+        $hasRevisions = count($availableBudgetVersions) > 1;
+        $latestVersionNo = $versionNos !== [] ? max($versionNos) : 0;
+
+        if (!$hasRevisions) {
+            $budgetVersion = 'current';
+        } elseif ($budgetVersion === 'v1') {
+            $budgetVersion = 'initial';
+        } elseif (preg_match('/^v([1-9][0-9]*)$/', $budgetVersion, $vm) === 1) {
+            $reqVno = (int) $vm[1];
+            if (!in_array($reqVno, $versionNos, true) || $reqVno === $latestVersionNo) {
+                $budgetVersion = 'current';
+            } else {
+                // Mellanliggande version (1 < vN < latest): räkna om budgetöversikten t.o.m. version N
+                $budgetData = $budgetEngine->getBudgetOverview($familyId, $year, $extraMode, $ytdMonth, null, $reqVno);
+            }
+        }
+
         $groupsRaw = is_array($budgetData['groups'] ?? null) ? $budgetData['groups'] : [];
 
         // 2. Aggregera Budget vs. Utfall & Helårsprognos per huvudkategori (Nivå 1) & underkategori (Nivå 2)
@@ -346,10 +379,12 @@ final class DashboardAnalyticsService
                 'include_extraordinary' => $includeExtraordinary,
                 'include_real_estate'   => $includeRealEstate,
                 'include_pension'       => $includePension,
-                'budget_version'        => $budgetVersion,
-                'available_years'       => $budgetData['available_years'] ?? [$year],
-                'has_budget'            => !empty($budgetData['has_budget']),
-                'latest_version'        => $budgetData['latest_version'] ?? null,
+                'budget_version'            => $budgetVersion,
+                'available_budget_versions' => $availableBudgetVersions,
+                'has_revisions'             => $hasRevisions,
+                'available_years'           => $budgetData['available_years'] ?? [$year],
+                'has_budget'                => !empty($budgetData['has_budget']),
+                'latest_version'            => $budgetData['latest_version'] ?? null,
                 'date_from'             => $periodMonths !== [] ? sprintf('%04d-%02d-01', $year, min($periodMonths)) : sprintf('%04d-01-01', $year),
                 'date_to'               => $periodMonths !== []
                     ? sprintf('%04d-%02d-%02d', $year, max($periodMonths), (int) date('t', mktime(0, 0, 0, max($periodMonths), 1, $year)))
@@ -402,14 +437,15 @@ final class DashboardAnalyticsService
             'budget_groups'     => $budgetGroups,
             'charts'            => [
                 'window' => [
-                    'start_month'      => $months12[0]['ym'],
-                    'end_month'        => $months12[11]['ym'],
-                    'current_month'    => $currentYm,
-                    'crosses_year'     => $crossesYear,
-                    'range_label'      => $rangeLabel,
-                    'period_label'     => $rangeLabel,
-                    'forecast_count'   => $cashflowResult['forecast_count'],
-                    'available_months' => $availableMonths,
+                    'start_month'       => $months12[0]['ym'],
+                    'end_month'         => $months12[11]['ym'],
+                    'default_end_month' => $defaultEndMonth,
+                    'current_month'     => $currentYm,
+                    'crosses_year'      => $crossesYear,
+                    'range_label'       => $rangeLabel,
+                    'period_label'      => $rangeLabel,
+                    'forecast_count'    => $cashflowResult['forecast_count'],
+                    'available_months'  => $availableMonths,
                 ],
                 'period_label'            => $rangeLabel,
                 'cashflow_forecast_count' => $cashflowResult['forecast_count'],
@@ -558,7 +594,8 @@ final class DashboardAnalyticsService
     }
 
     /**
-     * Validerar och returnerar slutmånad (YYYY-MM), default innevarande månad.
+     * Validerar och returnerar slutmånad (YYYY-MM), default innevarande månad + 6
+     * (dvs. 12-månadersfönster från innevarande månad −5 till +6).
      *
      * @param array<string, mixed> $params
      */
@@ -571,7 +608,17 @@ final class DashboardAnalyticsService
                 return $raw;
             }
         }
-        return date('Y-m');
+        return $this->shiftYearMonth(date('Y-m'), 6);
+    }
+
+    private function shiftYearMonth(string $ym, int $deltaMonths): string
+    {
+        $y = (int) substr($ym, 0, 4);
+        $m = (int) substr($ym, 5, 2);
+        $total = $y * 12 + ($m - 1) + $deltaMonths;
+        $ny = intdiv($total, 12);
+        $nm = ($total % 12) + 1;
+        return sprintf('%04d-%02d', $ny, $nm);
     }
 
     /**
@@ -695,10 +742,14 @@ final class DashboardAnalyticsService
             }
         }
 
-        // Fallback: garantera minst 12 månaders väljbara steg bakåt även på en tom familj
+        // Fallback: garantera minst 12 månaders väljbara steg bakåt samt standardprognos (+6 mån) framåt
         $fallbackMin = $this->buildMonthSequence($currentYm, 12)[0]['ym'];
         if ($minYm > $fallbackMin) {
             $minYm = $fallbackMin;
+        }
+        $defaultEndYm = $this->shiftYearMonth($currentYm, 6);
+        if ($maxYm < $defaultEndYm) {
+            $maxYm = $defaultEndYm;
         }
 
         return ['min' => $minYm, 'max' => $maxYm];
