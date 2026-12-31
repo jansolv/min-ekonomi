@@ -19,7 +19,7 @@ use Throwable;
 final class PriceSyncService
 {
     public const SYNC_CURRENCIES = ['USD', 'EUR', 'NOK', 'DKK', 'GBP', 'CAD'];
-    public const VALID_HISTORY_RANGES = ['3mo', '1y', '3y'];
+    public const VALID_HISTORY_RANGES = ['3mo', '1y', '3y', '5y'];
 
     private PDO $pdo;
 
@@ -42,9 +42,10 @@ final class PriceSyncService
     {
         $r = strtolower(trim((string) ($range ?? '1y')));
         return match ($r) {
-            '3m', '3mo', '90d', 'three_months'          => '3mo',
-            '3y', '3yr', '3år', '3ar', 'three_years'    => '3y',
-            default                                     => '1y',
+            '3m', '3mo', '90d', 'three_months'        => '3mo',
+            '3y', '3yr', '3år', '3ar', 'three_years'  => '3y',
+            '5y', '5yr', '5år', '5ar', 'five_years'   => '5y',
+            default                                   => '1y',
         };
     }
 
@@ -277,6 +278,20 @@ final class PriceSyncService
             // Ignorera
         }
 
+        try {
+            $stmt = $this->pdo->query('SELECT DISTINCT UPPER(TRIM(currency)) AS ccy FROM investment_transactions WHERE is_quarantined = 0 AND currency IS NOT NULL');
+            if ($stmt !== false) {
+                foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $ccy) {
+                    $code = strtoupper(trim((string) $ccy));
+                    if ($code !== '' && $code !== 'SEK' && preg_match('/^[A-Z]{3}$/', $code) === 1) {
+                        $set[$code] = true;
+                    }
+                }
+            }
+        } catch (Throwable) {
+            // Ignorera om tabell saknas
+        }
+
         $list = array_keys($set);
         sort($list, SORT_STRING);
         return $list;
@@ -344,6 +359,7 @@ final class PriceSyncService
         $avanzaPeriod = match ($range) {
             '1y'    => 'one_year',
             '3y'    => 'three_years',
+            '5y'    => 'five_years',
             default => 'three_months',
         };
 
@@ -512,7 +528,7 @@ final class PriceSyncService
         $symCol = $hasSym ? 'fa.price_symbol' : 'NULL AS price_symbol';
         $statusFilter = $hasStatus
             ? "fa.status <> 'DELISTED_FROZEN'"
-            : 'fa.is_active = 1';
+            : '(fa.is_active = 1 OR EXISTS (SELECT 1 FROM investment_transactions itx WHERE itx.family_id = fa.family_id AND itx.family_asset_id = fa.id AND itx.is_quarantined = 0))';
 
         $fundFilter = $hasSym
             ? "(fa.asset_type <> 'FUND' OR (ga.yahoo_symbol IS NOT NULL AND TRIM(ga.yahoo_symbol) <> '') OR (fa.price_symbol IS NOT NULL AND TRIM(fa.price_symbol) <> ''))"

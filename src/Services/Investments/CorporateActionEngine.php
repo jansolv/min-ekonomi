@@ -182,11 +182,12 @@ final class CorporateActionEngine
     public static function isExternalSecurityTransferEvent(string $code, string $rawTypeLower, string $absAmt): bool
     {
         $upper = strtoupper(trim($code));
-        if (DecimalMath::compare($absAmt, '0', 2) !== 0) {
-            return false;
-        }
+        // SECURITY_TRANSFER* ändrar aldrig cash_balance_sek — räkna alltid som flytt även om informativt belopp finns
         if (in_array($upper, ['SECURITY_TRANSFER', 'SECURITY_TRANSFER_IN', 'SECURITY_TRANSFER_OUT'], true)) {
             return true;
+        }
+        if (DecimalMath::compare($absAmt, '0', 2) !== 0) {
+            return false;
         }
         if ($upper !== 'SECURITY_QTY_ADJUST') {
             return false;
@@ -194,7 +195,7 @@ final class CorporateActionEngine
         if (preg_match('/(byte|split|omvandl|inl[oö]sen|emission|teckn|fusion|avknopp|sakutdeln|utdeln)/iu', $rawTypeLower) === 1) {
             return false;
         }
-        return preg_match('/(v[aä]rdepappersins[aä]ttn|v[aä]rdepappersuttag|flytt|[oö]verf[oö]r|inbokning|utbokning|transfer)/iu', $rawTypeLower) === 1;
+        return preg_match('/(v[aä]rdepappersins[aä]ttn|v[aä]rdepappersuttag|aktieins[aä]ttn|aktieuttag|fondins[aä]ttn|fonduttag|utskiftning|flytt\s+fr[aå]n\s+annat\s+pensionsbolag|flytt|[oö]verf[oö]r|inbokning|utbokning|transfer)/iu', $rawTypeLower) === 1;
     }
 
     public static function isCorporateActionSubName(?string $name): bool
@@ -1166,7 +1167,9 @@ final class CorporateActionEngine
                 $extCfTimeline,
                 $intCfTimeline,
                 $rootMap,
-                $secTransferEvents
+                $secTransferEvents,
+                $subCostByKey,
+                $exercisedSubCostPool
             );
         }
 
@@ -1508,6 +1511,8 @@ final class CorporateActionEngine
      * @param array<int, array<string, string>> $intCfTimeline
      * @param array<int, int> $rootMap
      * @param array<int, array<string, list<array<string, mixed>>>> $secTransferEvents
+     * @param array<string, array<int, string>> $subCostByKey
+     * @param array<string, string> $exercisedSubCostPool
      */
     private function writePerformanceSnapshots(
         int $familyId,
@@ -1520,7 +1525,9 @@ final class CorporateActionEngine
         array $extCfTimeline = [],
         array $intCfTimeline = [],
         array $rootMap = [],
-        array $secTransferEvents = []
+        array $secTransferEvents = [],
+        array $subCostByKey = [],
+        array $exercisedSubCostPool = []
     ): void {
         $today = ($snapshotDate !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', $snapshotDate) === 1)
             ? $snapshotDate
@@ -1638,6 +1645,31 @@ final class CorporateActionEngine
             );
             $marketVal = $unitSek !== null ? DecimalMath::mul($qty, $unitSek, 2) : $cost;
             $accountMarket[$aid] = DecimalMath::add($accountMarket[$aid] ?? '0.00', $marketVal, 2);
+        }
+
+        // Inkludera väntande teckningskapital (Teckning likvid -> leverans) så det inte skapar falskt fall/hopp
+        $pendingSubKeys = array_unique(array_merge(array_keys($subCostByKey), array_keys($exercisedSubCostPool)));
+        foreach ($pendingSubKeys as $pKey) {
+            $parts = explode(':', (string) $pKey, 2);
+            if (count($parts) !== 2 || !ctype_digit($parts[0])) {
+                continue;
+            }
+            $pAid = (int) $parts[0];
+            if (!isset($accountSummaries[$pAid])) {
+                continue;
+            }
+            $pendingVal = DecimalMath::normalize((string) ($exercisedSubCostPool[$pKey] ?? '0.000000'), 2);
+            if (!empty($subCostByKey[$pKey]) && is_array($subCostByKey[$pKey])) {
+                foreach ($subCostByKey[$pKey] as $sc) {
+                    if (DecimalMath::compare((string) $sc, '0', 6) > 0) {
+                        $pendingVal = DecimalMath::add($pendingVal, DecimalMath::round((string) $sc, 2), 2);
+                    }
+                }
+            }
+            if (DecimalMath::compare($pendingVal, '0', 2) > 0) {
+                $accountMarket[$pAid] = DecimalMath::add($accountMarket[$pAid] ?? '0.00', $pendingVal, 2);
+                $accountCost[$pAid] = DecimalMath::add($accountCost[$pAid] ?? '0.00', $pendingVal, 2);
+            }
         }
 
         $totalMarket = '0.00';

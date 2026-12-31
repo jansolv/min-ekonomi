@@ -767,6 +767,137 @@ $assert(
     'scripts/diagnose_graph_jumps.php existerar med strict_types=1 och webbspärr'
 );
 
+// ---------------------------------------------------------------------------
+// 8. Regressionskontroller v2.13.2: kvarvarande endagshopp för enskilda konton
+//    - Test A: Sälj av vinnare utan daily_prices (linjär interpolering, 0 dagshopp > 4 %)
+//    - Test B: Köp före framtida daily_prices (0 dagshopp > 4 % på köpdag & första kursdag)
+//    - Test C: Nyemission Teckning likvid -> leverans 10 dgr senare (0 % dyk & 0 % hopp)
+//    - Test D: 2:1-split med bakåtjusterade Yahoo daily_prices (0 % falskt hopp på splitdag)
+//    - Test E: SECURITY_TRANSFER_IN med informativt amount_sek, PriceSyncService 5y, diagnose --masked
+// ---------------------------------------------------------------------------
+$sPdo = createInMemoryBackfillDb();
+Database::setConnection($sPdo);
+
+$sPdo->exec("INSERT INTO families (id, name) VALUES (1, 'Spiktestfamiljen')");
+$sPdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@spik.se')");
+$sPdo->exec("INSERT INTO family_members (family_id, user_id, role) VALUES (1, 1, 'FAMILY_ADMIN')");
+$sPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, owner_user_id, is_active) VALUES
+    (70, 1, 'INVESTMENT', 'Avanza', 'Avanza 8575', '****8575', 1, 1)");
+$sPdo->exec("INSERT INTO global_assets (id, isin, ticker, yahoo_symbol, name, asset_type, currency, is_active) VALUES
+    (1, 'SE0000744195', 'OMXSPI', '^OMXSPI', 'OMX Stockholm PI', 'BENCHMARK', 'SEK', 1),
+    (20, 'SE0006000020', 'FUT', 'FUT.ST', 'Framtidskurs AB', 'STOCK', 'SEK', 1),
+    (21, 'SE0006000021', 'SPL', 'SPL.ST', 'Split AB', 'STOCK', 'SEK', 1)");
+$sPdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, parent_asset_id, isin, ticker, name, asset_type, currency, is_active, status) VALUES
+    (501, 1, NULL, NULL, 'SE0006000019', 'NOPX', 'Kurslös Vinnare', 'FUND', 'SEK', 1, 'ACTIVE'),
+    (502, 1, 20, NULL, 'SE0006000020', 'FUT', 'Framtidskurs AB', 'STOCK', 'SEK', 1, 'ACTIVE'),
+    (503, 1, NULL, NULL, 'SE0006000022', 'EMI', 'Emission AB', 'STOCK', 'SEK', 1, 'ACTIVE'),
+    (504, 1, 21, NULL, 'SE0006000021', 'SPL', 'Split AB', 'STOCK', 'SEK', 1, 'ACTIVE'),
+    (505, 1, 20, NULL, 'SE0006000025', 'TRNF', 'Flyttaktie', 'STOCK', 'SEK', 1, 'ACTIVE')");
+
+$sInsPrice = $sPdo->prepare('INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES (?, ?, ?, ?, ?)');
+$sInsPrice->execute([1, '2025-05-01', '1000.000000', 'SEK', 'YAHOO']);
+// Test B: FUT får sin första kurs först 2025-05-20 (70 kr efter köp @ 100 kr den 2025-05-05)
+$sInsPrice->execute([20, '2025-05-20', '70.000000', 'SEK', 'YAHOO']);
+$sInsPrice->execute([20, '2025-05-21', '70.000000', 'SEK', 'YAHOO']);
+// Test D: SPL har bakåtjusterade Yahoo-kurser (100 kr före & efter 2:1-split den 2025-05-10)
+$sInsPrice->execute([21, '2025-05-01', '100.000000', 'SEK', 'YAHOO']);
+$sInsPrice->execute([21, '2025-05-09', '100.000000', 'SEK', 'YAHOO']);
+$sInsPrice->execute([21, '2025-05-10', '100.000000', 'SEK', 'YAHOO']);
+$sInsPrice->execute([21, '2025-05-21', '100.000000', 'SEK', 'YAHOO']);
+
+$sInsTx = $sPdo->prepare(
+    'INSERT INTO investment_transactions
+        (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code,
+         quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate, currency, intra_day_seq, row_hash, is_quarantined)
+     VALUES (1, 70, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)'
+);
+$maxDailyAbsReturn = static function (PDO $pdo, int $aid): float {
+    $st = $pdo->prepare('SELECT snapshot_date, twr_index FROM investment_performance_snapshots WHERE family_id = 1 AND account_id = ? ORDER BY snapshot_date ASC');
+    $st->execute([$aid]);
+    $rows = $st->fetchAll() ?: [];
+    $max = 0.0;
+    for ($i = 1, $n = count($rows); $i < $n; $i++) {
+        $prev = (float) $rows[$i - 1]['twr_index'];
+        $cur = (float) $rows[$i]['twr_index'];
+        if ($prev > 0.0) {
+            $r = abs((($cur / $prev) - 1.0) * 100.0);
+            if ($r > $max) {
+                $max = $r;
+            }
+        }
+    }
+    return $max;
+};
+
+// Test A: Sälj av vinnare utan daily_prices (+40 % över 18 dagar -> ~2 %/dag, aldrig +40 % på en dag)
+$sInsTx->execute([null, '2025-05-01', 'Insättning', 'CASH_DEPOSIT', '0', null, '10000.00', '0', '0', '1', 'SEK', 1, 'sa1']);
+$sInsTx->execute([501, '2025-05-02', 'Köp', 'BUY', '100', '100.00', '-10000.00', '0', '0', '1', 'SEK', 2, 'sa2']);
+$sInsTx->execute([501, '2025-05-20', 'Sälj', 'SELL', '-100', '140.00', '14000.00', '0', '0', '1', 'SEK', 1, 'sa3']);
+(new SnapshotBackfillService($sPdo))->backfillForFamily(1, '2025-05-01', '2025-05-21', '3M');
+$maxA = $maxDailyAbsReturn($sPdo, 70);
+$lastA = (float) $sPdo->query("SELECT twr_index FROM investment_performance_snapshots WHERE family_id = 1 AND account_id = 70 AND snapshot_date = '2025-05-21'")->fetchColumn();
+$assert(
+    $maxA < 4.0 && abs($lastA - 140.0) < 0.2,
+    sprintf('v2.13.2 Test A: sälj utan daily_prices sprids jämnt (max dagshopp=%.2f%%, slut-TWR=%.2f)', $maxA, $lastA)
+);
+
+// Test B: Köp den 2025-05-05 @ 100 kr före första framtida daily_prices (2025-05-20 @ 70 kr)
+$sPdo->exec('DELETE FROM investment_transactions');
+$sPdo->exec('DELETE FROM investment_performance_snapshots');
+$sInsTx->execute([null, '2025-05-01', 'Insättning', 'CASH_DEPOSIT', '0', null, '10000.00', '0', '0', '1', 'SEK', 1, 'sb1']);
+$sInsTx->execute([502, '2025-05-05', 'Köp', 'BUY', '100', '100.00', '-10000.00', '0', '0', '1', 'SEK', 2, 'sb2']);
+(new SnapshotBackfillService($sPdo))->backfillForFamily(1, '2025-05-01', '2025-05-21', '3M');
+$maxB = $maxDailyAbsReturn($sPdo, 70);
+$lastB = (float) $sPdo->query("SELECT twr_index FROM investment_performance_snapshots WHERE family_id = 1 AND account_id = 70 AND snapshot_date = '2025-05-21'")->fetchColumn();
+$assert(
+    $maxB < 4.0 && abs($lastB - 70.0) < 0.2,
+    sprintf('v2.13.2 Test B: köp före framtida daily_prices ger inga vertikala hopp (max=%.2f%%, slut-TWR=%.2f)', $maxB, $lastB)
+);
+
+// Test C: Nyemission Teckning likvid (2025-05-03) -> leverans (2025-05-13)
+$sPdo->exec('DELETE FROM investment_transactions');
+$sPdo->exec('DELETE FROM investment_performance_snapshots');
+$sInsTx->execute([null, '2025-05-01', 'Insättning', 'CASH_DEPOSIT', '0', null, '20000.00', '0', '0', '1', 'SEK', 1, 'sc1']);
+$sInsTx->execute([503, '2025-05-03', 'Teckning likvid', 'SUBSCRIPTION_PAYMENT_CASH', '0', null, '-20000.00', '0', '0', '1', 'SEK', 1, 'sc2']);
+$sInsTx->execute([503, '2025-05-13', 'Inlägg nyemission', 'SUBSCRIPTION_DELIVERY_IN', '200', '0.00', '0.00', '0', '0', '1', 'SEK', 1, 'sc3']);
+(new SnapshotBackfillService($sPdo))->backfillForFamily(1, '2025-05-01', '2025-05-21', '3M');
+$maxC = $maxDailyAbsReturn($sPdo, 70);
+$assert(
+    $maxC < 0.01,
+    sprintf('v2.13.2 Test C: Teckning likvid + leverans 10 dagar senare ger 0,00%% dyk/hopp (max=%.4f%%)', $maxC)
+);
+
+// Test D: 2:1-split den 2025-05-10 med bakåtjusterad Yahoo-kursserie (100 kr före & efter)
+$sPdo->exec('DELETE FROM investment_transactions');
+$sPdo->exec('DELETE FROM investment_performance_snapshots');
+$sInsTx->execute([null, '2025-05-01', 'Insättning', 'CASH_DEPOSIT', '0', null, '20000.00', '0', '0', '1', 'SEK', 1, 'sd1']);
+$sInsTx->execute([504, '2025-05-01', 'Köp', 'BUY', '100', '200.00', '-20000.00', '0', '0', '1', 'SEK', 2, 'sd2']);
+$sInsTx->execute([504, '2025-05-10', 'Split', 'SPLIT', '100', '0.00', '0.00', '0', '0', '1', 'SEK', 1, 'sd3']);
+(new SnapshotBackfillService($sPdo))->backfillForFamily(1, '2025-05-01', '2025-05-21', '3M');
+$maxD = $maxDailyAbsReturn($sPdo, 70);
+$assert(
+    $maxD < 0.01,
+    sprintf('v2.13.2 Test D: 2:1-split med bakåtjusterade Yahoo-kurser ger 0,00%% falskt hopp (max=%.4f%%)', $maxD)
+);
+
+// Test E: SECURITY_TRANSFER_IN med informativt amount_sek != 0 + PriceSyncService 5y + diagnose --masked
+$sPdo->exec('DELETE FROM investment_transactions');
+$sPdo->exec('DELETE FROM investment_performance_snapshots');
+$sInsTx->execute([null, '2025-05-01', 'Insättning', 'CASH_DEPOSIT', '0', null, '10000.00', '0', '0', '1', 'SEK', 1, 'se1']);
+$sInsTx->execute([502, '2025-05-20', 'Köp', 'BUY', '100', '70.00', '-7000.00', '0', '0', '1', 'SEK', 2, 'se2']);
+$sInsTx->execute([502, '2025-05-21', 'Värdepappersinsättning', 'SECURITY_TRANSFER_IN', '50', '70.00', '3500.00', '0', '0', '1', 'SEK', 1, 'se3']);
+(new SnapshotBackfillService($sPdo))->backfillForFamily(1, '2025-05-19', '2025-05-21', '3M');
+$maxE = $maxDailyAbsReturn($sPdo, 70);
+$assert(
+    $maxE < 0.01
+    && CorporateActionEngine::isExternalSecurityTransferEvent('SECURITY_TRANSFER_IN', 'värdepappersinsättning', '3500.00') === true
+    && PriceSyncService::normalizeHistoryRange('5y') === '5y'
+    && SnapshotBackfillService::normalizeRange('5Y') === '5Y'
+    && str_contains($diagSrc, 'masked')
+    && str_contains($diagSrc, 'account-id'),
+    sprintf('v2.13.2 Test E: SECURITY_TRANSFER_IN med informativt belopp (max=%.4f%%), 5y-intervall & diagnose --masked/--account-id', $maxE)
+);
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);
 

@@ -7,8 +7,8 @@ declare(strict_types=1);
  *
  * Exempel:
  *   php scripts/diagnose_graph_jumps.php --family=1 --pension=only --threshold=4.0 --limit=10
- *   php scripts/diagnose_graph_jumps.php --family=1 --pension=exclude
- *   php scripts/diagnose_graph_jumps.php --family=1 --account=44 --limit=15
+ *   php scripts/diagnose_graph_jumps.php --family=1 --masked=8575 --threshold=4.0 --limit=15
+ *   php scripts/diagnose_graph_jumps.php --family=1 --account-id=44 --limit=15
  */
 
 if (!empty($_SERVER['REQUEST_METHOD']) || !empty($_SERVER['HTTP_HOST'])) {
@@ -24,12 +24,14 @@ use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use MinEkonomi\Services\Investments\CorporateActionEngine;
 use MinEkonomi\Services\Investments\PortfolioOverviewService;
 
-$opts = getopt('', ['family::', 'pension::', 'account::', 'user::', 'threshold::', 'limit::']);
+$opts = getopt('', ['family::', 'pension::', 'account::', 'account-id::', 'masked::', 'user::', 'threshold::', 'limit::']);
 $familyId = isset($opts['family']) && ctype_digit((string) $opts['family']) ? (int) $opts['family'] : 1;
 $pensionMode = AccountVisibilityService::normalizePensionMode((string) ($opts['pension'] ?? 'exclude'));
-$accountId = isset($opts['account']) && ctype_digit((string) $opts['account']) && (int) $opts['account'] > 0
-    ? (int) $opts['account']
+$rawAccountArg = $opts['account-id'] ?? $opts['account'] ?? null;
+$accountId = $rawAccountArg !== null && ctype_digit((string) $rawAccountArg) && (int) $rawAccountArg > 0
+    ? (int) $rawAccountArg
     : null;
+$maskedSuffix = isset($opts['masked']) ? trim((string) $opts['masked']) : '';
 $userId = isset($opts['user']) && ctype_digit((string) $opts['user']) && (int) $opts['user'] > 0
     ? (int) $opts['user']
     : null;
@@ -37,6 +39,20 @@ $threshold = isset($opts['threshold']) && is_numeric($opts['threshold']) ? max(0
 $limit = isset($opts['limit']) && ctype_digit((string) $opts['limit']) ? max(1, min(50, (int) $opts['limit'])) : 10;
 
 $pdo = Database::connection();
+
+if ($accountId === null && $maskedSuffix !== '') {
+    $mStmt = $pdo->prepare(
+        'SELECT id, account_category FROM accounts WHERE family_id = :fid AND account_number_masked LIKE :suf ORDER BY id ASC LIMIT 1'
+    );
+    $mStmt->execute([':fid' => $familyId, ':suf' => '%' . $maskedSuffix]);
+    $mRow = $mStmt->fetch();
+    if (is_array($mRow)) {
+        $accountId = (int) $mRow['id'];
+        if (strtoupper((string) ($mRow['account_category'] ?? '')) === 'PENSION' && $pensionMode === 'exclude') {
+            $pensionMode = 'include';
+        }
+    }
+}
 
 if ($userId === null) {
     $uStmt = $pdo->prepare(
@@ -178,15 +194,30 @@ if ($topJumps === []) {
 }
 
 $txStmt = $pdo->prepare(
-    "SELECT it.account_id, a.display_name AS account_name, fa.name AS asset_name, fa.ticker, fa.global_asset_id,
+    "SELECT it.transaction_date, it.account_id, a.display_name AS account_name, fa.name AS asset_name, fa.ticker, fa.global_asset_id,
             it.broker_type_raw, it.canonical_behavior_code, it.quantity, it.price_native,
             it.amount_sek, it.fx_rate, it.currency
      FROM investment_transactions it
      LEFT JOIN accounts a ON a.id = it.account_id
      LEFT JOIN family_assets fa ON fa.id = it.family_asset_id
-     WHERE it.family_id = ? AND it.is_quarantined = 0 AND it.transaction_date = ? AND it.account_id IN ({$ph})
-     ORDER BY it.account_id ASC, it.intra_day_seq ASC, it.id ASC"
+     WHERE it.family_id = ? AND it.is_quarantined = 0
+       AND it.transaction_date >= ? AND it.transaction_date <= ?
+       AND it.account_id IN ({$ph})
+     ORDER BY it.transaction_date ASC, it.account_id ASC, it.intra_day_seq ASC, it.id ASC"
 );
+
+// Förladda alla transaktioner & kurser för enkel per-innehav market_value_sek-diff (t-1 -> t)
+$allTxStmt = $pdo->prepare(
+    "SELECT it.account_id, it.family_asset_id, it.transaction_date, it.canonical_behavior_code,
+            it.quantity, it.amount_sek, it.fx_rate, it.currency,
+            fa.name AS asset_name, fa.ticker, fa.global_asset_id, fa.parent_asset_id, fa.status
+     FROM investment_transactions it
+     LEFT JOIN family_assets fa ON fa.id = it.family_asset_id
+     WHERE it.family_id = ? AND it.is_quarantined = 0 AND it.account_id IN ({$ph})
+     ORDER BY it.transaction_date ASC, it.intra_day_seq ASC, it.id ASC"
+);
+$allTxStmt->execute(array_merge([$familyId], $visibleIds));
+$allVisibleTxs = $allTxStmt->fetchAll() ?: [];
 
 $gidsStmt = $pdo->prepare(
     'SELECT DISTINCT global_asset_id, name, ticker, currency FROM family_assets WHERE family_id = :fid AND global_asset_id IS NOT NULL'
@@ -196,6 +227,85 @@ $globalMeta = [];
 foreach ($gidsStmt->fetchAll() ?: [] as $gm) {
     $globalMeta[(int) $gm['global_asset_id']] = $gm;
 }
+
+$computeHoldingsSnapshot = static function (string $asOfDate) use ($pdo, $allVisibleTxs): array {
+    $state = [];
+    foreach ($allVisibleTxs as $t) {
+        if ((string) $t['transaction_date'] > $asOfDate) {
+            break;
+        }
+        $aid = (int) ($t['family_asset_id'] ?? 0);
+        if ($aid <= 0) {
+            continue;
+        }
+        $rid = !empty($t['parent_asset_id']) ? (int) $t['parent_asset_id'] : $aid;
+        if (!isset($state[$rid])) {
+            $state[$rid] = [
+                'name'   => (string) ($t['asset_name'] ?? ('#' . $rid)),
+                'ticker' => (string) ($t['ticker'] ?? ''),
+                'gid'    => !empty($t['global_asset_id']) ? (int) $t['global_asset_id'] : null,
+                'status' => strtoupper((string) ($t['status'] ?? 'ACTIVE')),
+                'qty'    => '0.000000',
+                'cost'   => '0.00',
+            ];
+        }
+        $code = strtoupper((string) ($t['canonical_behavior_code'] ?? ''));
+        $qty = DecimalMath::normalize((string) ($t['quantity'] ?? '0'), 6);
+        $amt = DecimalMath::abs(DecimalMath::normalize((string) ($t['amount_sek'] ?? '0'), 2), 2);
+        if (in_array($code, ['BUY', 'TRADE_BUY', 'SECURITY_QTY_ADJUST', 'SECURITY_TRANSFER', 'SECURITY_TRANSFER_IN', 'SECURITY_TRANSFER_OUT', 'SPLIT', 'REVERSE_SPLIT', 'SPLIT_ISIN_CHANGE', 'INTERNAL_TRANSFER'], true)) {
+            $state[$rid]['qty'] = DecimalMath::add($state[$rid]['qty'], $qty, 6);
+            $state[$rid]['cost'] = DecimalMath::add($state[$rid]['cost'], $amt, 2);
+        } elseif (in_array($code, ['SELL', 'TRADE_SELL', 'REDEMPTION', 'REDEMPTION_EXPIRATION'], true)) {
+            $next = DecimalMath::sub($state[$rid]['qty'], DecimalMath::abs($qty, 6), 6);
+            $state[$rid]['qty'] = DecimalMath::compare($next, '0.000001', 6) > 0 ? $next : '0.000000';
+            if ($state[$rid]['qty'] === '0.000000') {
+                $state[$rid]['cost'] = '0.00';
+            }
+        }
+    }
+
+    $out = [];
+    foreach ($state as $rid => $st) {
+        if (DecimalMath::compare($st['qty'], '0.000001', 6) <= 0 || $st['status'] === 'DELISTED_FROZEN') {
+            continue;
+        }
+        $mv = $st['cost'];
+        $source = 'COST_BASIS';
+        if ($st['gid'] !== null) {
+            $ps = $pdo->prepare(
+                "SELECT close_price, currency, price_date FROM daily_prices WHERE global_asset_id = :gid AND price_date <= :dt AND (close_price + 0) > 0 ORDER BY price_date DESC LIMIT 1"
+            );
+            $ps->execute([':gid' => $st['gid'], ':dt' => $asOfDate]);
+            $pr = $ps->fetch();
+            if (is_array($pr)) {
+                $ccy = strtoupper((string) ($pr['currency'] ?? 'SEK'));
+                $fx = '1.000000';
+                if ($ccy !== 'SEK') {
+                    $fs = $pdo->prepare(
+                        "SELECT rate FROM fx_rates WHERE base_currency = :c AND quote_currency = 'SEK' AND rate_date <= :dt ORDER BY rate_date DESC LIMIT 1"
+                    );
+                    $fs->execute([':c' => $ccy, ':dt' => $asOfDate]);
+                    $fr = $fs->fetchColumn();
+                    if ($fr !== false && DecimalMath::compare((string) $fr, '0', 6) > 0) {
+                        $fx = DecimalMath::normalize((string) $fr, 6);
+                    }
+                }
+                $mv = DecimalMath::mul(DecimalMath::mul($st['qty'], (string) $pr['close_price'], 6), $fx, 2);
+                $source = 'DAILY_PRICE(' . $pr['price_date'] . ')';
+            } else {
+                $source = 'NO_PRIOR_DAILY_PRICE';
+            }
+        }
+        $out[$rid] = [
+            'name'   => $st['name'],
+            'ticker' => $st['ticker'],
+            'qty'    => $st['qty'],
+            'mv'     => $mv,
+            'source' => $source,
+        ];
+    }
+    return $out;
+};
 
 foreach ($topJumps as $idx => $j) {
     echo str_repeat('-', 96) . "\n";
@@ -223,13 +333,48 @@ foreach ($topJumps as $idx => $j) {
         $j['sec_count']
     );
 
-    $txStmt->execute(array_merge([$familyId, $j['date']], $visibleIds));
+    // Per-innehav market_value_sek-diff & värderingskälla (t-1 -> t)
+    $hPrev = $computeHoldingsSnapshot($j['prev_date']);
+    $hCur = $computeHoldingsSnapshot($j['date']);
+    $hKeys = array_unique(array_merge(array_keys($hPrev), array_keys($hCur)));
+    $hDiffs = [];
+    foreach ($hKeys as $hk) {
+        $pm = $hPrev[$hk]['mv'] ?? '0.00';
+        $cm = $hCur[$hk]['mv'] ?? '0.00';
+        $diff = DecimalMath::sub($cm, $pm, 2);
+        $psrc = $hPrev[$hk]['source'] ?? 'NONE';
+        $csrc = $hCur[$hk]['source'] ?? 'NONE';
+        if (abs((float) $diff) >= 1.0 || $psrc !== $csrc) {
+            $label = $hCur[$hk]['ticker'] ?? $hPrev[$hk]['ticker'] ?? '';
+            $name = $hCur[$hk]['name'] ?? $hPrev[$hk]['name'] ?? ('#' . $hk);
+            $hDiffs[] = sprintf(
+                '     ~ %s%s: %s -> %s kr (diff %s kr) [%s -> %s]',
+                $name,
+                $label !== '' ? " ({$label})" : '',
+                $pm,
+                $cm,
+                $diff,
+                $psrc,
+                $csrc
+            );
+        }
+    }
+    if ($hDiffs !== []) {
+        echo "   Innehavsdifferenser (t-1 -> t):\n" . implode("\n", $hDiffs) . "\n";
+    }
+
+    $winStart = date('Y-m-d', strtotime($j['date'] . ' -2 days'));
+    $winEnd = date('Y-m-d', strtotime($j['date'] . ' +2 days'));
+    $txStmt->execute(array_merge([$familyId, $winStart, $winEnd], $visibleIds));
     $dayTxs = $txStmt->fetchAll() ?: [];
     if ($dayTxs !== []) {
-        echo "   Transaktioner:\n";
+        echo "   Transaktioner (t ± 2 dagar: {$winStart}..{$winEnd}):\n";
         foreach ($dayTxs as $t) {
+            $mark = ((string) $t['transaction_date'] === $j['date']) ? ' [*]' : '';
             echo sprintf(
-                "     - [%s] %s | %s (%s) | qty=%s | px=%s | amt=%s SEK | fx=%s %s\n",
+                "     - %s%s [%s] %s | %s (%s) | qty=%s | px=%s | amt=%s SEK | fx=%s %s\n",
+                (string) $t['transaction_date'],
+                $mark,
                 (string) ($t['account_name'] ?? ('#' . $t['account_id'])),
                 (string) ($t['asset_name'] ?? '—'),
                 (string) $t['broker_type_raw'],
@@ -242,7 +387,7 @@ foreach ($topJumps as $idx => $j) {
             );
         }
     } else {
-        echo "   Transaktioner: (inga)\n";
+        echo "   Transaktioner (t ± 2 dagar): (inga)\n";
     }
 
     if ($globalMeta !== []) {
