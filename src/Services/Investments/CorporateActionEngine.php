@@ -300,6 +300,8 @@ final class CorporateActionEngine
      *   positions_by_account_asset: array<string, array<string, mixed>>,
      *   positions_by_root_asset: array<int, array<string, mixed>>,
      *   account_summaries: array<int, array<string, mixed>>,
+     *   account_cash_timeline: array<int, array<string, string>>,
+     *   account_yearly_value_creation: array<int, array<string, array<string, string>>>,
      *   tx_running_state: array<int, array<string, string>>,
      *   auto_linked_pairs: int
      * }
@@ -372,6 +374,8 @@ final class CorporateActionEngine
         $extCfTimeline = [];
         /** @var array<int, array<string, string>> $intCfTimeline */
         $intCfTimeline = [];
+        /** @var array<int, array<string, array<string, string>>> $yearlyVcByAccount */
+        $yearlyVcByAccount = [];
 
         $adjustSubQty = static function (array &$bucket, string $k, int $aid, string $delta) : void {
             $cur = (string) ($bucket[$k][$aid] ?? '0.000000');
@@ -487,6 +491,12 @@ final class CorporateActionEngine
             $absFee = DecimalMath::abs($feeSek, 2);
             $absTax = DecimalMath::abs($taxSek, 2);
             $txRealized = '0.00';
+
+            $prevReal = (string) $accountSummaries[$accountId]['realized_pnl_sek'];
+            $prevDiv = (string) $accountSummaries[$accountId]['dividends_sek'];
+            $prevInt = (string) $accountSummaries[$accountId]['interest_sek'];
+            $prevOther = (string) $accountSummaries[$accountId]['other_sek'];
+            $prevTax = (string) $accountSummaries[$accountId]['tax_fees_sek'];
 
             switch ($code) {
                 case 'IGNORE_INFO_ROW':
@@ -979,6 +989,36 @@ final class CorporateActionEngine
 
             $txDateForCash = (string) ($tx['transaction_date'] ?? '');
             if ($txDateForCash !== '') {
+                $txYr = substr($txDateForCash, 0, 4);
+                if (preg_match('/^\d{4}$/', $txYr) === 1) {
+                    $dReal = DecimalMath::sub((string) $accountSummaries[$accountId]['realized_pnl_sek'], $prevReal, 2);
+                    $dDiv = DecimalMath::sub((string) $accountSummaries[$accountId]['dividends_sek'], $prevDiv, 2);
+                    $dInt = DecimalMath::sub((string) $accountSummaries[$accountId]['interest_sek'], $prevInt, 2);
+                    $dOther = DecimalMath::sub((string) $accountSummaries[$accountId]['other_sek'], $prevOther, 2);
+                    $dIntOther = DecimalMath::add($dInt, $dOther, 2);
+                    $dTax = DecimalMath::sub((string) $accountSummaries[$accountId]['tax_fees_sek'], $prevTax, 2);
+
+                    if (
+                        DecimalMath::compare($dReal, '0', 2) !== 0
+                        || DecimalMath::compare($dDiv, '0', 2) !== 0
+                        || DecimalMath::compare($dIntOther, '0', 2) !== 0
+                        || DecimalMath::compare($dTax, '0', 2) !== 0
+                    ) {
+                        if (!isset($yearlyVcByAccount[$accountId][$txYr])) {
+                            $yearlyVcByAccount[$accountId][$txYr] = [
+                                'realized'       => '0.00',
+                                'dividends'      => '0.00',
+                                'interest_other' => '0.00',
+                                'tax_costs'      => '0.00',
+                            ];
+                        }
+                        $yearlyVcByAccount[$accountId][$txYr]['realized'] = DecimalMath::add($yearlyVcByAccount[$accountId][$txYr]['realized'], $dReal, 2);
+                        $yearlyVcByAccount[$accountId][$txYr]['dividends'] = DecimalMath::add($yearlyVcByAccount[$accountId][$txYr]['dividends'], $dDiv, 2);
+                        $yearlyVcByAccount[$accountId][$txYr]['interest_other'] = DecimalMath::add($yearlyVcByAccount[$accountId][$txYr]['interest_other'], $dIntOther, 2);
+                        $yearlyVcByAccount[$accountId][$txYr]['tax_costs'] = DecimalMath::add($yearlyVcByAccount[$accountId][$txYr]['tax_costs'], $dTax, 2);
+                    }
+                }
+
                 $cashTimeline[$accountId][$txDateForCash] = (string) $accountSummaries[$accountId]['cash_balance_sek'];
                 if (in_array($code, ['CASH_DEPOSIT', 'CASH_WITHDRAWAL'], true)) {
                     $extCfTimeline[$accountId][$txDateForCash] = DecimalMath::add(
@@ -1059,12 +1099,13 @@ final class CorporateActionEngine
         }
 
         return [
-            'positions_by_account_asset' => $accAssetState,
-            'positions_by_root_asset'    => $positionsByRoot,
-            'account_summaries'          => $accountSummaries,
-            'account_cash_timeline'      => $cashTimeline,
-            'tx_running_state'           => $txRunningState,
-            'auto_linked_pairs'          => $autoLinkedPairs,
+            'positions_by_account_asset'    => $accAssetState,
+            'positions_by_root_asset'       => $positionsByRoot,
+            'account_summaries'             => $accountSummaries,
+            'account_cash_timeline'         => $cashTimeline,
+            'account_yearly_value_creation' => $yearlyVcByAccount,
+            'tx_running_state'              => $txRunningState,
+            'auto_linked_pairs'             => $autoLinkedPairs,
         ];
     }
 

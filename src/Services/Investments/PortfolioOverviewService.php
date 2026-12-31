@@ -669,10 +669,66 @@ final class PortfolioOverviewService
 
             $latestValMap = $this->loadLatestValuationsByAsset($familyId, $assetIds);
             $range52wMap = $this->loadRange52wByGlobalAsset($globalIds);
+            $comparePrices = $this->loadGlobalPricesAsOf($effectiveCompareDate);
+            $compareFx = $this->loadFxRatesAsOf($effectiveCompareDate);
 
             foreach ($holdings as &$hEnrich) {
                 $aid = (int) $hEnrich['id'];
                 $gid = !empty($hEnrich['global_asset_id']) ? (int) $hEnrich['global_asset_id'] : null;
+                $isActiveHolding = ((string) ($hEnrich['status'] ?? '')) === 'ACTIVE';
+                $isFrozenHolding = ((string) ($hEnrich['status'] ?? '')) === 'DELISTED_FROZEN';
+                $assetCcy = strtoupper(trim((string) ($hEnrich['currency'] ?? 'SEK')));
+                $priceCcy = strtoupper(trim((string) ($hEnrich['price_currency'] ?? $assetCcy)));
+                $fxRateToSek = $assetCcy === 'SEK'
+                    ? '1.000000'
+                    : DecimalMath::normalize((string) ($hEnrich['fx_rate_to_sek'] ?? ($latestFx[$assetCcy] ?? '1.000000')), 6);
+                if (DecimalMath::compare($fxRateToSek, '0', 6) <= 0) {
+                    $fxRateToSek = '1.000000';
+                }
+                $priceFx = $priceCcy === 'SEK'
+                    ? '1.000000'
+                    : DecimalMath::normalize((string) ($hEnrich['fx_rate_to_sek'] ?? ($latestFx[$priceCcy] ?? $fxRateToSek)), 6);
+                if (DecimalMath::compare($priceFx, '0', 6) <= 0) {
+                    $priceFx = $fxRateToSek;
+                }
+
+                $avgCostSek = DecimalMath::normalize((string) ($hEnrich['avg_cost_sek'] ?? '0.00'), 2);
+                $gavNative = '0.00';
+                if ($isActiveHolding && DecimalMath::compare($avgCostSek, '0', 2) > 0) {
+                    $gavNative = $assetCcy === 'SEK'
+                        ? $avgCostSek
+                        : DecimalMath::div($avgCostSek, $priceFx, 2);
+                }
+
+                $jmfChangePct = null;
+                $jmfChangeSek = null;
+                if (!$isFrozenHolding && $gid !== null && isset($comparePrices[$gid]) && $hEnrich['current_price_sek'] !== null) {
+                    $cmpRow = $comparePrices[$gid];
+                    $cmpClose = DecimalMath::normalize((string) $cmpRow['close_price'], 6);
+                    $cmpCcy = strtoupper(trim((string) ($cmpRow['currency'] ?? $assetCcy)));
+                    $cmpFx = $cmpCcy === 'SEK' ? '1.000000' : ($compareFx[$cmpCcy] ?? ($latestFx[$cmpCcy] ?? '1.000000'));
+                    $cmpPriceSek = DecimalMath::mul($cmpClose, $cmpFx, 6);
+                    $curPriceSek = DecimalMath::normalize((string) $hEnrich['current_price_sek'], 6);
+                    if (DecimalMath::compare($cmpPriceSek, '0', 6) > 0) {
+                        $diffPerShare = DecimalMath::sub($curPriceSek, $cmpPriceSek, 6);
+                        $jmfChangePct = DecimalMath::percent($diffPerShare, $cmpPriceSek, 2);
+                        if ($isActiveHolding && DecimalMath::compare((string) $hEnrich['quantity'], CorporateActionEngine::DUST_THRESHOLD, 6) > 0) {
+                            $jmfChangeSek = DecimalMath::mul($diffPerShare, (string) $hEnrich['quantity'], 2);
+                        }
+                    }
+                }
+
+                $hEnrich['price_native'] = $hEnrich['current_price_native'];
+                $hEnrich['fx_rate_to_sek'] = $priceFx;
+                $hEnrich['gav_native'] = $gavNative;
+                $hEnrich['gav_sek'] = $avgCostSek;
+                $hEnrich['portfolio_weight_pct'] = $hEnrich['weight_pct'];
+                $hEnrich['unrealized_sek'] = $hEnrich['unrealized_pnl_sek'];
+                $hEnrich['unrealized_pct'] = $hEnrich['unrealized_pnl_pct'];
+                $hEnrich['realized_sek'] = $hEnrich['realized_pnl_sek'];
+                $hEnrich['jmf_change_pct'] = $jmfChangePct;
+                $hEnrich['jmf_change_sek'] = $jmfChangeSek;
+
                 $rawVal = $latestValMap[$aid] ?? null;
                 if ($rawVal !== null) {
                     $rawVal['zone'] = self::deriveValuationZone(
@@ -789,6 +845,26 @@ final class PortfolioOverviewService
             ['id' => 'ALL', 'label' => 'Allt', 'compare_date' => $minHistoryDate],
         ];
 
+        $allocation = $this->buildAllocationBreakdown($rootAgg, $totalMarket, $totalCash);
+        $valueCreation = $this->buildValueCreationSummary(
+            $totalRealized,
+            $totalUnrealized,
+            $totalDividends,
+            $scopedInterest,
+            $scopedOther,
+            $scopedTaxFees
+        );
+        $yearlyVcRaw = is_array($calc['account_yearly_value_creation'] ?? null)
+            ? $calc['account_yearly_value_creation']
+            : [];
+        $valueCreationByYear = $this->buildValueCreationByYear(
+            $yearlyVcRaw,
+            array_keys($accStats),
+            $accountId,
+            $totalUnrealized,
+            $effectiveValueDate
+        );
+
         return [
             'kpis' => [
                 'total_market_value_sek'      => $totalMarket,
@@ -831,6 +907,9 @@ final class PortfolioOverviewService
             'accounts_matrix'        => $accountsMatrix,
             'accounts_matrix_totals' => $accountsMatrixTotals,
             'holdings'               => $holdings,
+            'allocation'             => $allocation,
+            'value_creation'         => $valueCreation,
+            'value_creation_by_year' => $valueCreationByYear,
             'performance_series'     => $perfSeries,
             'recent_news'            => $this->loadRecentNews($familyId, 6, array_keys($hiddenAssetIds)),
         ];
@@ -1112,7 +1191,10 @@ final class PortfolioOverviewService
             'cost_basis_sek'       => '0.00',
             'avg_cost_sek'         => '0.000000',
             'current_price_native' => $pricing['price_native'],
+            'price_native'         => $pricing['price_native'],
             'current_price_sek'    => $pricing['price_sek'],
+            'price_currency'       => $pricing['price_currency'] ?? (string) $asset['currency'],
+            'fx_rate_to_sek'       => $pricing['fx_rate'] ?? '1.000000',
             'price_date'           => $pricing['price_date'],
             'price_source'         => $pricing['price_source'],
             'rsi_14'               => $dp['rsi_14'] ?? null,
@@ -1163,7 +1245,7 @@ final class PortfolioOverviewService
      * @param array<int, array{close_price: string, currency: string, price_date: string, source: string}> $latestPrices
      * @param array<string, string> $latestFx
      * @param array<string, mixed>|null $snapRow
-     * @return array{market_value_sek: string, price_native: ?string, price_sek: ?string, price_date: ?string, price_source: ?string}
+     * @return array{market_value_sek: string, price_native: ?string, price_sek: ?string, price_date: ?string, price_source: ?string, fx_rate: string, price_currency: string}
      */
     private function resolveMarketValuation(
         array $asset,
@@ -1174,6 +1256,7 @@ final class PortfolioOverviewService
         ?array $snapRow
     ): array {
         $status = strtoupper((string) ($asset['status'] ?? 'ACTIVE'));
+        $assetCcy = strtoupper((string) ($asset['currency'] ?? 'SEK'));
         if ($status === 'DELISTED_FROZEN') {
             return [
                 'market_value_sek' => '0.00',
@@ -1181,11 +1264,12 @@ final class PortfolioOverviewService
                 'price_sek'        => null,
                 'price_date'       => null,
                 'price_source'     => 'DELISTED_FROZEN',
+                'fx_rate'          => '1.000000',
+                'price_currency'   => $assetCcy,
             ];
         }
 
         $globalId = $asset['global_asset_id'] !== null ? (int) $asset['global_asset_id'] : null;
-        $assetCcy = strtoupper((string) ($asset['currency'] ?? 'SEK'));
         $isActive = $status !== 'INDIRECT_HOLDING' && DecimalMath::compare($qty, CorporateActionEngine::DUST_THRESHOLD, 6) > 0;
 
         $dailyPrice = ($globalId !== null && isset($latestPrices[$globalId]) && DecimalMath::compare((string) $latestPrices[$globalId]['close_price'], '0', 6) > 0)
@@ -1206,6 +1290,8 @@ final class PortfolioOverviewService
                 'price_sek'        => $priceSek,
                 'price_date'       => $dailyPrice['price_date'],
                 'price_source'     => $dailyPrice['source'],
+                'fx_rate'          => DecimalMath::normalize($fx, 6),
+                'price_currency'   => $pCcy,
             ];
         }
 
@@ -1214,7 +1300,12 @@ final class PortfolioOverviewService
             $snapMkt = DecimalMath::normalize((string) ($snapRow['market_value_sek'] ?? '0'), 2);
             $snapQty = DecimalMath::normalize((string) ($snapRow['quantity'] ?? '0'), 6);
             $priceNative = DecimalMath::normalize((string) ($snapRow['market_price_native'] ?? '0'), 6);
-            $fx = DecimalMath::normalize((string) ($snapRow['fx_rate'] ?? '1.000000'), 6);
+            $fx = $assetCcy === 'SEK'
+                ? '1.000000'
+                : DecimalMath::normalize((string) ($snapRow['fx_rate'] ?? ($latestFx[$assetCcy] ?? '1.000000')), 6);
+            if (DecimalMath::compare($fx, '0', 6) <= 0) {
+                $fx = $assetCcy === 'SEK' ? '1.000000' : ($latestFx[$assetCcy] ?? '1.000000');
+            }
 
             if (DecimalMath::compare($snapMkt, '0', 2) > 0) {
                 $unitPriceSek = DecimalMath::compare($snapQty, '0', 6) > 0
@@ -1228,12 +1319,23 @@ final class PortfolioOverviewService
                         : DecimalMath::mul($qty, $unitPriceSek, 2);
                 }
 
+                $resolvedNative = $priceSek;
+                if ($assetCcy !== 'SEK') {
+                    if (DecimalMath::compare($priceNative, '0', 6) > 0) {
+                        $resolvedNative = DecimalMath::round($priceNative, 2);
+                    } elseif ($priceSek !== null && DecimalMath::compare($fx, '0', 6) > 0) {
+                        $resolvedNative = DecimalMath::div($unitPriceSek, $fx, 2);
+                    }
+                }
+
                 return [
                     'market_value_sek' => $mkt,
-                    'price_native'     => $priceSek,
+                    'price_native'     => $resolvedNative,
                     'price_sek'        => $priceSek,
                     'price_date'       => $snapDate !== '' ? $snapDate : null,
                     'price_source'     => 'AVANZA_POSITION',
+                    'fx_rate'          => DecimalMath::normalize($fx, 6),
+                    'price_currency'   => $assetCcy,
                 ];
             }
 
@@ -1246,6 +1348,8 @@ final class PortfolioOverviewService
                     'price_sek'        => $priceSek,
                     'price_date'       => $snapDate !== '' ? $snapDate : null,
                     'price_source'     => 'AVANZA_SNAPSHOT',
+                    'fx_rate'          => DecimalMath::normalize($fx, 6),
+                    'price_currency'   => $assetCcy,
                 ];
             }
         }
@@ -1263,16 +1367,21 @@ final class PortfolioOverviewService
                 'price_sek'        => $priceSek,
                 'price_date'       => $dailyPrice['price_date'],
                 'price_source'     => $dailyPrice['source'],
+                'fx_rate'          => DecimalMath::normalize($fx, 6),
+                'price_currency'   => $pCcy,
             ];
         }
 
         // 4. Fallback till anskaffningsvärde (t.ex. liten fondrest utan kurs/marknadsvärde)
+        $fallbackFx = $assetCcy === 'SEK' ? '1.000000' : ($latestFx[$assetCcy] ?? '1.000000');
         return [
             'market_value_sek' => $isActive ? $costBasisSek : '0.00',
             'price_native'     => null,
             'price_sek'        => null,
             'price_date'       => null,
             'price_source'     => null,
+            'fx_rate'          => DecimalMath::normalize($fallbackFx, 6),
+            'price_currency'   => $assetCcy,
         ];
     }
 
@@ -1480,6 +1589,347 @@ final class PortfolioOverviewService
             }
         }
         return $map;
+    }
+
+    /**
+     * Hämtar senaste positiva kurs per globalt värdepapper t.o.m. angivet datum (0 N+1, 1 :param).
+     *
+     * @return array<int, array{close_price: string, currency: string, price_date: string}>
+     */
+    private function loadGlobalPricesAsOf(string $asOfDate): array
+    {
+        if (!CorporateActionEngine::hasTable($this->pdo, 'daily_prices')) {
+            return [];
+        }
+        $stmt = $this->pdo->prepare(
+            "SELECT dp.global_asset_id, dp.close_price, dp.currency, dp.price_date
+             FROM daily_prices dp
+             INNER JOIN (
+                 SELECT global_asset_id, MAX(price_date) AS max_date
+                 FROM daily_prices
+                 WHERE (close_price + 0) > 0
+                   AND price_date <= :as_of
+                 GROUP BY global_asset_id
+             ) latest ON latest.global_asset_id = dp.global_asset_id AND latest.max_date = dp.price_date
+             WHERE (dp.close_price + 0) > 0
+             ORDER BY dp.id DESC"
+        );
+        $stmt->execute([':as_of' => $asOfDate]);
+        $map = [];
+        foreach ($stmt->fetchAll() ?: [] as $r) {
+            $gid = (int) $r['global_asset_id'];
+            $price = DecimalMath::normalize((string) $r['close_price'], 6);
+            if (!isset($map[$gid]) && DecimalMath::compare($price, '0', 6) > 0) {
+                $map[$gid] = [
+                    'close_price' => $price,
+                    'currency'    => strtoupper((string) ($r['currency'] ?? 'SEK')),
+                    'price_date'  => (string) $r['price_date'],
+                ];
+            }
+        }
+        return $map;
+    }
+
+    /**
+     * Hämtar senaste FX-kurser mot SEK t.o.m. angivet datum (1 :param).
+     *
+     * @return array<string, string>
+     */
+    private function loadFxRatesAsOf(string $asOfDate): array
+    {
+        if (!CorporateActionEngine::hasTable($this->pdo, 'fx_rates')) {
+            return ['SEK' => '1.000000'];
+        }
+        $stmt = $this->pdo->prepare(
+            "SELECT fr.base_currency, fr.rate
+             FROM fx_rates fr
+             INNER JOIN (
+                 SELECT base_currency, MAX(rate_date) AS max_date
+                 FROM fx_rates
+                 WHERE quote_currency = 'SEK'
+                   AND rate_date <= :as_of
+                 GROUP BY base_currency
+             ) latest ON latest.base_currency = fr.base_currency AND latest.max_date = fr.rate_date
+             WHERE fr.quote_currency = 'SEK'"
+        );
+        $stmt->execute([':as_of' => $asOfDate]);
+        $map = ['SEK' => '1.000000'];
+        foreach ($stmt->fetchAll() ?: [] as $r) {
+            $map[strtoupper((string) $r['base_currency'])] = DecimalMath::normalize((string) $r['rate'], 6);
+        }
+        return $map;
+    }
+
+    /**
+     * Bygger Okalen-kompatibel portföljallokering (topp 7 + Övriga innehav + valfri Kassa & Likviditet).
+     *
+     * @param array<int, array<string, mixed>> $rootAgg
+     * @return array<string, mixed>
+     */
+    private function buildAllocationBreakdown(array $rootAgg, string $totalMarketSek, string $totalCashSek): array
+    {
+        $activeSlices = [];
+        foreach ($rootAgg as $h) {
+            if (($h['status'] ?? '') !== 'ACTIVE') {
+                continue;
+            }
+            $val = DecimalMath::normalize((string) ($h['market_value_sek'] ?? '0.00'), 2);
+            if (DecimalMath::compare($val, '0', 2) <= 0) {
+                continue;
+            }
+            $ticker = trim((string) ($h['ticker'] ?? ''));
+            $name = trim((string) ($h['name'] ?? ''));
+            $activeSlices[] = [
+                'family_asset_id' => (int) $h['id'],
+                'label'           => $name,
+                'ticker'          => $ticker !== '' ? $ticker : mb_substr($name, 0, 10, 'UTF-8'),
+                'value_sek'       => $val,
+                'is_cash'         => false,
+            ];
+        }
+
+        usort($activeSlices, static function (array $a, array $b): int {
+            $cmp = DecimalMath::compare((string) $b['value_sek'], (string) $a['value_sek'], 2);
+            return $cmp !== 0 ? $cmp : strcasecmp((string) $a['label'], (string) $b['label']);
+        });
+
+        $grouped = $activeSlices;
+        if (count($activeSlices) > 8) {
+            $grouped = array_slice($activeSlices, 0, 7);
+            $tailSum = '0.00';
+            foreach (array_slice($activeSlices, 7) as $tItem) {
+                $tailSum = DecimalMath::add($tailSum, (string) $tItem['value_sek'], 2);
+            }
+            if (DecimalMath::compare($tailSum, '0', 2) > 0) {
+                $grouped[] = [
+                    'family_asset_id' => null,
+                    'label'           => 'Övriga innehav',
+                    'ticker'          => 'Övriga',
+                    'value_sek'       => $tailSum,
+                    'is_cash'         => false,
+                ];
+            }
+        }
+
+        $portSum = DecimalMath::normalize($totalMarketSek, 2);
+        $positiveCash = DecimalMath::compare($totalCashSek, '0', 2) > 0
+            ? DecimalMath::normalize($totalCashSek, 2)
+            : '0.00';
+        $totalWithCash = DecimalMath::add($portSum, $positiveCash, 2);
+
+        $holdingsOnly = [];
+        foreach ($grouped as $sl) {
+            $pct = DecimalMath::percent((string) $sl['value_sek'], $portSum, 1) ?? '0.0';
+            $holdingsOnly[] = [
+                'family_asset_id' => $sl['family_asset_id'],
+                'label'           => $sl['label'],
+                'ticker'          => $sl['ticker'],
+                'value_sek'       => $sl['value_sek'],
+                'weight_pct'      => $pct,
+                'is_cash'         => false,
+            ];
+        }
+
+        $withCash = [];
+        foreach ($grouped as $sl) {
+            $pct = DecimalMath::percent((string) $sl['value_sek'], $totalWithCash, 1) ?? '0.0';
+            $withCash[] = [
+                'family_asset_id' => $sl['family_asset_id'],
+                'label'           => $sl['label'],
+                'ticker'          => $sl['ticker'],
+                'value_sek'       => $sl['value_sek'],
+                'weight_pct'      => $pct,
+                'is_cash'         => false,
+            ];
+        }
+        if (DecimalMath::compare($positiveCash, '0', 2) > 0) {
+            $cashPct = DecimalMath::percent($positiveCash, $totalWithCash, 1) ?? '0.0';
+            $withCash[] = [
+                'family_asset_id' => null,
+                'label'           => 'Kassa & Likviditet',
+                'ticker'          => 'Kassa',
+                'value_sek'       => $positiveCash,
+                'weight_pct'      => $cashPct,
+                'is_cash'         => true,
+            ];
+        }
+
+        return [
+            'total_portfolio_value_sek' => $totalWithCash,
+            'portfolio_value_sek'       => $portSum,
+            'cash_total_sek'            => $positiveCash,
+            'with_cash'                 => $withCash,
+            'holdings_only'             => $holdingsOnly,
+        ];
+    }
+
+    /**
+     * Bygger sammanfattning av totalt värdeskapande (5 komponenter, deterministisk bcmath-summa).
+     *
+     * @return array<string, mixed>
+     */
+    private function buildValueCreationSummary(
+        string $realizedSek,
+        string $unrealizedSek,
+        string $dividendsSek,
+        string $interestSek,
+        string $otherSek,
+        string $taxCostsSek
+    ): array {
+        $realized = DecimalMath::normalize($realizedSek, 2);
+        $unrealized = DecimalMath::normalize($unrealizedSek, 2);
+        $dividends = DecimalMath::normalize($dividendsSek, 2);
+        $interestOther = DecimalMath::add($interestSek, $otherSek, 2);
+        $taxCosts = DecimalMath::normalize($taxCostsSek, 2);
+
+        $total = DecimalMath::add($realized, $unrealized, 2);
+        $total = DecimalMath::add($total, $dividends, 2);
+        $total = DecimalMath::add($total, $interestOther, 2);
+        $total = DecimalMath::add($total, $taxCosts, 2);
+
+        return [
+            'items' => [
+                [
+                    'key'         => 'realized',
+                    'label'       => 'Realiserat resultat',
+                    'short_label' => 'Realiserat',
+                    'value_sek'   => $realized,
+                ],
+                [
+                    'key'         => 'unrealized',
+                    'label'       => 'Orealiserat resultat',
+                    'short_label' => 'Orealiserat',
+                    'value_sek'   => $unrealized,
+                ],
+                [
+                    'key'         => 'dividends',
+                    'label'       => 'Utdelning',
+                    'short_label' => 'Utdelning',
+                    'value_sek'   => $dividends,
+                ],
+                [
+                    'key'         => 'interest_other',
+                    'label'       => 'Ränta & Övrigt',
+                    'short_label' => 'Ränta & Övrigt',
+                    'value_sek'   => $interestOther,
+                ],
+                [
+                    'key'         => 'tax_costs',
+                    'label'       => 'Skatt & Kostnader',
+                    'short_label' => 'Skatt & Kostn.',
+                    'value_sek'   => $taxCosts,
+                ],
+            ],
+            'realized_sek'       => $realized,
+            'unrealized_sek'     => $unrealized,
+            'dividends_sek'      => $dividends,
+            'interest_other_sek' => $interestOther,
+            'tax_costs_sek'      => $taxCosts,
+            'total_sek'          => $total,
+        ];
+    }
+
+    /**
+     * Aggregerar årsvis värdeskapande från CorporateActionEngine över synliga konton i aktuellt filter.
+     *
+     * @param array<int, array<string, array<string, string>>> $yearlyByAccount
+     * @param list<int> $visibleAccountIds
+     * @return array<string, mixed>
+     */
+    private function buildValueCreationByYear(
+        array $yearlyByAccount,
+        array $visibleAccountIds,
+        ?int $scopedAccountId,
+        string $totalUnrealizedSek,
+        string $effectiveValueDate
+    ): array {
+        $yearMap = [];
+        $ensureYear = static function (string $yr) use (&$yearMap): void {
+            if (!isset($yearMap[$yr])) {
+                $yearMap[$yr] = [
+                    'realized'       => '0.00',
+                    'unrealized'     => '0.00',
+                    'dividends'      => '0.00',
+                    'interest_other' => '0.00',
+                    'tax_costs'      => '0.00',
+                ];
+            }
+        };
+
+        foreach ($visibleAccountIds as $aid) {
+            if ($scopedAccountId !== null && $scopedAccountId > 0 && $aid !== $scopedAccountId) {
+                continue;
+            }
+            $accYears = $yearlyByAccount[$aid] ?? [];
+            if (!is_array($accYears)) {
+                continue;
+            }
+            foreach ($accYears as $yr => $vals) {
+                $yrStr = (string) $yr;
+                if (preg_match('/^\d{4}$/', $yrStr) !== 1) {
+                    continue;
+                }
+                $ensureYear($yrStr);
+                $yearMap[$yrStr]['realized'] = DecimalMath::add($yearMap[$yrStr]['realized'], (string) ($vals['realized'] ?? '0.00'), 2);
+                $yearMap[$yrStr]['dividends'] = DecimalMath::add($yearMap[$yrStr]['dividends'], (string) ($vals['dividends'] ?? '0.00'), 2);
+                $yearMap[$yrStr]['interest_other'] = DecimalMath::add($yearMap[$yrStr]['interest_other'], (string) ($vals['interest_other'] ?? '0.00'), 2);
+                $yearMap[$yrStr]['tax_costs'] = DecimalMath::add($yearMap[$yrStr]['tax_costs'], (string) ($vals['tax_costs'] ?? '0.00'), 2);
+            }
+        }
+
+        $valYear = substr($effectiveValueDate, 0, 4);
+        if (preg_match('/^\d{4}$/', $valYear) !== 1) {
+            $valYear = date('Y');
+        }
+        $unrealizedNorm = DecimalMath::normalize($totalUnrealizedSek, 2);
+        if ($yearMap !== [] || DecimalMath::compare($unrealizedNorm, '0', 2) !== 0) {
+            $ensureYear($valYear);
+            $yearMap[$valYear]['unrealized'] = $unrealizedNorm;
+        }
+
+        ksort($yearMap, SORT_STRING);
+
+        $years = [];
+        $realizedArr = [];
+        $unrealizedArr = [];
+        $dividendsArr = [];
+        $interestOtherArr = [];
+        $taxCostsArr = [];
+        $sumReal = '0.00';
+        $sumUnreal = '0.00';
+        $sumDiv = '0.00';
+        $sumIntOther = '0.00';
+        $sumTax = '0.00';
+
+        foreach ($yearMap as $yr => $vals) {
+            $years[] = (string) $yr;
+            $realizedArr[] = (float) $vals['realized'];
+            $unrealizedArr[] = (float) $vals['unrealized'];
+            $dividendsArr[] = (float) $vals['dividends'];
+            $interestOtherArr[] = (float) $vals['interest_other'];
+            $taxCostsArr[] = (float) $vals['tax_costs'];
+            $sumReal = DecimalMath::add($sumReal, $vals['realized'], 2);
+            $sumUnreal = DecimalMath::add($sumUnreal, $vals['unrealized'], 2);
+            $sumDiv = DecimalMath::add($sumDiv, $vals['dividends'], 2);
+            $sumIntOther = DecimalMath::add($sumIntOther, $vals['interest_other'], 2);
+            $sumTax = DecimalMath::add($sumTax, $vals['tax_costs'], 2);
+        }
+
+        return [
+            'years'          => $years,
+            'realized'       => $realizedArr,
+            'unrealized'     => $unrealizedArr,
+            'dividends'      => $dividendsArr,
+            'interest_other' => $interestOtherArr,
+            'tax_costs'      => $taxCostsArr,
+            'totals'         => [
+                'realized_sek'       => $sumReal,
+                'unrealized_sek'     => $sumUnreal,
+                'dividends_sek'      => $sumDiv,
+                'interest_other_sek' => $sumIntOther,
+                'tax_costs_sek'      => $sumTax,
+            ],
+        ];
     }
 
     /**

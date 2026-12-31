@@ -848,6 +848,123 @@ foreach ($p212Files as $pf) {
 }
 $assert($p212Strict && $p212Dups === [], 'CorporateActionEngine, PortfolioOverviewService och overview.php har declare(strict_types=1) och 0 dubbla :param');
 
+// =============================================================================
+// 9. Del 2 av Okalen-layout (v2.13.0): 10-kolumners innehav, lokal valuta/GAV,
+//    JMF-kolumn, Portföljallokering & Totalt värdeskapande (Totalt / Per år)
+// =============================================================================
+$fxHoldGid = 9050;
+$pdo->exec("DELETE FROM daily_prices WHERE global_asset_id = {$fxHoldGid}");
+$pdo->exec("DELETE FROM fx_rates WHERE base_currency = 'EUR'");
+$pdo->exec("INSERT INTO global_assets (id, isin, ticker, name, asset_type, currency, exchange) VALUES ({$fxHoldGid}, 'IE00TEST0001', 'EUTEST', 'Euro Tech ETF', 'ETF', 'EUR', 'XETR')");
+$pdo->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate, source) VALUES ('EUR', 'SEK', '2026-11-15', '10.000000', 'TEST')");
+$pdo->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate, source) VALUES ('EUR', 'SEK', '2026-12-15', '11.000000', 'TEST')");
+$pdo->exec("INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES ({$fxHoldGid}, '2026-11-15', '100.000000', 'EUR', 'TEST')");
+$pdo->exec("INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES ({$fxHoldGid}, '2026-12-15', '110.000000', 'EUR', 'TEST')");
+$pdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active) VALUES (950, 1, {$fxHoldGid}, 'IE00TEST0001', 'EUTEST', 'Euro Tech ETF', 'ETF', 'EUR', 1)");
+$pdo->exec("INSERT INTO investment_transactions (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code, quantity, price_native, amount_sek, fx_rate, currency, intra_day_seq, row_hash, is_quarantined)
+    VALUES (1, 30, 950, '2026-11-10', 'Köp', 'BUY', '10.000000', '100.000000', '-11000.00', '11.000000', 'EUR', 1, 'hash_eutest_buy_v213', 0)");
+$pdo->exec("INSERT INTO investment_transactions (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code, quantity, price_native, amount_sek, fx_rate, currency, intra_day_seq, row_hash, is_quarantined)
+    VALUES (1, 30, 950, '2026-12-01', 'Utdelning', 'DIVIDEND', '10.000000', '5.000000', '550.00', '11.000000', 'SEK', 1, 'hash_eutest_div_v213', 0)");
+
+$v213Ov = $overviewSvc->getOverview(1, 30, false, 'ACTIVE', 1, 'exclude', null, 'ALL', null, null, '2026-11-15', '2026-12-15');
+$euRow = null;
+foreach ($v213Ov['holdings'] as $hh) {
+    if (($hh['isin'] ?? '') === 'IE00TEST0001') {
+        $euRow = $hh;
+        break;
+    }
+}
+$assert(
+    is_array($euRow)
+    && $euRow['price_native'] === '110.00'
+    && $euRow['currency'] === 'EUR'
+    && $euRow['fx_rate_to_sek'] === '11.000000'
+    && $euRow['gav_sek'] === '1100.00'
+    && $euRow['gav_native'] === '100.00'
+    && $euRow['dividends_sek'] === '550.00'
+    && $euRow['jmf_change_pct'] === '21.00'
+    && $euRow['jmf_change_sek'] === '2100.00'
+    && array_key_exists('realized_sek', $euRow)
+    && array_key_exists('unrealized_sek', $euRow)
+    && array_key_exists('portfolio_weight_pct', $euRow),
+    'v2.13.0 holding-rad berikas med lokal kurs, FX (11,00), lokal GAV (100,00 EUR), utdelning (550,00 kr) och JMF (+21,00 % / +2 100,00 kr)'
+);
+
+$alloc213 = $v213Ov['allocation'] ?? [];
+$allocHoldSum = 0.0;
+foreach ($alloc213['holdings_only'] ?? [] as $sl) {
+    $allocHoldSum += (float) ($sl['weight_pct'] ?? 0);
+}
+$allocWithCashSum = 0.0;
+$hasCashSlice = false;
+foreach ($alloc213['with_cash'] ?? [] as $sl) {
+    $allocWithCashSum += (float) ($sl['weight_pct'] ?? 0);
+    if (!empty($sl['is_cash'])) {
+        $hasCashSlice = true;
+    }
+}
+$assert(
+    isset($alloc213['with_cash'], $alloc213['holdings_only'])
+    && count($alloc213['holdings_only']) >= 1
+    && abs($allocHoldSum - 100.0) <= 0.5
+    && abs($allocWithCashSum - 100.0) <= 0.5
+    && ((float) ($alloc213['cash_total_sek'] ?? 0) <= 0 || $hasCashSlice),
+    'v2.13.0 allocation (with_cash & holdings_only) summerar till ~100 %'
+);
+
+$vc213 = $v213Ov['value_creation'] ?? [];
+$vcItems = $vc213['items'] ?? [];
+$vcSumCheck = '0.00';
+$vcLabels = [];
+foreach ($vcItems as $vi) {
+    $vcSumCheck = \MinEkonomi\Core\DecimalMath::add($vcSumCheck, (string) ($vi['value_sek'] ?? '0.00'), 2);
+    $vcLabels[] = (string) ($vi['label'] ?? '');
+}
+$assert(
+    count($vcItems) === 5
+    && $vcSumCheck === ($vc213['total_sek'] ?? '')
+    && !in_array('Skatt & Bolagskostnader', $vcLabels, true)
+    && in_array('Skatt & Kostnader', $vcLabels, true),
+    'v2.13.0 value_creation har 5 komponenter, exakt bcmath-summa == total_sek och använder "Skatt & Kostnader"'
+);
+
+$vcy213 = $v213Ov['value_creation_by_year'] ?? [];
+$vcyDivSum = array_sum($vcy213['dividends'] ?? []);
+$vcyUnrealSum = array_sum($vcy213['unrealized'] ?? []);
+$assert(
+    in_array('2026', $vcy213['years'] ?? [], true)
+    && abs($vcyDivSum - (float) ($vc213['dividends_sek'] ?? 0)) < 0.01
+    && abs($vcyUnrealSum - (float) ($vc213['unrealized_sek'] ?? 0)) < 0.01,
+    'v2.13.0 value_creation_by_year matchar exakt totala utdelningar och orealiserat resultat'
+);
+
+// Statiska kontroller av investments.js & charts.js för Del 2
+$chartsJsSrc = (string) file_get_contents(dirname(__DIR__) . '/public/assets/js/charts.js');
+$assert(
+    str_contains($chartsJsSrc, 'renderPortfolioAllocationChart')
+    && str_contains($chartsJsSrc, 'renderValueCreationChart')
+    && !preg_match('/^\s*(import|export)\s/m', $chartsJsSrc)
+    && stripos($chartsJsSrc, 'bolagskostnader') === false
+    && stripos($chartsJsSrc, 'substansvärde') === false,
+    'charts.js exporterar renderPortfolioAllocationChart & renderValueCreationChart utan ES-moduler, Bolagskostnader eller Substansvärde'
+);
+$assert(
+    str_contains($invJsSrc, '1V / 1M / RSI')
+    && str_contains($invJsSrc, "sortTh('Tillgång'")
+    && str_contains($invJsSrc, "sortTh('JMF'")
+    && str_contains($invJsSrc, "sortTh('Utdeln.'")
+    && str_contains($invJsSrc, "sortTh('Real.'")
+    && str_contains($invJsSrc, "sortTh('Oreal.'")
+    && str_contains($invJsSrc, 'data-holdings-view="cards"')
+    && str_contains($invJsSrc, 'Portföljallokering')
+    && str_contains($invJsSrc, 'Inkl. kassa')
+    && str_contains($invJsSrc, 'Endast innehav')
+    && str_contains($invJsSrc, 'Totalt värdeskapande')
+    && str_contains($invJsSrc, 'Per år')
+    && stripos($invJsSrc, 'substansvärde') === false,
+    'investments.js innehåller Okalens 10-kolumners innehavstabell, Mobilkort/Tabell-växlare och bottendiagrammen Portföljallokering & Totalt värdeskapande'
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.4: {$passed} godkända, {$failed} misslyckade.\n";

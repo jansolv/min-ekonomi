@@ -565,6 +565,324 @@ window.MinEkonomiCharts = (() => {
     });
   }
 
+  const DONUT_PALETTE = [
+    '#0F766E',
+    '#0EA5E9',
+    '#1D4ED8',
+    '#6366F1',
+    '#8B5CF6',
+    '#14B8A6',
+    '#F59E0B',
+    '#0D9488',
+    '#64748B',
+    '#94A3B8',
+  ];
+
+  function formatCompactKr(value, showSign = false) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return '0 kr';
+    const abs = Math.abs(num);
+    const sign = num < 0 ? '\u2212' : (showSign && num > 0 ? '+' : '');
+    if (abs >= 1_000_000) {
+      return `${sign}${formatNumber(abs / 1_000_000, 2)} Mkr`;
+    }
+    if (abs >= 10_000) {
+      return `${sign}${formatNumber(abs / 1000, 0)} tkr`;
+    }
+    if (abs >= 1000) {
+      return `${sign}${formatNumber(abs / 1000, 1)} tkr`;
+    }
+    return `${sign}${formatNumber(abs, 0)} kr`;
+  }
+
+  function formatSekChart(value, decimals = 0, showSign = false) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return '0 kr';
+    const sign = num < 0 ? '\u2212' : (showSign && num > 0 ? '+' : '');
+    return `${sign}${formatNumber(Math.abs(num), decimals)} kr`;
+  }
+
+  /**
+   * Portföljallokering — ApexCharts donut med vit etikettext i skivor >= 4,5 %
+   * och centrerat totalvärde (Totalt värde / Innehavsvärde).
+   */
+  function renderPortfolioAllocationChart(el, slices, options = {}) {
+    if (!el || typeof window.ApexCharts === 'undefined') return null;
+    const chartKey = options.chartKey || 'inv_allocation';
+    const includeCash = options.includeCash !== false;
+    destroyKey(chartKey);
+
+    const clean = (Array.isArray(slices) ? slices : []).filter((s) => Number(s?.value_sek ?? 0) > 0);
+    if (clean.length === 0) {
+      el.innerHTML = '<div class="flex h-full min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Inga positiva innehav att visa i allokeringsgrafen.</div>';
+      return null;
+    }
+
+    const labels = clean.map((s) => String(s.label || s.ticker || ''));
+    const tickers = clean.map((s) => String(s.ticker || s.label || ''));
+    const series = clean.map((s) => Number(Number(s.value_sek).toFixed(2)));
+    const colors = clean.map((s, idx) => (s.is_cash ? '#CBD5E1' : DONUT_PALETTE[idx % DONUT_PALETTE.length]));
+    const totalSum = series.reduce((acc, v) => acc + v, 0);
+
+    return mount(chartKey, el, {
+      chart: {
+        type: 'donut',
+        height: 330,
+        width: '100%',
+        fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+        toolbar: { show: false },
+        animations: { enabled: true, speed: 280 },
+      },
+      labels,
+      series,
+      colors,
+      stroke: { width: 2, colors: ['#FFFFFF'] },
+      plotOptions: {
+        pie: {
+          donut: {
+            size: '56%',
+            labels: {
+              show: true,
+              name: {
+                show: true,
+                fontSize: '11px',
+                fontWeight: 500,
+                color: '#64748B',
+                offsetY: -6,
+              },
+              value: {
+                show: true,
+                fontSize: '16px',
+                fontWeight: 700,
+                color: '#0F172A',
+                offsetY: 4,
+                formatter: (val) => formatCompactKr(val, false),
+              },
+              total: {
+                show: true,
+                showAlways: true,
+                label: includeCash ? 'Totalt värde' : 'Innehavsvärde',
+                fontSize: '11px',
+                fontWeight: 500,
+                color: '#64748B',
+                formatter: () => formatCompactKr(totalSum, false),
+              },
+            },
+          },
+        },
+      },
+      dataLabels: {
+        enabled: true,
+        style: { fontSize: '10.5px', fontWeight: 700, colors: ['#FFFFFF'] },
+        dropShadow: { enabled: true, top: 1, left: 0, blur: 2, color: '#0F172A', opacity: 0.35 },
+        formatter: (val, opts) => {
+          if (val < 4.5) return '';
+          const t = tickers[opts.seriesIndex] || '';
+          const pct = `${formatNumber(val, 1)} %`;
+          return t && t.length <= 10 ? [t, pct] : pct;
+        },
+      },
+      legend: {
+        position: 'bottom',
+        horizontalAlign: 'center',
+        fontSize: '11.5px',
+        labels: { colors: '#334155' },
+        markers: { width: 9, height: 9, radius: 9 },
+        itemMargin: { horizontal: 8, vertical: 3 },
+      },
+      tooltip: {
+        theme: 'light',
+        y: {
+          formatter: (val) => {
+            const pct = totalSum > 0 ? (Number(val) / totalSum) * 100 : 0;
+            return `${formatSekChart(val, 0, false)} (${formatNumber(pct, 1)} %)`;
+          },
+        },
+      },
+      responsive: [
+        {
+          breakpoint: 640,
+          options: {
+            chart: { height: 300 },
+            legend: { fontSize: '10.5px', itemMargin: { horizontal: 6, vertical: 2 } },
+          },
+        },
+      ],
+    });
+  }
+
+  /**
+   * Totalt värdeskapande — 'total' (5 distribuerade staplar) eller 'yearly' (staplad per kalenderår).
+   */
+  function renderValueCreationChart(el, payload, mode = 'total', options = {}) {
+    if (!el || typeof window.ApexCharts === 'undefined') return null;
+    const chartKey = options.chartKey || 'inv_value_creation';
+    destroyKey(chartKey);
+
+    if (!payload) {
+      el.innerHTML = '<div class="flex h-full min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen data för värdeskapande ännu.</div>';
+      return null;
+    }
+
+    if (mode === 'total') {
+      const items = Array.isArray(payload.items) ? payload.items : [];
+      if (items.length === 0) {
+        el.innerHTML = '<div class="flex h-full min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen data för värdeskapande ännu.</div>';
+        return null;
+      }
+
+      const shortLabels = items.map((it) => String(it.short_label || it.label || ''));
+      const fullLabels = items.map((it) => String(it.label || it.short_label || ''));
+      const values = items.map((it) => Number(Number(it.value_sek || 0).toFixed(2)));
+      const colors = values.map((v) => (v >= 0 ? '#059669' : '#E11D48'));
+
+      return mount(chartKey, el, {
+        chart: {
+          type: 'bar',
+          height: 330,
+          width: '100%',
+          fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+          toolbar: { show: false },
+          animations: { enabled: true, speed: 280 },
+        },
+        series: [{ name: 'Bidrag (SEK)', data: values }],
+        colors,
+        plotOptions: {
+          bar: {
+            distributed: true,
+            horizontal: false,
+            columnWidth: '58%',
+            borderRadius: 4,
+            dataLabels: { position: 'top' },
+          },
+        },
+        dataLabels: {
+          enabled: true,
+          offsetY: -18,
+          style: { fontSize: '10.5px', fontWeight: 600, colors: ['#334155'] },
+          formatter: (val) => formatCompactKr(val, true),
+        },
+        grid: {
+          borderColor: '#F1F5F9',
+          xaxis: { lines: { show: false } },
+          yaxis: { lines: { show: true } },
+        },
+        xaxis: {
+          categories: shortLabels,
+          axisBorder: { show: false },
+          axisTicks: { show: false },
+          labels: {
+            style: { colors: '#475569', fontSize: '11px', fontWeight: 500 },
+            trim: false,
+          },
+        },
+        yaxis: {
+          labels: {
+            style: { colors: '#64748B', fontSize: '11px' },
+            formatter: (val) => `${formatNumber(val / 1000, 0)} tkr`,
+          },
+        },
+        legend: { show: false },
+        tooltip: {
+          theme: 'light',
+          x: {
+            formatter: (_, opts) => fullLabels[opts?.dataPointIndex] || '',
+          },
+          y: {
+            formatter: (val) => formatSekChart(val, 0, true),
+          },
+        },
+        responsive: [
+          {
+            breakpoint: 640,
+            options: {
+              chart: { height: 295 },
+              plotOptions: { bar: { columnWidth: '62%' } },
+              dataLabels: { style: { fontSize: '9.5px' } },
+              xaxis: { labels: { style: { fontSize: '10px' }, rotate: -20 } },
+            },
+          },
+        ],
+      });
+    }
+
+    const years = Array.isArray(payload.years) ? payload.years : [];
+    if (years.length === 0) {
+      el.innerHTML = '<div class="flex h-full min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen årsvis historik att visa ännu.</div>';
+      return null;
+    }
+
+    return mount(chartKey, el, {
+      chart: {
+        type: 'bar',
+        stacked: true,
+        height: 330,
+        width: '100%',
+        fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+        toolbar: { show: false },
+        animations: { enabled: true, speed: 280 },
+      },
+      series: [
+        { name: 'Realiserat resultat', data: payload.realized || [] },
+        { name: 'Orealiserat resultat', data: payload.unrealized || [] },
+        { name: 'Utdelning', data: payload.dividends || [] },
+        { name: 'Ränta & Övrigt', data: payload.interest_other || [] },
+        { name: 'Skatt & Kostnader', data: payload.tax_costs || [] },
+      ],
+      colors: ['#0F766E', '#1D4ED8', '#10B981', '#64748B', '#E11D48'],
+      plotOptions: {
+        bar: {
+          horizontal: false,
+          columnWidth: '52%',
+          borderRadius: 3,
+        },
+      },
+      dataLabels: { enabled: false },
+      grid: {
+        borderColor: '#F1F5F9',
+        xaxis: { lines: { show: false } },
+        yaxis: { lines: { show: true } },
+      },
+      xaxis: {
+        categories: years,
+        axisBorder: { show: false },
+        axisTicks: { show: false },
+        labels: { style: { colors: '#64748B', fontSize: '11px' } },
+      },
+      yaxis: {
+        labels: {
+          style: { colors: '#64748B', fontSize: '11px' },
+          formatter: (val) => `${formatNumber(val / 1000, 0)} tkr`,
+        },
+      },
+      legend: {
+        position: 'top',
+        horizontalAlign: 'left',
+        fontSize: '11.5px',
+        labels: { colors: '#334155' },
+        markers: { width: 9, height: 9, radius: 9 },
+        itemMargin: { horizontal: 8, vertical: 4 },
+      },
+      tooltip: {
+        theme: 'light',
+        shared: true,
+        intersect: false,
+        y: {
+          formatter: (val) => formatSekChart(val, 0, true),
+        },
+      },
+      responsive: [
+        {
+          breakpoint: 640,
+          options: {
+            chart: { height: 295 },
+            legend: { position: 'bottom', horizontalAlign: 'left', fontSize: '10.5px' },
+          },
+        },
+      ],
+    });
+  }
+
   return {
     PALETTE,
     formatNumber,
@@ -576,5 +894,7 @@ window.MinEkonomiCharts = (() => {
     renderAiUsageChart,
     renderAiChart,
     renderAssetDetailChart,
+    renderPortfolioAllocationChart,
+    renderValueCreationChart,
   };
 })();
