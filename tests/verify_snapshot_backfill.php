@@ -641,6 +641,132 @@ $assert(
     'PriceSyncService::backfillHistoryForAsset() defaults to range=1y (Yahoo) and timePeriod=one_year (Avanza)'
 );
 
+// ---------------------------------------------------------------------------
+// 7. Regressionskontroller v2.13.1: TWR-kassaflödesjustering, INTERNAL_TRANSFER
+//    in till Endast pension, SECURITY_TRANSFER_IN, utländskt TRADE_BUY utan FX-rad
+//    och aktivt innehav som saknar daily_prices en enskild dag
+// ---------------------------------------------------------------------------
+$tPdo = createInMemoryBackfillDb();
+Database::setConnection($tPdo);
+
+$tPdo->exec("INSERT INTO families (id, name) VALUES (1, 'TWR-testfamiljen')");
+$tPdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@twr.se')");
+$tPdo->exec("INSERT INTO family_members (family_id, user_id, role) VALUES (1, 1, 'FAMILY_ADMIN')");
+$tPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, owner_user_id, is_active) VALUES
+    (60, 1, 'INVESTMENT', 'Avanza', 'Vanligt ISK', '****0060', 1, 1),
+    (61, 1, 'PENSION', 'Avanza', 'Tjänstepension 1', '****0061', 1, 1),
+    (62, 1, 'PENSION', 'Avanza', 'Tjänstepension 2', '****0062', 1, 1)");
+$tPdo->exec("INSERT INTO global_assets (id, isin, ticker, yahoo_symbol, name, asset_type, currency, is_active) VALUES
+    (1, 'SE0000744195', 'OMXSPI', '^OMXSPI', 'OMX Stockholm PI', 'BENCHMARK', 'SEK', 1),
+    (10, 'SE0005000010', 'SE1', 'SE1.ST', 'Svensk Fond', 'FUND', 'SEK', 1),
+    (11, 'IE0005000011', 'EU1', 'EU1.DE', 'Euro ETF', 'ETF', 'EUR', 1),
+    (12, 'US0005000012', 'US1', 'US1', 'Dollar Aktie', 'STOCK', 'USD', 1)");
+$tPdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, parent_asset_id, isin, ticker, name, asset_type, currency, is_active, status) VALUES
+    (401, 1, 10, NULL, 'SE0005000010', 'SE1', 'Svensk Fond', 'FUND', 'SEK', 1, 'ACTIVE'),
+    (402, 1, 11, NULL, 'IE0005000011', 'EU1', 'Euro ETF', 'ETF', 'EUR', 1, 'ACTIVE'),
+    (403, 1, 12, NULL, 'US0005000012', 'US1', 'Dollar Aktie', 'STOCK', 'USD', 1, 'ACTIVE')");
+
+$tInsPrice = $tPdo->prepare('INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES (?, ?, ?, ?, ?)');
+$tInsPrice->execute([1, '2026-10-01', '1000.000000', 'SEK', 'YAHOO']);
+$tInsPrice->execute([1, '2026-10-10', '1000.000000', 'SEK', 'YAHOO']);
+// SE1 startar på 100 kr, stiger till 130 kr den 2026-10-02 (+30 %), saknar kurs 2026-10-04, fortsatt 130 kr
+$tInsPrice->execute([10, '2026-10-01', '100.000000', 'SEK', 'YAHOO']);
+$tInsPrice->execute([10, '2026-10-02', '130.000000', 'SEK', 'YAHOO']);
+$tInsPrice->execute([10, '2026-10-03', '130.000000', 'SEK', 'YAHOO']);
+// Avsiktlig lucka 2026-10-04 -> ska falla tillbaka på 130.00 kr (aldrig 0.00 kr!)
+$tInsPrice->execute([10, '2026-10-05', '130.000000', 'SEK', 'YAHOO']);
+// EU1: 100 EUR (FX 11.00 i fx_rates)
+$tInsPrice->execute([11, '2026-10-01', '100.000000', 'EUR', 'YAHOO']);
+$tInsPrice->execute([11, '2026-10-06', '100.000000', 'EUR', 'YAHOO']);
+// US1: 50 USD (AVSIKTLIGT ingen rad i fx_rates — måste falla tillbaka på transaktionens fx_rate = 10.50!)
+$tInsPrice->execute([12, '2026-10-07', '50.000000', 'USD', 'YAHOO']);
+
+$tPdo->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate, source) VALUES ('EUR', 'SEK', '2026-10-01', '11.000000', 'YAHOO_FX')");
+
+$tInsTx = $tPdo->prepare(
+    'INSERT INTO investment_transactions
+        (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code,
+         quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate, currency, intra_day_seq, row_hash, is_quarantined)
+     VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)'
+);
+// 2026-10-01: Start på ISK (60) + Pension 1 (61) + Pension 2 (62)
+$tInsTx->execute([60, null, '2026-10-01', 'Insättning', 'CASH_DEPOSIT', '0', null, '100000.00', '0', '0', '1', 'SEK', 1, 't1']);
+$tInsTx->execute([61, null, '2026-10-01', 'Insättning', 'CASH_DEPOSIT', '0', null, '10000.00', '0', '0', '1', 'SEK', 1, 't2']);
+$tInsTx->execute([61, 401, '2026-10-01', 'Köp', 'BUY', '100', '100.00', '-10000.00', '0', '0', '1', 'SEK', 2, 't3']);
+$tInsTx->execute([62, null, '2026-10-01', 'Insättning', 'CASH_DEPOSIT', '0', null, '5000.00', '0', '0', '1', 'SEK', 1, 't4']);
+$tInsTx->execute([62, 401, '2026-10-01', 'Köp', 'BUY', '50', '100.00', '-5000.00', '0', '0', '1', 'SEK', 2, 't5']);
+// 2026-10-03: INTERNAL_TRANSFER +50 000 kr från ISK (60) -> Pension 1 (61) + köp av SE1 @ 130 kr (tidigare gav NULL twr_index ett dyk!)
+$tInsTx->execute([60, null, '2026-10-03', 'Överföring', 'INTERNAL_TRANSFER', '0', null, '-50000.00', '0', '0', '1', 'SEK', 1, 't6']);
+$tInsTx->execute([61, null, '2026-10-03', 'Överföring', 'INTERNAL_TRANSFER', '0', null, '50000.00', '0', '0', '1', 'SEK', 1, 't7']);
+$tInsTx->execute([61, 401, '2026-10-03', 'Köp', 'BUY', '384.615385', '130.00', '-50000.00', '0', '0', '1', 'SEK', 2, 't8']);
+// 2026-10-05: SECURITY_TRANSFER_IN (Värdepappersinsättning utan kassaben, 200 st SE1 @ 130 kr = 26 000 kr)
+$tInsTx->execute([62, 401, '2026-10-05', 'Värdepappersinsättning', 'SECURITY_QTY_ADJUST', '200', '130.00', '0.00', '0', '0', '1', 'SEK', 1, 't9']);
+// 2026-10-06: Köp av EUR-ETF med primitivkod TRADE_BUY (10 st @ 100 EUR, FX 11.00 = -11 000 kr)
+$tInsTx->execute([61, null, '2026-10-06', 'Insättning', 'CASH_DEPOSIT', '0', null, '11000.00', '0', '0', '1', 'SEK', 1, 't10']);
+$tInsTx->execute([61, 402, '2026-10-06', 'Köp', 'TRADE_BUY', '10', '100.00', '-11000.00', '0', '0', '11.000000', 'EUR', 2, 't11']);
+// 2026-10-07: Köp av USD-aktie utan fx_rates-rad (10 st @ 50 USD, tx fx_rate = 10.50 -> -5 250 kr)
+$tInsTx->execute([61, null, '2026-10-07', 'Insättning', 'CASH_DEPOSIT', '0', null, '5250.00', '0', '0', '1', 'SEK', 1, 't12']);
+$tInsTx->execute([61, 403, '2026-10-07', 'Köp', 'TRADE_BUY', '10', '50.00', '-5250.00', '0', '0', '10.500000', 'USD', 2, 't13']);
+
+(new SnapshotBackfillService($tPdo))->backfillForFamily(1, '2026-10-01', '2026-10-08', '3M');
+$tOv = new PortfolioOverviewService($tPdo);
+$pOnly = $tOv->getOverview(1, null, false, null, 1, 'only', null, 'ALL');
+$pSeries = $pOnly['performance_series']['full_series'] ?? [];
+$pLabels = $pSeries['labels'] ?? [];
+$pPct = $pSeries['portfolio_pct'] ?? [];
+$pctByDate = array_combine($pLabels, $pPct);
+
+// Dag 2 (2026-10-02): SE1 stiger 100 -> 130 kr = +30.00 %
+$assert(
+    isset($pctByDate['2026-10-02']) && abs((float) $pctByDate['2026-10-02'] - 30.0) < 0.05,
+    'Endast pension visar +30.00 % på 2026-10-02 (got ' . ($pctByDate['2026-10-02'] ?? 'null') . ' %)'
+);
+// Test 1: INTERNAL_TRANSFER +50 000 kr in till Pension + köp den 2026-10-03 ger 0.00 % konstgjord spik
+$assert(
+    isset($pctByDate['2026-10-03']) && abs((float) $pctByDate['2026-10-03'] - 30.0) < 0.05,
+    'INTERNAL_TRANSFER (+50 000 kr från ISK till Pension) + köp ger 0.00 % spik i Endast pension (kvar på ' . ($pctByDate['2026-10-03'] ?? 'null') . ' %)'
+);
+// Test 4: Lucka i daily_prices 2026-10-04 ger 0.00 % dipp (aldrig 0 kr)
+$assert(
+    isset($pctByDate['2026-10-04']) && abs((float) $pctByDate['2026-10-04'] - 30.0) < 0.05,
+    'Saknad daily_prices en enskild dag (2026-10-04) behåller föregående kurs utan 0 kr-dipp (' . ($pctByDate['2026-10-04'] ?? 'null') . ' %)'
+);
+// Test 2: Värdepappersinsättning utan kassaben (2026-10-05) ger 0.00 % spik
+$assert(
+    isset($pctByDate['2026-10-05']) && abs((float) $pctByDate['2026-10-05'] - 30.0) < 0.05,
+    'Värdepappersinsättning utan kassaben (2026-10-05) justeras i CF_t med 0.00 % spik (' . ($pctByDate['2026-10-05'] ?? 'null') . ' %)'
+);
+// Test 3a: Köp av EUR-ETF med TRADE_BUY + fx_rates (2026-10-06) ger 0.00 % nedgång
+$assert(
+    isset($pctByDate['2026-10-06']) && abs((float) $pctByDate['2026-10-06'] - 30.0) < 0.05,
+    'Utländskt köp EUR (TRADE_BUY + fx_rates) ger 0.00 % konstgjord nedgång (' . ($pctByDate['2026-10-06'] ?? 'null') . ' %)'
+);
+// Test 3b: Köp av USD-aktie utan fx_rates-rad (2026-10-07) använder transaktionens fx_rate = 10.50 -> 0.00 % nedgång
+$assert(
+    isset($pctByDate['2026-10-07']) && abs((float) $pctByDate['2026-10-07'] - 30.0) < 0.05,
+    'Utländskt köp USD utan fx_rates-rad faller tillbaka på transaktionens fx_rate (0.00 % nedgång, got ' . ($pctByDate['2026-10-07'] ?? 'null') . ' %)'
+);
+// Kontrollera även familjetotalen (exclude): INTERNAL_TRANSFER -50 000 kr från ISK -> Pension ger 0.00 % dipp i exkl. pension!
+$pExcl = $tOv->getOverview(1, null, false, null, 1, 'exclude', null, 'ALL');
+$exPct = array_combine(
+    $pExcl['performance_series']['full_series']['labels'] ?? [],
+    $pExcl['performance_series']['full_series']['portfolio_pct'] ?? []
+);
+$assert(
+    isset($exPct['2026-10-03']) && abs((float) $exPct['2026-10-03']) < 0.05,
+    'Familjetotal (exkl. pension) justerar INTERNAL_TRANSFER ut till Pension med 0.00 % dipp (' . ($exPct['2026-10-03'] ?? 'null') . ' %)'
+);
+
+$diagScriptPath = dirname(__DIR__) . '/scripts/diagnose_graph_jumps.php';
+$diagSrc = (string) file_get_contents($diagScriptPath);
+$assert(
+    is_file($diagScriptPath)
+    && str_contains($diagSrc, "\$_SERVER['REQUEST_METHOD']")
+    && str_contains($diagSrc, "\$_SERVER['HTTP_HOST']")
+    && str_contains($diagSrc, 'declare(strict_types=1);'),
+    'scripts/diagnose_graph_jumps.php existerar med strict_types=1 och webbspärr'
+);
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);
 
