@@ -15,39 +15,376 @@ window.MinEkonomiBudget = (() => {
     loading: false,
     saving: false,
     copying: false,
+    suggesting: false,
     data: null,
     activeMenuCatId: null,
     revisionModalOpen: false,
     copyMenuOpen: false,
     copyConfirmSourceYear: null,
+    lastSuggestionBanner: null,
+    suggestedCells: new Set(),
+    manuallyEditedCells: new Set(),
   };
 
   let activeContainer = null;
   let globalListenersBound = false;
+  let tooltipEl = null;
+
+  function ensureTooltipElement() {
+    if (tooltipEl && document.body.contains(tooltipEl)) return tooltipEl;
+    tooltipEl = document.createElement('div');
+    tooltipEl.id = 'budget-prior-tooltip';
+    tooltipEl.setAttribute('role', 'tooltip');
+    tooltipEl.className =
+      'pointer-events-none fixed z-50 hidden max-w-[300px] rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] leading-snug text-white shadow-lg tabular-nums';
+    document.body.appendChild(tooltipEl);
+    return tooltipEl;
+  }
+
+  function showTooltipFor(target) {
+    const text = target?.getAttribute('data-prior-tooltip');
+    if (!text) return;
+    const el = ensureTooltipElement();
+    el.textContent = text;
+    el.classList.remove('hidden');
+
+    const rect = target.getBoundingClientRect();
+    const ttRect = el.getBoundingClientRect();
+    let left = rect.left + rect.width / 2 - ttRect.width / 2;
+    left = Math.max(8, Math.min(window.innerWidth - ttRect.width - 8, left));
+    let top = rect.top - ttRect.height - 6;
+    if (top < 8) {
+      top = rect.bottom + 6;
+    }
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+  }
+
+  function hideTooltip() {
+    if (tooltipEl) {
+      tooltipEl.classList.add('hidden');
+    }
+  }
 
   function ensureGlobalListeners() {
     if (globalListenersBound) return;
     globalListenersBound = true;
 
     document.addEventListener('click', (e) => {
-      if (!activeContainer || !state.copyMenuOpen) return;
-      const wrap = activeContainer.querySelector('#copy-year-menu-wrap');
-      if (wrap && !wrap.contains(e.target)) {
-        state.copyMenuOpen = false;
-        render(activeContainer);
+      if (!activeContainer) return;
+      if (state.copyMenuOpen) {
+        const wrap = activeContainer.querySelector('#copy-year-menu-wrap');
+        if (wrap && !wrap.contains(e.target)) {
+          state.copyMenuOpen = false;
+          render(activeContainer);
+        }
+      }
+      if (state.activeMenuCatId !== null) {
+        const openMenu = activeContainer.querySelector(`[data-row-menu-wrap="${state.activeMenuCatId}"]`);
+        if (openMenu && !openMenu.contains(e.target)) {
+          state.activeMenuCatId = null;
+          render(activeContainer);
+        }
       }
     });
 
+    document.addEventListener('mouseover', (e) => {
+      if (!activeContainer) return;
+      const target = e.target?.closest?.('[data-prior-tooltip]');
+      if (target && activeContainer.contains(target)) {
+        showTooltipFor(target);
+      }
+    });
+
+    document.addEventListener('mouseout', (e) => {
+      const target = e.target?.closest?.('[data-prior-tooltip]');
+      if (target) {
+        hideTooltip();
+      }
+    });
+
+    document.addEventListener('focusin', (e) => {
+      if (!activeContainer) return;
+      const target = e.target?.closest?.('[data-prior-tooltip]');
+      if (target && activeContainer.contains(target)) {
+        showTooltipFor(target);
+      }
+    });
+
+    document.addEventListener('focusout', (e) => {
+      const target = e.target?.closest?.('[data-prior-tooltip]');
+      if (target) {
+        hideTooltip();
+      }
+    });
+
+    document.addEventListener('scroll', hideTooltip, true);
+
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' || !activeContainer) return;
+      hideTooltip();
       if (state.copyConfirmSourceYear !== null) {
         state.copyConfirmSourceYear = null;
         render(activeContainer);
       } else if (state.copyMenuOpen) {
         state.copyMenuOpen = false;
         render(activeContainer);
+      } else if (state.activeMenuCatId !== null) {
+        state.activeMenuCatId = null;
+        render(activeContainer);
       }
     });
+  }
+
+  function cellKey(year, catId, monthNo) {
+    return `${year}:${catId}:${monthNo}`;
+  }
+
+  function parseSwedishAmount(raw) {
+    let s = String(raw ?? '')
+      .replace(/[\u2212]/g, '-')
+      .replace(/[\s\u00A0\u202F]/g, '')
+      .replace(/kr$/i, '')
+      .trim();
+    if (s === '') return 0;
+    if (s.includes(',') && s.includes('.')) {
+      if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+        s = s.replace(/\./g, '').replace(',', '.');
+      } else {
+        s = s.replace(/,/g, '');
+      }
+    } else if (s.includes(',')) {
+      s = s.replace(',', '.');
+    }
+    if (!/^[+-]?\d+(?:\.\d+)?$/.test(s)) return null;
+    const n = Number.parseFloat(s);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function formatExactKr(value) {
+    const num = Number.parseFloat(String(value ?? '0'));
+    if (!Number.isFinite(num) || Math.abs(num) < 0.005) return '0 kr';
+    const hasDecimals = Math.abs(num - Math.round(num)) >= 0.005;
+    return formatKr(num, hasDecimals ? 2 : 0);
+  }
+
+  function formatPriorMonthLabel(d, monthNo) {
+    const ym = d?.prior_actuals_period?.source_months?.[monthNo];
+    if (!ym || typeof ym !== 'string' || !/^\d{4}-\d{2}$/.test(ym)) {
+      return MONTHS[monthNo - 1] || '';
+    }
+    const [yr, mStr] = ym.split('-');
+    const mIdx = Number.parseInt(mStr, 10) - 1;
+    return `${MONTHS[mIdx] || mStr} ${yr}`;
+  }
+
+  function isLatestVersionFromActuals(d, monthNo) {
+    const latestVer = d?.latest_version;
+    if (!latestVer) return false;
+    const eff = Number.parseInt(String(latestVer.effective_from_month || '1'), 10);
+    if (monthNo < eff) return false;
+    const note = String(latestVer.note || '').toLowerCase();
+    const label = String(latestVer.label || '');
+    return note.includes('föregående 12 månaders utfall') || label.startsWith('Förslag från utfall');
+  }
+
+  function isCellSuggestionActive(d, catId, monthNo, currentVal) {
+    const key = cellKey(state.year, catId, monthNo);
+    if (state.manuallyEditedCells.has(key)) return false;
+
+    const priorActualRaw = d?.prior_actuals?.[catId]?.[monthNo] ?? '0.00';
+    const priorActual = Number.parseFloat(String(priorActualRaw));
+    if (!Number.isFinite(priorActual) || priorActual <= 0) return false;
+
+    const priorSugRaw = d?.prior_suggestions?.[catId]?.[monthNo] ?? '0.00';
+    const priorSug = Number.parseFloat(String(priorSugRaw));
+    const currentNum = Number.parseFloat(String(currentVal ?? '0'));
+    if (!Number.isFinite(priorSug) || !Number.isFinite(currentNum)) return false;
+    if (Math.abs(currentNum - priorSug) >= 0.01) return false;
+
+    return state.suggestedCells.has(key) || isLatestVersionFromActuals(d, monthNo);
+  }
+
+  function buildPriorTooltipText(d, catId, monthNo, currentVal) {
+    if (!d?.prior_actuals || !(catId in d.prior_actuals)) return '';
+    const priorActualRaw = d.prior_actuals[catId]?.[monthNo] ?? '0.00';
+    const priorActual = Number.parseFloat(String(priorActualRaw));
+    const priorSugRaw = d.prior_suggestions?.[catId]?.[monthNo] ?? '0.00';
+    const monthLabel = formatPriorMonthLabel(d, monthNo);
+    const labelSuffix = monthLabel ? ` (${monthLabel})` : '';
+    const suggestionActive = isCellSuggestionActive(d, catId, monthNo, currentVal);
+
+    if (suggestionActive) {
+      return `Utfall föregående 12 mån${labelSuffix}: ${formatExactKr(priorActual)} → förslag: ${formatKr(priorSugRaw, 0)}`;
+    }
+    if (Number.isFinite(priorActual) && priorActual > 0) {
+      return `Utfall föregående 12 mån${labelSuffix}: ${formatExactKr(priorActual)}`;
+    }
+    return `Utfall föregående 12 mån${labelSuffix}: 0 kr`;
+  }
+
+  function distributeAnnualEvenly(annualAmount, editableMonths, lockedSum) {
+    const remaining = annualAmount - lockedSum;
+    if (remaining < -0.005) {
+      return {
+        error: `Årsbeloppet kan inte vara lägre än låsta historiska månader (${formatKr(lockedSum, 0)}).`,
+      };
+    }
+    const safeRemaining = Math.max(0, remaining);
+    const count = editableMonths.length;
+    if (count === 0) {
+      return { error: 'Inga redigerbara månader kvar för detta år.' };
+    }
+
+    const useWholeKronor = Math.abs(safeRemaining - Math.round(safeRemaining)) < 0.001;
+    const totalUnits = useWholeKronor ? Math.round(safeRemaining) : Math.round(safeRemaining * 100);
+    const baseUnits = Math.floor(totalUnits / count);
+    const remUnits = totalUnits - baseUnits * count;
+
+    const result = {};
+    editableMonths.forEach((mNo, idx) => {
+      const units = idx === count - 1 ? baseUnits + remUnits : baseUnits;
+      result[mNo] = useWholeKronor ? String(units) : (units / 100).toFixed(2);
+    });
+
+    return { amounts: result };
+  }
+
+  function markCellsManuallyEdited(cells) {
+    for (const c of cells) {
+      const key = cellKey(state.year, c.category_id, c.month_no);
+      state.suggestedCells.delete(key);
+      state.manuallyEditedCells.add(key);
+    }
+  }
+
+  async function createFromActuals(container) {
+    if (state.suggesting) return;
+    state.suggesting = true;
+    render(container);
+
+    try {
+      const res = await window.MinEkonomiApp.apiFetch('/api/budget/suggest.php', {
+        method: 'POST',
+        body: {
+          budget_year: state.year,
+          mode: 'create_v1',
+        },
+      });
+      const payload = res?.data || {};
+      const periodLabel = payload.period_label || 'föregående 12 månader';
+      const suggestions = payload.suggestions || {};
+
+      Object.keys(suggestions).forEach((cidStr) => {
+        const cid = Number.parseInt(cidStr, 10);
+        const mMap = suggestions[cidStr] || {};
+        Object.keys(mMap).forEach((mStr) => {
+          const m = Number.parseInt(mStr, 10);
+          if (Number.parseFloat(String(mMap[mStr] ?? '0')) > 0) {
+            const key = cellKey(state.year, cid, m);
+            state.suggestedCells.add(key);
+            state.manuallyEditedCells.delete(key);
+          }
+        });
+      });
+
+      state.compareV1 = false;
+      state.lastSuggestionBanner = {
+        year: state.year,
+        periodLabel,
+        nonZeroCells: payload.non_zero_cells ?? 0,
+      };
+      await loadBudget(container);
+      window.MinEkonomiApp.toast(
+        `Förifylld med utfall från ${periodLabel}, exkl. extraordinära poster, avrundat uppåt till 100 kr.`,
+        'success'
+      );
+    } catch (err) {
+      window.MinEkonomiApp.toast(err.message || 'Kunde inte skapa budgetförslag från utfall.', 'error');
+    } finally {
+      state.suggesting = false;
+      render(container);
+    }
+  }
+
+  function findCategoryById(catId) {
+    const groups = state.data?.groups || [];
+    for (const g of groups) {
+      for (const c of g.categories || []) {
+        if (Number(c.id) === Number(catId)) return c;
+      }
+    }
+    return null;
+  }
+
+  async function applyAnnualDistribution(container, catId, rawAmount) {
+    const annualAmount = parseSwedishAmount(rawAmount);
+    if (annualAmount === null || annualAmount < 0) {
+      window.MinEkonomiApp.toast('Ange ett giltigt årsbelopp (0 kr eller högre).', 'error');
+      render(container);
+      return false;
+    }
+
+    const d = state.data;
+    const splitMonth =
+      d?.active_revision_split_month && d.active_revision_split_month > 1
+        ? d.active_revision_split_month
+        : null;
+    const cat = findCategoryById(catId);
+    const editableMonths = [];
+    let lockedSum = 0;
+
+    for (let m = 1; m <= 12; m++) {
+      if (splitMonth !== null && m < splitMonth) {
+        lockedSum += Number.parseFloat(String(cat?.months?.[m] ?? '0')) || 0;
+      } else {
+        editableMonths.push(m);
+      }
+    }
+
+    const dist = distributeAnnualEvenly(annualAmount, editableMonths, lockedSum);
+    if (dist.error) {
+      window.MinEkonomiApp.toast(dist.error, 'error');
+      render(container);
+      return false;
+    }
+
+    const cells = editableMonths.map((m) => ({
+      category_id: catId,
+      month_no: m,
+      amount_sek: dist.amounts[m],
+    }));
+
+    // Optimistisk DOM-uppdatering av radens månadsceller innan sparning
+    editableMonths.forEach((m) => {
+      const inp = container.querySelector(`[data-budget-cell="1"][data-cat-id="${catId}"][data-month="${m}"]`);
+      if (inp) {
+        inp.value = formatCellValue(dist.amounts[m]);
+      }
+    });
+    updateRowLiveTotals(container, catId);
+
+    markCellsManuallyEdited(cells);
+    await saveCells(container, cells);
+    return true;
+  }
+
+  function updateRowLiveTotals(container, catId) {
+    const inputs = container.querySelectorAll(`[data-budget-cell="1"][data-cat-id="${catId}"]`);
+    if (!inputs.length) return;
+    let sum = 0;
+    inputs.forEach((inp) => {
+      const parsed = parseSwedishAmount(inp.value);
+      if (parsed !== null && parsed >= 0) sum += parsed;
+    });
+    const annualEl = container.querySelector(`[data-annual-cell="1"][data-cat-id="${catId}"]`);
+    if (annualEl && document.activeElement !== annualEl) {
+      annualEl.value = formatCellValue(sum);
+    }
+    const avgEl = container.querySelector(`[data-monthly-avg-cell="${catId}"]`);
+    if (avgEl) {
+      avgEl.textContent = formatKr(sum / 12, 0);
+    }
   }
 
   function getCopyableYears(data) {
@@ -360,10 +697,21 @@ window.MinEkonomiBudget = (() => {
                 const v1Val = c.months_v1[mNo] || '0.00';
                 const isSplit = splitMonth === mNo;
                 const diffFromV1 = Number.parseFloat(val) - Number.parseFloat(v1Val);
+                const priorTooltip = buildPriorTooltipText(d, c.id, mNo, state.compareV1 ? v1Val : val);
+                const priorActualNum = Number.parseFloat(String(d?.prior_actuals?.[c.id]?.[mNo] ?? '0'));
+                const hasPriorActual = Number.isFinite(priorActualNum) && priorActualNum > 0;
+                const suggestionActive = !state.compareV1 && isCellSuggestionActive(d, c.id, mNo, val);
+                const indicatorHtml = suggestionActive
+                  ? '<span class="pointer-events-none absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-teal-500" aria-hidden="true"></span>'
+                  : hasPriorActual
+                    ? '<span class="pointer-events-none absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-slate-300" aria-hidden="true"></span>'
+                    : '';
+                const tooltipAttr = priorTooltip ? `data-prior-tooltip="${esc(priorTooltip)}"` : '';
 
                 if (canManage && !state.compareV1) {
                   return `
-                    <td class="px-1 py-1 text-right ${isSplit ? 'border-l-2 border-dashed border-teal-500/80 bg-teal-50/20' : ''}">
+                    <td class="relative px-1 py-1 text-right ${isSplit ? 'border-l-2 border-dashed border-teal-500/80 bg-teal-50/20' : ''}" ${tooltipAttr}>
+                      ${indicatorHtml}
                       <input
                         type="text"
                         inputmode="decimal"
@@ -374,6 +722,7 @@ window.MinEkonomiBudget = (() => {
                         data-month="${mNo}"
                         data-orig="${esc(formatCellValue(val))}"
                         value="${esc(formatCellValue(val))}"
+                        ${tooltipAttr}
                         class="w-full rounded border border-transparent bg-transparent px-1.5 py-1 text-right text-sm tabular-nums text-slate-900 hover:border-slate-200 focus:border-teal-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-600/20"
                       >
                     </td>
@@ -381,9 +730,10 @@ window.MinEkonomiBudget = (() => {
                 }
 
                 return `
-                  <td class="px-2 py-1.5 text-right text-sm tabular-nums text-slate-700 ${
+                  <td class="relative px-2 py-1.5 text-right text-sm tabular-nums text-slate-700 ${
                     isSplit ? 'border-l-2 border-dashed border-teal-500/80' : ''
-                  }">
+                  }" ${tooltipAttr}>
+                    ${indicatorHtml}
                     <div>${formatKr(state.compareV1 ? v1Val : val, 0).replace(' kr', '')}</div>
                     ${
                       state.compareV1 && Math.abs(diffFromV1) >= 0.01
@@ -405,7 +755,7 @@ window.MinEkonomiBudget = (() => {
                       ${
                         canManage
                           ? `
-                        <div class="relative shrink-0">
+                        <div class="relative shrink-0" data-row-menu-wrap="${c.id}">
                           <button
                             type="button"
                             data-row-menu-btn="${c.id}"
@@ -418,7 +768,7 @@ window.MinEkonomiBudget = (() => {
                             <div class="absolute left-full top-0 ml-1 z-30 w-60 rounded-lg border border-slate-200 bg-white p-3 shadow-lg text-left">
                               <div class="text-xs font-semibold text-slate-800 truncate">${esc(c.name)}</div>
                               <div class="mt-2">
-                                <label class="block text-[11px] text-slate-500">Belopp per period (kr)</label>
+                                <label class="block text-[11px] text-slate-500">Belopp (kr)</label>
                                 <input
                                   type="text"
                                   inputmode="decimal"
@@ -434,6 +784,9 @@ window.MinEkonomiBudget = (() => {
                                 <button type="button" data-quick-fill="quarterly" data-cat-id="${c.id}" class="w-full rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100">
                                   Fördela kvartalsvis (Jan/Apr/Jul/Okt)
                                 </button>
+                                <button type="button" data-quick-fill="annual" data-cat-id="${c.id}" class="w-full rounded border border-teal-200 bg-teal-50/70 px-2.5 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100">
+                                  Ange årsbelopp (fördela jämnt)
+                                </button>
                               </div>
                             </div>`
                               : ''
@@ -444,15 +797,30 @@ window.MinEkonomiBudget = (() => {
                     </div>
                   </td>
                   ${monthCells}
-                  <td class="sticky right-[196px] z-10 bg-white px-2.5 py-1.5 text-right text-sm font-medium tabular-nums text-slate-900 border-l border-slate-200">
-                    <div>${formatKr(state.compareV1 ? c.annual_budget_v1_sek : c.annual_budget_sek, 0)}</div>
+                  <td class="sticky right-[196px] z-10 bg-white px-1.5 py-1 text-right text-sm font-medium tabular-nums text-slate-900 border-l border-slate-200">
+                    ${
+                      canManage && !state.compareV1
+                        ? `<input
+                            type="text"
+                            inputmode="decimal"
+                            data-annual-cell="1"
+                            data-row="${currentRowIdx}"
+                            data-cat-id="${c.id}"
+                            data-orig="${esc(formatCellValue(c.annual_budget_sek))}"
+                            value="${esc(formatCellValue(c.annual_budget_sek))}"
+                            title="Ange årsbelopp för att fördela jämnt över redigerbara månader"
+                            aria-label="Årsbelopp för ${esc(c.name)}"
+                            class="w-full rounded border border-transparent bg-transparent px-1.5 py-1 text-right text-sm font-medium tabular-nums text-slate-900 hover:border-slate-200 focus:border-teal-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-600/20"
+                          >`
+                        : `<div>${formatKr(state.compareV1 ? c.annual_budget_v1_sek : c.annual_budget_sek, 0)}</div>`
+                    }
                     ${
                       state.compareV1 && Math.abs(deltaNum) >= 0.01
                         ? `<div class="text-[10px] text-slate-500">Aktuell: ${formatSignedDelta(deltaNum)}</div>`
                         : ''
                     }
                   </td>
-                  <td class="sticky right-[98px] z-10 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-500">
+                  <td data-monthly-avg-cell="${c.id}" class="sticky right-[98px] z-10 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-500">
                     ${formatKr(c.monthly_avg_sek, 0)}
                   </td>
                   <td class="sticky right-0 z-10 bg-white px-2.5 py-1.5 text-right text-sm font-medium tabular-nums text-slate-900">
@@ -515,6 +883,23 @@ window.MinEkonomiBudget = (() => {
                   ${MONTHS.map((mName, i) => `<option value="${i + 1}" ${i + 1 === 7 ? 'selected' : ''}>${mName} (${state.year})</option>`).join('')}
                 </select>
               </div>
+              <fieldset class="space-y-1.5">
+                <legend class="block text-xs font-medium uppercase tracking-wider text-slate-600">Förifyll månader fr.o.m. startmånad</legend>
+                <label class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 p-2.5 text-xs hover:bg-slate-50">
+                  <input type="radio" name="prefill_source" value="current" checked class="mt-0.5 text-teal-700 focus:ring-teal-600">
+                  <span>
+                    <strong class="block font-semibold text-slate-900">Nuvarande budgetvärden</strong>
+                    <span class="text-slate-500">Behåller dagens planerade månadsbelopp som utgångspunkt.</span>
+                  </span>
+                </label>
+                <label class="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 p-2.5 text-xs hover:bg-slate-50">
+                  <input type="radio" name="prefill_source" value="actuals_12m" class="mt-0.5 text-teal-700 focus:ring-teal-600">
+                  <span>
+                    <strong class="block font-semibold text-slate-900">Förslag från föregående 12 månaders utfall</strong>
+                    <span class="text-slate-500">${esc(d?.prior_actuals_period?.period_label || 'Senaste 12 avslutade månader')}, exkl. extraordinära poster, avrundat uppåt till 100 kr.</span>
+                  </span>
+                </label>
+              </fieldset>
               <div>
                 <label for="rev-label" class="block text-xs font-medium uppercase tracking-wider text-slate-600">Benämning</label>
                 <input id="rev-label" name="label" type="text" maxlength="100" placeholder="t.ex. Halvårsrevidering juli" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:outline-none">
@@ -611,6 +996,48 @@ window.MinEkonomiBudget = (() => {
         </div>
 
         ${
+          canManage && d && !d.has_budget && groups.length > 0
+            ? `
+        <div id="budget-empty-year-card" class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50/60 px-4 py-3.5">
+          <div class="space-y-0.5">
+            <h3 class="text-sm font-semibold text-teal-950">Ingen budget skapad för ${state.year} ännu</h3>
+            <p class="text-xs text-teal-900/80">
+              Starta snabbt med föregående 12 månaders utfall (<span class="font-medium tabular-nums">${esc(d?.prior_actuals_period?.period_label || '—')}</span>, exkl. extraordinära poster, avrundat uppåt till 100 kr), kopiera ett befintligt budgetår eller börja från tomt.
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" id="create-from-actuals-btn" ${state.suggesting ? 'disabled' : ''} class="min-h-[40px] sm:min-h-0 rounded-lg bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600">
+              ${state.suggesting ? 'Beräknar förslag…' : 'Skapa budget från föregående 12 månaders utfall'}
+            </button>
+            ${
+              copyableYears.length > 0
+                ? `<button type="button" data-copy-source-year="${copyableYears[0]}" ${state.copying ? 'disabled' : ''} class="min-h-[40px] sm:min-h-0 rounded-lg border border-teal-300 bg-white px-3 py-2 text-xs font-medium tabular-nums text-teal-900 hover:bg-teal-50 disabled:opacity-60">
+                    ${state.copying ? 'Kopierar…' : `Kopiera ${copyableYears[0]}`}
+                  </button>`
+                : ''
+            }
+            <button type="button" id="start-empty-budget-btn" class="min-h-[40px] sm:min-h-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50">
+              Börja från tomt
+            </button>
+          </div>
+        </div>`
+            : ''
+        }
+
+        ${
+          state.lastSuggestionBanner && state.lastSuggestionBanner.year === state.year
+            ? `
+        <div id="budget-suggestion-banner" class="flex items-start justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50/70 px-3.5 py-2.5 text-xs text-teal-950">
+          <div class="flex items-start gap-2">
+            <span class="mt-0.5 text-teal-700" aria-hidden="true">✓</span>
+            <span>Förifylld med utfall från <strong class="tabular-nums">${esc(state.lastSuggestionBanner.periodLabel)}</strong>, exkl. extraordinära poster, avrundat uppåt till 100 kr (<span class="tabular-nums">${state.lastSuggestionBanner.nonZeroCells}</span> aktiva månadsceller). Justera fritt per månad eller direkt i <strong>Helår</strong>.</span>
+          </div>
+          <button type="button" id="dismiss-suggestion-banner" aria-label="Stäng notis" class="rounded px-1 text-teal-700 hover:bg-teal-100">✕</button>
+        </div>`
+            : ''
+        }
+
+        ${
           canManage && latestVer && !hasRevisions
             ? `
         <div id="budget-v1-hint" class="flex items-start gap-2 rounded-xl border border-teal-200/70 bg-teal-50/50 px-3.5 py-2 text-xs text-teal-900">
@@ -646,7 +1073,7 @@ window.MinEkonomiBudget = (() => {
             </table>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/60 px-4 py-2.5 text-xs text-slate-500">
-            <span>Navigera celler med piltangenter, <kbd class="rounded border border-slate-300 bg-white px-1 py-0.5 text-[10px]">Tab</kbd> och <kbd class="rounded border border-slate-300 bg-white px-1 py-0.5 text-[10px]">Enter</kbd>. Helårsprognos = Utfall YTD + återstående budget (0 AI-tokens).</span>
+            <span>Navigera celler med piltangenter, <kbd class="rounded border border-slate-300 bg-white px-1 py-0.5 text-[10px]">Tab</kbd> och <kbd class="rounded border border-slate-300 bg-white px-1 py-0.5 text-[10px]">Enter</kbd>. Helårsprognos = Utfall YTD + återstående budget (0 AI-tokens). <span class="inline-flex items-center gap-1 ml-1"><span class="inline-block h-1.5 w-1.5 rounded-full bg-teal-500"></span>12-mån förslag</span> <span class="inline-flex items-center gap-1 ml-1"><span class="inline-block h-1.5 w-1.5 rounded-full bg-slate-300"></span>Historiskt utfall</span></span>
             <span class="tabular-nums">YTD t.o.m. månad ${d?.ytd_month ?? '—'}</span>
           </div>
         </div>
@@ -692,7 +1119,22 @@ window.MinEkonomiBudget = (() => {
       state.activeMenuCatId = null;
       state.copyMenuOpen = false;
       state.copyConfirmSourceYear = null;
+      state.lastSuggestionBanner = null;
       loadBudget(container);
+    });
+
+    container.querySelector('#create-from-actuals-btn')?.addEventListener('click', () => {
+      createFromActuals(container);
+    });
+
+    container.querySelector('#start-empty-budget-btn')?.addEventListener('click', () => {
+      const firstCell = container.querySelector('[data-budget-cell="1"]');
+      if (firstCell) firstCell.focus();
+    });
+
+    container.querySelector('#dismiss-suggestion-banner')?.addEventListener('click', () => {
+      state.lastSuggestionBanner = null;
+      render(container);
     });
 
     container.querySelectorAll('[data-compare-toggle]').forEach((btn) => {
@@ -759,6 +1201,7 @@ window.MinEkonomiBudget = (() => {
       const effMonth = Number.parseInt(String(fd.get('effective_from_month') || '7'), 10);
       const label = String(fd.get('label') || '').trim();
       const note = String(fd.get('note') || '').trim();
+      const prefillSource = String(fd.get('prefill_source') || 'current');
       const btn = e.target.querySelector('button[type="submit"]');
       btn.disabled = true;
 
@@ -771,13 +1214,39 @@ window.MinEkonomiBudget = (() => {
             effective_from_month: effMonth,
             label,
             note,
+            prefill_source: prefillSource,
           },
         });
         state.revisionModalOpen = false;
-        window.MinEkonomiApp.toast(
-          `Skapade budgetrevidering v${res.data.revision.version_no} fr.o.m. ${MONTHS[effMonth - 1]}.`,
-          'success'
-        );
+        const rev = res?.data?.revision || {};
+        if (prefillSource === 'actuals_12m') {
+          const periodLabel = rev.period_label || state.data?.prior_actuals_period?.period_label || 'föregående 12 månader';
+          const priorSug = state.data?.prior_suggestions || {};
+          Object.keys(priorSug).forEach((cidStr) => {
+            const cid = Number.parseInt(cidStr, 10);
+            for (let m = effMonth; m <= 12; m++) {
+              if (Number.parseFloat(String(priorSug[cidStr]?.[m] ?? '0')) > 0) {
+                const key = cellKey(state.year, cid, m);
+                state.suggestedCells.add(key);
+                state.manuallyEditedCells.delete(key);
+              }
+            }
+          });
+          state.lastSuggestionBanner = {
+            year: state.year,
+            periodLabel,
+            nonZeroCells: rev.non_zero_cells ?? 0,
+          };
+          window.MinEkonomiApp.toast(
+            `Skapade budgetrevidering v${rev.version_no} fr.o.m. ${MONTHS[effMonth - 1]}, förifylld med utfall från ${periodLabel} (exkl. extraordinära, avrundat uppåt till 100 kr).`,
+            'success'
+          );
+        } else {
+          window.MinEkonomiApp.toast(
+            `Skapade budgetrevidering v${rev.version_no} fr.o.m. ${MONTHS[effMonth - 1]}.`,
+            'success'
+          );
+        }
         await loadBudget(container);
       } catch (err) {
         window.MinEkonomiApp.toast(err.message || 'Kunde inte skapa budgetrevidering.', 'error');
@@ -802,20 +1271,55 @@ window.MinEkonomiBudget = (() => {
         const amountInput = container.querySelector(`#quick-fill-amount-${cid}`);
         const rawAmount = amountInput ? amountInput.value.trim() : '0';
 
+        state.activeMenuCatId = null;
+        if (mode === 'annual') {
+          await applyAnnualDistribution(container, cid, rawAmount);
+          return;
+        }
+
         const cells = [];
         for (let m = 1; m <= 12; m++) {
           const isQuarterMonth = [1, 4, 7, 10].includes(m);
           const amt = mode === 'all' ? rawAmount : isQuarterMonth ? rawAmount : '0';
           cells.push({ category_id: cid, month_no: m, amount_sek: amt });
         }
-        state.activeMenuCatId = null;
+        markCellsManuallyEdited(cells);
         await saveCells(container, cells);
+      });
+    });
+
+    // Redigerbart årsbelopp (Helår) — fördelar jämnt över redigerbara månader
+    container.querySelectorAll('[data-annual-cell="1"]').forEach((input) => {
+      input.addEventListener('focus', () => input.select());
+
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          input.blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          input.value = input.getAttribute('data-orig') || '0';
+          input.blur();
+        }
+      });
+
+      input.addEventListener('blur', async () => {
+        const current = input.value.trim();
+        const orig = input.getAttribute('data-orig') || '0';
+        if (current === orig) return;
+        const cid = Number.parseInt(input.getAttribute('data-cat-id') || '0', 10);
+        await applyAnnualDistribution(container, cid, current || '0');
       });
     });
 
     // Cellredigering + Excel-lik tangentbordsnavigering
     container.querySelectorAll('[data-budget-cell="1"]').forEach((input) => {
       input.addEventListener('focus', () => input.select());
+
+      input.addEventListener('input', () => {
+        const cid = Number.parseInt(input.getAttribute('data-cat-id') || '0', 10);
+        updateRowLiveTotals(container, cid);
+      });
 
       input.addEventListener('blur', async () => {
         const current = input.value.trim();
@@ -824,7 +1328,9 @@ window.MinEkonomiBudget = (() => {
 
         const cid = Number.parseInt(input.getAttribute('data-cat-id') || '0', 10);
         const month = Number.parseInt(input.getAttribute('data-month') || '0', 10);
-        await saveCells(container, [{ category_id: cid, month_no: month, amount_sek: current || '0' }]);
+        const cell = { category_id: cid, month_no: month, amount_sek: current || '0' };
+        markCellsManuallyEdited([cell]);
+        await saveCells(container, [cell]);
       });
 
       input.addEventListener('keydown', (e) => {

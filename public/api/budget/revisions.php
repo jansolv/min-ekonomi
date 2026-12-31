@@ -21,9 +21,16 @@ try {
         $effectiveFromMonth = (int) ($body['effective_from_month'] ?? 0);
         $label = (string) ($body['label'] ?? '');
         $note = isset($body['note']) ? (string) $body['note'] : null;
+        $prefillSource = strtolower(trim((string) ($body['prefill_source'] ?? BudgetAndForecastEngine::PREFILL_CURRENT)));
 
-        $revision = $engine->createRevision($ctx, $year, $effectiveFromMonth, $label, $note);
+        $revision = $engine->createRevision($ctx, $year, $effectiveFromMonth, $label, $note, $prefillSource);
         Response::ok(['revision' => $revision], [], 201);
+    }
+
+    if ($action === 'create_from_actuals') {
+        $targetYear = (int) ($body['target_year'] ?? $body['budget_year'] ?? date('Y'));
+        $result = $engine->createBudgetFromActuals($ctx, $targetYear);
+        Response::ok($result, [], 201);
     }
 
     if ($action === 'copy_year' || $action === 'copy_previous_year') {
@@ -36,7 +43,7 @@ try {
         Response::ok($result, [], 201);
     }
 
-    Response::error('Okänd åtgärd (ange create_revision, copy_year eller copy_previous_year).', 400, 'INVALID_ACTION');
+    Response::error('Okänd åtgärd (ange create_revision, create_from_actuals, copy_year eller copy_previous_year).', 400, 'INVALID_ACTION');
 } catch (InvalidArgumentException $e) {
     Response::error($e->getMessage(), 400, 'VALIDATION_ERROR');
 } catch (RuntimeException $e) {

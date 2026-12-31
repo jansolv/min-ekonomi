@@ -919,6 +919,7 @@ if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
         dirname(__DIR__) . '/src/Services/Budget/BudgetAndForecastEngine.php',
         dirname(__DIR__) . '/public/api/budget/index.php',
         dirname(__DIR__) . '/public/api/budget/revisions.php',
+        dirname(__DIR__) . '/public/api/budget/suggest.php',
     ];
     $dupParamsFound = [];
     $allStrict = true;
@@ -940,6 +941,188 @@ if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
         }
     }
     $assert($allStrict && $dupParamsFound === [], 'Samtliga budgetfiler har declare(strict_types=1) och 0 dubbla :param i PDO');
+
+    Database::setConnection(null);
+}
+
+// -----------------------------------------------------------------------------
+// 6G. 12-månaders budgetförslag från utfall (exkl. extraordinära), avrundat uppåt till 100 kr (v2.15.0)
+// -----------------------------------------------------------------------------
+if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+    // 1. Ren enhetskontroll av roundUpToNearest100()
+    $assert(
+        BudgetAndForecastEngine::roundUpToNearest100('1201.00') === '1300.00'
+        && BudgetAndForecastEngine::roundUpToNearest100('1200.00') === '1200.00'
+        && BudgetAndForecastEngine::roundUpToNearest100('1200.01') === '1300.00'
+        && BudgetAndForecastEngine::roundUpToNearest100('0.00') === '0.00'
+        && BudgetAndForecastEngine::roundUpToNearest100('-50.00') === '0.00'
+        && BudgetAndForecastEngine::roundUpToNearest100('0.01') === '100.00',
+        'roundUpToNearest100: 1201→1300, 1200→1200, 1200.01→1300, 0→0, −50→0, 0.01→100'
+    );
+
+    // 2. End-to-end SQLite-test för 12-månadersförslag, oregelbundenhet, exkludering & splits
+    $sugPdo = new PDO('sqlite::memory:', null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $sugPdo->exec('PRAGMA foreign_keys = ON');
+    $sugPdo->exec('CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+    $sugPdo->exec('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL)');
+    $sugPdo->exec("CREATE TABLE category_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, name TEXT NOT NULL, flow_type TEXT NOT NULL, color_hex TEXT NOT NULL DEFAULT '#0F766E', sort_order INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)");
+    $sugPdo->exec('CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, category_group_id INTEGER NOT NULL, name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)');
+    $sugPdo->exec("CREATE TABLE budget_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_year INTEGER NOT NULL, version_no INTEGER NOT NULL DEFAULT 1, effective_from_month INTEGER NOT NULL DEFAULT 1, label TEXT NOT NULL DEFAULT 'Ursprunglig budget', note TEXT NULL, created_by_user_id INTEGER NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, budget_year, version_no))");
+    $sugPdo->exec("CREATE TABLE budget_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_version_id INTEGER NOT NULL, category_id INTEGER NOT NULL, month_no INTEGER NOT NULL, amount_sek TEXT NOT NULL DEFAULT '0.00', UNIQUE(family_id, budget_version_id, category_id, month_no))");
+    $sugPdo->exec("CREATE TABLE bank_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL DEFAULT 1, booking_date TEXT NOT NULL, amount_sek TEXT NOT NULL, category_id INTEGER NULL, is_internal_transfer INTEGER NOT NULL DEFAULT 0, is_split INTEGER NOT NULL DEFAULT 0, is_extraordinary INTEGER NOT NULL DEFAULT 0, review_status TEXT NOT NULL DEFAULT 'APPROVED')");
+    $sugPdo->exec("CREATE TABLE transaction_splits (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, bank_transaction_id INTEGER NOT NULL, category_id INTEGER NOT NULL, amount_sek TEXT NOT NULL, is_extraordinary INTEGER NOT NULL DEFAULT 0)");
+    $sugPdo->exec('CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)');
+
+    $sugPdo->exec("INSERT INTO families (id, name) VALUES (1, 'Familj 1'), (2, 'Familj 2')");
+    $sugPdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@familj1.se')");
+    $sugPdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, color_hex, sort_order, is_active) VALUES
+        (1, 1, 'Inkomst', 'INCOME', '#059669', 1, 1),
+        (2, 1, 'Utgifter', 'EXPENSE', '#0F766E', 2, 1),
+        (3, 1, 'Sparande', 'SAVING', '#0284C7', 3, 1),
+        (4, 1, 'Skuld', 'DEBT_AMORTIZATION', '#D97706', 4, 1),
+        (5, 1, 'Utlägg', 'REIMBURSABLE', '#64748B', 5, 1),
+        (6, 2, 'Utgifter F2', 'EXPENSE', '#0F766E', 1, 1)");
+    $sugPdo->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order, is_active) VALUES
+        (10, 1, 1, 'Lön', 1, 1),
+        (11, 1, 2, 'Försäkring', 1, 1),
+        (12, 1, 2, 'Mat', 2, 1),
+        (13, 1, 3, 'Fondsparande', 1, 1),
+        (14, 1, 4, 'Amortering', 1, 1),
+        (15, 1, 5, 'Jobbutlägg', 1, 1),
+        (20, 2, 6, 'Mat F2', 1, 1)");
+
+    // Fiktivt referensdatum: 2026-12-31 => rullande 12 avslutade månader = 2025-12 – 2026-11
+    $fixedToday = new DateTimeImmutable('2026-12-31');
+
+    // Transaktioner för Familj 1:
+    // - Försäkring (cat 11): oregelbunden — endast maj (-1245.50 -> 1300) och september (-3100.00 -> 3100)
+    // - Mat (cat 12): direkt -800.00 i mars, split (parent category_id IS NULL!) -401.00 i mars => totalt 1201.00 -> 1300.00
+    // - Mat (cat 12): extraordinär direkt -5000.00 i mars (ska EXKLUDERAS), extraordinär split -900.00 i mars (ska EXKLUDERAS)
+    // - Mat (cat 12): intern överföring -2000.00 i mars (ska EXKLUDERAS), karantän -1500.00 i mars (ska EXKLUDERAS)
+    // - Mat (cat 12): utanför fönstret 2025-11-30 -4000.00 (ska EXKLUDERAS), 2026-12-05 -3000.00 (ej avslutad månad, ska EXKLUDERAS)
+    // - Lön (cat 10): +45210.00 i maj (ska ge 45300.00)
+    // - Fondsparande (cat 13): -5000.00 i dec 2025 (mappas till mån 12 -> 5000.00)
+    // - Amortering (cat 14): -2550.00 i juni (ska ge 2600.00)
+    // - Jobbutlägg (cat 15, REIMBURSABLE): -1800.00 i juli (ska EXKLUDERAS helt från suggestions)
+    // - Familj 2 (cat 20): -9999.00 i maj (cross-tenant isolering)
+    $sugPdo->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, amount_sek, category_id, is_internal_transfer, is_split, is_extraordinary, review_status) VALUES
+        (1, 1, 1, '2026-05-10', '-1245.50', 11, 0, 0, 0, 'APPROVED'),
+        (2, 1, 1, '2026-09-15', '-3100.00', 11, 0, 0, 0, 'APPROVED'),
+        (3, 1, 1, '2026-03-04', '-800.00', 12, 0, 0, 0, 'APPROVED'),
+        (4, 1, 1, '2026-03-10', '-1301.00', NULL, 0, 1, 0, 'APPROVED'),
+        (5, 1, 1, '2026-03-12', '-5000.00', 12, 0, 0, 1, 'APPROVED'),
+        (6, 1, 1, '2026-03-14', '-2000.00', 12, 1, 0, 0, 'APPROVED'),
+        (7, 1, 1, '2026-03-16', '-1500.00', 12, 0, 0, 0, 'QUARANTINE'),
+        (8, 1, 1, '2025-11-30', '-4000.00', 12, 0, 0, 0, 'APPROVED'),
+        (9, 1, 1, '2026-12-05', '-3000.00', 12, 0, 0, 0, 'APPROVED'),
+        (10, 1, 1, '2026-05-25', '45210.00', 10, 0, 0, 0, 'APPROVED'),
+        (11, 1, 1, '2025-12-28', '-5000.00', 13, 0, 0, 0, 'APPROVED'),
+        (12, 1, 1, '2026-06-30', '-2550.00', 14, 0, 0, 0, 'APPROVED'),
+        (13, 1, 1, '2026-07-08', '-1800.00', 15, 0, 0, 0, 'APPROVED'),
+        (14, 2, 1, '2026-05-10', '-9999.00', 20, 0, 0, 0, 'APPROVED')");
+    $sugPdo->exec("INSERT INTO transaction_splits (id, family_id, bank_transaction_id, category_id, amount_sek, is_extraordinary) VALUES
+        (1, 1, 4, 12, '-401.00', 0),
+        (2, 1, 4, 12, '-900.00', 1)");
+
+    Database::setConnection($sugPdo);
+    $sugEngine = new BudgetAndForecastEngine($sugPdo);
+    $ctxSug1 = new TenantContext(
+        userId: 1,
+        email: 'admin@familj1.se',
+        displayName: 'Familjeadmin 1',
+        isSystemAdmin: false,
+        activeFamilyId: 1,
+        activeFamilyName: 'Familj 1',
+        familyRole: 'FAMILY_ADMIN',
+        idleTimeoutMinutes: 120,
+        csrfToken: 'test-csrf-token'
+    );
+
+    $sugResult = $sugEngine->generateSuggestionsFromActuals(1, 2027, 1, $fixedToday);
+    $assert(
+        $sugResult['period_start_ym'] === '2025-12'
+        && $sugResult['period_end_ym'] === '2026-11'
+        && $sugResult['source_months'][12] === '2025-12'
+        && $sugResult['source_months'][5] === '2026-05',
+        'generateSuggestionsFromActuals väljer rullande 12 avslutade månader (2025-12 – 2026-11)'
+    );
+
+    // Oregelbundenhet: Försäkring (11) endast maj & september
+    $insOnlyMayAndSep = $sugResult['suggestions'][11][5] === '1300.00'
+        && $sugResult['suggestions'][11][9] === '3100.00'
+        && $sugResult['prior_actuals'][11][5] === '1245.50'
+        && $sugResult['prior_actuals'][11][9] === '3100.00';
+    for ($m = 1; $m <= 12; $m++) {
+        if ($m !== 5 && $m !== 9 && $sugResult['suggestions'][11][$m] !== '0.00') {
+            $insOnlyMayAndSep = false;
+        }
+    }
+    $assert($insOnlyMayAndSep, '12-månadersförslag bevarar månadsvis oregelbundenhet (maj 1245,50→1300, sep 3100→3100, övriga 0)');
+
+    // Exkludering & splits: Mat (12) i mars = 800 + 401 = 1201 -> 1300 (extraordinär, split-extraordinär, intern, karantän exkluderade)
+    $assert(
+        $sugResult['prior_actuals'][12][3] === '1201.00'
+        && $sugResult['suggestions'][12][3] === '1300.00'
+        && $sugResult['prior_actuals'][12][11] === '0.00'
+        && $sugResult['prior_actuals'][12][12] === '0.00',
+        'Exkluderar extraordinära (direkt & split), interna överföringar, karantän & månader utanför fönstret; inkluderar transaction_splits'
+    );
+
+    // Alla 4 budgetrelevanta flow_types inkluderas, REIMBURSABLE och Familj 2 exkluderas
+    $assert(
+        $sugResult['suggestions'][10][5] === '45300.00'
+        && $sugResult['suggestions'][13][12] === '5000.00'
+        && $sugResult['suggestions'][14][6] === '2600.00'
+        && !isset($sugResult['suggestions'][15])
+        && !isset($sugResult['suggestions'][20]),
+        'Inkluderar INCOME, EXPENSE, SAVING & DEBT_AMORTIZATION; exkluderar REIMBURSABLE och annan familj'
+    );
+
+    // Skapa v1 från föregående 12 månaders utfall för tomt målår (2027)
+    $createdV1 = $sugEngine->createBudgetFromActuals($ctxSug1, 2027, $fixedToday);
+    $ov2027Sug = $sugEngine->getBudgetOverview(1, 2027, BudgetAndForecastEngine::EXTRAORDINARY_EXCLUDE, null, $fixedToday);
+    $assert(
+        $createdV1['version_no'] === 1
+        && $createdV1['period_label'] === '2025-12 – 2026-11'
+        && $ov2027Sug['has_budget'] === true
+        && $ov2027Sug['prior_actuals'][11][5] === '1245.50'
+        && $ov2027Sug['prior_suggestions'][11][5] === '1300.00'
+        && $ov2027Sug['prior_actuals_period']['period_label'] === '2025-12 – 2026-11',
+        'createBudgetFromActuals skapar v1 och getBudgetOverview returnerar prior_actuals, prior_suggestions & prior_actuals_period'
+    );
+
+    // Revidering v2 fr.o.m. juli med prefill_source = actuals_12m behåller Jan–Jun oförändrade och fyller Jul–Dec med förslag
+    $sugEngine->saveCells($ctxSug1, 2027, [
+        ['category_id' => 11, 'month_no' => 5, 'amount_sek' => '2200.00'],
+        ['category_id' => 11, 'month_no' => 9, 'amount_sek' => '4400.00'],
+    ]);
+    $revFromActuals = $sugEngine->createRevision($ctxSug1, 2027, 7, 'Revidering från utfall', null, BudgetAndForecastEngine::PREFILL_ACTUALS_12M, $fixedToday);
+    $ov2027AfterRev = $sugEngine->getBudgetOverview(1, 2027, BudgetAndForecastEngine::EXTRAORDINARY_EXCLUDE, null, $fixedToday);
+    $cat11Months = [];
+    foreach ($ov2027AfterRev['groups'] as $grp) {
+        foreach ($grp['categories'] as $cItem) {
+            if ((int) $cItem['id'] === 11) {
+                $cat11Months = $cItem['months'];
+            }
+        }
+    }
+    $assert(
+        $revFromActuals['version_no'] === 2
+        && $revFromActuals['prefill_source'] === 'actuals_12m'
+        && $cat11Months[5] === '2200.00'
+        && $cat11Months[9] === '3100.00',
+        'Revidering med actuals_12m behåller maj (2200 kr) oförändrad och fyller september med förslaget (3100 kr)'
+    );
+
+    // Historiskt år (< 2026) använder hela targetYear - 1 (2024 för målår 2025)
+    $histWindow = BudgetAndForecastEngine::resolvePriorActualsWindow(2025, $fixedToday);
+    $assert(
+        $histWindow['start_ym'] === '2024-01' && $histWindow['end_ym'] === '2024-12',
+        'Historiskt målår (2025) använder hela föregående kalenderår (2024-01 – 2024-12)'
+    );
 
     Database::setConnection(null);
 }

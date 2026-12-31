@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace MinEkonomi\Services\Budget;
 
+use DateTimeImmutable;
 use InvalidArgumentException;
 use MinEkonomi\Core\Auth;
 use MinEkonomi\Core\Database;
@@ -25,6 +26,9 @@ final class BudgetAndForecastEngine
     public const EXTRAORDINARY_EXCLUDE = 'exclude';
     public const EXTRAORDINARY_INCLUDE = 'include';
     public const EXTRAORDINARY_ONLY = 'only';
+    public const SUGGESTION_FLOW_TYPES = ['INCOME', 'EXPENSE', 'SAVING', 'DEBT_AMORTIZATION'];
+    public const PREFILL_CURRENT = 'current';
+    public const PREFILL_ACTUALS_12M = 'actuals_12m';
 
     private ?PDO $pdo;
 
@@ -42,7 +46,8 @@ final class BudgetAndForecastEngine
         int $familyId,
         int $year,
         string $extraordinaryMode = self::EXTRAORDINARY_EXCLUDE,
-        ?int $asOfMonth = null
+        ?int $asOfMonth = null,
+        ?DateTimeImmutable $today = null
     ): array {
         $pdo = $this->pdo ?? Database::connection();
         $this->assertValidYear($year);
@@ -112,6 +117,8 @@ final class BudgetAndForecastEngine
             $ytdMonth
         );
 
+        $priorData = $this->generateSuggestionsFromActuals($familyId, $year, 1, $today);
+
         return array_merge([
             'budget_year'            => $year,
             'available_years'        => $availableYears,
@@ -119,7 +126,262 @@ final class BudgetAndForecastEngine
             'extraordinary_mode'     => $mode,
             'ytd_month'              => $ytdMonth,
             'has_budget'             => $versions !== [],
+            'prior_actuals_period'   => [
+                'start_date'    => $priorData['period_start_date'],
+                'end_date'      => $priorData['period_end_date'],
+                'start_ym'      => $priorData['period_start_ym'],
+                'end_ym'        => $priorData['period_end_ym'],
+                'period_label'  => $priorData['period_label'],
+                'source_months' => $priorData['source_months'],
+            ],
+            'prior_actuals'          => $priorData['prior_actuals'],
+            'prior_suggestions'      => $priorData['all_suggestions'],
         ], $computed);
+    }
+
+    /**
+     * Avrundar ett belopp uppåt till närmaste jämna 100 kr med ren bcmath (0 -> 0.00, <= 0 -> 0.00).
+     */
+    public static function roundUpToNearest100(string $amountSek): string
+    {
+        $norm = DecimalMath::normalize($amountSek, 2);
+        if (DecimalMath::compare($norm, '0.00', 2) <= 0) {
+            return '0.00';
+        }
+
+        $ore = bcmul($norm, '100', 0);
+        $hundreds = bcdiv($ore, '10000', 0);
+        $rem = bcmod($ore, '10000');
+        if ($rem !== '0') {
+            $hundreds = bcadd($hundreds, '1', 0);
+        }
+
+        return bcmul($hundreds, '100', 0) . '.00';
+    }
+
+    /**
+     * Bestämmer 12-månadersfönstret för föregående avslutade månaders utfall.
+     * - Historiskt/avslutat målår (< innevarande år): hela kalenderåret targetYear - 1.
+     * - Innevarande eller framtida målår: senaste 12 avslutade månaderna relativt $today.
+     *
+     * @return array{start_date: string, end_date: string, start_ym: string, end_ym: string, period_label: string, source_months: array<int, string>}
+     */
+    public static function resolvePriorActualsWindow(int $targetYear, ?DateTimeImmutable $today = null): array
+    {
+        $now = $today ?? new DateTimeImmutable('today');
+        $currentYear = (int) $now->format('Y');
+
+        if ($targetYear < $currentYear) {
+            $srcYear = $targetYear - 1;
+            $startMonth = new DateTimeImmutable(sprintf('%04d-01-01', $srcYear));
+            $endMonth = new DateTimeImmutable(sprintf('%04d-12-01', $srcYear));
+        } else {
+            $endMonth = $now->modify('first day of this month')->modify('-1 month');
+            $startMonth = $endMonth->modify('-11 months');
+        }
+
+        $sourceMonths = [];
+        $cursor = $startMonth;
+        for ($i = 0; $i < 12; $i++) {
+            $sourceMonths[(int) $cursor->format('n')] = $cursor->format('Y-m');
+            $cursor = $cursor->modify('+1 month');
+        }
+
+        $startYm = $startMonth->format('Y-m');
+        $endYm = $endMonth->format('Y-m');
+
+        return [
+            'start_date'    => $startMonth->format('Y-m-01'),
+            'end_date'      => $endMonth->format('Y-m-t'),
+            'start_ym'      => $startYm,
+            'end_ym'        => $endYm,
+            'period_label'  => $startYm . ' – ' . $endYm,
+            'source_months' => $sourceMonths,
+        ];
+    }
+
+    /**
+     * Genererar deterministiska månadsbudgetförslag baserade på föregående 12 avslutade månaders
+     * faktiska utfall (exkl. extraordinära poster, interna överföringar och karantän), avrundat uppåt
+     * till närmaste 100 kr med bevarade säsongsmönster per kalendermånad (1..12).
+     *
+     * @return array<string, mixed>
+     */
+    public function generateSuggestionsFromActuals(
+        int $familyId,
+        int $targetYear,
+        int $fromMonth = 1,
+        ?DateTimeImmutable $today = null
+    ): array {
+        $this->assertValidYear($targetYear);
+        if ($fromMonth < 1 || $fromMonth > 12) {
+            throw new InvalidArgumentException('Startmånad måste vara mellan 1 och 12.');
+        }
+
+        $pdo = $this->pdo ?? Database::connection();
+        $catService = new CategoryService($pdo);
+        $tree = $catService->listTree($familyId, false);
+        $window = self::resolvePriorActualsWindow($targetYear, $today);
+        $signedActuals = $this->loadActualsForDateRange($pdo, $familyId, $window['start_date'], $window['end_date']);
+
+        $priorActuals = [];
+        $suggestions = [];
+        $allSuggestions = [];
+        $nonZeroCells = 0;
+
+        foreach ($tree as $group) {
+            $flowType = (string) $group['flow_type'];
+            if (!in_array($flowType, self::SUGGESTION_FLOW_TYPES, true)) {
+                continue;
+            }
+
+            foreach ($group['categories'] as $cat) {
+                $cid = (int) $cat['id'];
+                $priorActuals[$cid] = [];
+                $suggestions[$cid] = [];
+                $allSuggestions[$cid] = [];
+
+                for ($m = 1; $m <= 12; $m++) {
+                    $signed = $signedActuals[$cid][$m] ?? '0.00';
+                    $magnitude = $flowType === 'INCOME'
+                        ? DecimalMath::normalize($signed, 2)
+                        : DecimalMath::negate($signed, 2);
+
+                    if (DecimalMath::compare($magnitude, '0.00', 2) < 0) {
+                        $magnitude = '0.00';
+                    }
+
+                    $priorActuals[$cid][$m] = $magnitude;
+                    $sug = self::roundUpToNearest100($magnitude);
+                    $allSuggestions[$cid][$m] = $sug;
+
+                    if ($m >= $fromMonth) {
+                        $suggestions[$cid][$m] = $sug;
+                        if (DecimalMath::compare($sug, '0.00', 2) > 0) {
+                            $nonZeroCells++;
+                        }
+                    }
+                }
+            }
+        }
+
+        return [
+            'target_year'       => $targetYear,
+            'from_month'        => $fromMonth,
+            'period_start_date' => $window['start_date'],
+            'period_end_date'   => $window['end_date'],
+            'period_start_ym'   => $window['start_ym'],
+            'period_end_ym'     => $window['end_ym'],
+            'period_label'      => $window['period_label'],
+            'source_months'     => $window['source_months'],
+            'prior_actuals'     => $priorActuals,
+            'suggestions'       => $suggestions,
+            'all_suggestions'   => $allSuggestions,
+            'non_zero_cells'    => $nonZeroCells,
+            'total_categories'  => count($suggestions),
+        ];
+    }
+
+    /**
+     * Skapar ursprunglig budget (v1) för ett år som saknar budget och förifyller samtliga 12 månader
+     * med förslag från föregående 12 avslutade månaders utfall (exkl. extraordinära), avrundat uppåt till 100 kr.
+     *
+     * @return array<string, mixed>
+     */
+    public function createBudgetFromActuals(
+        TenantContext $ctx,
+        int $targetYear,
+        ?DateTimeImmutable $today = null
+    ): array {
+        $familyId = $ctx->requireFamilyId();
+        $this->assertValidYear($targetYear);
+
+        $suggestionData = $this->generateSuggestionsFromActuals($familyId, $targetYear, 1, $today);
+
+        $result = Database::transaction(function (PDO $tx) use ($familyId, $ctx, $targetYear, $suggestionData): array {
+            $existing = $this->loadVersions($tx, $familyId, $targetYear);
+            if ($existing !== []) {
+                throw new RuntimeException('Det finns redan en budget för detta år. Använd Skapa budgetrevidering för att förifylla från utfall.');
+            }
+
+            $label = mb_substr(sprintf('Förslag från utfall (%s)', $suggestionData['period_label']), 0, 100);
+            $note = 'Förifylld från föregående 12 månaders utfall (exkl. extraordinära), avrundat uppåt till 100 kr.';
+
+            $tx->prepare(
+                'INSERT INTO budget_versions (family_id, budget_year, version_no, effective_from_month, label, note, created_by_user_id)
+                 VALUES (:fid, :yr, 1, 1, :label, :note, :uid)'
+            )->execute([
+                ':fid'   => $familyId,
+                ':yr'    => $targetYear,
+                ':label' => $label,
+                ':note'  => $note,
+                ':uid'   => $ctx->userId,
+            ]);
+            $versionId = (int) $tx->lastInsertId();
+
+            $isSqlite = $tx->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
+            $insertLineSql = $isSqlite
+                ? 'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
+                   VALUES (:fid, :vid, :cid, :m, :amt)
+                   ON CONFLICT(family_id, budget_version_id, category_id, month_no) DO UPDATE SET amount_sek = excluded.amount_sek'
+                : 'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
+                   VALUES (:fid, :vid, :cid, :m, :amt)
+                   ON DUPLICATE KEY UPDATE amount_sek = VALUES(amount_sek)';
+            $insertLine = $tx->prepare($insertLineSql);
+
+            $filledLines = 0;
+            foreach ($suggestionData['suggestions'] as $cid => $months) {
+                foreach ($months as $monthNo => $amt) {
+                    $insertLine->execute([
+                        ':fid' => $familyId,
+                        ':vid' => $versionId,
+                        ':cid' => (int) $cid,
+                        ':m'   => (int) $monthNo,
+                        ':amt' => DecimalMath::normalize((string) $amt, 2),
+                    ]);
+                    $filledLines++;
+                }
+            }
+
+            return [
+                'version_id'   => $versionId,
+                'version_no'   => 1,
+                'label'        => $label,
+                'note'         => $note,
+                'filled_lines' => $filledLines,
+            ];
+        });
+
+        Auth::auditLog(
+            $familyId,
+            $ctx->userId,
+            $ctx->actorRole(),
+            'BUDGET_CREATED_FROM_ACTUALS',
+            'budget_version',
+            (string) $result['version_id'],
+            [
+                'budget_year'     => $targetYear,
+                'period_label'    => $suggestionData['period_label'],
+                'filled_lines'    => $result['filled_lines'],
+                'non_zero_cells'  => $suggestionData['non_zero_cells'],
+            ]
+        );
+
+        return [
+            'version_id'      => $result['version_id'],
+            'budget_year'     => $targetYear,
+            'version_no'      => $result['version_no'],
+            'label'           => $result['label'],
+            'note'            => $result['note'],
+            'filled_lines'    => $result['filled_lines'],
+            'non_zero_cells'  => $suggestionData['non_zero_cells'],
+            'period_start_ym' => $suggestionData['period_start_ym'],
+            'period_end_ym'   => $suggestionData['period_end_ym'],
+            'period_label'    => $suggestionData['period_label'],
+            'source_months'   => $suggestionData['source_months'],
+            'prior_actuals'   => $suggestionData['prior_actuals'],
+            'suggestions'     => $suggestionData['suggestions'],
+        ];
     }
 
     /**
@@ -538,7 +800,9 @@ final class BudgetAndForecastEngine
         int $year,
         int $effectiveFromMonth,
         string $label = '',
-        ?string $note = null
+        ?string $note = null,
+        string $prefillSource = self::PREFILL_CURRENT,
+        ?DateTimeImmutable $today = null
     ): array {
         $familyId = $ctx->requireFamilyId();
         $this->assertValidYear($year);
@@ -547,9 +811,16 @@ final class BudgetAndForecastEngine
             throw new InvalidArgumentException('En budgetrevidering måste gälla från månad 1 (jan) till 12 (dec).');
         }
 
-        $pdo = $this->pdo ?? Database::connection();
+        $prefill = strtolower(trim($prefillSource));
+        if (!in_array($prefill, [self::PREFILL_CURRENT, self::PREFILL_ACTUALS_12M], true)) {
+            throw new InvalidArgumentException('Ogiltig källa för förifyllning (current eller actuals_12m).');
+        }
 
-        $revision = Database::transaction(function (PDO $tx) use ($familyId, $ctx, $year, $effectiveFromMonth, $label, $note): array {
+        $suggestionData = $prefill === self::PREFILL_ACTUALS_12M
+            ? $this->generateSuggestionsFromActuals($familyId, $year, $effectiveFromMonth, $today)
+            : null;
+
+        $revision = Database::transaction(function (PDO $tx) use ($familyId, $ctx, $year, $effectiveFromMonth, $label, $note, $prefill, $suggestionData): array {
             $versions = $this->loadVersions($tx, $familyId, $year);
             if ($versions === []) {
                 throw new RuntimeException('Skapa eller importera en ursprunglig budget (v1) innan du gör en revidering.');
@@ -560,6 +831,13 @@ final class BudgetAndForecastEngine
                 ? mb_substr(trim($label), 0, 100)
                 : sprintf('Revidering v%d (fr.o.m. mån %d)', $nextVerNo, $effectiveFromMonth);
             $cleanNote = $note !== null && trim($note) !== '' ? mb_substr(trim($note), 0, 255) : null;
+            if ($cleanNote === null && $prefill === self::PREFILL_ACTUALS_12M && $suggestionData !== null) {
+                $cleanNote = mb_substr(
+                    sprintf('Förifylld från föregående 12 månaders utfall (%s, exkl. extraordinära), avrundat uppåt till 100 kr.', $suggestionData['period_label']),
+                    0,
+                    255
+                );
+            }
 
             $tx->prepare(
                 'INSERT INTO budget_versions (family_id, budget_year, version_no, effective_from_month, label, note, created_by_user_id)
@@ -575,12 +853,8 @@ final class BudgetAndForecastEngine
             ]);
             $newVersionId = (int) $tx->lastInsertId();
 
-            // Kopiera nuvarande effektiva belopp för månad effectiveFromMonth..12 till den nya versionen
+            // Kopiera nuvarande effektiva belopp eller 12-månadersförslag för månad effectiveFromMonth..12 till den nya versionen
             $copiedLines = 0;
-            $selectEffective = $tx->prepare(
-                'SELECT category_id, amount_sek FROM budget_lines
-                 WHERE family_id = :fid AND budget_version_id = :vid AND month_no = :m'
-            );
             $isSqlite = $tx->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
             $insertLineSql = $isSqlite
                 ? 'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
@@ -591,22 +865,42 @@ final class BudgetAndForecastEngine
                    ON DUPLICATE KEY UPDATE amount_sek = VALUES(amount_sek)';
             $insertLine = $tx->prepare($insertLineSql);
 
-            for ($m = $effectiveFromMonth; $m <= 12; $m++) {
-                $sourceVid = $this->resolveEffectiveVersionIdForMonth($versions, $m);
-                $selectEffective->execute([':fid' => $familyId, ':vid' => $sourceVid, ':m' => $m]);
-                foreach ($selectEffective->fetchAll() as $row) {
-                    $insertLine->execute([
-                        ':fid' => $familyId,
-                        ':vid' => $newVersionId,
-                        ':cid' => (int) $row['category_id'],
-                        ':m'   => $m,
-                        ':amt' => DecimalMath::normalize((string) $row['amount_sek'], 2),
-                    ]);
-                    $copiedLines++;
+            if ($prefill === self::PREFILL_ACTUALS_12M && $suggestionData !== null) {
+                for ($m = $effectiveFromMonth; $m <= 12; $m++) {
+                    foreach ($suggestionData['suggestions'] as $cid => $monthMap) {
+                        $insertLine->execute([
+                            ':fid' => $familyId,
+                            ':vid' => $newVersionId,
+                            ':cid' => (int) $cid,
+                            ':m'   => $m,
+                            ':amt' => DecimalMath::normalize((string) ($monthMap[$m] ?? '0.00'), 2),
+                        ]);
+                        $copiedLines++;
+                    }
+                }
+            } else {
+                $selectEffective = $tx->prepare(
+                    'SELECT category_id, amount_sek FROM budget_lines
+                     WHERE family_id = :fid AND budget_version_id = :vid AND month_no = :m'
+                );
+
+                for ($m = $effectiveFromMonth; $m <= 12; $m++) {
+                    $sourceVid = $this->resolveEffectiveVersionIdForMonth($versions, $m);
+                    $selectEffective->execute([':fid' => $familyId, ':vid' => $sourceVid, ':m' => $m]);
+                    foreach ($selectEffective->fetchAll() as $row) {
+                        $insertLine->execute([
+                            ':fid' => $familyId,
+                            ':vid' => $newVersionId,
+                            ':cid' => (int) $row['category_id'],
+                            ':m'   => $m,
+                            ':amt' => DecimalMath::normalize((string) $row['amount_sek'], 2),
+                        ]);
+                        $copiedLines++;
+                    }
                 }
             }
 
-            return [
+            $out = [
                 'id'                   => $newVersionId,
                 'budget_year'          => $year,
                 'version_no'           => $nextVerNo,
@@ -614,8 +908,26 @@ final class BudgetAndForecastEngine
                 'label'                => $cleanLabel,
                 'note'                 => $cleanNote,
                 'copied_lines'         => $copiedLines,
+                'prefill_source'       => $prefill,
             ];
+            if ($suggestionData !== null) {
+                $out['period_label'] = $suggestionData['period_label'];
+                $out['period_start_ym'] = $suggestionData['period_start_ym'];
+                $out['period_end_ym'] = $suggestionData['period_end_ym'];
+                $out['non_zero_cells'] = $suggestionData['non_zero_cells'];
+            }
+            return $out;
         });
+
+        $auditMeta = [
+            'budget_year'          => $year,
+            'version_no'           => $revision['version_no'],
+            'effective_from_month' => $effectiveFromMonth,
+            'prefill_source'       => $prefill,
+        ];
+        if (isset($revision['period_label'])) {
+            $auditMeta['period_label'] = $revision['period_label'];
+        }
 
         Auth::auditLog(
             $familyId,
@@ -624,11 +936,7 @@ final class BudgetAndForecastEngine
             'BUDGET_REVISION_CREATED',
             'budget_version',
             (string) $revision['id'],
-            [
-                'budget_year'          => $year,
-                'version_no'           => $revision['version_no'],
-                'effective_from_month' => $effectiveFromMonth,
-            ]
+            $auditMeta
         );
 
         return $revision;
@@ -739,6 +1047,64 @@ final class BudgetAndForecastEngine
             'created_revision' => $result['created_revision'],
             'copied_lines'     => $result['copied_lines'],
         ];
+    }
+
+    /**
+     * Hämtar signerat utfall per kategori och kalendermånad (1..12) för angivet datumintervall.
+     * Exkluderar extraordinära poster, interna överföringar och karantän; inkluderar transaction_splits.
+     * Summerar deterministiskt i PHP via DecimalMath (bcmath).
+     *
+     * @return array<int, array<int, string>> [category_id][month_no] => signed_sum_sek
+     */
+    private function loadActualsForDateRange(PDO $pdo, int $familyId, string $startDate, string $endDate): array
+    {
+        $sql = "SELECT bt.category_id AS category_id, SUBSTR(bt.booking_date, 6, 2) AS month_no, bt.amount_sek AS amount_sek
+                FROM bank_transactions bt
+                WHERE bt.family_id = :fid1
+                  AND bt.booking_date BETWEEN :start1 AND :end1
+                  AND bt.is_internal_transfer = 0
+                  AND bt.is_split = 0
+                  AND bt.is_extraordinary = 0
+                  AND bt.review_status <> 'QUARANTINE'
+                  AND bt.category_id IS NOT NULL
+                UNION ALL
+                SELECT ts.category_id AS category_id, SUBSTR(bt.booking_date, 6, 2) AS month_no, ts.amount_sek AS amount_sek
+                FROM transaction_splits ts
+                INNER JOIN bank_transactions bt
+                  ON bt.id = ts.bank_transaction_id AND bt.family_id = ts.family_id
+                WHERE ts.family_id = :fid2
+                  AND bt.booking_date BETWEEN :start2 AND :end2
+                  AND bt.is_internal_transfer = 0
+                  AND (bt.is_split = 1 OR bt.category_id IS NULL)
+                  AND bt.is_extraordinary = 0
+                  AND ts.is_extraordinary = 0
+                  AND bt.review_status <> 'QUARANTINE'";
+
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute([
+            ':fid1'   => $familyId,
+            ':start1' => $startDate,
+            ':end1'   => $endDate,
+            ':fid2'   => $familyId,
+            ':start2' => $startDate,
+            ':end2'   => $endDate,
+        ]);
+
+        $map = [];
+        foreach ($stmt->fetchAll() as $row) {
+            if ($row['category_id'] === null) {
+                continue;
+            }
+            $cid = (int) $row['category_id'];
+            $m = (int) $row['month_no'];
+            if ($m < 1 || $m > 12) {
+                continue;
+            }
+            $prev = $map[$cid][$m] ?? '0.00';
+            $map[$cid][$m] = DecimalMath::add($prev, (string) $row['amount_sek'], 2);
+        }
+
+        return $map;
     }
 
     /**
