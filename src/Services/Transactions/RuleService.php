@@ -426,10 +426,14 @@ final class RuleService
         }
 
         $targetCategoryId = (int) ($input['target_category_id'] ?? 0);
-        $catStmt = $this->pdo->prepare('SELECT id FROM categories WHERE id = :cid AND family_id = :fid LIMIT 1');
+        $catStmt = $this->pdo->prepare('SELECT id, is_active FROM categories WHERE id = :cid AND family_id = :fid LIMIT 1');
         $catStmt->execute([':cid' => $targetCategoryId, ':fid' => $familyId]);
-        if ($catStmt->fetch() === false) {
+        $catRow = $catStmt->fetch();
+        if (!is_array($catRow)) {
             throw new InvalidArgumentException('Ogiltig målkategori för din familj.');
+        }
+        if ((int) ($catRow['is_active'] ?? 1) !== 1) {
+            throw new InvalidArgumentException('Kan inte koppla en mappningsregel till en inaktiv kategori. Välj en aktiv kategori.');
         }
 
         $secondaryCategoryId = null;
@@ -443,10 +447,14 @@ final class RuleService
             if ($secondaryCategoryId <= 0) {
                 throw new InvalidArgumentException('Välj en kategori för det lägre beloppet vid parregel.');
             }
-            $secStmt = $this->pdo->prepare('SELECT id FROM categories WHERE id = :cid AND family_id = :fid LIMIT 1');
+            $secStmt = $this->pdo->prepare('SELECT id, is_active FROM categories WHERE id = :cid AND family_id = :fid LIMIT 1');
             $secStmt->execute([':cid' => $secondaryCategoryId, ':fid' => $familyId]);
-            if ($secStmt->fetch() === false) {
+            $secRow = $secStmt->fetch();
+            if (!is_array($secRow)) {
                 throw new InvalidArgumentException('Ogiltig sekundär kategori (för lägre beloppet) för din familj.');
+            }
+            if ((int) ($secRow['is_active'] ?? 1) !== 1) {
+                throw new InvalidArgumentException('Kan inte koppla en mappningsregel till en inaktiv sekundär kategori. Välj en aktiv kategori.');
             }
             if ($secondaryCategoryId === $targetCategoryId) {
                 throw new InvalidArgumentException('Kategori för största och lägre beloppet måste vara olika.');

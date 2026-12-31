@@ -61,7 +61,8 @@ CREATE TABLE categories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     family_id INTEGER NOT NULL,
     category_group_id INTEGER NOT NULL,
-    name TEXT NOT NULL
+    name TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE bank_transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

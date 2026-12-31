@@ -841,6 +841,7 @@ window.MinEkonomiAdmin = (() => {
                       }
                       <span class="text-sm text-slate-800 truncate">${esc(c.name)}</span>
                       ${!c.is_active ? '<span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">Inaktiv</span>' : ''}
+                      ${(c.usage?.rules || 0) > 0 ? `<span class="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 tabular-nums shrink-0" title="${c.usage.rules} mappningsregel/regler pekar på denna kategori">${c.usage.rules} ${c.usage.rules === 1 ? 'regel' : 'regler'}</span>` : ''}
                     </div>
                     ${
                       admin
@@ -857,6 +858,7 @@ window.MinEkonomiAdmin = (() => {
                             class="border-l border-slate-200 px-1.5 py-0.5 text-[11px] font-medium ${catIsLast || state.categoriesReordering ? 'text-slate-300 cursor-not-allowed' : 'text-slate-600 hover:bg-slate-50 hover:text-teal-700'}">↓</button>
                         </div>
                         <button type="button" data-toggle-cat-active="${c.id}" data-group-id="${g.id}"
+                          title="${c.is_active && (c.usage?.rules || 0) > 0 ? esc(`Blockerad: ${c.usage.rules} mappningsregel/regler pekar fortfarande på denna kategori`) : ''}"
                           class="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50">
                           ${c.is_active ? 'Inaktivera' : 'Aktivera'}
                         </button>
@@ -4237,13 +4239,26 @@ window.MinEkonomiAdmin = (() => {
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Maj', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dec'];
     const mask = Number(r.month_mask || 0);
     const isPair = r.rule_mode === 'PAIR_BY_AMOUNT';
-    const catOptions = (selectedId) => state.categoriesTree.map((g) => `
-      <optgroup label="${esc(g.name)}">
-        ${(g.categories || []).map((c) => `
-          <option value="${c.id}" ${Number(selectedId) === Number(c.id) ? 'selected' : ''}>${esc(c.name)}</option>
-        `).join('')}
-      </optgroup>
-    `).join('');
+    const catOptions = (selectedId, fallbackName = null) => {
+      let foundSelected = false;
+      const groupsHtml = state.categoriesTree.map((g) => {
+        const activeCats = (g.categories || []).filter((c) => c.is_active !== false);
+        if (activeCats.length === 0) return '';
+        return `
+          <optgroup label="${esc(g.name)}">
+            ${activeCats.map((c) => {
+              const sel = Number(selectedId) === Number(c.id);
+              if (sel) foundSelected = true;
+              return `<option value="${c.id}" ${sel ? 'selected' : ''}>${esc(c.name)}</option>`;
+            }).join('')}
+          </optgroup>
+        `;
+      }).join('');
+      const fallbackHtml = selectedId && !foundSelected && fallbackName
+        ? `<option value="${esc(selectedId)}" selected disabled>${esc(fallbackName)} (Inaktiv — välj aktiv)</option>`
+        : '';
+      return fallbackHtml + groupsHtml;
+    };
 
     return `
       <div class="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
@@ -4284,7 +4299,7 @@ window.MinEkonomiAdmin = (() => {
                 <label id="admin-rule-primary-cat-label" class="block text-xs font-medium text-slate-600">${isPair ? 'Kategori för största beloppet' : 'Målkategori'}</label>
                 <select name="target_category_id" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
                   <option value="">Välj kategori…</option>
-                  ${catOptions(r.target_category_id)}
+                  ${catOptions(r.target_category_id, r.category_name)}
                 </select>
               </div>
               <div>
@@ -4303,7 +4318,7 @@ window.MinEkonomiAdmin = (() => {
                 <label class="block text-xs font-medium text-teal-900">Kategori för lägre beloppet</label>
                 <select name="secondary_category_id" id="admin-rule-secondary-cat-select" ${isPair ? 'required' : ''} class="mt-1 w-full rounded-lg border border-teal-300 bg-white px-2.5 py-1.5 text-sm">
                   <option value="">Välj kategori…</option>
-                  ${catOptions(r.secondary_category_id)}
+                  ${catOptions(r.secondary_category_id, r.secondary_category_name)}
                 </select>
               </div>
               <div>

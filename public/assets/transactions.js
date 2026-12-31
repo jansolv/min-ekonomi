@@ -269,16 +269,25 @@ window.MinEkonomiTransactions = (() => {
     return badges.join(' ');
   }
 
-  function renderCategoryOptions(selectedId) {
+  function renderCategoryOptions(selectedId, inactiveFallback = null) {
     let html = '<option value="">Välj kategori…</option>';
+    let foundSelected = false;
+    let bodyHtml = '';
     for (const g of state.categoryTree) {
-      html += `<optgroup label="${esc(g.name)}">`;
-      for (const c of g.categories || []) {
-        html += `<option value="${c.id}" ${Number(selectedId) === Number(c.id) ? 'selected' : ''}>${esc(c.name)}</option>`;
+      const activeCats = (g.categories || []).filter((c) => c.is_active !== false);
+      if (activeCats.length === 0) continue;
+      bodyHtml += `<optgroup label="${esc(g.name)}">`;
+      for (const c of activeCats) {
+        const isSel = Number(selectedId) === Number(c.id);
+        if (isSel) foundSelected = true;
+        bodyHtml += `<option value="${c.id}" ${isSel ? 'selected' : ''}>${esc(c.name)}</option>`;
       }
-      html += '</optgroup>';
+      bodyHtml += '</optgroup>';
     }
-    return html;
+    if (inactiveFallback && Number(inactiveFallback.id) > 0 && Number(selectedId) === Number(inactiveFallback.id) && !foundSelected) {
+      html += `<option value="${esc(inactiveFallback.id)}" selected disabled>${esc(inactiveFallback.name || 'Kategori')} (Inaktiv — välj aktiv)</option>`;
+    }
+    return html + bodyHtml;
   }
 
   function render() {
@@ -599,8 +608,11 @@ window.MinEkonomiTransactions = (() => {
     if (tx.is_split) {
       categoryCell = `<span class="text-xs font-medium text-teal-800">Uppdelad på ${(tx.splits || []).length} kategorier</span>`;
     } else if (tx.category_name) {
+      const inactiveBadge = tx.category_is_active === false
+        ? ' <span class="inline-flex items-center rounded border border-slate-200 bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-500 ml-1">Inaktiv</span>'
+        : '';
       categoryCell = `
-        <div class="text-xs font-medium text-slate-900">${esc(tx.category_name)}</div>
+        <div class="text-xs font-medium ${tx.category_is_active === false ? 'text-slate-500' : 'text-slate-900'}">${esc(tx.category_name)}${inactiveBadge}</div>
         <div class="text-[11px] text-slate-500">${esc(tx.group_name || '')}</div>
       `;
     } else {
@@ -662,7 +674,7 @@ window.MinEkonomiTransactions = (() => {
             <td class="px-3 py-1.5 text-slate-400">↳</td>
             <td class="px-3 py-1.5 text-slate-500">Delrad</td>
             <td class="px-3 py-1.5 text-slate-700">${esc(s.note || '—')}</td>
-            <td class="px-3 py-1.5 font-medium text-slate-800">${esc(s.group_name)} › ${esc(s.category_name)}</td>
+            <td class="px-3 py-1.5 font-medium ${s.category_is_active === false ? 'text-slate-500' : 'text-slate-800'}">${esc(s.group_name)} › ${esc(s.category_name)}${s.category_is_active === false ? ' <span class="rounded border border-slate-200 bg-slate-100 px-1 py-0.5 text-[10px] text-slate-500 ml-1">Inaktiv</span>' : ''}</td>
             <td class="px-3 py-1.5">
               ${s.is_extraordinary ? `<span title="${esc(s.extraordinary_note || '')}" class="inline-flex items-center rounded-full bg-violet-50 border border-violet-200 px-2 py-0.5 text-[10px] font-medium text-violet-700">⚡ Extraordinär</span>` : ''}
             </td>
@@ -731,6 +743,7 @@ window.MinEkonomiTransactions = (() => {
       <div id="cat-picker-popover" style="${posStyle}" class="fixed z-50 w-72 max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] flex flex-col rounded-xl border border-slate-200 bg-white p-2.5 shadow-xl">
         <div class="mb-2 border-b border-slate-100 pb-1.5">
           <div class="text-[11px] font-semibold text-slate-800 truncate" title="${esc(tx.description_clean)}">${esc(tx.booking_date)} · ${esc(tx.description_clean)}</div>
+          ${tx.category_is_active === false && tx.category_name ? `<div class="mt-0.5 text-[10px] text-amber-700">Nuvarande: ${esc(tx.category_name)} (Inaktiv — välj en aktiv kategori nedan)</div>` : ''}
         </div>
         <input type="text" id="cat-picker-search" value="${esc(state.categorySearch)}" placeholder="Sök kategori…" autofocus
           class="mb-2 w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-xs text-slate-900 focus:border-teal-600 focus:outline-none">
@@ -815,7 +828,7 @@ window.MinEkonomiTransactions = (() => {
                   <div class="col-span-4">
                     <select data-split-field="category_id" data-split-idx="${idx}"
                       class="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs focus:border-teal-600 focus:outline-none">
-                      ${renderCategoryOptions(r.category_id)}
+                      ${renderCategoryOptions(r.category_id, r.category_is_active === false ? { id: r.category_id, name: r.category_name } : null)}
                     </select>
                   </div>
                   <div class="col-span-3">
@@ -926,7 +939,7 @@ window.MinEkonomiTransactions = (() => {
               <div>
                 <label id="rule-primary-cat-label" class="block text-xs font-medium text-slate-600">Målkategori</label>
                 <select id="rule-category-input" required class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-teal-600 focus:outline-none">
-                  ${renderCategoryOptions(tx.category_id)}
+                  ${renderCategoryOptions(tx.category_is_active === false ? null : tx.category_id)}
                 </select>
               </div>
 
@@ -1349,6 +1362,8 @@ window.MinEkonomiTransactions = (() => {
         if (tx.is_split && (tx.splits || []).length >= 2) {
           rows = tx.splits.map((s) => ({
             category_id: s.category_id,
+            category_name: s.category_name || '',
+            category_is_active: s.category_is_active !== false,
             amount_sek: s.amount_sek,
             note: s.note || '',
             is_extraordinary: Boolean(s.is_extraordinary),
@@ -1356,7 +1371,7 @@ window.MinEkonomiTransactions = (() => {
           }));
         } else {
           rows = [
-            { category_id: tx.category_id || '', amount_sek: tx.amount_sek, note: '', is_extraordinary: false, extraordinary_note: '' },
+            { category_id: tx.category_is_active === false ? '' : (tx.category_id || ''), amount_sek: tx.amount_sek, note: '', is_extraordinary: false, extraordinary_note: '' },
             { category_id: '', amount_sek: '0.00', note: '', is_extraordinary: false, extraordinary_note: '' },
           ];
         }

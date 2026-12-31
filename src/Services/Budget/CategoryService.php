@@ -307,6 +307,27 @@ final class CategoryService
             throw new InvalidArgumentException('Underkategorinamn måste vara 2–100 tecken.');
         }
 
+        // Spärr: blockera inaktivering om mappningsregler pekar på kategorin
+        if ($isActive === 0 && (int) $existing['is_active'] === 1) {
+            $rulePatterns = $this->loadRulesReferencingCategory($familyId, $categoryId);
+            if ($rulePatterns !== []) {
+                $count = count($rulePatterns);
+                $examples = array_map(static fn (string $p): string => "'" . $p . "'", array_slice($rulePatterns, 0, 3));
+                $exampleSuffix = $count > 3 ? ', …' : '';
+                $word = $count === 1 ? 'mappningsregel' : 'mappningsregler';
+                throw new RuntimeException(
+                    sprintf(
+                        'Kan inte inaktivera kategorin eftersom %d %s fortfarande pekar på den (t.ex. %s%s). Ändra eller ta bort reglerna först.',
+                        $count,
+                        $word,
+                        implode(', ', $examples),
+                        $exampleSuffix
+                    ),
+                    409
+                );
+            }
+        }
+
         $this->pdo->prepare(
             'UPDATE categories
              SET category_group_id = :gid, name = :name, sort_order = :sort, is_active = :active
@@ -916,7 +937,64 @@ final class CategoryService
             }
         }
 
+        // Inkludera även sekundära målkategorier för parregler (om kolumnen finns)
+        try {
+            $secStmt = $conn->prepare(
+                'SELECT secondary_category_id AS cid, COUNT(*) AS cnt
+                 FROM categorization_rules
+                 WHERE family_id = :fid AND secondary_category_id IS NOT NULL
+                 GROUP BY secondary_category_id'
+            );
+            $secStmt->execute([':fid' => $familyId]);
+            foreach ($secStmt->fetchAll() as $r) {
+                $cid = (int) $r['cid'];
+                if (!isset($map[$cid])) {
+                    $map[$cid] = ['transactions' => 0, 'splits' => 0, 'rules' => 0, 'budget_lines' => 0];
+                }
+                $map[$cid]['rules'] += (int) $r['cnt'];
+            }
+        } catch (\Throwable) {
+            // Minimala scheman utan secondary_category_id ignoreras säkert
+        }
+
         return $map;
+    }
+
+    /**
+     * Hämtar mönster för alla mappningsregler (både primära och sekundära) som pekar på en kategori.
+     *
+     * @return list<string>
+     */
+    private function loadRulesReferencingCategory(int $familyId, int $categoryId): array
+    {
+        try {
+            $stmt = $this->pdo->prepare(
+                'SELECT pattern FROM categorization_rules
+                 WHERE family_id = :fid
+                   AND (target_category_id = :cid1 OR secondary_category_id = :cid2)
+                 ORDER BY priority ASC, id ASC'
+            );
+            $stmt->execute([':fid' => $familyId, ':cid1' => $categoryId, ':cid2' => $categoryId]);
+            return array_values(array_filter(
+                array_map(static fn (array $r): string => trim((string) ($r['pattern'] ?? '')), $stmt->fetchAll()),
+                static fn (string $p): bool => $p !== ''
+            ));
+        } catch (\Throwable) {
+            try {
+                $stmt = $this->pdo->prepare(
+                    'SELECT pattern FROM categorization_rules
+                     WHERE family_id = :fid AND target_category_id = :cid
+                     ORDER BY priority ASC, id ASC'
+                );
+                $stmt->execute([':fid' => $familyId, ':cid' => $categoryId]);
+                return array_values(array_filter(
+                    array_map(static fn (array $r): string => trim((string) ($r['pattern'] ?? '')), $stmt->fetchAll()),
+                    static fn (string $p): bool => $p !== ''
+                ));
+            } catch (\Throwable) {
+                return [];
+            }
+        }
     }
 
     /**

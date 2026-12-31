@@ -690,6 +690,8 @@ window.MinEkonomiBudget = (() => {
 
           const catRows = g.categories
             .map((c) => {
+              const catIsActive = c.is_active !== false;
+              const rowEditable = canManage && !state.compareV1 && catIsActive;
               const currentRowIdx = rowIndex++;
               const monthCells = MONTHS.map((_, idx) => {
                 const mNo = idx + 1;
@@ -700,7 +702,7 @@ window.MinEkonomiBudget = (() => {
                 const priorTooltip = buildPriorTooltipText(d, c.id, mNo, state.compareV1 ? v1Val : val);
                 const priorActualNum = Number.parseFloat(String(d?.prior_actuals?.[c.id]?.[mNo] ?? '0'));
                 const hasPriorActual = Number.isFinite(priorActualNum) && priorActualNum > 0;
-                const suggestionActive = !state.compareV1 && isCellSuggestionActive(d, c.id, mNo, val);
+                const suggestionActive = !state.compareV1 && catIsActive && isCellSuggestionActive(d, c.id, mNo, val);
                 const indicatorHtml = suggestionActive
                   ? '<span class="pointer-events-none absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-teal-500" aria-hidden="true"></span>'
                   : hasPriorActual
@@ -708,7 +710,7 @@ window.MinEkonomiBudget = (() => {
                     : '';
                 const tooltipAttr = priorTooltip ? `data-prior-tooltip="${esc(priorTooltip)}"` : '';
 
-                if (canManage && !state.compareV1) {
+                if (rowEditable) {
                   return `
                     <td class="relative px-1 py-1 text-right ${isSplit ? 'border-l-2 border-dashed border-teal-500/80 bg-teal-50/20' : ''}" ${tooltipAttr}>
                       ${indicatorHtml}
@@ -730,7 +732,7 @@ window.MinEkonomiBudget = (() => {
                 }
 
                 return `
-                  <td class="relative px-2 py-1.5 text-right text-sm tabular-nums text-slate-700 ${
+                  <td class="relative px-2 py-1.5 text-right text-sm tabular-nums ${catIsActive ? 'text-slate-700' : 'text-slate-400'} ${
                     isSplit ? 'border-l-2 border-dashed border-teal-500/80' : ''
                   }" ${tooltipAttr}>
                     ${indicatorHtml}
@@ -746,14 +748,18 @@ window.MinEkonomiBudget = (() => {
 
               const deltaNum = Number.parseFloat(c.revision_delta_sek || '0');
               const menuOpen = state.activeMenuCatId === c.id;
+              const rowBgClass = catIsActive ? 'bg-white' : 'bg-slate-50';
 
               return `
-                <tr class="border-t border-slate-100 hover:bg-slate-50/70">
-                  <td class="sticky left-0 z-10 bg-white px-3 py-1.5 border-r border-slate-200">
+                <tr class="border-t border-slate-100 ${catIsActive ? 'hover:bg-slate-50/70' : 'bg-slate-50/60 opacity-80'}">
+                  <td class="sticky left-0 z-10 ${rowBgClass} px-3 py-1.5 border-r border-slate-200">
                     <div class="flex items-center justify-between gap-1.5">
-                      <span class="truncate pl-4 text-sm text-slate-700">${esc(c.name)}</span>
+                      <div class="flex items-center gap-1.5 min-w-0 pl-4">
+                        <span class="truncate text-sm ${catIsActive ? 'text-slate-700' : 'text-slate-500'}">${esc(c.name)}</span>
+                        ${!catIsActive ? '<span class="shrink-0 rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500" title="Inaktiv kategori — skrivskyddad men räknas med i totalsummor">Inaktiv</span>' : ''}
+                      </div>
                       ${
-                        canManage
+                        rowEditable
                           ? `
                         <div class="relative shrink-0" data-row-menu-wrap="${c.id}">
                           <button
@@ -797,9 +803,9 @@ window.MinEkonomiBudget = (() => {
                     </div>
                   </td>
                   ${monthCells}
-                  <td class="sticky right-[196px] z-10 bg-white px-1.5 py-1 text-right text-sm font-medium tabular-nums text-slate-900 border-l border-slate-200">
+                  <td class="sticky right-[196px] z-10 ${rowBgClass} px-1.5 py-1 text-right text-sm font-medium tabular-nums ${catIsActive ? 'text-slate-900' : 'text-slate-500'} border-l border-slate-200">
                     ${
-                      canManage && !state.compareV1
+                      rowEditable
                         ? `<input
                             type="text"
                             inputmode="decimal"
@@ -812,7 +818,7 @@ window.MinEkonomiBudget = (() => {
                             aria-label="Årsbelopp för ${esc(c.name)}"
                             class="w-full rounded border border-transparent bg-transparent px-1.5 py-1 text-right text-sm font-medium tabular-nums text-slate-900 hover:border-slate-200 focus:border-teal-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-600/20"
                           >`
-                        : `<div>${formatKr(state.compareV1 ? c.annual_budget_v1_sek : c.annual_budget_sek, 0)}</div>`
+                        : `<div class="px-1 py-0.5">${formatKr(state.compareV1 ? c.annual_budget_v1_sek : c.annual_budget_sek, 0)}</div>`
                     }
                     ${
                       state.compareV1 && Math.abs(deltaNum) >= 0.01
@@ -820,10 +826,10 @@ window.MinEkonomiBudget = (() => {
                         : ''
                     }
                   </td>
-                  <td data-monthly-avg-cell="${c.id}" class="sticky right-[98px] z-10 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-500">
+                  <td data-monthly-avg-cell="${c.id}" class="sticky right-[98px] z-10 ${rowBgClass} px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-500">
                     ${formatKr(c.monthly_avg_sek, 0)}
                   </td>
-                  <td class="sticky right-0 z-10 bg-white px-2.5 py-1.5 text-right text-sm font-medium tabular-nums text-slate-900">
+                  <td class="sticky right-0 z-10 ${rowBgClass} px-2.5 py-1.5 text-right text-sm font-medium tabular-nums ${catIsActive ? 'text-slate-900' : 'text-slate-500'}">
                     ${formatKr(c.full_year_forecast_sek, 0)}
                   </td>
                 </tr>

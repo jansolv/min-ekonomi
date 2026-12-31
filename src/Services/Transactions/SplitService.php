@@ -69,12 +69,12 @@ final class SplitService
 
         $expectedTotal = DecimalMath::normalize((string) $txRow['amount_sek'], 2);
 
-        // Validera att alla category_id tillhör familjen
-        $catStmt = $this->pdo->prepare('SELECT id FROM categories WHERE family_id = :fid');
+        // Validera att alla category_id tillhör familjen och är aktiva
+        $catStmt = $this->pdo->prepare('SELECT id, is_active FROM categories WHERE family_id = :fid');
         $catStmt->execute([':fid' => $familyId]);
         $validCats = [];
         foreach ($catStmt->fetchAll() as $c) {
-            $validCats[(int) $c['id']] = true;
+            $validCats[(int) $c['id']] = (int) ($c['is_active'] ?? 1) === 1;
         }
 
         $normalizedSplits = [];
@@ -82,8 +82,11 @@ final class SplitService
 
         foreach ($splits as $idx => $s) {
             $catId = (int) ($s['category_id'] ?? 0);
-            if (!isset($validCats[$catId])) {
+            if (!array_key_exists($catId, $validCats)) {
                 throw new InvalidArgumentException(sprintf('Ogiltig kategori på delrad %d.', $idx + 1));
+            }
+            if ($validCats[$catId] !== true) {
+                throw new InvalidArgumentException(sprintf('Delrad %d använder en inaktiv kategori. Välj en aktiv kategori.', $idx + 1));
             }
 
             $amt = DecimalMath::normalize($s['amount_sek'] ?? '0', 2);
@@ -197,10 +200,14 @@ final class SplitService
         }
 
         if ($restoreCategoryId !== null) {
-            $catStmt = $this->pdo->prepare('SELECT id FROM categories WHERE id = :cid AND family_id = :fid LIMIT 1');
+            $catStmt = $this->pdo->prepare('SELECT id, is_active FROM categories WHERE id = :cid AND family_id = :fid LIMIT 1');
             $catStmt->execute([':cid' => $restoreCategoryId, ':fid' => $familyId]);
-            if ($catStmt->fetch() === false) {
+            $catRow = $catStmt->fetch();
+            if (!is_array($catRow)) {
                 throw new InvalidArgumentException('Ogiltig kategori att återställa.');
+            }
+            if ((int) ($catRow['is_active'] ?? 1) !== 1) {
+                throw new InvalidArgumentException('Kan inte återställa till en inaktiv kategori. Välj en aktiv kategori.');
             }
         }
 

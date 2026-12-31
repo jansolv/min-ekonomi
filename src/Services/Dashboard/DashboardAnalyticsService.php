@@ -200,6 +200,7 @@ final class DashboardAnalyticsService
                     'group_id'           => (int) $g['id'],
                     'name'               => (string) $c['name'],
                     'role'               => $flowType,
+                    'is_active'          => (bool) ($c['is_active'] ?? true),
                     'budget_period'      => $cBudgetPeriod,
                     'actual_period'      => $cActualPeriod,
                     'variance_kr'        => $cVariance,

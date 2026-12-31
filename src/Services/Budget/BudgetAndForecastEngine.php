@@ -55,7 +55,7 @@ final class BudgetAndForecastEngine
         $ytdMonth = $this->resolveYtdMonth($year, $asOfMonth);
 
         $catService = new CategoryService($pdo);
-        $tree = $catService->listTree($familyId, false);
+        $tree = $catService->listTree($familyId, true);
 
         // Ladda tillgängliga budgetår (enbart år som faktiskt har minst en budget_version)
         $yrStmt = $pdo->prepare(
@@ -108,13 +108,15 @@ final class BudgetAndForecastEngine
 
         // Ladda utfall (bank_transactions + transaction_splits, exkl. interna överföringar & karantän)
         $actualsByCategoryMonth = $this->loadActualsByCategoryMonth($pdo, $familyId, $year, $mode);
+        $txCountByCategory = $this->loadTransactionCountsByCategory($pdo, $familyId, $year);
 
         $computed = self::computeMatrixAndForecast(
             $tree,
             $versions,
             $linesByVersion,
             $actualsByCategoryMonth,
-            $ytdMonth
+            $ytdMonth,
+            $txCountByCategory
         );
 
         $priorData = $this->generateSuggestionsFromActuals($familyId, $year, 1, $today);
@@ -220,7 +222,7 @@ final class BudgetAndForecastEngine
 
         $pdo = $this->pdo ?? Database::connection();
         $catService = new CategoryService($pdo);
-        $tree = $catService->listTree($familyId, false);
+        $tree = $catService->listTree($familyId, true);
         $window = self::resolvePriorActualsWindow($targetYear, $today);
         $signedActuals = $this->loadActualsForDateRange($pdo, $familyId, $window['start_date'], $window['end_date']);
 
@@ -391,6 +393,7 @@ final class BudgetAndForecastEngine
      * @param list<array<string, mixed>> $versions Sorterad stigande på version_no
      * @param array<int, array<int, array<int, string>>> $linesByVersion [version_id][category_id][month_no] => amount
      * @param array<int, array<int, string>> $actualsByCategoryMonth [category_id][month_no] => signed_amount_sek
+     * @param array<int, int> $txCountByCategory [category_id] => count (direkt + splittar för året, oavsett is_extraordinary)
      * @return array<string, mixed>
      */
     public static function computeMatrixAndForecast(
@@ -398,7 +401,8 @@ final class BudgetAndForecastEngine
         array $versions,
         array $linesByVersion,
         array $actualsByCategoryMonth,
-        int $ytdMonth
+        int $ytdMonth,
+        array $txCountByCategory = []
     ): array {
         $ytdMonth = max(0, min(12, $ytdMonth));
 
@@ -475,6 +479,8 @@ final class BudgetAndForecastEngine
                 $budgetYtd = '0.00';
                 $remainingBudget = '0.00';
                 $actualYtd = '0.00';
+                $hasNonZeroBudget = false;
+                $hasNonZeroActual = ($txCountByCategory[$cid] ?? 0) > 0;
 
                 for ($m = 1; $m <= 12; $m++) {
                     $effVer = $effectiveVersionByMonth[$m];
@@ -492,6 +498,13 @@ final class BudgetAndForecastEngine
                     $actualMagnitude = $flowType === 'INCOME'
                         ? DecimalMath::normalize($rawSignedActual, 2)
                         : DecimalMath::negate($rawSignedActual, 2);
+
+                    if (!DecimalMath::isZero($effAmt, 2) || !DecimalMath::isZero($v1Amt, 2)) {
+                        $hasNonZeroBudget = true;
+                    }
+                    if (!DecimalMath::isZero($actualMagnitude, 2)) {
+                        $hasNonZeroActual = true;
+                    }
 
                     $monthsEff[$m] = $effAmt;
                     $monthsV1[$m] = $v1Amt;
@@ -534,10 +547,17 @@ final class BudgetAndForecastEngine
                 $groupAnnualBudgetV1 = DecimalMath::add($groupAnnualBudgetV1, $annualBudgetV1, 2);
                 $groupForecast = DecimalMath::add($groupForecast, $forecast, 2);
 
+                $catIsActive = !array_key_exists('is_active', $cat) || (bool) $cat['is_active'];
+                // Dölj inaktiva kategorier i budgetmatrisen endast om budget=0 och transaktioner=0 för valt år
+                if (!$catIsActive && !$hasNonZeroBudget && !$hasNonZeroActual) {
+                    continue;
+                }
+
                 $resultCats[] = [
                     'id'                       => $cid,
                     'category_group_id'        => (int) $group['id'],
                     'name'                     => (string) $cat['name'],
+                    'is_active'                => $catIsActive,
                     'months'                   => $monthsEff,
                     'months_v1'                => $monthsV1,
                     'months_actual'            => $monthsActual,
@@ -571,11 +591,17 @@ final class BudgetAndForecastEngine
                 ? DecimalMath::sub($groupActualYtd, $groupBudgetYtd, 2)
                 : DecimalMath::sub($groupBudgetYtd, $groupActualYtd, 2);
 
+            $groupIsActive = !array_key_exists('is_active', $group) || (bool) $group['is_active'];
+            if (!$groupIsActive && $resultCats === []) {
+                continue;
+            }
+
             $resultGroups[] = [
                 'id'                     => (int) $group['id'],
                 'name'                   => (string) $group['name'],
                 'flow_type'              => $flowType,
                 'color_hex'              => (string) $group['color_hex'],
+                'is_active'              => $groupIsActive,
                 'months'                 => $groupMonths,
                 'months_v1'              => $groupMonthsV1,
                 'annual_budget_sek'      => $groupAnnualBudget,
@@ -724,12 +750,12 @@ final class BudgetAndForecastEngine
                 throw new RuntimeException('Angiven budgetversion tillhör inte detta år eller din familj.');
             }
 
-            // Validera att samtliga category_id tillhör familjen
-            $catStmt = $tx->prepare('SELECT id FROM categories WHERE family_id = :fid');
+            // Validera att samtliga category_id tillhör familjen och är aktiva
+            $catStmt = $tx->prepare('SELECT id, is_active FROM categories WHERE family_id = :fid');
             $catStmt->execute([':fid' => $familyId]);
-            $validCatIds = [];
+            $validCatActive = [];
             foreach ($catStmt->fetchAll() as $r) {
-                $validCatIds[(int) $r['id']] = true;
+                $validCatActive[(int) $r['id']] = (int) ($r['is_active'] ?? 1) === 1;
             }
 
             $isSqlite = $tx->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite';
@@ -746,8 +772,11 @@ final class BudgetAndForecastEngine
             foreach ($cells as $cell) {
                 $cid = (int) ($cell['category_id'] ?? 0);
                 $month = (int) ($cell['month_no'] ?? 0);
-                if (!isset($validCatIds[$cid])) {
+                if (!array_key_exists($cid, $validCatActive)) {
                     throw new InvalidArgumentException('Ogiltig kategori i budgetuppdatering.');
+                }
+                if ($validCatActive[$cid] !== true) {
+                    throw new InvalidArgumentException('Kan inte redigera budgetbelopp för en inaktiv kategori.');
                 }
                 if ($month < 1 || $month > 12) {
                     throw new InvalidArgumentException('Månad måste vara mellan 1 och 12.');
@@ -991,8 +1020,13 @@ final class BudgetAndForecastEngine
             $targetVersionId = (int) $tx->lastInsertId();
 
             $selectMonth = $tx->prepare(
-                'SELECT category_id, amount_sek FROM budget_lines
-                 WHERE family_id = :fid AND budget_version_id = :vid AND month_no = :m'
+                'SELECT bl.category_id, bl.amount_sek
+                 FROM budget_lines bl
+                 INNER JOIN categories c ON c.id = bl.category_id AND c.family_id = bl.family_id
+                 WHERE bl.family_id = :fid
+                   AND bl.budget_version_id = :vid
+                   AND bl.month_no = :m
+                   AND c.is_active = 1'
             );
             $insertLine = $tx->prepare(
                 'INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek)
@@ -1104,6 +1138,59 @@ final class BudgetAndForecastEngine
             $map[$cid][$m] = DecimalMath::add($prev, (string) $row['amount_sek'], 2);
         }
 
+        return $map;
+    }
+
+    /**
+     * Räknar antal transaktioner (direkta + splittar, oavsett is_extraordinary) per kategori för ett budgetår.
+     *
+     * @return array<int, int>
+     */
+    private function loadTransactionCountsByCategory(PDO $pdo, int $familyId, int $year): array
+    {
+        $startDate = sprintf('%04d-01-01', $year);
+        $endDate = sprintf('%04d-12-31', $year);
+
+        $sql = "SELECT category_id, COUNT(*) AS cnt
+                FROM (
+                    SELECT bt.category_id AS category_id
+                    FROM bank_transactions bt
+                    WHERE bt.family_id = :fid1
+                      AND bt.booking_date BETWEEN :start1 AND :end1
+                      AND bt.is_internal_transfer = 0
+                      AND bt.is_split = 0
+                      AND bt.review_status <> 'QUARANTINE'
+                      AND bt.category_id IS NOT NULL
+                    UNION ALL
+                    SELECT ts.category_id AS category_id
+                    FROM transaction_splits ts
+                    INNER JOIN bank_transactions bt
+                      ON bt.id = ts.bank_transaction_id AND bt.family_id = ts.family_id
+                    WHERE ts.family_id = :fid2
+                      AND bt.booking_date BETWEEN :start2 AND :end2
+                      AND bt.is_internal_transfer = 0
+                      AND (bt.is_split = 1 OR bt.category_id IS NULL)
+                      AND bt.review_status <> 'QUARANTINE'
+                ) combined
+                GROUP BY category_id";
+
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute([
+            ':fid1'   => $familyId,
+            ':start1' => $startDate,
+            ':end1'   => $endDate,
+            ':fid2'   => $familyId,
+            ':start2' => $startDate,
+            ':end2'   => $endDate,
+        ]);
+
+        $map = [];
+        foreach ($stmt->fetchAll() as $row) {
+            if ($row['category_id'] === null) {
+                continue;
+            }
+            $map[(int) $row['category_id']] = (int) $row['cnt'];
+        }
         return $map;
     }
 

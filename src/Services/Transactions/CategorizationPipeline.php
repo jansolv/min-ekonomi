@@ -1642,16 +1642,28 @@ final class CategorizationPipeline
      */
     private function loadActiveRules(int $familyId): array
     {
-        $selectCols = $this->hasPairColumns()
-            ? 'id, priority, match_type, pattern, rule_mode, account_id, min_amount, max_amount,
-               month_mask, target_category_id, secondary_category_id, pair_window_days, always_review'
-            : 'id, priority, match_type, pattern, account_id, min_amount, max_amount,
-               month_mask, target_category_id, always_review';
+        $hasPair = $this->hasPairColumns();
+        $selectCols = $hasPair
+            ? 'r.id, r.priority, r.match_type, r.pattern, r.rule_mode, r.account_id, r.min_amount, r.max_amount,
+               r.month_mask, r.target_category_id, r.secondary_category_id, r.pair_window_days, r.always_review'
+            : 'r.id, r.priority, r.match_type, r.pattern, r.account_id, r.min_amount, r.max_amount,
+               r.month_mask, r.target_category_id, r.always_review';
+        $pairJoin = $hasPair
+            ? ' LEFT JOIN categories c2 ON c2.id = r.secondary_category_id AND c2.family_id = r.family_id'
+            : '';
+        $pairWhere = $hasPair
+            ? ' AND (r.secondary_category_id IS NULL OR c2.is_active = 1)'
+            : '';
         $stmt = $this->pdo->prepare(
             "SELECT {$selectCols}
-             FROM categorization_rules
-             WHERE family_id = :fid AND is_active = 1
-             ORDER BY CASE WHEN account_id IS NOT NULL THEN 0 ELSE 1 END, priority ASC, id ASC"
+             FROM categorization_rules r
+             INNER JOIN categories c ON c.id = r.target_category_id AND c.family_id = r.family_id
+             {$pairJoin}
+             WHERE r.family_id = :fid
+               AND r.is_active = 1
+               AND c.is_active = 1
+               {$pairWhere}
+             ORDER BY CASE WHEN r.account_id IS NOT NULL THEN 0 ELSE 1 END, r.priority ASC, r.id ASC"
         );
         $stmt->execute([':fid' => $familyId]);
         return array_map(fn (array $r): array => $this->normalizeRuleRow($r), $stmt->fetchAll());

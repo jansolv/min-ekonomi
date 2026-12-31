@@ -979,6 +979,97 @@ $assert(
     'Single-rule reprocess & dry_run filtrerar strikt på regelns account_id (Åsas konto uppdateras, Allkonto rörs ej)'
 );
 
+// =============================================================================
+// 10. Inaktiva kategorier i regler, transaktioner, splittar & AI-pipeline (v2.17.0)
+// =============================================================================
+$pdoV2->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order, is_active) VALUES (18, 1, 2, 'Gammal Inaktiv', 99, 0)");
+
+// 10a. RuleService blockerar ny regel mot inaktiv målkategori
+$ruleInactiveBlocked = false;
+try {
+    $ruleSvcV2->createRule($ctx, [
+        'priority'           => 90,
+        'match_type'         => 'CONTAINS',
+        'pattern'            => 'GammalButik',
+        'target_category_id' => 18,
+    ]);
+} catch (InvalidArgumentException $e) {
+    $ruleInactiveBlocked = str_contains($e->getMessage(), 'inaktiv kategori');
+}
+$assert($ruleInactiveBlocked, 'RuleService::createRule blockerar mappningsregel mot inaktiv kategori');
+
+// 10b. TransactionService::reviewTransactions blockerar manuell kategorisering mot inaktiv kategori
+$pdoV2->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, intra_day_seq, row_hash, category_id, categorization_source, review_status)
+              VALUES
+              (601, 1, 1, '2025-11-01', 'Historisk köp', '-100.00', 1, 's10_tx_601', 18, 'MANUAL', 'APPROVED'),
+              (602, 1, 1, '2025-11-02', 'Ny köp', '-200.00', 1, 's10_tx_602', NULL, 'UNASSIGNED', 'NEEDS_REVIEW'),
+              (603, 1, 1, '2025-11-03', 'Förslag inaktiv', '-150.00', 1, 's10_tx_603', 18, 'AI_PENDING', 'NEEDS_REVIEW')");
+
+$txSvcV2 = new TransactionService($pdoV2);
+$revManualBlocked = false;
+try {
+    $txSvcV2->reviewTransactions($ctx, [602], 'MANUAL', 18);
+} catch (InvalidArgumentException $e) {
+    $revManualBlocked = str_contains($e->getMessage(), 'inaktiv kategori');
+}
+$revApproveBlocked = false;
+try {
+    $txSvcV2->reviewTransactions($ctx, [603], 'APPROVE', null);
+} catch (InvalidArgumentException $e) {
+    $revApproveBlocked = str_contains($e->getMessage(), 'inaktiv kategori');
+}
+$assert($revManualBlocked && $revApproveBlocked, 'TransactionService::reviewTransactions blockerar både manuell mappning och godkännande mot inaktiv kategori');
+
+// 10c. updateTransaction blockerar byte till inaktiv kategori, men tillåter extraordinär-redigering på befintlig inaktiv historik
+$updInactiveBlocked = false;
+try {
+    $txSvcV2->updateTransaction($ctx, 602, ['category_id' => 18]);
+} catch (InvalidArgumentException $e) {
+    $updInactiveBlocked = str_contains($e->getMessage(), 'inaktiv kategori');
+}
+$histExtraUpdated = $txSvcV2->updateTransaction($ctx, 601, ['category_id' => 18, 'is_extraordinary' => true, 'extraordinary_note' => 'Engångs']);
+$assert(
+    $updInactiveBlocked && $histExtraUpdated['is_extraordinary'] === true && (int) $histExtraUpdated['category_id'] === 18,
+    'TransactionService::updateTransaction blockerar byte till inaktiv kategori men bevarar befintlig historik vid ändring av extraordinär-flagga'
+);
+
+// 10d. SplitService blockerar split-rad mot inaktiv kategori
+$splitSvcV2 = new SplitService($pdoV2);
+$splitInactiveBlocked = false;
+try {
+    $splitSvcV2->saveSplits($ctx, 602, [
+        ['category_id' => 14, 'amount_sek' => '-100.00'],
+        ['category_id' => 18, 'amount_sek' => '-100.00'],
+    ]);
+} catch (InvalidArgumentException $e) {
+    $splitInactiveBlocked = str_contains($e->getMessage(), 'inaktiv kategori');
+}
+$assert($splitInactiveBlocked, 'SplitService::saveSplits blockerar delrad mot inaktiv kategori');
+
+// 10e. AI-pipeline exkluderar inaktiva kategorier från categories_json och avvisar AI-förslag mot inaktiv kategori
+$s10Captured = null;
+$s10Mock = new MindStudioClient($pdoV2, static function (string $path, array $payload) use (&$s10Captured): array {
+    $s10Captured = $payload;
+    return [
+        'success'     => true,
+        'billingCost' => '$0.000100',
+        'result'      => [
+            'categorization_result' => [
+                'suggestions' => [
+                    ['tx_id' => 602, 'category_id' => 18, 'confidence_pct' => 98, 'reason' => 'Försök mot inaktiv'],
+                ],
+            ],
+        ],
+    ];
+});
+(new CategorizationPipeline($pdoV2, $s10Mock))->runForTransactions($ctx, [602], true);
+$s10SentCats = (string) ($s10Captured['variables']['categories_json'] ?? '');
+$r602 = $fetchTxAndSugg($pdoV2, 602);
+$assert(
+    !str_contains($s10SentCats, 'Gammal Inaktiv') && $r602['tx']['category_id'] === null,
+    'CategorizationPipeline exkluderar inaktiv kategori ur categories_json och avvisar AI-förslag mot inaktiv kategori'
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.3: {$passed} godkända, {$failed} misslyckade.\n";

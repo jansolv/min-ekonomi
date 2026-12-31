@@ -1235,6 +1235,116 @@ if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
     Database::setConnection(null);
 }
 
+// -----------------------------------------------------------------------------
+// 6I. Inaktiva kategorier: regelspärr, villkorlig synlighet, totalsummor & skrivskydd (v2.17.0)
+// -----------------------------------------------------------------------------
+if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+    $inaPdo = new PDO('sqlite::memory:', null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $inaPdo->exec('PRAGMA foreign_keys = ON');
+    $inaPdo->exec('CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+    $inaPdo->exec('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL)');
+    $inaPdo->exec("CREATE TABLE category_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, name TEXT NOT NULL, flow_type TEXT NOT NULL, color_hex TEXT NOT NULL DEFAULT '#0F766E', sort_order INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)");
+    $inaPdo->exec('CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, category_group_id INTEGER NOT NULL, name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)');
+    $inaPdo->exec("CREATE TABLE categorization_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 100, match_type TEXT NOT NULL DEFAULT 'CONTAINS', pattern TEXT NOT NULL, target_category_id INTEGER NOT NULL, secondary_category_id INTEGER NULL, always_review INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)");
+    $inaPdo->exec("CREATE TABLE budget_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_year INTEGER NOT NULL, version_no INTEGER NOT NULL DEFAULT 1, effective_from_month INTEGER NOT NULL DEFAULT 1, label TEXT NOT NULL DEFAULT 'Ursprunglig budget', note TEXT NULL, created_by_user_id INTEGER NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, budget_year, version_no))");
+    $inaPdo->exec("CREATE TABLE budget_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_version_id INTEGER NOT NULL, category_id INTEGER NOT NULL, month_no INTEGER NOT NULL, amount_sek TEXT NOT NULL DEFAULT '0.00', UNIQUE(family_id, budget_version_id, category_id, month_no))");
+    $inaPdo->exec("CREATE TABLE bank_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL DEFAULT 1, booking_date TEXT NOT NULL, amount_sek TEXT NOT NULL, category_id INTEGER NULL, is_internal_transfer INTEGER NOT NULL DEFAULT 0, is_split INTEGER NOT NULL DEFAULT 0, is_extraordinary INTEGER NOT NULL DEFAULT 0, review_status TEXT NOT NULL DEFAULT 'APPROVED')");
+    $inaPdo->exec("CREATE TABLE transaction_splits (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, bank_transaction_id INTEGER NOT NULL, category_id INTEGER NOT NULL, amount_sek TEXT NOT NULL, is_extraordinary INTEGER NOT NULL DEFAULT 0)");
+    $inaPdo->exec('CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)');
+
+    $inaPdo->exec("INSERT INTO families (id, name) VALUES (1, 'Familj 1')");
+    $inaPdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@familj1.se')");
+    $inaPdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, color_hex, sort_order, is_active) VALUES (1, 1, 'Utgifter', 'EXPENSE', '#0F766E', 1, 1)");
+    $inaPdo->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order, is_active) VALUES
+        (10, 1, 1, 'Aktiv Mat', 1, 1),
+        (11, 1, 1, 'Regelbunden Kat', 2, 1),
+        (12, 1, 1, 'Inaktiv Med Budget', 3, 0),
+        (13, 1, 1, 'Inaktiv Med Tx', 4, 0),
+        (14, 1, 1, 'Inaktiv Tom', 5, 0)");
+    $inaPdo->exec("INSERT INTO categorization_rules (id, family_id, priority, pattern, target_category_id) VALUES (1, 1, 10, 'Ellevio', 11), (2, 1, 20, 'Fortum', 11)");
+    $inaPdo->exec("INSERT INTO budget_versions (id, family_id, budget_year, version_no, effective_from_month, label) VALUES (1, 1, 2026, 1, 1, 'v1')");
+    $inaPdo->exec("INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES
+        (1, 1, 10, 1, '1000.00'),
+        (1, 1, 12, 1, '500.00')");
+    $inaPdo->exec("INSERT INTO bank_transactions (id, family_id, booking_date, amount_sek, category_id) VALUES
+        (1, 1, '2026-01-10', '-300.00', 10),
+        (2, 1, '2026-01-12', '-250.00', 13)");
+
+    Database::setConnection($inaPdo);
+    $inaCatSvc = new CategoryService($inaPdo);
+    $inaBudget = new BudgetAndForecastEngine($inaPdo);
+    $ctxIna = new TenantContext(
+        userId: 1,
+        email: 'admin@familj1.se',
+        displayName: 'Familjeadmin 1',
+        isSystemAdmin: false,
+        activeFamilyId: 1,
+        activeFamilyName: 'Familj 1',
+        familyRole: 'FAMILY_ADMIN',
+        idleTimeoutMinutes: 120,
+        csrfToken: 'test-csrf-token'
+    );
+
+    // 1. Inaktivering blockeras med 409 när mappningsregler pekar på kategorin
+    $deactBlocked = false;
+    $deactMsg = '';
+    try {
+        $inaCatSvc->updateCategory($ctxIna, 11, ['is_active' => false]);
+    } catch (RuntimeException $e) {
+        $deactBlocked = $e->getCode() === 409;
+        $deactMsg = $e->getMessage();
+    }
+    $assert(
+        $deactBlocked && str_contains($deactMsg, '2 mappningsregler') && str_contains($deactMsg, 'Ellevio') && str_contains($deactMsg, 'Fortum'),
+        'Inaktivering blockeras (409) när 2 mappningsregler pekar på kategorin och listar reglernas namn'
+    );
+
+    // Ta bort reglerna och verifiera att inaktivering nu tillåts
+    $inaPdo->exec('DELETE FROM categorization_rules WHERE target_category_id = 11');
+    $deactOk = $inaCatSvc->updateCategory($ctxIna, 11, ['is_active' => false]);
+    $assert($deactOk['is_active'] === false, 'Inaktivering tillåts så fort kopplade mappningsregler tagits bort');
+
+    // 2. Budgetöversikt: dölj tom inaktiv (11, 14), visa inaktiv med budget (12) och tx (13), räkna med i totalsummor
+    $ovIna = $inaBudget->getBudgetOverview(1, 2026, BudgetAndForecastEngine::EXTRAORDINARY_EXCLUDE, 12);
+    $shownCats = [];
+    foreach ($ovIna['groups'][0]['categories'] as $cItem) {
+        $shownCats[(int) $cItem['id']] = $cItem['is_active'];
+    }
+    $assert(
+        isset($shownCats[10]) && $shownCats[10] === true
+        && isset($shownCats[12]) && $shownCats[12] === false
+        && isset($shownCats[13]) && $shownCats[13] === false
+        && !isset($shownCats[11])
+        && !isset($shownCats[14])
+        && $ovIna['summary']['expense']['annual_budget_sek'] === '1500.00'
+        && $ovIna['summary']['expense']['actual_ytd_sek'] === '550.00',
+        'BudgetAndForecastEngine döljer tomma inaktiva, visar inaktiva med budget/tx (is_active=false) och räknar med dem i totalsummor (1500 kr budget, 550 kr utfall)'
+    );
+
+    // 3. Skrivskydd: saveCells blockerar uppdatering av inaktiv kategori
+    $budgetWriteBlocked = false;
+    try {
+        $inaBudget->saveCells($ctxIna, 2026, [['category_id' => 12, 'month_no' => 2, 'amount_sek' => '700.00']]);
+    } catch (InvalidArgumentException $e) {
+        $budgetWriteBlocked = str_contains($e->getMessage(), 'inaktiv kategori');
+    }
+    $assert($budgetWriteBlocked, 'BudgetAndForecastEngine::saveCells blockerar redigering av inaktiv kategori');
+
+    // 4. Kopiera år hoppar över inaktiva kategorier
+    $copyIna = $inaBudget->copyFromYear($ctxIna, 2027, 2026);
+    $ov2027Ina = $inaBudget->getBudgetOverview(1, 2027);
+    $copiedIds = array_map(static fn (array $c): int => (int) $c['id'], $ov2027Ina['groups'][0]['categories']);
+    $assert(
+        $copyIna['copied_lines'] === 1 && $copiedIds === [10],
+        'copyFromYear hoppar över inaktiva kategorier så endast aktiva (id=10) kopieras till nytt år'
+    );
+
+    Database::setConnection(null);
+}
+
 echo "\nResultat Fas 1.2: {$passed} godkända, {$failed} misslyckade.\n";
 exit($failed > 0 ? 1 : 0);
 

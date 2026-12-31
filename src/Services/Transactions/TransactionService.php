@@ -297,7 +297,7 @@ final class TransactionService
                        bt.category_id, bt.categorization_source, bt.is_extraordinary,
                        bt.extraordinary_note, bt.is_internal_transfer, bt.is_split, bt.review_status,
                        a.display_name AS account_display_name, a.account_number_masked, a.account_category,
-                       c.name AS category_name, g.id AS group_id, g.name AS group_name, g.flow_type, g.color_hex
+                       c.name AS category_name, c.is_active AS category_is_active, g.id AS group_id, g.name AS group_name, g.flow_type, g.color_hex
                 FROM bank_transactions bt
                 INNER JOIN accounts a ON a.id = bt.account_id AND a.family_id = bt.family_id
                 LEFT JOIN categories c ON c.id = bt.category_id AND c.family_id = bt.family_id
@@ -345,6 +345,7 @@ final class TransactionService
                 'running_balance_sek'   => $r['running_balance_sek'] !== null ? DecimalMath::normalize((string) $r['running_balance_sek'], 2) : null,
                 'category_id'           => $r['category_id'] !== null ? (int) $r['category_id'] : null,
                 'category_name'         => $r['category_name'] !== null ? (string) $r['category_name'] : null,
+                'category_is_active'    => $r['category_is_active'] !== null ? ((int) $r['category_is_active'] === 1) : null,
                 'group_id'              => $r['group_id'] !== null ? (int) $r['group_id'] : null,
                 'group_name'            => $r['group_name'] !== null ? (string) $r['group_name'] : null,
                 'flow_type'             => $r['flow_type'] !== null ? (string) $r['flow_type'] : null,
@@ -582,10 +583,14 @@ final class TransactionService
         }
 
         if ($categoryId !== null) {
-            $catCheck = $this->pdo->prepare('SELECT id FROM categories WHERE id = :cid AND family_id = :fid LIMIT 1');
+            $catCheck = $this->pdo->prepare('SELECT id, is_active FROM categories WHERE id = :cid AND family_id = :fid LIMIT 1');
             $catCheck->execute([':cid' => $categoryId, ':fid' => $familyId]);
-            if ($catCheck->fetch() === false) {
+            $catRow = $catCheck->fetch();
+            if (!is_array($catRow)) {
                 throw new InvalidArgumentException('Ogiltig kategori för din familj.');
+            }
+            if ((int) ($catRow['is_active'] ?? 1) !== 1) {
+                throw new InvalidArgumentException('Kan inte kategorisera transaktioner med en inaktiv kategori. Välj en aktiv kategori.');
             }
         }
 
@@ -616,6 +621,22 @@ final class TransactionService
                      WHERE family_id = ? AND status = 'PENDING' AND bank_transaction_id IN ({$ph})"
                 )->execute(array_merge([$categoryId, $ctx->userId, $familyId], $ids));
             } else {
+                // VERIFIED / APPROVE: blockera godkännande av förslag mot inaktiv kategori
+                $inactiveCheck = $db->prepare(
+                    "SELECT COUNT(*)
+                     FROM bank_transactions bt
+                     INNER JOIN categories c ON c.id = bt.category_id AND c.family_id = bt.family_id
+                     WHERE bt.family_id = ?
+                       AND bt.review_status = 'NEEDS_REVIEW'
+                       AND bt.category_id IS NOT NULL
+                       AND c.is_active = 0
+                       AND bt.id IN ({$ph})"
+                );
+                $inactiveCheck->execute(array_merge([$familyId], $ids));
+                if ((int) $inactiveCheck->fetchColumn() > 0) {
+                    throw new InvalidArgumentException('Kan inte godkänna förslag mot en inaktiv kategori. Välj en aktiv kategori istället.');
+                }
+
                 // VERIFIED / APPROVE: godkänn befintlig (AI-)kategori
                 $stmt = $db->prepare(
                     "UPDATE bank_transactions
@@ -707,11 +728,16 @@ final class TransactionService
 
         if (array_key_exists('category_id', $input) && (int) $existing['is_split'] === 0) {
             $cid = $input['category_id'] !== null && $input['category_id'] !== '' ? (int) $input['category_id'] : null;
-            if ($cid !== null) {
-                $catCheck = $this->pdo->prepare('SELECT id FROM categories WHERE id = :cid AND family_id = :fid LIMIT 1');
+            $existingCid = $existing['category_id'] !== null ? (int) $existing['category_id'] : null;
+            if ($cid !== null && $cid !== $existingCid) {
+                $catCheck = $this->pdo->prepare('SELECT id, is_active FROM categories WHERE id = :cid AND family_id = :fid LIMIT 1');
                 $catCheck->execute([':cid' => $cid, ':fid' => $familyId]);
-                if ($catCheck->fetch() === false) {
+                $catRow = $catCheck->fetch();
+                if (!is_array($catRow)) {
                     throw new InvalidArgumentException('Ogiltig kategori.');
+                }
+                if ((int) ($catRow['is_active'] ?? 1) !== 1) {
+                    throw new InvalidArgumentException('Kan inte kategorisera transaktioner med en inaktiv kategori. Välj en aktiv kategori.');
                 }
                 $sets[] = 'category_id = :cid';
                 $sets[] = "categorization_source = 'MANUAL'";
@@ -810,7 +836,7 @@ final class TransactionService
         $stmt = $this->pdo->prepare(
             "SELECT ts.id, ts.bank_transaction_id, ts.category_id, ts.amount_sek,
                     ts.is_extraordinary, ts.extraordinary_note, ts.note,
-                    c.name AS category_name, g.name AS group_name, g.flow_type
+                    c.name AS category_name, c.is_active AS category_is_active, g.name AS group_name, g.flow_type
              FROM transaction_splits ts
              INNER JOIN categories c ON c.id = ts.category_id AND c.family_id = ts.family_id
              INNER JOIN category_groups g ON g.id = c.category_group_id AND g.family_id = ts.family_id
@@ -826,6 +852,7 @@ final class TransactionService
                 'id'                 => (int) $r['id'],
                 'category_id'        => (int) $r['category_id'],
                 'category_name'      => (string) $r['category_name'],
+                'category_is_active' => (int) ($r['category_is_active'] ?? 1) === 1,
                 'group_name'         => (string) $r['group_name'],
                 'flow_type'          => (string) $r['flow_type'],
                 'amount_sek'         => DecimalMath::normalize((string) $r['amount_sek'], 2),
