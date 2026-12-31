@@ -474,10 +474,16 @@ window.MinEkonomiDashboard = (() => {
 
     const d = state.data || {};
     const isR12 = state.chartMode === 'r12';
+    const periodLabel = d.charts?.window?.period_label || d.charts?.window?.range_label || formatRangeFallback(state.endMonth);
+    const nwForecastCount = Number(d.charts?.net_worth_series?.forecast_count ?? d.charts?.window?.forecast_count ?? 0);
     const cfTitle = isR12 ? 'Kassaflöde (Rullande 12-mån snitt)' : 'Kassaflöde &amp; Ackumulerad prognos';
-    const cfSub = isR12 ? 'Genomsnitt per månad över rullande 12 månader' : 'Månadsvis utfall &amp; ackumulerad prognos';
+    const cfSub = isR12
+      ? `Genomsnitt per månad över rullande 12 månader · ${esc(periodLabel)}`
+      : `Månadsvis utfall &amp; ackumulerad prognos · ${esc(periodLabel)}`;
     const nwTitle = isR12 ? 'Likviditet &amp; Nettoförmögenhet (Rullande 12-mån snitt)' : 'Likviditet &amp; Nettoförmögenhet';
-    const nwSub = isR12 ? 'Genomsnitt per månad över rullande 12 månader' : 'Månadsslutsvärden';
+    const nwSub = isR12
+      ? `Genomsnitt per månad över rullande 12 månader · ${esc(periodLabel)}`
+      : `${nwForecastCount > 0 ? 'Månadsslutsvärden &amp; budgetprognos' : 'Månadsslutsvärden'} · ${esc(periodLabel)}`;
 
     c.innerHTML = `
       <div class="space-y-5">
@@ -490,12 +496,12 @@ window.MinEkonomiDashboard = (() => {
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
             <div class="rounded-xl border border-slate-200 bg-white p-5 min-w-0">
               <h2 class="text-sm font-semibold text-slate-900">${cfTitle}</h2>
-              <p class="text-[11px] text-slate-500 mb-2">${cfSub}</p>
+              <p class="text-[11px] text-slate-500 mb-2 tabular-nums">${cfSub}</p>
               <div id="dash-cashflow-chart" class="min-h-[270px]"></div>
             </div>
             <div class="rounded-xl border border-slate-200 bg-white p-5 min-w-0">
               <h2 class="text-sm font-semibold text-slate-900">${nwTitle}</h2>
-              <p class="text-[11px] text-slate-500 mb-2">${nwSub}</p>
+              <p class="text-[11px] text-slate-500 mb-2 tabular-nums">${nwSub}</p>
               <div id="dash-networth-chart" class="min-h-[270px]"></div>
             </div>
           </div>
@@ -519,14 +525,14 @@ window.MinEkonomiDashboard = (() => {
       window.MinEkonomiCharts.renderCashflowChart(
         document.getElementById('dash-cashflow-chart'),
         d.charts?.monthly_cashflow || [],
-        { mode: state.chartMode, r12Data: d.charts?.cashflow_r12 || [], chartKey: 'dash_cashflow' }
+        { mode: state.chartMode, r12Data: d.charts?.cashflow_r12 || [], chartKey: 'dash_cashflow', periodLabel }
       );
       window.MinEkonomiCharts.renderNetWorthChart(
         document.getElementById('dash-networth-chart'),
         d.charts?.net_worth_series || null,
         Boolean(state.filters.include_real_estate),
         Boolean(state.filters.include_pension),
-        { mode: state.chartMode, chartKey: 'dash_networth' }
+        { mode: state.chartMode, chartKey: 'dash_networth', periodLabel }
       );
     }
   }

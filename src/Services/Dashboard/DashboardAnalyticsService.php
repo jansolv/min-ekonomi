@@ -310,7 +310,7 @@ final class DashboardAnalyticsService
         );
         $monthlyCashflow = $cashflowResult['monthly'];
 
-        // 6. Likviditets- & nettoförmögenhetskurva över 23 månader → 12 månader + R12
+        // 6. Likviditets- & nettoförmögenhetskurva över 23 månader → 12 månader + R12 (inkl. budgetprognos för framtida månader)
         $netWorthSeries = $this->buildNetWorthSeries(
             $familyId,
             $months23,
@@ -319,7 +319,9 @@ final class DashboardAnalyticsService
             $accounts,
             $balanceData['totals'],
             $includeRealEstate,
-            $includePension
+            $includePension,
+            $cashflowResult['budget_by_ym'],
+            $rangeLabel
         );
 
         // 7. Åtgärdskort
@@ -405,11 +407,15 @@ final class DashboardAnalyticsService
                     'current_month'    => $currentYm,
                     'crosses_year'     => $crossesYear,
                     'range_label'      => $rangeLabel,
+                    'period_label'     => $rangeLabel,
+                    'forecast_count'   => $cashflowResult['forecast_count'],
                     'available_months' => $availableMonths,
                 ],
-                'monthly_cashflow' => $monthlyCashflow,
-                'cashflow_r12'     => $cashflowResult['r12'],
-                'net_worth_series' => $netWorthSeries,
+                'period_label'            => $rangeLabel,
+                'cashflow_forecast_count' => $cashflowResult['forecast_count'],
+                'monthly_cashflow'        => $monthlyCashflow,
+                'cashflow_r12'            => $cashflowResult['r12'],
+                'net_worth_series'        => $netWorthSeries,
             ],
             'accounts_by_class' => $balanceData['classes'],
             'action_items'      => $actionItems,
@@ -602,6 +608,18 @@ final class DashboardAnalyticsService
         return sprintf('%s %02d', $base, $year % 100);
     }
 
+    private function nextYearMonth(string $ym): string
+    {
+        $y = (int) substr($ym, 0, 4);
+        $m = (int) substr($ym, 5, 2);
+        $m++;
+        if ($m > 12) {
+            $m = 1;
+            $y++;
+        }
+        return sprintf('%04d-%02d', $y, $m);
+    }
+
     /**
      * Returnerar min/max YYYY-MM med data för familjen (för rimliga gränser i månadsväljaren).
      *
@@ -688,10 +706,17 @@ final class DashboardAnalyticsService
 
     /**
      * Bygger 12-månaders kassaflödesseria + äkta R12-snitt från 23 månaders underlag (100 % DecimalMath).
+     * Returnerar även månadsvis budgetuppdelning (INCOME, EXPENSE, SAVING, DEBT_AMORTIZATION) för
+     * deterministisk framtidsprojicering i Likviditet & Nettoförmögenhet.
      *
      * @param list<array{year: int, month: int, ym: string, month_end: string}> $months23
      * @param array<string, mixed> $primaryBudgetData
-     * @return array{monthly: list<array<string, mixed>>, r12: list<array<string, mixed>>}
+     * @return array{
+     *   monthly: list<array<string, mixed>>,
+     *   r12: list<array<string, mixed>>,
+     *   forecast_count: int,
+     *   budget_by_ym: array<string, array{income: string, expense: string, saving: string, debt_amortization: string}>
+     * }
      */
     private function buildCashflowSeries(
         int $familyId,
@@ -710,6 +735,15 @@ final class DashboardAnalyticsService
         foreach ($months23 as $mi) {
             $yearsNeeded[$mi['year']] = true;
         }
+        // Inkludera även mellanliggande kalenderår mellan liveYm och fönstrets slutmånad för framtida prognosbrygga
+        $liveYear = (int) substr($liveYm, 0, 4);
+        $lastYear = $months23 !== [] ? $months23[count($months23) - 1]['year'] : $liveYear;
+        if ($lastYear >= $liveYear) {
+            for ($bridgeYr = $liveYear; $bridgeYr <= $lastYear; $bridgeYr++) {
+                $yearsNeeded[$bridgeYr] = true;
+            }
+        }
+        ksort($yearsNeeded);
 
         $budgetByYear = [];
         foreach (array_keys($yearsNeeded) as $calYear) {
@@ -727,14 +761,18 @@ final class DashboardAnalyticsService
             }
         }
 
-        // Aggregera månatlig inkomst & utgift per YYYY-MM
+        // Aggregera månatlig inkomst & utgift per YYYY-MM samt separat 4-flödes budgetuppdelning för prognos
         $aggByYm = [];
+        $budgetBreakdownByYm = [];
         foreach ($yearsNeeded as $calYear => $_) {
             $groups = is_array($budgetByYear[$calYear]['groups'] ?? null) ? $budgetByYear[$calYear]['groups'] : [];
             $incBud = array_fill(1, 12, '0.00');
             $incAct = array_fill(1, 12, '0.00');
             $expBud = array_fill(1, 12, '0.00');
             $expAct = array_fill(1, 12, '0.00');
+            $pureExpBud = array_fill(1, 12, '0.00');
+            $savBud = array_fill(1, 12, '0.00');
+            $amortBud = array_fill(1, 12, '0.00');
 
             foreach ($groups as $g) {
                 $flowType = (string) ($g['flow_type'] ?? 'EXPENSE');
@@ -747,9 +785,16 @@ final class DashboardAnalyticsService
                         if ($flowType === 'INCOME') {
                             $incBud[$m] = DecimalMath::add($incBud[$m], $mb, 2);
                             $incAct[$m] = DecimalMath::add($incAct[$m], $ma, 2);
-                        } elseif ($flowType === 'EXPENSE' || $flowType === 'DEBT_AMORTIZATION') {
+                        } elseif ($flowType === 'EXPENSE') {
                             $expBud[$m] = DecimalMath::add($expBud[$m], $mb, 2);
                             $expAct[$m] = DecimalMath::add($expAct[$m], $ma, 2);
+                            $pureExpBud[$m] = DecimalMath::add($pureExpBud[$m], $mb, 2);
+                        } elseif ($flowType === 'DEBT_AMORTIZATION') {
+                            $expBud[$m] = DecimalMath::add($expBud[$m], $mb, 2);
+                            $expAct[$m] = DecimalMath::add($expAct[$m], $ma, 2);
+                            $amortBud[$m] = DecimalMath::add($amortBud[$m], $mb, 2);
+                        } elseif ($flowType === 'SAVING') {
+                            $savBud[$m] = DecimalMath::add($savBud[$m], $mb, 2);
                         }
                     }
                 }
@@ -762,6 +807,12 @@ final class DashboardAnalyticsService
                     'income_actual'  => $incAct[$m],
                     'expense_budget' => $expBud[$m],
                     'expense_actual' => $expAct[$m],
+                ];
+                $budgetBreakdownByYm[$ymKey] = [
+                    'income'            => $incBud[$m],
+                    'expense'           => $pureExpBud[$m],
+                    'saving'            => $savBud[$m],
+                    'debt_amortization' => $amortBud[$m],
                 ];
             }
         }
@@ -832,10 +883,15 @@ final class DashboardAnalyticsService
         $r12 = [];
         $cumActFc = '0.00';
         $cumBud = '0.00';
+        $forecastCount = 0;
 
         for ($i = 0; $i < 12; $i++) {
             $endIdx = 11 + $i;
             $row = $rows23[$endIdx];
+            $isForecast = !$row['is_actual'];
+            if ($isForecast) {
+                $forecastCount++;
+            }
             $cumBud = DecimalMath::add($cumBud, $row['net_budget'], 2);
             $cumActFc = DecimalMath::add($cumActFc, $row['eff_net'], 2);
 
@@ -845,6 +901,7 @@ final class DashboardAnalyticsService
                 'ym'                  => $row['ym'],
                 'label'               => $row['label'],
                 'is_actual'           => $row['is_actual'],
+                'is_forecast'         => $isForecast,
                 'income_actual'       => $row['income_actual'],
                 'expense_actual'      => $row['expense_actual'],
                 'income_budget'       => $row['income_budget'],
@@ -902,6 +959,8 @@ final class DashboardAnalyticsService
                 'month'            => $row['month'],
                 'ym'               => $row['ym'],
                 'label'            => $row['label'],
+                'is_actual'        => $row['is_actual'],
+                'is_forecast'      => $isForecast,
                 'income'           => $avgInc,
                 'expense'          => $avgExp,
                 'net_result'       => $avgNet,
@@ -912,13 +971,19 @@ final class DashboardAnalyticsService
             ];
         }
 
-        return ['monthly' => $monthly, 'r12' => $r12];
+        return [
+            'monthly'        => $monthly,
+            'r12'            => $r12,
+            'forecast_count' => $forecastCount,
+            'budget_by_ym'   => $budgetBreakdownByYm,
+        ];
     }
 
     /**
      * @param list<array{year: int, month: int, ym: string, month_end: string}> $months23
      * @param list<array<string, mixed>> $accounts
      * @param array<string, string> $currentTotals
+     * @param array<string, array{income: string, expense: string, saving: string, debt_amortization: string}> $budgetByYm
      * @return array<string, mixed>
      */
     private function buildNetWorthSeries(
@@ -929,7 +994,9 @@ final class DashboardAnalyticsService
         array $accounts,
         array $currentTotals,
         bool $includeRealEstate,
-        bool $includePension = false
+        bool $includePension = false,
+        array $budgetByYm = [],
+        string $periodLabel = ''
     ): array {
         $labels = [];
         $monthKeys = [];
@@ -938,6 +1005,7 @@ final class DashboardAnalyticsService
         $pensionSeries = [];
         $realEstateDebt = [];
         $netWorth = [];
+        $isForecastArr = [];
 
         $accountMeta = [];
         $liquidAccountIds = [];
@@ -1127,11 +1195,87 @@ final class DashboardAnalyticsService
             }
         }
 
+        // Förberäkna deterministisk budgetbaserad månadsprognos för alla framtida månader (> $liveYm).
+        // Om det valda 12-månadersfönstret börjar i framtiden bryggas mellanliggande månader automatiskt.
+        $projectedByYm = [];
+        $lastYm23 = $months23 !== [] ? $months23[count($months23) - 1]['ym'] : $liveYm;
+        if ($lastYm23 > $liveYm) {
+            $pLiq = DecimalMath::normalize((string) ($currentTotals['available_liquidity_sek'] ?? '0.00'), 2);
+            $pInv = DecimalMath::normalize((string) ($currentTotals['investments_sek'] ?? '0.00'), 2);
+            $pPen = $includePension
+                ? DecimalMath::normalize((string) ($currentTotals['pension_sek'] ?? '0.00'), 2)
+                : '0.00';
+            $pRe = DecimalMath::normalize((string) ($currentTotals['real_estate_and_debt_sek'] ?? '0.00'), 2);
+            $pNw = DecimalMath::normalize((string) ($currentTotals['net_worth_sek'] ?? '0.00'), 2);
+
+            $stepYm = $this->nextYearMonth($liveYm);
+            while ($stepYm <= $lastYm23) {
+                $b = $budgetByYm[$stepYm] ?? [
+                    'income'            => '0.00',
+                    'expense'           => '0.00',
+                    'saving'            => '0.00',
+                    'debt_amortization' => '0.00',
+                ];
+                $bInc = DecimalMath::normalize((string) ($b['income'] ?? '0.00'), 2);
+                $bExp = DecimalMath::normalize((string) ($b['expense'] ?? '0.00'), 2);
+                $bSav = DecimalMath::normalize((string) ($b['saving'] ?? '0.00'), 2);
+                $bAmort = DecimalMath::normalize((string) ($b['debt_amortization'] ?? '0.00'), 2);
+
+                $pLiq = DecimalMath::sub(
+                    DecimalMath::sub(
+                        DecimalMath::sub(
+                            DecimalMath::add($pLiq, $bInc, 2),
+                            $bExp,
+                            2
+                        ),
+                        $bSav,
+                        2
+                    ),
+                    $bAmort,
+                    2
+                );
+                $pInv = DecimalMath::add($pInv, $bSav, 2);
+                $pRe = DecimalMath::add($pRe, $bAmort, 2);
+                $pNw = DecimalMath::sub(DecimalMath::add($pNw, $bInc, 2), $bExp, 2);
+
+                $projectedByYm[$stepYm] = [
+                    'liquidity'        => $pLiq,
+                    'investments'      => $pInv,
+                    'pension'          => $pPen,
+                    'real_estate_debt' => $pRe,
+                    'net_worth'        => $pNw,
+                ];
+                $stepYm = $this->nextYearMonth($stepYm);
+            }
+        }
+
         // Beräkna samtliga 23 månadsslutsvärden med DecimalMath
         $pts23 = [];
         foreach ($months23 as $mi) {
             $monthEnd = $mi['month_end'];
             $ym = $mi['ym'];
+
+            if ($ym > $liveYm) {
+                $proj = $projectedByYm[$ym] ?? [
+                    'liquidity'        => $currentTotals['available_liquidity_sek'],
+                    'investments'      => $currentTotals['investments_sek'],
+                    'pension'          => $includePension ? ($currentTotals['pension_sek'] ?? '0.00') : '0.00',
+                    'real_estate_debt' => $currentTotals['real_estate_and_debt_sek'],
+                    'net_worth'        => $currentTotals['net_worth_sek'],
+                ];
+                $pts23[] = [
+                    'year'             => $mi['year'],
+                    'month'            => $mi['month'],
+                    'ym'               => $ym,
+                    'is_forecast'      => true,
+                    'liquidity'        => $proj['liquidity'],
+                    'investments'      => $proj['investments'],
+                    'pension'          => $includePension ? $proj['pension'] : '0.00',
+                    'real_estate_debt' => $proj['real_estate_debt'],
+                    'net_worth'        => $proj['net_worth'],
+                ];
+                continue;
+            }
 
             if ($ym === $liveYm) {
                 $liq = $currentTotals['available_liquidity_sek'];
@@ -1221,6 +1365,7 @@ final class DashboardAnalyticsService
                 'year'             => $mi['year'],
                 'month'            => $mi['month'],
                 'ym'               => $ym,
+                'is_forecast'      => false,
                 'liquidity'        => $liq,
                 'investments'      => $inv,
                 'pension'          => $includePension ? $pen : '0.00',
@@ -1236,12 +1381,18 @@ final class DashboardAnalyticsService
         $r12Re = [];
         $r12Nw = [];
         $r12Counts = [];
+        $forecastCount = 0;
 
         for ($i = 0; $i < 12; $i++) {
             $endIdx = 11 + $i;
             $pt = $pts23[$endIdx];
+            $isFc = !empty($pt['is_forecast']);
+            if ($isFc) {
+                $forecastCount++;
+            }
             $labels[] = $this->formatMonthAxisLabel($pt['year'], $pt['month'], $crossesYear);
             $monthKeys[] = $pt['ym'];
+            $isForecastArr[] = $isFc;
             $liquidity[] = (float) $pt['liquidity'];
             $investments[] = (float) $pt['investments'];
             $pensionSeries[] = (float) $pt['pension'];
@@ -1297,6 +1448,9 @@ final class DashboardAnalyticsService
         return [
             'labels'           => $labels,
             'months'           => $monthKeys,
+            'is_forecast'      => $isForecastArr,
+            'forecast_count'   => $forecastCount,
+            'period_label'     => $periodLabel,
             'liquidity'        => $liquidity,
             'investments'      => $investments,
             'pension'          => $pensionSeries,

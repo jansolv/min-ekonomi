@@ -815,6 +815,119 @@ foreach ($snapCheckFiles as $scf) {
 }
 $assert($snapStrict && $snapDups === [], 'snapshots.php och AccountService.php har declare(strict_types=1) och 0 dubbla :param');
 
+// -----------------------------------------------------------------------------
+// v2.18.0: Budgetbaserad månadsprognos i Likviditet & Nettoförmögenhet,
+// datumspann (period_label) & is_forecast / forecast_count
+// -----------------------------------------------------------------------------
+$fcPdo = createPhase15TestDb();
+Database::setConnection($fcPdo);
+$fcPdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'ForecastFam', 'forecastfam')");
+$fcPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, opening_balance_sek, include_in_net_worth, is_active) VALUES
+    (1, 1, 'LIQUID_BANK', 'SHB', 'Allkonto', '100000.00', 1, 1),
+    (2, 1, 'INVESTMENT', 'Avanza', 'ISK', '200000.00', 1, 1),
+    (3, 1, 'LIABILITY', 'SBAB', 'Bolån', '-500000.00', 1, 1)");
+$fcPdo->exec("INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source) VALUES
+    (1, 1, '2026-06-30', '100000.00', 'MANUAL'),
+    (1, 2, '2026-06-30', '200000.00', 'MANUAL'),
+    (1, 3, '2026-06-30', '-500000.00', 'MANUAL')");
+
+$fcPdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, sort_order) VALUES
+    (1, 1, 'Inkomster', 'INCOME', 1),
+    (2, 1, 'Utgifter', 'EXPENSE', 2),
+    (3, 1, 'Sparande', 'SAVING', 3),
+    (4, 1, 'Amortering', 'DEBT_AMORTIZATION', 4)");
+$fcPdo->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order) VALUES
+    (1, 1, 1, 'Lön', 1),
+    (2, 1, 2, 'Boende & Mat', 1),
+    (3, 1, 3, 'Månadsspar', 1),
+    (4, 1, 4, 'Bolåneamortering', 1)");
+$fcPdo->exec("INSERT INTO budget_versions (id, family_id, budget_year, version_no, effective_from_month, label) VALUES
+    (1, 1, 2026, 1, 1, 'Budget 2026 v1'),
+    (2, 1, 2027, 1, 1, 'Budget 2027 v1')");
+
+$insBudLine = $fcPdo->prepare('INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES (?, ?, ?, ?, ?)');
+for ($m = 1; $m <= 12; $m++) {
+    // 2026: +50k ink, -30k utg, -8k spar, -2k amort => +10k likvid, +8k inv, +20k NW / mån
+    $insBudLine->execute([1, 1, 1, $m, '50000.00']);
+    $insBudLine->execute([1, 1, 2, $m, '30000.00']);
+    $insBudLine->execute([1, 1, 3, $m, '8000.00']);
+    $insBudLine->execute([1, 1, 4, $m, '2000.00']);
+    // 2027: +60k ink, -35k utg, -10k spar, -3k amort => +12k likvid, +10k inv, +25k NW / mån
+    $insBudLine->execute([1, 2, 1, $m, '60000.00']);
+    $insBudLine->execute([1, 2, 2, $m, '35000.00']);
+    $insBudLine->execute([1, 2, 3, $m, '10000.00']);
+    $insBudLine->execute([1, 2, 4, $m, '3000.00']);
+}
+
+$fcSvc = new DashboardAnalyticsService($fcPdo);
+
+// Test 1: Blandat år (Jan 2026 – Dec 2026, liveYm = 2026-06 => 6 utfall + 6 prognos)
+$fcMix = $fcSvc->getOverview(1, [
+    'year'                => 2026,
+    'end_month'           => '2026-12',
+    'as_of_month'         => 6,
+    'include_real_estate' => true,
+]);
+$mixWin = $fcMix['charts']['window'];
+$mixCf = $fcMix['charts']['monthly_cashflow'];
+$mixNw = $fcMix['charts']['net_worth_series'];
+$assert(
+    $mixWin['period_label'] === 'Jan 2026 – Dec 2026'
+    && $mixWin['forecast_count'] === 6
+    && $fcMix['charts']['cashflow_forecast_count'] === 6
+    && $mixNw['period_label'] === 'Jan 2026 – Dec 2026'
+    && $mixNw['forecast_count'] === 6
+    && count($mixNw['is_forecast']) === 12
+    && $mixNw['is_forecast'][5] === false
+    && $mixNw['is_forecast'][6] === true
+    && $mixNw['is_forecast'][11] === true
+    && $mixCf[5]['is_forecast'] === false
+    && $mixCf[6]['is_forecast'] === true,
+    'Blandat år (2026, as_of=6): period_label, forecast_count=6 och is_forecast-flaggor stämmer för båda diagrammen'
+);
+$assert(
+    abs($mixNw['liquidity'][5] - 100000.0) < 0.01
+    && abs($mixNw['investments'][5] - 200000.0) < 0.01
+    && abs($mixNw['net_worth'][5] - (-200000.0)) < 0.01
+    && abs($mixNw['liquidity'][6] - 110000.0) < 0.01
+    && abs($mixNw['investments'][6] - 208000.0) < 0.01
+    && abs($mixNw['net_worth'][6] - (-180000.0)) < 0.01
+    && abs($mixNw['liquidity'][11] - 160000.0) < 0.01
+    && abs($mixNw['investments'][11] - 248000.0) < 0.01
+    && abs($mixNw['net_worth'][11] - (-80000.0)) < 0.01
+    && abs($mixNw['real_estate_debt'][11] - (-488000.0)) < 0.01,
+    'Blandat år (2026): framtida månader (Jul–Dec) projiceras exakt enligt budgetformlerna (likvid +10k, inv +8k, NW +20k, skuld +2k/mån)'
+);
+
+// Test 2: Helt framtida år med mellanliggande månadsbrygga (2026-11, 2026-12) & include_real_estate = false
+$fcFut = $fcSvc->getOverview(1, [
+    'year'                => 2026,
+    'end_month'           => '2027-12',
+    'as_of_month'         => 10,
+    'include_real_estate' => false,
+]);
+$futWin = $fcFut['charts']['window'];
+$futNw = $fcFut['charts']['net_worth_series'];
+$futAllTrue = count($futNw['is_forecast']) === 12 && !in_array(false, $futNw['is_forecast'], true);
+// Utgångsvärde vid 2026-10 (exkl. fastighet/bolån): liq=100k, inv=200k, NW=300k
+// Efter brygga 2026-11 & 2026-12 (2 mån * 2026-budget): liq=120k, inv=216k, NW=340k
+// 2027-01 (+12k liq, +10k inv, +25k NW): liq=132k, inv=226k, NW=365k
+// 2027-12 (+12*12k liq, +12*10k inv, +12*25k NW): liq=264k, inv=336k, NW=640k
+$assert(
+    $futWin['period_label'] === 'Jan 2027 – Dec 2027'
+    && $futWin['forecast_count'] === 12
+    && $futNw['period_label'] === 'Jan 2027 – Dec 2027'
+    && $futNw['forecast_count'] === 12
+    && $futAllTrue
+    && abs($futNw['liquidity'][0] - 132000.0) < 0.01
+    && abs($futNw['investments'][0] - 226000.0) < 0.01
+    && abs($futNw['net_worth'][0] - 365000.0) < 0.01
+    && abs($futNw['liquidity'][11] - 264000.0) < 0.01
+    && abs($futNw['investments'][11] - 336000.0) < 0.01
+    && abs($futNw['net_worth'][11] - 640000.0) < 0.01,
+    'Framtida år (Jan 2027 – Dec 2027, as_of=2026-10, exkl. bolån): bryggar 2026-11/12 och projicerar alla 12 månader exakt'
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.5 (v1.0.0): {$passed} godkända, {$failed} misslyckade.\n";

@@ -871,12 +871,20 @@ window.MinEkonomiMobile = (function () {
           var minYm = avail.min ? String(avail.min) : '';
           var maxYm = avail.max ? String(avail.max) : '';
           var rangeLbl = win.range_label ? String(win.range_label) : formatRangeFallback(endYm);
+          var periodLbl = win.period_label ? String(win.period_label) : rangeLbl;
+          var nwFcCount = Number((d.charts && d.charts.net_worth_series && d.charts.net_worth_series.forecast_count !== undefined)
+            ? d.charts.net_worth_series.forecast_count
+            : (win.forecast_count || 0));
           var isR12 = state.chartMode === 'r12';
           var atMin = Boolean(minYm && endYm <= minYm);
           var atMax = Boolean(maxYm && endYm >= maxYm);
           var isNow = endYm === curYm;
           var cfTitle = isR12 ? 'Kassaflöde (Rullande 12-mån snitt)' : 'Kassaflöde &amp; Ackumulerad prognos';
+          var cfSub = isR12 ? ('Snitt 12 mån · ' + periodLbl) : ('Månadsvis · ' + periodLbl);
           var nwTitle = isR12 ? 'Likviditet &amp; Nettoförmögenhet (Rullande 12-mån snitt)' : 'Likviditet &amp; Nettoförmögenhet';
+          var nwSub = isR12
+            ? ('Snitt 12 mån · ' + periodLbl)
+            : ((nwFcCount > 0 ? 'Månadsslut & budgetprognos' : 'Månadsslut') + ' · ' + periodLbl);
 
           return '<section class="rounded-2xl border border-slate-200 bg-white p-3.5 space-y-3 overflow-hidden">'
             + '<div class="space-y-2">'
@@ -899,11 +907,13 @@ window.MinEkonomiMobile = (function () {
             + '<div class="text-[11px] font-medium tabular-nums text-slate-500">12 mån t.o.m.: ' + esc(rangeLbl) + '</div>'
             + '</div>'
             + '<div class="border-t border-slate-100 pt-3 min-w-0">'
-            + '<div class="text-xs font-semibold text-slate-900 mb-1">' + cfTitle + '</div>'
+            + '<div class="text-xs font-semibold text-slate-900">' + cfTitle + '</div>'
+            + '<div class="text-[11px] text-slate-500 tabular-nums mb-1">' + esc(cfSub) + '</div>'
             + '<div id="mobile-cashflow-chart" class="min-h-[240px] w-full overflow-hidden"></div>'
             + '</div>'
             + '<div class="border-t border-slate-100 pt-3 min-w-0">'
-            + '<div class="text-xs font-semibold text-slate-900 mb-1">' + nwTitle + '</div>'
+            + '<div class="text-xs font-semibold text-slate-900">' + nwTitle + '</div>'
+            + '<div class="text-[11px] text-slate-500 tabular-nums mb-1">' + esc(nwSub) + '</div>'
             + '<div id="mobile-networth-chart" class="min-h-[240px] w-full overflow-hidden"></div>'
             + '</div>'
             + '</section>';
@@ -926,17 +936,24 @@ window.MinEkonomiMobile = (function () {
     // Diagramrendering (ApexCharts)
     if (window.MinEkonomiCharts) {
       var mCharts = d.charts || {};
+      var mWin = mCharts.window || {};
+      var mPeriodLbl = mWin.period_label ? String(mWin.period_label) : (mWin.range_label ? String(mWin.range_label) : '');
       window.MinEkonomiCharts.renderCashflowChart(
         document.getElementById('mobile-cashflow-chart'),
         Array.isArray(mCharts.monthly_cashflow) ? mCharts.monthly_cashflow : [],
-        { mode: state.chartMode, r12Data: Array.isArray(mCharts.cashflow_r12) ? mCharts.cashflow_r12 : [], chartKey: 'mobile_cashflow' }
+        {
+          mode: state.chartMode,
+          r12Data: Array.isArray(mCharts.cashflow_r12) ? mCharts.cashflow_r12 : [],
+          chartKey: 'mobile_cashflow',
+          periodLabel: mPeriodLbl
+        }
       );
       window.MinEkonomiCharts.renderNetWorthChart(
         document.getElementById('mobile-networth-chart'),
         mCharts.net_worth_series || null,
         Boolean(state.includeRealEstate),
         Boolean(state.includePension),
-        { mode: state.chartMode, chartKey: 'mobile_networth' }
+        { mode: state.chartMode, chartKey: 'mobile_networth', periodLabel: mPeriodLbl }
       );
     }
 

@@ -8,6 +8,18 @@ window.MinEkonomiCharts = (() => {
   const PALETTE = ['#0F766E', '#2563EB', '#D97706', '#7C3AED', '#059669', '#475569', '#E11D48'];
   const ALLOWED_AI_TYPES = ['bar', 'horizontal_bar', 'line', 'area', 'donut'];
   const ALLOWED_UNITS = ['SEK', '%', 'antal'];
+  const MONTH_SHORT_SV = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'Maj', 'Jun', 'Jul', 'Aug', 'Sep', 'Okt', 'Nov', 'Dec'];
+
+  function formatYmLabelSv(ym, fallback) {
+    const match = String(ym || '').match(/^(\d{4})-(\d{2})$/);
+    if (match) {
+      const m = Number.parseInt(match[2], 10);
+      if (m >= 1 && m <= 12) {
+        return `${MONTH_SHORT_SV[m]} ${match[1]}`;
+      }
+    }
+    return String(fallback || '');
+  }
 
   const instances = new Map();
 
@@ -74,6 +86,9 @@ window.MinEkonomiCharts = (() => {
 
     const source = useR12 ? r12Data : monthlyCashflow;
     const labels = source.map((m) => String(m.label || ''));
+    const isForecastArr = source.map((m) => Boolean(m && (m.is_forecast === true || m.is_actual === false)));
+    const forecastCount = isForecastArr.filter(Boolean).length;
+    const allForecast = source.length > 0 && forecastCount >= source.length;
 
     const series = useR12
       ? [
@@ -89,7 +104,7 @@ window.MinEkonomiCharts = (() => {
           { name: 'Ack. budget', type: 'line', data: monthlyCashflow.map((m) => Number(m.cum_budget)) },
         ];
 
-    return mount(chartKey, el, {
+    const chartOptions = {
       chart: {
         height: 270,
         type: 'line',
@@ -97,7 +112,9 @@ window.MinEkonomiCharts = (() => {
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
       },
       colors: ['#059669', '#E11D48', '#0F766E', '#94A3B8'],
-      stroke: { width: [0, 0, 2.5, 2], dashArray: [0, 0, 0, 5], curve: 'smooth' },
+      stroke: allForecast
+        ? { width: [0, 0, 2.5, 2], dashArray: [0, 0, 4, 5], curve: 'smooth' }
+        : { width: [0, 0, 2.5, 2], dashArray: [0, 0, 0, 5], curve: 'smooth' },
       plotOptions: {
         bar: { columnWidth: '48%', borderRadius: 3 },
       },
@@ -119,22 +136,31 @@ window.MinEkonomiCharts = (() => {
       tooltip: {
         shared: true,
         intersect: false,
-        x: useR12
-          ? {
-              formatter: (_, ctx) => {
-                const idx = ctx && typeof ctx.dataPointIndex === 'number' ? ctx.dataPointIndex : -1;
-                const item = idx >= 0 ? r12Data[idx] : null;
-                const lbl = item ? String(item.label || '') : '';
-                const cnt = item && Number.isFinite(Number(item.r12_months_count)) ? Number(item.r12_months_count) : 12;
-                return `${lbl} · Snitt ${cnt} mån`;
-              },
+        x: {
+          formatter: (_, ctx) => {
+            const idx = ctx && typeof ctx.dataPointIndex === 'number' ? ctx.dataPointIndex : -1;
+            const item = idx >= 0 ? source[idx] : null;
+            const base = item ? formatYmLabelSv(item.ym, item.label) : '';
+            const fcSuffix = (idx >= 0 && isForecastArr[idx]) ? ' (Prognos)' : '';
+            if (useR12) {
+              const cnt = item && Number.isFinite(Number(item.r12_months_count)) ? Number(item.r12_months_count) : 12;
+              return `${base}${fcSuffix} · Snitt ${cnt} mån`;
             }
-          : undefined,
+            return `${base}${fcSuffix}`;
+          },
+        },
         y: {
           formatter: (v) => (useR12 ? `${formatUnit(v, 'SEK', 0)}/mån` : formatUnit(v, 'SEK', 0)),
         },
       },
-    });
+    };
+    if (allForecast) {
+      chartOptions.fill = { opacity: [0.55, 0.55, 1, 1] };
+    } else if (forecastCount > 0) {
+      chartOptions.forecastDataPoints = { count: forecastCount, fillOpacity: 0.5, dashArray: 4 };
+    }
+
+    return mount(chartKey, el, chartOptions);
   }
 
   function renderNetWorthChart(el, netWorthSeries, includeRealEstate = true, includePension = false, opts = {}) {
@@ -147,6 +173,15 @@ window.MinEkonomiCharts = (() => {
     const useR12 = mode === 'r12' && r12 !== null && Array.isArray(r12.net_worth);
     const src = useR12 ? r12 : netWorthSeries;
     const r12Counts = useR12 && Array.isArray(r12.r12_months_count) ? r12.r12_months_count : [];
+    const monthKeys = Array.isArray(netWorthSeries.months) ? netWorthSeries.months : [];
+    const isForecastArr = Array.isArray(netWorthSeries.is_forecast)
+      ? netWorthSeries.is_forecast.map(Boolean)
+      : [];
+    const rawForecastCount = Number(netWorthSeries.forecast_count);
+    const forecastCount = Number.isFinite(rawForecastCount)
+      ? Math.max(0, Math.floor(rawForecastCount))
+      : isForecastArr.filter(Boolean).length;
+    const allForecast = netWorthSeries.labels.length > 0 && forecastCount >= netWorthSeries.labels.length;
 
     const series = [
       { name: 'Nettoförmögenhet', data: (src.net_worth || []).map(Number) },
@@ -166,7 +201,7 @@ window.MinEkonomiCharts = (() => {
       }
     }
 
-    return mount(chartKey, el, {
+    const nwOptions = {
       chart: {
         height: 250,
         type: 'area',
@@ -174,7 +209,11 @@ window.MinEkonomiCharts = (() => {
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
       },
       colors: ['#0F766E', '#2563EB', '#059669', '#475569', '#7C3AED'],
-      stroke: { curve: 'smooth', width: [2.5, 2, 1.75, 1.5, 2] },
+      stroke: {
+        curve: 'smooth',
+        width: [2.5, 2, 1.75, 1.5, 2],
+        dashArray: allForecast ? 4 : 0,
+      },
       fill: {
         type: 'gradient',
         gradient: { opacityFrom: 0.16, opacityTo: 0.02, stops: [0, 95, 100] },
@@ -197,19 +236,28 @@ window.MinEkonomiCharts = (() => {
       legend: { position: 'top', horizontalAlign: 'left', fontSize: '11px' },
       tooltip: {
         shared: true,
-        x: useR12
-          ? {
-              formatter: (_, ctx) => {
-                const idx = ctx && typeof ctx.dataPointIndex === 'number' ? ctx.dataPointIndex : -1;
-                const lbl = idx >= 0 ? String(netWorthSeries.labels[idx] || '') : '';
-                const cnt = idx >= 0 && r12Counts[idx] !== undefined ? Number(r12Counts[idx]) : 12;
-                return `${lbl} · Snitt ${cnt} mån`;
-              },
+        x: {
+          formatter: (_, ctx) => {
+            const idx = ctx && typeof ctx.dataPointIndex === 'number' ? ctx.dataPointIndex : -1;
+            const ym = idx >= 0 && monthKeys[idx] !== undefined ? monthKeys[idx] : '';
+            const lbl = idx >= 0 ? String(netWorthSeries.labels[idx] || '') : '';
+            const base = formatYmLabelSv(ym, lbl);
+            const fcSuffix = (idx >= 0 && isForecastArr[idx]) ? ' (Prognos)' : '';
+            if (useR12) {
+              const cnt = idx >= 0 && r12Counts[idx] !== undefined ? Number(r12Counts[idx]) : 12;
+              return `${base}${fcSuffix} · Snitt ${cnt} mån`;
             }
-          : undefined,
+            return `${base}${fcSuffix}`;
+          },
+        },
         y: { formatter: (v) => formatUnit(v, 'SEK', 0) },
       },
-    });
+    };
+    if (forecastCount > 0) {
+      nwOptions.forecastDataPoints = { count: forecastCount, fillOpacity: 0.45, dashArray: 4 };
+    }
+
+    return mount(chartKey, el, nwOptions);
   }
 
   function renderAiUsageChart(el, monthly) {

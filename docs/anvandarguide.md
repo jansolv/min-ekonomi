@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.55)
+# Användarguide: Min Ekonomi (v1.56)
 
-> **Version:** v1.55 | **Senast uppdaterad:** 2026-12-31
+> **Version:** v1.56 | **Senast uppdaterad:** 2026-12-31
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -33,7 +33,7 @@
 ## 2. Ekonomiöversikt (Dashboard — `FAMILY_ADMIN`, `FAMILY_MEMBER`)
 - **Global kontrollrad:** Välj **År**, **Period** (*Hittills i år (YTD)*, *Vald månad* eller *Helår*) och **Budgetversion** (*Aktuell* eller *Ursprunglig v1*). Använd reglagen **Inkl. extraordinära ⚡** för att inkludera/exkludera engångsposter i budgetjämförelsen och **Inkl. fastigheter & bolån** för att styra balansräkningen i nettoförmögenheten.
 - **5 KPI-kort:** Ger direkt överblick över **Inkomster**, **Utgifter** (exkl. interna överföringar), **Helårsprognos resultat**, **Sparkvot (%)** samt **Nettoförmögenhet & Likviditet** (med automatisk prioritetsregel mot dubbelräkning på investeringskonton).
-- **Översiktsdiagram med valbart 12-månadersfönster & R12-snitt (PC & Mobil):** Ovanför *Kassaflöde* och *Likviditet & Nettoförmögenhet* finns en gemensam kontrollrad där du kan växla mellan **Månadsvis** (standard) och **Rullande 12-mån snitt (R12)** samt välja vilken månad 12-månadersfönstret slutar på (`‹` / `›`, månadsväljare och snabbknappen **Nu**; default är innevarande månad). Korsar fönstret ett årsskifte visas kort årtal på X-axeln (t.ex. `Jul 25` – `Jun 26`), och i R12-läget anger tooltip hur många månader som ingår i snittet (*Snitt 12 mån* eller *Snitt X mån* vid kortare historik).
+- **Översiktsdiagram med valbart 12-månadersfönster, budgetprognos & R12-snitt (PC & Mobil):** Ovanför *Kassaflöde* och *Likviditet & Nettoförmögenhet* finns en gemensam kontrollrad där du kan växla mellan **Månadsvis** (standard) och **Rullande 12-mån snitt (R12)** samt välja vilken månad 12-månadersfönstret slutar på (`‹` / `›`, månadsväljare och snabbknappen **Nu**; default är innevarande månad). Det aktiva datumspannet (t.ex. `Jan 2027 – Dec 2027`) visas nu direkt i respektive diagramkorts underrubrik. För framtida månader efter innevarande kalendermånad projicerar *Likviditet & Nettoförmögenhet* månadsslutsvärdena deterministiskt utifrån familjens aktiva budget (likviditet, sparande till investeringar med 0 % avkastningsantagande, amortering och nettoförmögenhet). Prognosdelen i båda diagrammen ritas med prickade/streckade linjer och markeras tydligt med **`(Prognos)`** i tooltipen (t.ex. `Jul 2027 (Prognos)`). Korsar fönstret ett årsskifte visas kort årtal på X-axeln (t.ex. `Jul 25` – `Jun 26`), och i R12-läget anger tooltip hur många månader som ingår i snittet (*Snitt 12 mån* eller *Snitt X mån* vid kortare historik).
 - **3-nivåers Drill-down (*Budget vs. Utfall & Helårsprognos*):**
   1. **Nivå 1 (Huvudkategorier):** Se budget, utfall, avvikelse och helårsprognos med horisontella förbrukningsstaplar.
   2. **Nivå 2 (Underkategorier):** Klicka på en huvudkategori för att fälla ut samtliga underkategorier direkt i tabellen.
@@ -293,3 +293,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.53 | 2026-12-31 | Uppdaterade Avsnitt 4 (**v2.15.0**): nya deterministiska **12-månaders budgetförslag** exkl. extraordinära poster och interna överföringar (avrundat uppåt till närmaste 100 kr med bevarat säsongsmönster) vid både ny budget (`v1`) och budgetrevidering (`v2+`), historisk utfall-indikator och tooltip i budgetmatrisens celler samt **redigerbart årsbelopp (`Helår`)** och *Ange årsbelopp (fördela jämnt)* i radmenyn. |
 | v1.54 | 2026-12-31 | Uppdaterade Avsnitt 4 (**v2.16.0**): anpassad sortering av huvudkategorier och underkategorier (drag-and-drop via **`⋮⋮`** samt **`↑` / `↓`**-knappar) under `/admin → Kategorier` (`FAMILY_ADMIN`), som slår igenom konsekvent i **Budget**, **Översikt** och **Transaktioner**. |
 | v1.55 | 2026-12-31 | Uppdaterade Avsnitt 4 (**v2.17.0**): skärpta regler för **inaktiva kategorier** (`is_active = 0`) — spärr mot inaktivering när mappningsregler pekar på kategorin, förbud mot nya regler/transaktioner/splittar/AI-förslag mot inaktiva kategorier (historik bevaras), villkorlig visning & skrivskydd i `/budget` (men alltid medräknade i totalsummor) samt tydliga `Inaktiv`-badges. |
+| v1.56 | 2026-12-31 | Uppdaterade Avsnitt 2 (**v2.18.0**): budgetbaserad månadsprognos för framtida månader i **Likviditet & Nettoförmögenhet**, aktivt datumspann direkt i båda diagramkorten (PC & mobil) samt prickade/streckade prognoslinjer och **`(Prognos)`**-markering i tooltipen. |
