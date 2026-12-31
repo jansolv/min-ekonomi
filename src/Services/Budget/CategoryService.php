@@ -330,6 +330,139 @@ final class CategoryService
     }
 
     /**
+     * Sparar ny anpassad ordning (sort_order = 1, 2, 3, ...) för huvudkategorier eller
+     * underkategorier inom en angiven huvudkategori. Strikt TenantGuard- och gruppvalidering.
+     *
+     * @param list<int|string> $orderedIds
+     * @return array{type: string, group_id: int|null, ordered_ids: list<int>, groups: list<array<string, mixed>>}
+     */
+    public function reorder(TenantContext $ctx, string $type, array $orderedIds, ?int $groupId = null): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        $normalizedType = strtolower(trim($type));
+
+        if (!in_array($normalizedType, ['groups', 'categories'], true)) {
+            throw new InvalidArgumentException('Ogiltig sorteringstyp (ange groups eller categories).');
+        }
+
+        $cleanIds = [];
+        $seen = [];
+        foreach ($orderedIds as $rawId) {
+            if (!is_int($rawId) && !ctype_digit((string) $rawId)) {
+                throw new InvalidArgumentException('ordered_ids får endast innehålla positiva heltal.');
+            }
+            $id = (int) $rawId;
+            if ($id <= 0) {
+                throw new InvalidArgumentException('ordered_ids får endast innehålla positiva heltal.');
+            }
+            if (isset($seen[$id])) {
+                throw new InvalidArgumentException('ordered_ids får inte innehålla dubbletter.');
+            }
+            $seen[$id] = true;
+            $cleanIds[] = $id;
+        }
+
+        if ($cleanIds === []) {
+            throw new InvalidArgumentException('ordered_ids får inte vara tom.');
+        }
+
+        if ($normalizedType === 'categories' && ($groupId === null || $groupId <= 0)) {
+            throw new InvalidArgumentException('Ange giltigt group_id vid sortering av underkategorier.');
+        }
+
+        $finalOrder = Database::transaction(function (PDO $tx) use ($familyId, $normalizedType, $cleanIds, $groupId): array {
+            if ($normalizedType === 'groups') {
+                $stmt = $tx->prepare(
+                    'SELECT id FROM category_groups WHERE family_id = :fid ORDER BY sort_order ASC, name ASC, id ASC'
+                );
+                $stmt->execute([':fid' => $familyId]);
+                $existingIds = array_map(static fn (array $r): int => (int) $r['id'], $stmt->fetchAll());
+                $existingMap = array_fill_keys($existingIds, true);
+
+                foreach ($cleanIds as $id) {
+                    if (!isset($existingMap[$id])) {
+                        throw new RuntimeException('En eller flera huvudkategorier tillhör inte din familj eller saknas.', 403);
+                    }
+                }
+
+                $ordered = $cleanIds;
+                foreach ($existingIds as $eid) {
+                    if (!isset($existingMap[$eid])) {
+                        continue;
+                    }
+                    if (!in_array($eid, $cleanIds, true)) {
+                        $ordered[] = $eid;
+                    }
+                }
+
+                $upd = $tx->prepare('UPDATE category_groups SET sort_order = :sort WHERE id = :id AND family_id = :fid');
+                $pos = 1;
+                foreach ($ordered as $gid) {
+                    $upd->execute([':sort' => $pos, ':id' => $gid, ':fid' => $familyId]);
+                    $pos++;
+                }
+
+                return $ordered;
+            }
+
+            // categories inom specifik huvudkategori
+            $grpCheck = $tx->prepare('SELECT id FROM category_groups WHERE id = :gid AND family_id = :fid LIMIT 1');
+            $grpCheck->execute([':gid' => $groupId, ':fid' => $familyId]);
+            if ($grpCheck->fetch() === false) {
+                throw new RuntimeException('Huvudkategorin tillhör inte din familj eller saknas.', 403);
+            }
+
+            $stmt = $tx->prepare(
+                'SELECT id FROM categories WHERE family_id = :fid AND category_group_id = :gid ORDER BY sort_order ASC, name ASC, id ASC'
+            );
+            $stmt->execute([':fid' => $familyId, ':gid' => $groupId]);
+            $existingIds = array_map(static fn (array $r): int => (int) $r['id'], $stmt->fetchAll());
+            $existingMap = array_fill_keys($existingIds, true);
+
+            foreach ($cleanIds as $id) {
+                if (!isset($existingMap[$id])) {
+                    throw new RuntimeException('En eller flera underkategorier tillhör inte vald huvudkategori eller din familj.', 403);
+                }
+            }
+
+            $ordered = $cleanIds;
+            foreach ($existingIds as $eid) {
+                if (!in_array($eid, $cleanIds, true)) {
+                    $ordered[] = $eid;
+                }
+            }
+
+            $upd = $tx->prepare(
+                'UPDATE categories SET sort_order = :sort WHERE id = :id AND family_id = :fid AND category_group_id = :gid'
+            );
+            $pos = 1;
+            foreach ($ordered as $cid) {
+                $upd->execute([':sort' => $pos, ':id' => $cid, ':fid' => $familyId, ':gid' => $groupId]);
+                $pos++;
+            }
+
+            return $ordered;
+        });
+
+        Auth::auditLog(
+            $familyId,
+            $ctx->userId,
+            $ctx->actorRole(),
+            'CATEGORIES_REORDERED',
+            $normalizedType === 'groups' ? 'category_group' : 'category',
+            $groupId !== null ? (string) $groupId : null,
+            ['type' => $normalizedType, 'group_id' => $groupId, 'count' => count($finalOrder)]
+        );
+
+        return [
+            'type'        => $normalizedType,
+            'group_id'    => $normalizedType === 'categories' ? $groupId : null,
+            'ordered_ids' => $finalOrder,
+            'groups'      => $this->listTree($familyId, true),
+        ];
+    }
+
+    /**
      * Raderar en oanvänd underkategori permanent (inkl. 0.00-budgetrader och AI-förslag).
      * Blockerar radering med HTTP 409-kod om transaktioner, splittar, regler eller nollskild budget finns.
      *
@@ -729,7 +862,7 @@ final class CategoryService
     {
         $stmt = $this->pdo->prepare('SELECT COALESCE(MAX(sort_order), 0) FROM category_groups WHERE family_id = :fid');
         $stmt->execute([':fid' => $familyId]);
-        return ((int) $stmt->fetchColumn()) + 10;
+        return ((int) $stmt->fetchColumn()) + 1;
     }
 
     private function nextCategorySortOrder(int $familyId, int $groupId): int
@@ -738,7 +871,7 @@ final class CategoryService
             'SELECT COALESCE(MAX(sort_order), 0) FROM categories WHERE family_id = :fid AND category_group_id = :gid'
         );
         $stmt->execute([':fid' => $familyId, ':gid' => $groupId]);
-        return ((int) $stmt->fetchColumn()) + 10;
+        return ((int) $stmt->fetchColumn()) + 1;
     }
 
     private function normalizeColor(string $hex): string

@@ -920,6 +920,7 @@ if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
         dirname(__DIR__) . '/public/api/budget/index.php',
         dirname(__DIR__) . '/public/api/budget/revisions.php',
         dirname(__DIR__) . '/public/api/budget/suggest.php',
+        dirname(__DIR__) . '/public/api/categories/reorder.php',
     ];
     $dupParamsFound = [];
     $allStrict = true;
@@ -1122,6 +1123,113 @@ if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
     $assert(
         $histWindow['start_ym'] === '2024-01' && $histWindow['end_ym'] === '2024-12',
         'Historiskt målår (2025) använder hela föregående kalenderår (2024-01 – 2024-12)'
+    );
+
+    Database::setConnection(null);
+}
+
+// -----------------------------------------------------------------------------
+// 6H. Anpassad sortering av huvud- och underkategorier (v2.16.0)
+// -----------------------------------------------------------------------------
+if (in_array('sqlite', PDO::getAvailableDrivers(), true)) {
+    $ordPdo = new PDO('sqlite::memory:', null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $ordPdo->exec('PRAGMA foreign_keys = ON');
+    $ordPdo->exec('CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+    $ordPdo->exec('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL)');
+    $ordPdo->exec("CREATE TABLE category_groups (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, name TEXT NOT NULL, flow_type TEXT NOT NULL, color_hex TEXT NOT NULL DEFAULT '#0F766E', sort_order INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)");
+    $ordPdo->exec('CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, category_group_id INTEGER NOT NULL, name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, is_active INTEGER NOT NULL DEFAULT 1)');
+    $ordPdo->exec("CREATE TABLE budget_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_year INTEGER NOT NULL, version_no INTEGER NOT NULL DEFAULT 1, effective_from_month INTEGER NOT NULL DEFAULT 1, label TEXT NOT NULL DEFAULT 'Ursprunglig budget', note TEXT NULL, created_by_user_id INTEGER NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, budget_year, version_no))");
+    $ordPdo->exec("CREATE TABLE budget_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, budget_version_id INTEGER NOT NULL, category_id INTEGER NOT NULL, month_no INTEGER NOT NULL, amount_sek TEXT NOT NULL DEFAULT '0.00', UNIQUE(family_id, budget_version_id, category_id, month_no))");
+    $ordPdo->exec("CREATE TABLE bank_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL DEFAULT 1, booking_date TEXT NOT NULL, amount_sek TEXT NOT NULL, category_id INTEGER NULL, is_internal_transfer INTEGER NOT NULL DEFAULT 0, is_split INTEGER NOT NULL DEFAULT 0, is_extraordinary INTEGER NOT NULL DEFAULT 0, review_status TEXT NOT NULL DEFAULT 'APPROVED')");
+    $ordPdo->exec("CREATE TABLE transaction_splits (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, bank_transaction_id INTEGER NOT NULL, category_id INTEGER NOT NULL, amount_sek TEXT NOT NULL, is_extraordinary INTEGER NOT NULL DEFAULT 0)");
+    $ordPdo->exec('CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)');
+
+    $ordPdo->exec("INSERT INTO families (id, name) VALUES (1, 'Familj 1'), (2, 'Familj 2')");
+    $ordPdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@familj1.se')");
+    $ordPdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, color_hex, sort_order, is_active) VALUES
+        (1, 1, 'Alpha', 'EXPENSE', '#0F766E', 1, 1),
+        (2, 1, 'Beta', 'INCOME', '#059669', 2, 1),
+        (3, 1, 'Gamma', 'SAVING', '#0284C7', 3, 1),
+        (4, 2, 'Familj 2 Grupp', 'EXPENSE', '#0F766E', 1, 1)");
+    $ordPdo->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order, is_active) VALUES
+        (10, 1, 1, 'A-Ett', 1, 1),
+        (11, 1, 1, 'A-Två', 2, 1),
+        (12, 1, 1, 'A-Tre', 3, 1),
+        (13, 1, 2, 'B-Ett', 1, 1),
+        (20, 2, 4, 'F2-Kat', 1, 1)");
+
+    Database::setConnection($ordPdo);
+    $ordCatSvc = new CategoryService($ordPdo);
+    $ordEngine = new BudgetAndForecastEngine($ordPdo);
+    $ctxOrd1 = new TenantContext(
+        userId: 1,
+        email: 'admin@familj1.se',
+        displayName: 'Familjeadmin 1',
+        isSystemAdmin: false,
+        activeFamilyId: 1,
+        activeFamilyName: 'Familj 1',
+        familyRole: 'FAMILY_ADMIN',
+        idleTimeoutMinutes: 120,
+        csrfToken: 'test-csrf-token'
+    );
+
+    // 1. Sortera om huvudkategorier: [Gamma(3), Alpha(1), Beta(2)]
+    $reorderedGroups = $ordCatSvc->reorder($ctxOrd1, 'groups', [3, 1, 2]);
+    $grpIdsAfter = array_map(static fn (array $g): int => (int) $g['id'], $reorderedGroups['groups']);
+    $grpSortsAfter = array_map(static fn (array $g): int => (int) $g['sort_order'], $reorderedGroups['groups']);
+    $assert(
+        $grpIdsAfter === [3, 1, 2] && $grpSortsAfter === [1, 2, 3],
+        'CategoryService::reorder sorterar om huvudkategorier och sätter sort_order = 1, 2, 3'
+    );
+
+    // 2. Sortera om underkategorier inom Alpha (group_id = 1): [A-Tre(12), A-Ett(10), A-Två(11)]
+    $reorderedCats = $ordCatSvc->reorder($ctxOrd1, 'categories', [12, 10, 11], 1);
+    $alphaAfter = array_values(array_filter($reorderedCats['groups'], static fn (array $g): bool => (int) $g['id'] === 1))[0];
+    $catIdsAfter = array_map(static fn (array $c): int => (int) $c['id'], $alphaAfter['categories']);
+    $catSortsAfter = array_map(static fn (array $c): int => (int) $c['sort_order'], $alphaAfter['categories']);
+    $assert(
+        $catIdsAfter === [12, 10, 11] && $catSortsAfter === [1, 2, 3],
+        'CategoryService::reorder sorterar om underkategorier inom huvudkategori och sätter sort_order = 1, 2, 3'
+    );
+
+    // 3. Nya kategorier får MAX(sort_order) + 1 och hamnar sist
+    $newGrp = $ordCatSvc->createGroup($ctxOrd1, ['name' => 'Delta', 'flow_type' => 'EXPENSE']);
+    $newCat = $ordCatSvc->createCategory($ctxOrd1, ['category_group_id' => 1, 'name' => 'A-Fyra']);
+    $assert(
+        (int) $newGrp['sort_order'] === 4 && (int) $newCat['sort_order'] === 4,
+        'Nya huvud- och underkategorier får sort_order = MAX(sort_order) + 1 och hamnar sist'
+    );
+
+    // 4. BudgetAndForecastEngine returnerar samma anpassade ordning
+    $ordOverview = $ordEngine->getBudgetOverview(1, 2026);
+    $ovGrpIds = array_map(static fn (array $g): int => (int) $g['id'], $ordOverview['groups']);
+    $ovAlpha = array_values(array_filter($ordOverview['groups'], static fn (array $g): bool => (int) $g['id'] === 1))[0];
+    $ovAlphaCatIds = array_map(static fn (array $c): int => (int) $c['id'], $ovAlpha['categories']);
+    $assert(
+        $ovGrpIds === [3, 1, 2, (int) $newGrp['id']]
+        && $ovAlphaCatIds === [12, 10, 11, (int) $newCat['id']],
+        'BudgetAndForecastEngine returnerar huvud- och underkategorier i ny sort_order-ordning'
+    );
+
+    // 5. TenantGuard & cross-group spärr: annan familjs ID eller fel grupp blockeras med 403
+    $crossTenantBlocked = false;
+    $crossGroupBlocked = false;
+    try {
+        $ordCatSvc->reorder($ctxOrd1, 'groups', [4, 1, 2]);
+    } catch (RuntimeException $e) {
+        $crossTenantBlocked = $e->getCode() === 403;
+    }
+    try {
+        $ordCatSvc->reorder($ctxOrd1, 'categories', [13, 10, 11], 1);
+    } catch (RuntimeException $e) {
+        $crossGroupBlocked = $e->getCode() === 403;
+    }
+    $assert(
+        $crossTenantBlocked && $crossGroupBlocked,
+        'CategoryService::reorder blockerar annan familjs huvudkategori och underkategori från annan grupp (403)'
     );
 
     Database::setConnection(null);

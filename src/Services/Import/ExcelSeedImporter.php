@@ -1237,6 +1237,14 @@ final class ExcelSeedImporter
             $maxSortStmt = $tx->prepare('SELECT COALESCE(MAX(sort_order), 0) FROM category_groups WHERE family_id = :fid');
             $maxSortStmt->execute([':fid' => $familyId]);
             $maxGroupSort = (int) $maxSortStmt->fetchColumn();
+            $maxCatSortByGroup = [];
+            $maxCatSortStmt = $tx->prepare(
+                'SELECT category_group_id, COALESCE(MAX(sort_order), 0) AS max_sort FROM categories WHERE family_id = :fid GROUP BY category_group_id'
+            );
+            $maxCatSortStmt->execute([':fid' => $familyId]);
+            foreach ($maxCatSortStmt->fetchAll() as $msRow) {
+                $maxCatSortByGroup[(int) $msRow['category_group_id']] = (int) $msRow['max_sort'];
+            }
             $paletteIdx = count($groupCache);
 
             $findGroupGlobal = $tx->prepare(
@@ -1310,7 +1318,7 @@ final class ExcelSeedImporter
                     return $gid;
                 }
 
-                $maxGroupSort += 10;
+                $maxGroupSort += 1;
                 $color = self::NORDIC_PALETTE[$paletteIdx % count(self::NORDIC_PALETTE)];
                 $paletteIdx++;
 
@@ -1364,6 +1372,7 @@ final class ExcelSeedImporter
                 $ensureGroup,
                 $reuseExistingCategory,
                 &$catByLower,
+                &$maxCatSortByGroup,
                 &$categoriesCreated,
                 &$categoriesUpserted,
                 $findCategoryGlobal,
@@ -1391,12 +1400,13 @@ final class ExcelSeedImporter
                 }
 
                 $groupId = $ensureGroup($groupName, $flowType);
+                $maxCatSortByGroup[$groupId] = ($maxCatSortByGroup[$groupId] ?? 0) + 1;
 
                 $insertCategory->execute([
                     ':fid'  => $familyId,
                     ':gid'  => $groupId,
                     ':name' => $cleanCat,
-                    ':sort' => (count($catByLower) + 1) * 10,
+                    ':sort' => $maxCatSortByGroup[$groupId],
                 ]);
                 $cid = (int) $tx->lastInsertId();
                 $categoriesCreated++;

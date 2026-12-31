@@ -36,6 +36,8 @@ window.MinEkonomiAdmin = (() => {
     canCreatePension: false,
     accountFamilyMembers: [],
     categoriesTree: [],
+    categoriesReordering: false,
+    categoryDrag: null, // null | { type: 'groups'|'categories', id: int, groupId: int|null }
     membersData: null,
     seedBatches: [],
     lastSeedReceipt: null,
@@ -812,17 +814,31 @@ window.MinEkonomiAdmin = (() => {
             <p class="mt-1 text-xs text-slate-500">Ladda den svenska standardmallen (13 huvudkategorier &amp; 43 underkategorier) eller importera ditt befintliga kategoriträd under fliken Excel Seed-import.</p>
           </div>`
         : state.categoriesTree
-            .map((g) => {
+            .map((g, gIdx) => {
               const meta = FLOW_META[g.flow_type] || FLOW_META.EXPENSE;
               const groupCanDelete = g.can_delete !== false && (g.total_categories_count ?? (g.categories?.length || 0)) === 0;
-              const cats = (g.categories || [])
+              const groupIsFirst = gIdx === 0;
+              const groupIsLast = gIdx === state.categoriesTree.length - 1;
+              const groupList = g.categories || [];
+              const cats = groupList
                 .map(
-                  (c) => {
+                  (c, cIdx) => {
                     const catCanDelete = c.can_delete !== false;
                     const usageTitle = formatCategoryUsageTooltip(c);
+                    const catIsFirst = cIdx === 0;
+                    const catIsLast = cIdx === groupList.length - 1;
                     return `
-                  <div class="flex items-center justify-between gap-2 border-t border-slate-100 px-4 py-2 ${!c.is_active ? 'opacity-60' : ''}">
+                  <div
+                    data-cat-row="${c.id}"
+                    data-cat-group-id="${g.id}"
+                    ${admin ? 'draggable="true"' : ''}
+                    class="flex items-center justify-between gap-2 border-t border-slate-100 px-4 py-2 transition-colors ${!c.is_active ? 'opacity-60' : ''}">
                     <div class="flex items-center gap-2 min-w-0">
+                      ${
+                        admin
+                          ? `<span class="cursor-grab active:cursor-grabbing select-none px-1 text-xs leading-none text-slate-400 hover:text-slate-600" title="Dra för att sortera underkategori" aria-hidden="true">⋮⋮</span>`
+                          : ''
+                      }
                       <span class="text-sm text-slate-800 truncate">${esc(c.name)}</span>
                       ${!c.is_active ? '<span class="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">Inaktiv</span>' : ''}
                     </div>
@@ -830,6 +846,16 @@ window.MinEkonomiAdmin = (() => {
                       admin
                         ? `
                       <div class="flex items-center gap-1.5 shrink-0">
+                        <div class="inline-flex items-center rounded border border-slate-200 bg-white overflow-hidden">
+                          <button type="button" data-move-cat="${c.id}" data-group-id="${g.id}" data-move-dir="up"
+                            ${catIsFirst || state.categoriesReordering ? 'disabled' : ''}
+                            title="Flytta upp underkategori" aria-label="Flytta upp ${esc(c.name)}"
+                            class="px-1.5 py-0.5 text-[11px] font-medium ${catIsFirst || state.categoriesReordering ? 'text-slate-300 cursor-not-allowed' : 'text-slate-600 hover:bg-slate-50 hover:text-teal-700'}">↑</button>
+                          <button type="button" data-move-cat="${c.id}" data-group-id="${g.id}" data-move-dir="down"
+                            ${catIsLast || state.categoriesReordering ? 'disabled' : ''}
+                            title="Flytta ned underkategori" aria-label="Flytta ned ${esc(c.name)}"
+                            class="border-l border-slate-200 px-1.5 py-0.5 text-[11px] font-medium ${catIsLast || state.categoriesReordering ? 'text-slate-300 cursor-not-allowed' : 'text-slate-600 hover:bg-slate-50 hover:text-teal-700'}">↓</button>
+                        </div>
                         <button type="button" data-toggle-cat-active="${c.id}" data-group-id="${g.id}"
                           class="rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50">
                           ${c.is_active ? 'Inaktivera' : 'Aktivera'}
@@ -858,9 +884,17 @@ window.MinEkonomiAdmin = (() => {
                 .join('');
 
               return `
-                <div class="rounded-xl border border-slate-200 bg-white overflow-hidden ${!g.is_active ? 'opacity-65' : ''}">
+                <div
+                  data-group-card="${g.id}"
+                  ${admin ? 'draggable="true"' : ''}
+                  class="rounded-xl border border-slate-200 bg-white overflow-hidden transition-shadow ${!g.is_active ? 'opacity-65' : ''}">
                   <div class="flex items-center justify-between gap-2 bg-slate-50 px-4 py-2.5 border-b border-slate-200">
                     <div class="flex items-center gap-2 min-w-0">
+                      ${
+                        admin
+                          ? `<span class="cursor-grab active:cursor-grabbing select-none px-1 text-xs leading-none text-slate-400 hover:text-slate-600" title="Dra för att sortera huvudkategori" aria-hidden="true">⋮⋮</span>`
+                          : ''
+                      }
                       <span class="h-3 w-3 rounded-full shrink-0" style="background-color:${esc(g.color_hex)}"></span>
                       <span class="text-sm font-semibold text-slate-900 truncate">${esc(g.name)}</span>
                       <span class="inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium shrink-0 ${meta.cls}">${esc(meta.label)}</span>
@@ -870,6 +904,16 @@ window.MinEkonomiAdmin = (() => {
                       admin
                         ? `
                       <div class="flex items-center gap-1.5 shrink-0">
+                        <div class="inline-flex items-center rounded border border-slate-200 bg-white overflow-hidden">
+                          <button type="button" data-move-group="${g.id}" data-move-dir="up"
+                            ${groupIsFirst || state.categoriesReordering ? 'disabled' : ''}
+                            title="Flytta upp huvudkategori" aria-label="Flytta upp ${esc(g.name)}"
+                            class="px-1.5 py-0.5 text-xs font-medium ${groupIsFirst || state.categoriesReordering ? 'text-slate-300 cursor-not-allowed' : 'text-slate-600 hover:bg-slate-50 hover:text-teal-700'}">↑</button>
+                          <button type="button" data-move-group="${g.id}" data-move-dir="down"
+                            ${groupIsLast || state.categoriesReordering ? 'disabled' : ''}
+                            title="Flytta ned huvudkategori" aria-label="Flytta ned ${esc(g.name)}"
+                            class="border-l border-slate-200 px-1.5 py-0.5 text-xs font-medium ${groupIsLast || state.categoriesReordering ? 'text-slate-300 cursor-not-allowed' : 'text-slate-600 hover:bg-slate-50 hover:text-teal-700'}">↓</button>
+                        </div>
                         <button type="button" data-add-cat-to-group="${g.id}" class="rounded border border-teal-200 bg-teal-50 px-2 py-0.5 text-xs font-medium text-teal-800 hover:bg-teal-100">+ Underkategori</button>
                         <button type="button" data-toggle-group-active="${g.id}" class="rounded border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-600 hover:bg-slate-50">${g.is_active ? 'Inaktivera' : 'Aktivera'}</button>
                         <button type="button" data-edit-group="${g.id}" class="rounded border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-50">Redigera</button>
@@ -898,7 +942,7 @@ window.MinEkonomiAdmin = (() => {
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 class="text-base font-semibold text-slate-900">Kategoriträd (<span class="tabular-nums">${state.categoriesTree.length}</span> huvudkategorier · <span class="tabular-nums">${totalCats}</span> underkategorier)</h2>
-            <p class="text-xs text-slate-500">Tvånivå-hierarki med ekonomisk flödestyp (Inkomst, Utgift, Sparande, Amortering, Utlägg, Intern överföring). Oanvända kategorier kan raderas permanent.</p>
+            <p class="text-xs text-slate-500">Tvånivå-hierarki med ekonomisk flödestyp.${admin ? ' Dra <span class="font-mono text-slate-600">⋮⋮</span> eller använd <strong>↑ / ↓</strong> för att sortera huvudkategorier och underkategorier — ordningen slår igenom i Budget, Översikt och Transaktioner.' : ' Oanvända kategorier kan raderas permanent av familjeadministratör.'}</p>
           </div>
           ${
             admin
@@ -1917,6 +1961,212 @@ window.MinEkonomiAdmin = (() => {
           btn.classList.remove('opacity-50');
           window.MinEkonomiApp.toast(err.message || 'Kunde inte ta bort posten.', 'error');
         }
+      });
+    });
+
+    // Kategorier — sortering (endast FAMILY_ADMIN: drag-and-drop & ↑/↓)
+    const cloneCategoriesTree = () => state.categoriesTree.map((g) => ({
+      ...g,
+      categories: (g.categories || []).map((c) => ({ ...c })),
+    }));
+
+    const clearCategoryDropHighlights = () => {
+      container.querySelectorAll('[data-group-card], [data-cat-row]').forEach((el) => {
+        el.classList.remove('ring-2', 'ring-teal-500', 'bg-teal-50/70', 'opacity-50');
+      });
+    };
+
+    const persistCategoryReorder = async (type, orderedIds, groupId, previousTree) => {
+      if (state.categoriesReordering) return;
+      state.categoriesReordering = true;
+      render(container);
+
+      try {
+        const body = { type, ordered_ids: orderedIds };
+        if (type === 'categories') body.group_id = groupId;
+        const res = await window.MinEkonomiApp.apiFetch('/api/categories/reorder.php', {
+          method: 'POST',
+          body,
+        });
+        state.categoriesTree = res?.data?.groups || state.categoriesTree;
+        window.MinEkonomiApp.toast('Ordningen sparades.', 'success');
+      } catch (err) {
+        state.categoriesTree = previousTree;
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara den nya ordningen.', 'error');
+      } finally {
+        state.categoriesReordering = false;
+        state.categoryDrag = null;
+        render(container);
+      }
+    };
+
+    container.querySelectorAll('[data-move-group]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (btn.disabled || state.categoriesReordering) return;
+        const gid = Number.parseInt(btn.getAttribute('data-move-group') || '0', 10);
+        const dir = btn.getAttribute('data-move-dir');
+        const idx = state.categoriesTree.findIndex((x) => x.id === gid);
+        const swapIdx = dir === 'up' ? idx - 1 : idx + 1;
+        if (idx < 0 || swapIdx < 0 || swapIdx >= state.categoriesTree.length) return;
+
+        const previousTree = cloneCategoriesTree();
+        const nextTree = cloneCategoriesTree();
+        const moved = nextTree[idx];
+        nextTree[idx] = nextTree[swapIdx];
+        nextTree[swapIdx] = moved;
+        state.categoriesTree = nextTree;
+        await persistCategoryReorder('groups', nextTree.map((x) => x.id), null, previousTree);
+      });
+    });
+
+    container.querySelectorAll('[data-move-cat]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (btn.disabled || state.categoriesReordering) return;
+        const cid = Number.parseInt(btn.getAttribute('data-move-cat') || '0', 10);
+        const gid = Number.parseInt(btn.getAttribute('data-group-id') || '0', 10);
+        const dir = btn.getAttribute('data-move-dir');
+        const gIdx = state.categoriesTree.findIndex((x) => x.id === gid);
+        if (gIdx < 0) return;
+        const list = state.categoriesTree[gIdx].categories || [];
+        const cIdx = list.findIndex((x) => x.id === cid);
+        const swapIdx = dir === 'up' ? cIdx - 1 : cIdx + 1;
+        if (cIdx < 0 || swapIdx < 0 || swapIdx >= list.length) return;
+
+        const previousTree = cloneCategoriesTree();
+        const nextTree = cloneCategoriesTree();
+        const nextList = nextTree[gIdx].categories;
+        const moved = nextList[cIdx];
+        nextList[cIdx] = nextList[swapIdx];
+        nextList[swapIdx] = moved;
+        state.categoriesTree = nextTree;
+        await persistCategoryReorder('categories', nextList.map((x) => x.id), gid, previousTree);
+      });
+    });
+
+    container.querySelectorAll('[data-group-card][draggable="true"]').forEach((card) => {
+      card.addEventListener('dragstart', (e) => {
+        if (state.categoriesReordering) {
+          e.preventDefault();
+          return;
+        }
+        const gid = Number.parseInt(card.getAttribute('data-group-card') || '0', 10);
+        state.categoryDrag = { type: 'groups', id: gid, groupId: null };
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', `group:${gid}`);
+        }
+        card.classList.add('opacity-50');
+      });
+
+      card.addEventListener('dragover', (e) => {
+        const drag = state.categoryDrag;
+        if (!drag || drag.type !== 'groups') return;
+        const targetGid = Number.parseInt(card.getAttribute('data-group-card') || '0', 10);
+        if (targetGid === drag.id) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        clearCategoryDropHighlights();
+        card.classList.add('ring-2', 'ring-teal-500');
+      });
+
+      card.addEventListener('dragleave', (e) => {
+        if (!card.contains(e.relatedTarget)) {
+          card.classList.remove('ring-2', 'ring-teal-500');
+        }
+      });
+
+      card.addEventListener('drop', async (e) => {
+        const drag = state.categoryDrag;
+        if (!drag || drag.type !== 'groups') return;
+        e.preventDefault();
+        clearCategoryDropHighlights();
+        const targetGid = Number.parseInt(card.getAttribute('data-group-card') || '0', 10);
+        const fromIdx = state.categoriesTree.findIndex((x) => x.id === drag.id);
+        const toIdx = state.categoriesTree.findIndex((x) => x.id === targetGid);
+        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+
+        const previousTree = cloneCategoriesTree();
+        const nextTree = cloneCategoriesTree();
+        const [moved] = nextTree.splice(fromIdx, 1);
+        nextTree.splice(toIdx, 0, moved);
+        state.categoriesTree = nextTree;
+        await persistCategoryReorder('groups', nextTree.map((x) => x.id), null, previousTree);
+      });
+
+      card.addEventListener('dragend', () => {
+        state.categoryDrag = null;
+        clearCategoryDropHighlights();
+      });
+    });
+
+    container.querySelectorAll('[data-cat-row][draggable="true"]').forEach((row) => {
+      row.addEventListener('dragstart', (e) => {
+        e.stopPropagation();
+        if (state.categoriesReordering) {
+          e.preventDefault();
+          return;
+        }
+        const cid = Number.parseInt(row.getAttribute('data-cat-row') || '0', 10);
+        const gid = Number.parseInt(row.getAttribute('data-cat-group-id') || '0', 10);
+        state.categoryDrag = { type: 'categories', id: cid, groupId: gid };
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', `cat:${gid}:${cid}`);
+        }
+        row.classList.add('opacity-50');
+      });
+
+      row.addEventListener('dragover', (e) => {
+        const drag = state.categoryDrag;
+        if (!drag || drag.type !== 'categories') return;
+        const targetCid = Number.parseInt(row.getAttribute('data-cat-row') || '0', 10);
+        const targetGid = Number.parseInt(row.getAttribute('data-cat-group-id') || '0', 10);
+        if (targetGid !== drag.groupId || targetCid === drag.id) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        clearCategoryDropHighlights();
+        row.classList.add('ring-2', 'ring-teal-500', 'bg-teal-50/70');
+      });
+
+      row.addEventListener('dragleave', (e) => {
+        if (!row.contains(e.relatedTarget)) {
+          row.classList.remove('ring-2', 'ring-teal-500', 'bg-teal-50/70');
+        }
+      });
+
+      row.addEventListener('drop', async (e) => {
+        const drag = state.categoryDrag;
+        if (!drag || drag.type !== 'categories') return;
+        const targetCid = Number.parseInt(row.getAttribute('data-cat-row') || '0', 10);
+        const targetGid = Number.parseInt(row.getAttribute('data-cat-group-id') || '0', 10);
+        if (targetGid !== drag.groupId) return;
+        e.preventDefault();
+        e.stopPropagation();
+        clearCategoryDropHighlights();
+
+        const gIdx = state.categoriesTree.findIndex((x) => x.id === drag.groupId);
+        if (gIdx < 0) return;
+        const list = state.categoriesTree[gIdx].categories || [];
+        const fromIdx = list.findIndex((x) => x.id === drag.id);
+        const toIdx = list.findIndex((x) => x.id === targetCid);
+        if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+
+        const previousTree = cloneCategoriesTree();
+        const nextTree = cloneCategoriesTree();
+        const nextList = nextTree[gIdx].categories;
+        const [moved] = nextList.splice(fromIdx, 1);
+        nextList.splice(toIdx, 0, moved);
+        state.categoriesTree = nextTree;
+        await persistCategoryReorder('categories', nextList.map((x) => x.id), drag.groupId, previousTree);
+      });
+
+      row.addEventListener('dragend', (e) => {
+        e.stopPropagation();
+        state.categoryDrag = null;
+        clearCategoryDropHighlights();
       });
     });
 

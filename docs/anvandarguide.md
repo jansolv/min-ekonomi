@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.53)
+# Användarguide: Min Ekonomi (v1.54)
 
-> **Version:** v1.53 | **Senast uppdaterad:** 2026-12-31
+> **Version:** v1.54 | **Senast uppdaterad:** 2026-12-31
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -58,6 +58,7 @@
 ## 4. Budget & Helårsprognos (`/budget` & `/admin`)
 - **Kategoriträd (`FAMILY_ADMIN` under `/admin` → *Kategorier*):**
   - Bygg familjens två-nivåers kategoriträd (Huvudkategorier med flödestyp + Underkategorier), eller klicka på **Ladda svensk standardmall (13 / 43)** (med bekräftelsedialog som varnar om familjen redan har befintliga kategorier) för att komma igång på ett klick.
+  - **Anpassad sortering (`FAMILY_ADMIN`):** Dra i grepphandtaget **`⋮⋮`** eller använd knapparna **`↑` / `↓`** bredvid varje huvudkategori och underkategori för att ändra visningsordningen (underkategorier sorteras inom sin egen huvudkategori). Ändringen sparas direkt och slår igenom konsekvent i **Budget**, **Översikt** och **Transaktioner**. Nya kategorier läggs automatiskt sist.
   - **Inaktivera vs. Radera permanent:** Underkategorier utan bokförda transaktioner, splittar, kategoriregler eller aktiva budgetbelopp (skilda från noll) samt tomma huvudkategorier har knappen **Radera** (papperskorgsikon + bekräftelsedialog) som tar bort dem permanent (inklusive `0 kr`-budgetrader och AI-förslag). Kategorier som redan används har knappen **Radera** avaktiverad med förklarande tooltip — använd **Inaktivera** istället så historiken bevaras.
   - **Rulla tillbaka standardmall:** Klicka på **Rulla tillbaka standardmall** (med bekräftelsedialog) för att ta bort oanvända standardkategorier och tomma standardgrupper från 13/43-mallen utan att påverka några kategorier som har transaktioner, regler eller budgetbelopp.
 - **Engångsimport från Excel (`FAMILY_ADMIN` under `/admin` → *Excel Seed-import*):**
@@ -289,3 +290,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.51 | 2026-12-31 | Uppdaterade Avsnitt 7 (**v2.14.0**): stöd för **externa värdepappersinbokningar** (`Inbokning`, `Värdepappersinsättning`, fristående positiv `Övrigt`) med automatisk marknadsvärdering (`Auto`), `Insatt`-redovisning utan påverkan på `Kontosaldo`, samt manuellt anskaffningsvärde (`Manuellt` via **`✎`**-knapp på `/investments/asset/{id}` och `/transactions`). |
 | v1.52 | 2026-12-31 | Uppdaterade Avsnitt 4 (**v2.14.1**): förtydligade direktredigering av ursprunglig budget (`v1`) över alla 12 månader (`Jan–Dec`) med en diskret informationsrad i `/budget`, samt lade till stöd för att välja **Januari (mån 1)** som startmånad vid budgetrevidering (`v2+`) utan streckad skiljelinje medan `v1` bevaras som referens. |
 | v1.53 | 2026-12-31 | Uppdaterade Avsnitt 4 (**v2.15.0**): nya deterministiska **12-månaders budgetförslag** exkl. extraordinära poster och interna överföringar (avrundat uppåt till närmaste 100 kr med bevarat säsongsmönster) vid både ny budget (`v1`) och budgetrevidering (`v2+`), historisk utfall-indikator och tooltip i budgetmatrisens celler samt **redigerbart årsbelopp (`Helår`)** och *Ange årsbelopp (fördela jämnt)* i radmenyn. |
+| v1.54 | 2026-12-31 | Uppdaterade Avsnitt 4 (**v2.16.0**): anpassad sortering av huvudkategorier och underkategorier (drag-and-drop via **`⋮⋮`** samt **`↑` / `↓`**-knappar) under `/admin → Kategorier` (`FAMILY_ADMIN`), som slår igenom konsekvent i **Budget**, **Översikt** och **Transaktioner**. |

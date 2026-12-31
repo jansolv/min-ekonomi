@@ -1667,7 +1667,7 @@ final class CategorizationPipeline
              FROM categories c
              INNER JOIN category_groups g ON g.id = c.category_group_id AND g.family_id = c.family_id
              WHERE c.family_id = :fid AND c.is_active = 1 AND g.is_active = 1
-             ORDER BY g.sort_order ASC, c.sort_order ASC'
+             ORDER BY g.sort_order ASC, g.name ASC, c.sort_order ASC, c.name ASC'
         );
         $stmt->execute([':fid' => $familyId]);
         return $stmt->fetchAll();

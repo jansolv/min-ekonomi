@@ -358,6 +358,7 @@ CREATE TABLE IF NOT EXISTS `category_groups` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uq_category_groups_family_name` (`family_id`, `name`),
     KEY `idx_category_groups_family_sort` (`family_id`, `flow_type`, `sort_order`),
+    KEY `idx_category_groups_family_order_name` (`family_id`, `sort_order`, `name`),
     CONSTRAINT `fk_category_groups_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -373,6 +374,7 @@ CREATE TABLE IF NOT EXISTS `categories` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uq_categories_family_group_name` (`family_id`, `category_group_id`, `name`),
     KEY `idx_categories_family_group` (`family_id`, `category_group_id`, `sort_order`),
+    KEY `idx_categories_family_group_order_name` (`family_id`, `category_group_id`, `sort_order`, `name`),
     CONSTRAINT `fk_categories_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_categories_group` FOREIGN KEY (`category_group_id`) REFERENCES `category_groups` (`id`) ON DELETE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
