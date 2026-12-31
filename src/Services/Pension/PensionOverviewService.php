@@ -134,32 +134,62 @@ final class PensionOverviewService
 
         $totalPension = '0.00';
         $securitiesMarket = '0.00';
+        $securitiesMarketWithCost = '0.00';
         $securitiesCost = '0.00';
         $balancePension = '0.00';
         $cashSek = '0.00';
         $accountsOut = [];
         $allocationByAccount = [];
 
+        // Hämta ev. sparade pensionsplaner (pension_account_plans)
+        $plansByAccId = [];
+        if ($filteredIds !== [] && CorporateActionEngine::hasTable($this->pdo, 'pension_account_plans')) {
+            try {
+                $phPlans = implode(',', array_fill(0, count($filteredIds), '?'));
+                $plStmt = $this->pdo->prepare(
+                    "SELECT account_id, pension_category, pension_subtype, expected_annual_return_pct,
+                            payout_start_month, payout_duration_type, payout_duration_years,
+                            divisor_override, fixed_monthly_payout_sek
+                     FROM pension_account_plans
+                     WHERE family_id = ? AND account_id IN ({$phPlans})"
+                );
+                $plStmt->execute(array_merge([$familyId], $filteredIds));
+                foreach ($plStmt->fetchAll() ?: [] as $pl) {
+                    $plansByAccId[(int) $pl['account_id']] = $pl;
+                }
+            } catch (Throwable) {
+                $plansByAccId = [];
+            }
+        }
+
+        $ownerStatusByAccId = [];
         $accountModeById = [];
         foreach ($filteredAccounts as $acc) {
             $aid = (int) $acc['id'];
+            $isOwner = !empty($acc['is_owner']);
+            $ownerStatusByAccId[$aid] = $isOwner;
             $pMat = $portfolioByAcc[$aid] ?? null;
             $hasImported = is_array($pMat) && !empty($pMat['has_imported_data']);
             $accountModeById[$aid] = $hasImported ? 'SECURITIES' : 'BALANCE';
+            $plan = $plansByAccId[$aid] ?? null;
 
             if ($hasImported) {
                 $mkt = DecimalMath::normalize((string) ($pMat['market_value_sek'] ?? '0.00'), 2);
                 $cst = DecimalMath::normalize((string) ($pMat['cost_basis_sek'] ?? '0.00'), 2);
                 $cash = DecimalMath::normalize((string) ($pMat['cash_balance_sek'] ?? '0.00'), 2);
                 $totalVal = DecimalMath::normalize((string) ($pMat['total_value_sek'] ?? DecimalMath::add($mkt, $cash, 2)), 2);
-                $unreal = DecimalMath::sub($mkt, $cst, 2);
-                $unrealPct = DecimalMath::percent($unreal, $cst, 2) ?? '0.00';
+                $hasCostBasis = DecimalMath::compare($cst, '0', 2) > 0;
+                $unreal = $hasCostBasis ? DecimalMath::sub($mkt, $cst, 2) : null;
+                $unrealPct = $hasCostBasis ? (DecimalMath::percent($unreal, $cst, 2) ?? '0.00') : null;
                 $holdingsCount = (int) ($pMat['holdings_count'] ?? 0);
                 $lastUpdated = $pMat['last_activity_date'] ?? $acc['balance_as_of_date'];
                 $valSource = (string) ($pMat['valuation_source'] ?? 'IMPORTED_TRANSACTIONS');
 
                 $securitiesMarket = DecimalMath::add($securitiesMarket, $mkt, 2);
-                $securitiesCost = DecimalMath::add($securitiesCost, $cst, 2);
+                if ($hasCostBasis) {
+                    $securitiesMarketWithCost = DecimalMath::add($securitiesMarketWithCost, $mkt, 2);
+                    $securitiesCost = DecimalMath::add($securitiesCost, $cst, 2);
+                }
                 $cashSek = DecimalMath::add($cashSek, $cash, 2);
             } else {
                 $mkt = '0.00';
@@ -178,25 +208,34 @@ final class PensionOverviewService
             $totalPension = DecimalMath::add($totalPension, $totalVal, 2);
 
             $accountsOut[] = [
-                'id'                    => $aid,
-                'display_name'          => (string) $acc['display_name'],
-                'institution'           => (string) $acc['institution'],
-                'account_number_masked' => $acc['account_number_masked'],
-                'owner_user_id'         => $acc['owner_user_id'],
-                'owner_name'            => $acc['owner_name'],
-                'is_owner'              => !empty($acc['is_owner']),
-                'is_shared_via_grant'   => !empty($acc['is_shared_via_grant']),
-                'is_securities_account' => $hasImported,
-                'total_value_sek'       => $totalVal,
-                'market_value_sek'      => $mkt,
-                'cost_basis_sek'        => $cst,
-                'cash_balance_sek'      => $cash,
-                'unrealized_pnl_sek'    => $unreal,
-                'unrealized_pnl_pct'    => $unrealPct,
-                'holdings_count'        => $holdingsCount,
-                'last_updated_date'     => $lastUpdated,
-                'valuation_source'      => $valSource,
-                'include_in_net_worth'  => !empty($acc['include_in_net_worth']),
+                'id'                         => $aid,
+                'display_name'               => (string) $acc['display_name'],
+                'institution'                => (string) $acc['institution'],
+                'account_number_masked'      => $acc['account_number_masked'],
+                'owner_user_id'              => $acc['owner_user_id'],
+                'owner_name'                 => $acc['owner_name'],
+                'is_owner'                   => $isOwner,
+                'is_shared_via_grant'        => !empty($acc['is_shared_via_grant']),
+                'is_securities_account'      => $hasImported,
+                'total_value_sek'            => $totalVal,
+                'market_value_sek'           => $mkt,
+                'cost_basis_sek'             => $cst,
+                'cash_balance_sek'           => $cash,
+                'unrealized_pnl_sek'         => $unreal,
+                'unrealized_pnl_pct'         => $unrealPct,
+                'holdings_count'             => $holdingsCount,
+                'last_updated_date'          => $lastUpdated,
+                'valuation_source'           => $valSource,
+                'include_in_net_worth'       => !empty($acc['include_in_net_worth']),
+                'has_plan'                   => is_array($plan),
+                'pension_category'           => is_array($plan) ? (string) $plan['pension_category'] : 'OCCUPATIONAL',
+                'pension_subtype'            => is_array($plan) ? (string) $plan['pension_subtype'] : ($hasImported ? 'FUND' : 'TRADITIONAL'),
+                'expected_annual_return_pct' => is_array($plan) ? DecimalMath::normalize((string) $plan['expected_annual_return_pct'], 2) : '2.10',
+                'payout_start_month'         => is_array($plan) && $plan['payout_start_month'] !== null ? (string) $plan['payout_start_month'] : null,
+                'payout_duration_type'       => is_array($plan) ? (string) $plan['payout_duration_type'] : 'LIFETIME',
+                'payout_duration_years'      => is_array($plan) && $plan['payout_duration_years'] !== null ? (int) $plan['payout_duration_years'] : null,
+                'divisor_override'           => is_array($plan) && $plan['divisor_override'] !== null ? DecimalMath::normalize((string) $plan['divisor_override'], 2) : null,
+                'fixed_monthly_payout_sek'   => is_array($plan) && $plan['fixed_monthly_payout_sek'] !== null ? DecimalMath::normalize((string) $plan['fixed_monthly_payout_sek'], 2) : null,
             ];
 
             if (DecimalMath::compare($totalVal, '0', 2) > 0) {
@@ -239,10 +278,26 @@ final class PensionOverviewService
             }
         }
 
+        // Berika varje innehav med can_edit_isin (ägare till minst ett konto där fonden ligger)
+        foreach ($holdings as &$hRef) {
+            $canEditIsin = false;
+            $hAccIds = is_array($hRef['account_ids'] ?? null) ? $hRef['account_ids'] : [];
+            foreach ($hAccIds as $hAid) {
+                if (!empty($ownerStatusByAccId[(int) $hAid])) {
+                    $canEditIsin = true;
+                    break;
+                }
+            }
+            $hRef['can_edit_isin'] = $canEditIsin;
+        }
+        unset($hRef);
+
         // Historikserie över pensionskapitalet (account_balance_snapshots + per-konto investment_performance_snapshots + historisk kassa)
         $historySeries = $this->buildHistorySeries($familyId, $filteredAccounts, $accountModeById, $totalPension);
 
-        $secUnreal = DecimalMath::sub($securitiesMarket, $securitiesCost, 2);
+        $secUnreal = DecimalMath::compare($securitiesCost, '0', 2) > 0
+            ? DecimalMath::sub($securitiesMarketWithCost, $securitiesCost, 2)
+            : '0.00';
         $secUnrealPct = DecimalMath::compare($securitiesCost, '0', 2) > 0
             ? (DecimalMath::percent($secUnreal, $securitiesCost, 2) ?? '0.00')
             : '0.00';

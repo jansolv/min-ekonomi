@@ -158,7 +158,10 @@ final class PriceSyncService
 
             // 3b. Extra Yahoo-försök för fonder om FT NAV saknas
             if ($quote === null && $assetType === 'FUND' && $this->isYahooEnabled()) {
-                $resolvedSymbol = $yahooSym !== '' ? $yahooSym : $this->resolveYahooSymbol($isin, $ticker);
+                $convertedFamily = $familySym !== '' ? self::convertSymbolToYahoo($familySym, $assetType, $ticker) : null;
+                $resolvedSymbol = $yahooSym !== ''
+                    ? self::convertSymbolToYahoo($yahooSym, $assetType, $ticker)
+                    : ($convertedFamily ?? $this->resolveYahooSymbol($isin, $ticker));
                 if ($resolvedSymbol !== null && $resolvedSymbol !== '') {
                     $quote = $this->fetchYahooChartQuote($resolvedSymbol, $defaultCcy);
                 }
@@ -196,7 +199,24 @@ final class PriceSyncService
                 continue;
             }
 
-            // 4. Fallback till senaste kända giltiga daily_prices (> 0) eller Avanza position_snapshots
+            // 4. Fallback till senaste kända giltiga daily_prices (> 0) eller Avanza/minPension position_snapshots
+            // För fonder utan några externa identifierare behålls befintlig MINPENSION_SNAPSHOT-kurs orörd (skriv aldrig 0.00).
+            if ($assetType === 'FUND' && $isin === '' && $ticker === '' && $yahooSym === '' && $ftSym === '' && $familySym === '') {
+                $existingSnap = $this->findFallbackAssetPrice($gid);
+                if ($existingSnap !== null && DecimalMath::compare((string) $existingSnap['price'], '0', 6) > 0) {
+                    $assetsFallback++;
+                    $details[] = [
+                        'global_asset_id' => $gid,
+                        'name'            => (string) $asset['name'],
+                        'status'          => 'FALLBACK',
+                        'source'          => 'KEPT_SNAPSHOT',
+                        'price'           => $existingSnap['price'],
+                        'currency'        => $existingSnap['currency'],
+                    ];
+                    continue;
+                }
+            }
+
             $fallbackQuote = $this->findFallbackAssetPrice($gid);
             if ($fallbackQuote !== null && DecimalMath::compare((string) $fallbackQuote['price'], '0', 6) > 0) {
                 $this->upsertDailyPrice($gid, $date, $fallbackQuote['price'], $fallbackQuote['currency'], 'FALLBACK_LAST_KNOWN');
@@ -1318,7 +1338,7 @@ final class PriceSyncService
              WHERE global_asset_id = :gid
                AND price_date = :dt
                AND (close_price + 0) > 0
-               AND source NOT IN ('FALLBACK_LAST_KNOWN', 'AVANZA_SNAPSHOT', 'AVANZA_POSITION')
+               AND source NOT IN ('FALLBACK_LAST_KNOWN', 'AVANZA_SNAPSHOT', 'AVANZA_POSITION', 'MINPENSION_SNAPSHOT')
              LIMIT 1"
         );
         $stmt->execute([':gid' => $globalAssetId, ':dt' => $date]);
@@ -1406,7 +1426,7 @@ final class PriceSyncService
         if (is_array($existing)) {
             $existingSource = strtoupper(trim((string) ($existing['source'] ?? '')));
             $existingPrice = DecimalMath::normalize((string) ($existing['close_price'] ?? '0'), 6);
-            $isFallback = in_array($existingSource, ['FALLBACK_LAST_KNOWN', 'AVANZA_SNAPSHOT', 'AVANZA_POSITION'], true);
+            $isFallback = in_array($existingSource, ['FALLBACK_LAST_KNOWN', 'AVANZA_SNAPSHOT', 'AVANZA_POSITION', 'MINPENSION_SNAPSHOT'], true);
             if ($preserveExisting && !$isFallback && DecimalMath::compare($existingPrice, '0', 6) > 0) {
                 return false;
             }

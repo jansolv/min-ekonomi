@@ -1,0 +1,510 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * Verifieringstest för minPension.se PDF-import, pensionsfonder med daglig kurssynk
+ * och stackad uttagsprognos (Min Ekonomi v2.19.0).
+ *
+ * Kör med: php -d extension=pdo_sqlite tests/verify_pension_minpension.php
+ */
+
+require_once dirname(__DIR__) . '/src/bootstrap.php';
+
+use MinEkonomi\Core\Config;
+use MinEkonomi\Core\Database;
+use MinEkonomi\Core\DecimalMath;
+use MinEkonomi\Core\TenantContext;
+use MinEkonomi\Services\Accounts\AccountVisibilityService;
+use MinEkonomi\Services\Import\BankImportService;
+use MinEkonomi\Services\Import\MinPensionPdfParser;
+use MinEkonomi\Services\Import\UniversalImportGate;
+use MinEkonomi\Services\Investments\PriceSyncService;
+use MinEkonomi\Services\Pension\PensionOverviewService;
+use MinEkonomi\Services\Pension\PensionPayoutProjectionService;
+
+$passed = 0;
+$failed = 0;
+
+$assert = static function (bool $cond, string $label) use (&$passed, &$failed): void {
+    if ($cond) {
+        $passed++;
+        echo "[OK]   {$label}\n";
+    } else {
+        $failed++;
+        echo "[FAIL] {$label}\n";
+    }
+};
+
+$assertThrowsCode = static function (callable $fn, int $expectedCode, string $label) use ($assert): void {
+    try {
+        $fn();
+        $assert(false, "{$label} (kastade inget fel, väntade {$expectedCode})");
+    } catch (Throwable $e) {
+        $actual = (int) $e->getCode();
+        $assert($actual === $expectedCode, "{$label} (kod={$actual}, msg={$e->getMessage()})");
+    }
+};
+
+$tmpStorage = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'min_ekonomi_mp_' . bin2hex(random_bytes(5));
+@mkdir($tmpStorage . '/logs', 0755, true);
+@mkdir($tmpStorage . '/tmp_uploads', 0755, true);
+
+register_shutdown_function(static function () use ($tmpStorage): void {
+    if (!is_dir($tmpStorage)) {
+        return;
+    }
+    $it = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($tmpStorage, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::CHILD_FIRST
+    );
+    foreach ($it as $item) {
+        $item->isDir() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
+    }
+    @rmdir($tmpStorage);
+});
+
+Config::loadArray([
+    'app' => ['name' => 'Min Ekonomi', 'timezone' => 'Europe/Stockholm'],
+    'storage' => [
+        'base_path'        => $tmpStorage,
+        'logs_path'        => $tmpStorage . '/logs',
+        'tmp_uploads_path' => $tmpStorage . '/tmp_uploads',
+    ],
+    'security' => [
+        'APP_ENC_ACTIVE_KEY_ID' => 'v1',
+        'APP_ENC_KEYS'          => ['v1' => 'base64:' . base64_encode(random_bytes(32))],
+        'APP_BIDX_KEY'          => 'base64:' . base64_encode(random_bytes(32)),
+    ],
+    'mindstudio' => [
+        'api_key'               => '',
+        'app_id'                => '',
+        'fallback_usd_sek_rate' => 10.50,
+    ],
+    'market_data' => [
+        'enable_yahoo_fallback' => true,
+        'enable_ft_fallback'    => true,
+    ],
+]);
+
+/**
+ * Skapar en minimal giltig text-PDF med ASCII/Latin1-rader för testning av PdfTextExtractor -> MinPensionPdfParser.
+ *
+ * @param list<string> $lines
+ */
+function buildSyntheticPdf(array $lines, string $path): void
+{
+    $toWinAnsiOctal = static function (string $utf8): string {
+        $latin = mb_convert_encoding($utf8, 'ISO-8859-1', 'UTF-8');
+        $out = '';
+        $len = strlen($latin);
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $latin[$i];
+            $ord = ord($ch);
+            if ($ch === '(' || $ch === ')' || $ch === '\\') {
+                $out .= '\\' . $ch;
+            } elseif ($ord >= 128) {
+                $out .= sprintf('\\%03o', $ord);
+            } else {
+                $out .= $ch;
+            }
+        }
+        return $out;
+    };
+
+    $stream = "BT\n/F1 10 Tf\n1 0 0 1 40 780 Tm\n14 TL\n";
+    foreach ($lines as $i => $line) {
+        $encoded = $toWinAnsiOctal($line);
+        $stream .= ($i === 0 ? "({$encoded}) Tj\n" : "T* ({$encoded}) Tj\n");
+    }
+    $stream .= "ET\n";
+
+    $objs = [
+        1 => "<< /Type /Catalog /Pages 2 0 R >>",
+        2 => "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        3 => "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        4 => "<< /Length " . strlen($stream) . " >>\nstream\n{$stream}endstream",
+        5 => "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+    ];
+
+    $pdf = "%PDF-1.4\n";
+    $offsets = [];
+    foreach ($objs as $num => $body) {
+        $offsets[$num] = strlen($pdf);
+        $pdf .= "{$num} 0 obj\n{$body}\nendobj\n";
+    }
+    $xrefPos = strlen($pdf);
+    $pdf .= "xref\n0 " . (count($objs) + 1) . "\n0000000000 65535 f \n";
+    for ($i = 1; $i <= count($objs); $i++) {
+        $pdf .= sprintf("%010d 00000 n \n", $offsets[$i]);
+    }
+    $pdf .= "trailer\n<< /Size " . (count($objs) + 1) . " /Root 1 0 R >>\nstartxref\n{$xrefPos}\n%%EOF\n";
+    file_put_contents($path, $pdf);
+}
+
+echo "=== 1. MinPensionPdfParser (Allmän, Tjänstepension & Privat) ===\n";
+$parser = new MinPensionPdfParser();
+
+$publicText = <<<'TXT'
+Intjänat - minPension
+https://www.minpension.se/intjanat/allman-pension
+1/2
+Allmän pension
+Inkomstpension
+Intjänat kapital: 1 500 000 kr
+Värdedatum: 2026-12-30
+Premiepension
+Intjänat kapital: 450 000 kr
+Värdedatum: 2026-12-30
+Placering i fonder
+Fond    Värde    Andelar    Kurs    Värdedatum
+AP7 Såfa Testfond    450 000 kr    1 000,00    450,00    2026-12-30
+TXT;
+
+$pubParsed = $parser->parseText($publicText);
+$assert(is_array($pubParsed) && $pubParsed['pension_category'] === 'PUBLIC', 'Detekterar PUBLIC (Allmän pension)');
+$assert(count($pubParsed['accounts'] ?? []) === 2, 'Separerar Inkomstpension och Premiepension (2 konton)');
+$incAcc = $pubParsed['accounts'][0] ?? [];
+$premAcc = $pubParsed['accounts'][1] ?? [];
+$assert(($incAcc['policy_number'] ?? '') === 'MINPENSION:INKOMSTPENSION' && ($incAcc['capital_sek'] ?? '') === '1500000.00', 'Inkomstpension har rätt nyckel & kapital');
+$assert(($premAcc['policy_number'] ?? '') === 'MINPENSION:PREMIEPENSION' && count($premAcc['funds'] ?? []) === 1, 'Premiepension extraherar fondtabell');
+$assert(($premAcc['funds'][0]['units'] ?? '') === '1000.000000' && ($premAcc['funds'][0]['nav_price'] ?? '') === '450.000000', 'Premiepension fond har exakta andelar & kurs');
+
+$occText = <<<'TXT'
+Intjänat - minPension
+https://www.minpension.se/intjanat/tjanstepension
+Tjänstepension
+Alecta
+ITP2 Ålderspension
+Försäkringsnummer: ALECTA-TEST-001
+Förmånsbestämd
+Intjänat kapital: 800 000 kr
+Intjänad pension: 4 974 kr/mån
+Värdedatum: 2026-12-30
+Avtalad uttagsålder: 65 år (2028, juni)
+Utbetalningstid: Livet ut
+2/3
+Handelsbanken Liv
+ITP Hållbar Pension
+Försäkringsnummer: SHB-TEST-002
+Traditionell
+Intjänat kapital: ca. 960 000 kr
+Värdedatum: 2026-12-30
+Övriga innehav
+Traditionell förvaltning 100 %
+Avtalad uttagsålder: 65 år, 1 mån (2028, juli)
+Utbetalningstid: 5 år
+SEB
+Avtalspension ITPK
+Försäkringsnummer: SEB-TEST-003
+Fondförsäkring
+Intjänat kapital: 300 000 kr
+Värdedatum: 2026-12-30
+Placering i fonder
+Fond    Värde    Andelar    Kurs    Värdedatum
+SEB Global Index Test    300 000 kr    2 000,00    150,00    2026-12-30
+3/3
+Avanza
+Tjänstepension Avanza
+Försäkringsnummer: 999888777
+Depåförsäkring
+Intjänat kapital: 120 000 kr
+Värdedatum: 2026-12-30
+TXT;
+
+$occParsed = $parser->parseText($occText);
+$assert(is_array($occParsed) && $occParsed['pension_category'] === 'OCCUPATIONAL', 'Detekterar OCCUPATIONAL (Tjänstepension)');
+$assert(count($occParsed['accounts'] ?? []) === 4, 'Extraherar 4 tjänstepensionsförsäkringar över sidbrytningar');
+$alecta = $occParsed['accounts'][0] ?? [];
+$shb = $occParsed['accounts'][1] ?? [];
+$seb = $occParsed['accounts'][2] ?? [];
+$assert(($alecta['pension_subtype'] ?? '') === 'DEFINED_BENEFIT' && ($alecta['earned_monthly_pension_sek'] ?? '') === '4974.00', 'Alecta ITP2 förmånsbestämd & 4 974 kr/mån');
+$assert(($alecta['agreed_payout_start_month'] ?? '') === '2028-06' && ($alecta['agreed_payout_duration_type'] ?? '') === 'LIFETIME', 'Alecta uttagsstart 2028-06 & Livet ut');
+$assert(($shb['capital_sek'] ?? '') === '960000.00' && empty($shb['funds']), 'Handelsbanken Liv "ca. 960 000 kr" & inga 0-andelspositioner');
+$assert(($shb['agreed_payout_start_month'] ?? '') === '2028-07' && ($shb['agreed_payout_duration_type'] ?? '') === 'FIXED_YEARS' && ($shb['agreed_payout_duration_years'] ?? 0) === 5, 'Handelsbanken uttagsstart 2028-07 & 5 år');
+$assert(($seb['pension_subtype'] ?? '') === 'FUND' && count($seb['funds'] ?? []) === 1, 'SEB fondförsäkring extraherar 1 fond');
+
+$privText = <<<'TXT'
+Intjänat - minPension
+https://www.minpension.se/intjanat/privat-pension
+Privat pension
+Skandia
+Reflex Pensionsförsäkring
+Försäkringsnummer: SKANDIA-TEST-009
+Traditionell
+Intjänat kapital: 240 000 kr
+Värdedatum: 2026-12-30
+Avtalad uttagsålder: 65 år (2028, juni)
+Utbetalningstid: 10 år
+TXT;
+$privParsed = $parser->parseText($privText);
+$assert(is_array($privParsed) && $privParsed['pension_category'] === 'PRIVATE' && count($privParsed['accounts'] ?? []) === 1, 'Detekterar PRIVATE (Privat pension)');
+
+// Setup SQLite in-memory database
+$pdo = new PDO('sqlite::memory:', null, null, [
+    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+]);
+$pdo->exec('PRAGMA foreign_keys = ON');
+Database::setConnection($pdo);
+
+$pdo->exec("
+CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, currency TEXT NOT NULL DEFAULT 'SEK', is_active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1, is_system_admin INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE family_memberships (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'FAMILY_MEMBER', is_active INTEGER NOT NULL DEFAULT 1, UNIQUE(family_id, user_id));
+CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_category TEXT NOT NULL,
+    owner_user_id INTEGER NULL, institution TEXT NOT NULL, display_name TEXT NOT NULL,
+    account_number_enc TEXT NULL, account_number_bidx TEXT NULL, account_number_masked TEXT NULL,
+    currency TEXT NOT NULL DEFAULT 'SEK', opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
+    opening_balance_date TEXT NULL, credit_limit_sek TEXT NULL, interest_rate_pct TEXT NULL,
+    include_in_net_worth INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1,
+    archived_at TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE account_access_grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+    granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL,
+    access_level TEXT NOT NULL DEFAULT 'READ_ONLY', created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(family_id, account_id, granted_to_user_id)
+);
+CREATE TABLE pension_account_plans (
+    account_id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL,
+    pension_category TEXT NOT NULL DEFAULT 'OCCUPATIONAL',
+    pension_subtype TEXT NOT NULL DEFAULT 'FUND',
+    expected_annual_return_pct TEXT NOT NULL DEFAULT '2.10',
+    payout_start_month TEXT NULL,
+    payout_duration_type TEXT NOT NULL DEFAULT 'LIFETIME',
+    payout_duration_years INTEGER NULL,
+    divisor_override TEXT NULL,
+    fixed_monthly_payout_sek TEXT NULL,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE account_import_aliases (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+    source_name TEXT NOT NULL, alias_bidx TEXT NOT NULL, alias_label_masked TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, source_name, alias_bidx)
+);
+CREATE TABLE ignored_external_accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, institution TEXT NOT NULL,
+    account_number_bidx TEXT NOT NULL, label_masked TEXT NOT NULL, reason TEXT NULL,
+    created_by_user_id INTEGER NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(family_id, account_number_bidx)
+);
+CREATE TABLE import_profiles (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, source_name TEXT NOT NULL, file_kind TEXT NOT NULL, target_domain TEXT NOT NULL, format_fingerprint TEXT NOT NULL, profile_json TEXT NOT NULL, default_account_id INTEGER NULL, is_verified INTEGER NOT NULL DEFAULT 0, created_by_user_id INTEGER NULL, last_used_at TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE import_batches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NULL,
+    import_profile_id INTEGER NULL, source_type TEXT NOT NULL, original_filename TEXT NOT NULL,
+    file_hash_sha256 TEXT NULL, status TEXT NOT NULL DEFAULT 'STAGING',
+    total_rows INTEGER NOT NULL DEFAULT 0, inserted_new INTEGER NOT NULL DEFAULT 0,
+    skipped_duplicates INTEGER NOT NULL DEFAULT 0, skipped_ignored_accounts INTEGER NOT NULL DEFAULT 0,
+    quarantined_rows INTEGER NOT NULL DEFAULT 0, summary_json TEXT NULL,
+    uploaded_by_user_id INTEGER NOT NULL, committed_at TEXT NULL, rolled_back_at TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE import_staging_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE, family_id INTEGER NOT NULL,
+    created_by_user_id INTEGER NOT NULL, original_filename_clean TEXT NOT NULL,
+    file_kind TEXT NOT NULL DEFAULT 'CSV', proposed_profile_json TEXT NOT NULL,
+    payload_enc TEXT NOT NULL, gate_reasons_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'AWAITING_CONFIRMATION', expires_at TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE import_staging_rows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, import_batch_id INTEGER NOT NULL,
+    row_index INTEGER NOT NULL, row_type TEXT NOT NULL DEFAULT 'BANK_TX', status TEXT NOT NULL DEFAULT 'READY',
+    parsed_json TEXT NULL, raw_row_json TEXT NULL, confidence_pct INTEGER NULL, error_message TEXT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE bank_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, booking_date TEXT NOT NULL, amount_sek TEXT NOT NULL DEFAULT '0.00', review_status TEXT NOT NULL DEFAULT 'VERIFIED');
+CREATE TABLE account_balance_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+    snapshot_date TEXT NOT NULL, balance_sek TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'MANUAL',
+    import_batch_id INTEGER NULL, note TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE reconciliation_checkpoints (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, checkpoint_date TEXT NOT NULL, expected_balance_sek TEXT NOT NULL, actual_balance_sek TEXT NOT NULL, difference_sek TEXT NOT NULL DEFAULT '0.00', status TEXT NOT NULL DEFAULT 'MATCHED', note TEXT NULL, created_by_user_id INTEGER NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE global_assets (id INTEGER PRIMARY KEY AUTOINCREMENT, isin TEXT NULL UNIQUE, ticker TEXT NULL, yahoo_symbol TEXT NULL, ft_symbol TEXT NULL, name TEXT NOT NULL, asset_type TEXT NOT NULL DEFAULT 'STOCK', currency TEXT NOT NULL DEFAULT 'SEK', exchange TEXT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE daily_prices (id INTEGER PRIMARY KEY AUTOINCREMENT, global_asset_id INTEGER NOT NULL, price_date TEXT NOT NULL, close_price TEXT NOT NULL, currency TEXT NOT NULL DEFAULT 'SEK', source TEXT NOT NULL DEFAULT 'YAHOO', rsi_14 TEXT NULL, change_1v_pct TEXT NULL, change_1m_pct TEXT NULL, fetched_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(global_asset_id, price_date));
+CREATE TABLE fx_rates (id INTEGER PRIMARY KEY AUTOINCREMENT, base_currency TEXT NOT NULL, quote_currency TEXT NOT NULL DEFAULT 'SEK', rate_date TEXT NOT NULL, rate TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'RIKSBANK_OR_YAHOO', UNIQUE(base_currency, quote_currency, rate_date));
+CREATE TABLE sectors (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, name TEXT NOT NULL, description TEXT NULL, is_active INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE family_assets (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, global_asset_id INTEGER NULL, parent_asset_id INTEGER NULL, underlying_asset_id INTEGER NULL, exposure_direction TEXT NULL, isin TEXT NULL, ticker TEXT NULL, name TEXT NOT NULL, asset_type TEXT NOT NULL DEFAULT 'STOCK', sector_id INTEGER NULL, currency TEXT NOT NULL DEFAULT 'SEK', market_mic TEXT NULL, country TEXT NULL, price_symbol TEXT NULL, is_active INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'ACTIVE', created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE investment_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, import_batch_id INTEGER NULL, family_asset_id INTEGER NULL, transaction_date TEXT NOT NULL, settlement_date TEXT NULL, broker_type_raw TEXT NOT NULL, canonical_behavior_code TEXT NOT NULL, quantity TEXT NOT NULL DEFAULT '0.000000', price_native TEXT NULL, amount_native TEXT NULL, amount_sek TEXT NOT NULL DEFAULT '0.00', fee_sek TEXT NOT NULL DEFAULT '0.00', tax_sek TEXT NOT NULL DEFAULT '0.00', fx_rate TEXT NOT NULL DEFAULT '1.000000', currency TEXT NOT NULL DEFAULT 'SEK', intra_day_seq INTEGER NOT NULL DEFAULT 1, row_hash TEXT NOT NULL, is_quarantined INTEGER NOT NULL DEFAULT 0, quarantine_reason TEXT NULL, raw_row_json TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, row_hash));
+CREATE TABLE position_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, family_asset_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, quantity TEXT NOT NULL DEFAULT '0.000000', avg_cost_sek TEXT NOT NULL DEFAULT '0.000000', market_price_native TEXT NOT NULL DEFAULT '0.000000', fx_rate TEXT NOT NULL DEFAULT '1.000000', market_value_sek TEXT NOT NULL DEFAULT '0.00', unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00', import_batch_id INTEGER NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, account_id, family_asset_id, snapshot_date));
+CREATE TABLE investment_performance_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NULL, snapshot_date TEXT NOT NULL, total_market_value_sek TEXT NOT NULL DEFAULT '0.00', total_cost_basis_sek TEXT NOT NULL DEFAULT '0.00', net_deposits_sek TEXT NOT NULL DEFAULT '0.00', realized_pnl_sek TEXT NOT NULL DEFAULT '0.00', unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00', dividends_sek TEXT NOT NULL DEFAULT '0.00', fees_sek TEXT NOT NULL DEFAULT '0.00', taxes_sek TEXT NOT NULL DEFAULT '0.00', twr_index TEXT NOT NULL DEFAULT '100.000000', created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE column_header_aliases (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, scope_key TEXT NOT NULL UNIQUE, source_profile TEXT NOT NULL, source_header TEXT NOT NULL, canonical_field TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+");
+
+$pdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'Familj Test', 'fam-test')");
+$pdo->exec("INSERT INTO users (id, email, display_name, is_active) VALUES (1, 'owner@test.se', 'Ägare Admin', 1), (2, 'viewer@test.se', 'Fullmakt Medlem', 1)");
+$pdo->exec("INSERT INTO family_memberships (family_id, user_id, role, is_active) VALUES (1, 1, 'FAMILY_ADMIN', 1), (1, 2, 'FAMILY_MEMBER', 1)");
+
+$ctxOwner = new TenantContext(1, 'owner@test.se', 'Ägare Admin', false, 1, 'Familj Test', 'FAMILY_ADMIN', 120, 'csrf-1');
+$ctxViewer = new TenantContext(2, 'viewer@test.se', 'Fullmakt Medlem', false, 1, 'Familj Test', 'FAMILY_MEMBER', 120, 'csrf-2');
+
+echo "\n=== 2. UniversalImportGate PDF -> Staging -> Commit -> Idempotens -> Rollback ===\n";
+$pdfPath = $tmpStorage . '/tmp_uploads/minpension_occ_test.pdf';
+buildSyntheticPdf(explode("\n", $occText), $pdfPath);
+
+$gate = new UniversalImportGate($pdo);
+$uploadRes = $gate->processUpload($ctxOwner, $pdfPath, 'minpension_tjanstepension.pdf');
+$assert(!is_file($pdfPath), 'Uppladdad PDF raderades omedelbart efter extraktion');
+$assert(($uploadRes['extraction_mode'] ?? '') === 'MINPENSION_PDF', 'UniversalImportGate routade till MINPENSION_PDF (0 AI-tokens)');
+$assert(($uploadRes['ai_used'] ?? true) === false, 'Ingen AI användes för minPension PDF');
+$assert(count($uploadRes['unknown_accounts'] ?? []) === 4, '4 nya okända pensionskonton listades i Steg B');
+
+$decisions = [];
+foreach ($uploadRes['unknown_accounts'] as $ua) {
+    $isAvanza = stripos((string) ($ua['suggested_institution'] ?? ''), 'Avanza') !== false
+        || stripos((string) ($ua['suggested_display_name'] ?? ''), 'Avanza') !== false;
+    $decisions[$ua['account_key']] = [
+        'action'           => $isAvanza ? 'IGNORE_PERMANENT' : 'CREATE_NEW',
+        'account_key'      => $ua['account_key'],
+        'bidx'             => $ua['bidx'],
+        'label_masked'     => $ua['label_masked'],
+        'display_name'     => $ua['suggested_display_name'],
+        'institution'      => $ua['suggested_institution'],
+        'account_category' => 'PENSION',
+        'owner_user_id'    => 1,
+        'reason'           => 'Importeras via Avanza CSV',
+    ];
+}
+
+$receipt1 = $gate->confirmStagingSession($ctxOwner, (string) $uploadRes['staging_token'], [
+    'account_decisions' => $decisions,
+]);
+$assert(($receipt1['source_type'] ?? '') === 'PENSION_SNAPSHOT', 'Batch source_type är PENSION_SNAPSHOT');
+$assert((int) ($receipt1['skipped_ignored_accounts'] ?? 0) === 1, 'Ignorerat Avanza-konto hoppades över');
+$assert((int) ($receipt1['balance_snapshots_saved'] ?? 0) === 2, '2 saldosnapshots sparades (Alecta + Handelsbanken)');
+$assert((int) ($receipt1['position_snapshots_saved'] ?? 0) === 1, '1 fondpositionssnapshots sparades (SEB)');
+$assert((int) ($receipt1['plans_created'] ?? 0) === 3, '3 pension_account_plans förifylldes');
+
+$minpPriceCnt = (int) $pdo->query("SELECT COUNT(*) FROM daily_prices WHERE source = 'MINPENSION_SNAPSHOT'")->fetchColumn();
+$assert($minpPriceCnt === 1, 'Fondkurs sparades i daily_prices med source = MINPENSION_SNAPSHOT');
+
+// Ändra manuellt Alecta-planen och återimportera samma PDF — verifiera att planen inte skrivs över!
+$alectaAccId = (int) $pdo->query("SELECT id FROM accounts WHERE institution = 'Alecta' LIMIT 1")->fetchColumn();
+$projSvc = new PensionPayoutProjectionService($pdo);
+$projSvc->saveAccountPlan($ctxOwner, $alectaAccId, [
+    'pension_category'           => 'OCCUPATIONAL',
+    'pension_subtype'            => 'DEFINED_BENEFIT',
+    'expected_annual_return_pct' => '3.50',
+    'payout_start_month'         => '2029-01',
+    'payout_duration_type'       => 'LIFETIME',
+    'fixed_monthly_payout_sek'   => '5500.00',
+]);
+
+$pdfPath2 = $tmpStorage . '/tmp_uploads/minpension_occ_test2.pdf';
+buildSyntheticPdf(explode("\n", $occText), $pdfPath2);
+$uploadRes2 = $gate->processUpload($ctxOwner, $pdfPath2, 'minpension_tjanstepension_v2.pdf');
+$assert(count($uploadRes2['unknown_accounts'] ?? []) === 0, 'Upprepad import matchar befintliga konton & ignorerade automatiskt');
+$receipt2 = $gate->confirmStagingSession($ctxOwner, (string) $uploadRes2['staging_token'], []);
+$assert((int) ($receipt2['plans_created'] ?? -1) === 0, 'Upprepad import skapar/skriver inte över befintliga planer');
+$assert((int) ($receipt2['skipped_duplicates'] ?? 0) === 3, 'Idempotent upprepad import hoppar över dubbletter (2 saldosnapshots + 1 fondsnapshot)');
+
+$planAfter = $pdo->query("SELECT payout_start_month, fixed_monthly_payout_sek FROM pension_account_plans WHERE account_id = {$alectaAccId}")->fetch();
+$assert(($planAfter['payout_start_month'] ?? '') === '2029-01' && DecimalMath::compare((string) $planAfter['fixed_monthly_payout_sek'], '5500.00', 2) === 0, 'Manuell uttagsplan bevarades efter återimport');
+
+// Testa rollback av batch 1 (PENSION_SNAPSHOT ska radera både account_balance_snapshots & position_snapshots)
+$bankSvc = new BankImportService($pdo);
+$rbRes = $bankSvc->rollbackBatch($ctxOwner, (int) $receipt1['batch_id']);
+$assert(($rbRes['status'] ?? '') === 'ROLLED_BACK', 'Rollback av PENSION_SNAPSHOT lyckades');
+$assert((int) ($rbRes['deleted_balance_snapshots'] ?? 0) === 2 && (int) ($rbRes['deleted_position_snapshots'] ?? 0) === 1, 'Rollback raderade både saldo- och positionssnapshots (bal=' . ($rbRes['deleted_balance_snapshots'] ?? 'null') . ', pos=' . ($rbRes['deleted_position_snapshots'] ?? 'null') . ')');
+
+// Importera igen för prognostester
+$pdfPath3 = $tmpStorage . '/tmp_uploads/minpension_occ_test3.pdf';
+buildSyntheticPdf(explode("\n", $occText), $pdfPath3);
+$u3 = $gate->processUpload($ctxOwner, $pdfPath3, 'occ_final.pdf');
+$gate->confirmStagingSession($ctxOwner, (string) $u3['staging_token'], []);
+
+// Lägg även till Allmän & Privat pension för komplett stackad prognos
+$pdfPub = $tmpStorage . '/tmp_uploads/minpension_pub.pdf';
+buildSyntheticPdf(explode("\n", $publicText), $pdfPub);
+$uPub = $gate->processUpload($ctxOwner, $pdfPub, 'pub.pdf');
+$pubDecs = [];
+foreach ($uPub['unknown_accounts'] as $ua) {
+    $pubDecs[$ua['account_key']] = [
+        'action' => 'CREATE_NEW', 'account_key' => $ua['account_key'], 'bidx' => $ua['bidx'],
+        'label_masked' => $ua['label_masked'], 'display_name' => $ua['suggested_display_name'],
+        'institution' => $ua['suggested_institution'], 'account_category' => 'PENSION', 'owner_user_id' => 1,
+    ];
+}
+$gate->confirmStagingSession($ctxOwner, (string) $uPub['staging_token'], ['account_decisions' => $pubDecs]);
+
+// Sätt uttagsstart 2028-06 på Inkomstpension (LIFETIME)
+$incAccId = (int) $pdo->query("SELECT id FROM accounts WHERE display_name LIKE '%Inkomstpension%' LIMIT 1")->fetchColumn();
+$projSvc->saveAccountPlan($ctxOwner, $incAccId, [
+    'pension_category'           => 'PUBLIC',
+    'pension_subtype'            => 'INCOME_PENSION',
+    'expected_annual_return_pct' => '1.60',
+    'payout_start_month'         => '2028-06',
+    'payout_duration_type'       => 'LIFETIME',
+    'divisor_override'           => '15.00',
+]);
+
+echo "\n=== 3. PensionPayoutProjectionService & RBAC-isolering ===\n";
+$proj = $projSvc->getProjection(1, 1, 2028, 2036, null, '2026-12');
+$byYm = [];
+foreach ($proj['monthly_series'] as $ms) {
+    $byYm[$ms['ym']] = $ms;
+}
+$assert(DecimalMath::compare($byYm['2028-05']['public_sek'], '0.00', 2) === 0, 'Före start (2028-05): 0 kr Allmän pension');
+$assert(DecimalMath::compare($byYm['2028-06']['public_sek'], '8000.00', 2) > 0, 'Fr.o.m. 2028-06: Inkomstpension (LIFETIME, delningstal 15) betalas ut');
+$assert(DecimalMath::compare($byYm['2035-12']['public_sek'], $byYm['2028-06']['public_sek'], 2) === 0, 'LIFETIME fortsätter oförändrat genom hela fönstret');
+
+// Handelsbanken (FIXED_YEARS = 5 år från 2028-07 -> sista månad 2033-06, därefter 0 kr)
+$shbInPlan = array_values(array_filter($proj['accounts_plan'], static fn ($x) => str_contains((string) $x['institution'], 'Handelsbanken')))[0] ?? null;
+$assert($shbInPlan !== null && ($shbInPlan['payout_end_month'] ?? '') === '2033-06', 'Handelsbanken 5 år slutar exakt 2033-06');
+$assert(DecimalMath::compare($byYm['2033-06']['occupational_sek'], $byYm['2033-07']['occupational_sek'], 2) > 0, 'Tjänstepension sjunker exakt när 5-årigt uttag tar slut i 2033-07');
+
+// Alecta (DEFINED_BENEFIT = 5 500 kr/mån fr.o.m. 2029-01)
+$assert(DecimalMath::compare($byYm['2033-07']['occupational_sek'], '5500.00', 2) === 0, 'Efter 5-årsuttaget återstår exakt Alecta ITP2 (5 500 kr/mån)');
+
+// RBAC: fullmaktsinnehavare får läsa men INTE ändra uttagsplan
+$vis = new AccountVisibilityService($pdo);
+$vis->grantAccess(1, 1, $alectaAccId, 2, 'FAMILY_ADMIN');
+$viewerProj = $projSvc->getProjection(1, 2, 2028, 2030, null, '2026-12');
+$assert(count($viewerProj['accounts_plan']) === 1, 'Fullmaktsinnehavare ser endast delat pensionskonto i prognos');
+$assertThrowsCode(static function () use ($projSvc, $ctxViewer, $alectaAccId): void {
+    $projSvc->saveAccountPlan($ctxViewer, $alectaAccId, [
+        'pension_category' => 'OCCUPATIONAL', 'pension_subtype' => 'DEFINED_BENEFIT',
+        'expected_annual_return_pct' => '1.00', 'payout_start_month' => '2030-01',
+        'payout_duration_type' => 'LIFETIME', 'fixed_monthly_payout_sek' => '1000.00',
+    ]);
+}, 403, 'Fullmaktsinnehavare får 403 vid försök att ändra uttagsplan');
+
+echo "\n=== 4. PriceSyncService: Daglig kurssynk för pensionsfonder (aldrig 0.00) ===\n";
+$sebFundId = (int) $pdo->query("SELECT id FROM global_assets WHERE name = 'SEB Global Index Test' LIMIT 1")->fetchColumn();
+$pdo->exec("UPDATE global_assets SET isin = 'SE0001234567' WHERE id = {$sebFundId}");
+
+// 4a. Lyckad FT NAV-hämtning
+$syncOk = new PriceSyncService($pdo, static function (string $url): ?string {
+    if (str_contains($url, 'SE0001234567')) {
+        return '<span>Price (SEK)</span><span class="mod-ui-data-list__value">162.50</span>';
+    }
+    return null;
+});
+$resOk = $syncOk->syncAll(true, '2026-12-31');
+$priceAfterOk = (string) $pdo->query("SELECT close_price FROM daily_prices WHERE global_asset_id = {$sebFundId} AND price_date = '2026-12-31'")->fetchColumn();
+$assert(DecimalMath::compare($priceAfterOk, '162.500000', 6) === 0, 'PriceSyncService hämtade FT NAV (162,50 kr) för pensionsfond med ISIN');
+
+// 4b. Misslyckad hämtning ska aldrig skriva 0.00 (behåll senaste kända kurs)
+$syncFail = new PriceSyncService($pdo, static fn (string $url): ?string => null);
+$syncFail->syncAll(true, '2027-01-02');
+$priceAfterFail = (string) $pdo->query("SELECT close_price FROM daily_prices WHERE global_asset_id = {$sebFundId} AND price_date = '2027-01-02'")->fetchColumn();
+$assert(DecimalMath::compare($priceAfterFail, '162.500000', 6) === 0, 'PriceSyncService skrev aldrig 0.00 vid misslyckad hämtning utan behöll senaste kända kurs');
+
+// 4c. Fond utan ISIN ska behålla MINPENSION_SNAPSHOT oförändrad
+$ap7Id = (int) $pdo->query("SELECT id FROM global_assets WHERE name = 'AP7 Såfa Testfond' LIMIT 1")->fetchColumn();
+$syncFail->syncAll(true, '2027-01-03');
+$ap7Price = (string) $pdo->query("SELECT close_price FROM daily_prices WHERE global_asset_id = {$ap7Id} ORDER BY price_date DESC LIMIT 1")->fetchColumn();
+$assert(DecimalMath::compare($ap7Price, '450.000000', 6) === 0, 'Fond utan ISIN behåller MINPENSION_SNAPSHOT-kurs (450,00 kr)');
+
+// 4d. PensionOverviewService ska sätta unrealized_pnl_sek = null för rena minPension fond-snapshots (cost_basis == 0)
+$ov = (new PensionOverviewService($pdo))->getOverview(1, 1);
+$sebOv = array_values(array_filter($ov['accounts'], static fn ($a) => str_contains((string) $a['institution'], 'SEB')))[0] ?? null;
+$assert($sebOv !== null && $sebOv['unrealized_pnl_sek'] === null, 'PensionOverviewService sätter unrealized_pnl_sek=null när GAV saknas (cost_basis=0)');
+
+echo "\n====================================\n";
+echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
+echo "====================================\n";
+exit($failed > 0 ? 1 : 0);

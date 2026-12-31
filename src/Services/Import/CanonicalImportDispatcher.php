@@ -1387,11 +1387,442 @@ final class CanonicalImportDispatcher
     }
 
     /**
+     * Sparar en idempotent minPension.se-snapshot (fonder -> position_snapshots + daily_prices,
+     * saldobaserade konton -> account_balance_snapshots) samt förifyller pension_account_plans
+     * UTAN att skriva över användarens manuellt ändrade uttagsplaner.
+     *
+     * @param list<array<string, mixed>> $resolvedAccounts
+     * @param array<string, mixed> $meta
+     * @return array<string, mixed>
+     */
+    public function dispatchMinPensionSnapshot(TenantContext $ctx, array $resolvedAccounts, array $meta): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        $safeFilename = mb_substr(PiiScrubber::scrubString((string) ($meta['filename'] ?? 'minpension.pdf')), 0, 255);
+        $fileHash = isset($meta['file_hash_sha256']) && is_string($meta['file_hash_sha256']) ? $meta['file_hash_sha256'] : null;
+        $sourceName = (string) ($meta['source_name'] ?? 'minPension');
+        $skippedIgnored = (int) ($meta['skipped_ignored_accounts'] ?? 0);
+
+        $singleAccountId = count($resolvedAccounts) === 1
+            ? (int) ($resolvedAccounts[0]['target_account_id'] ?? 0)
+            : 0;
+
+        $this->pdo->prepare(
+            "INSERT INTO import_batches (
+                family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
+                status, uploaded_by_user_id
+             ) VALUES (
+                :fid, :aid, NULL, 'PENSION_SNAPSHOT', :fname, :hash,
+                'STAGING', :uid
+             )"
+        )->execute([
+            ':fid'   => $familyId,
+            ':aid'   => $singleAccountId > 0 ? $singleAccountId : null,
+            ':fname' => $safeFilename,
+            ':hash'  => $fileHash,
+            ':uid'   => $ctx->userId,
+        ]);
+        $batchId = (int) $this->pdo->lastInsertId();
+
+        $totalRows = 0;
+        $insertedNew = 0;
+        $skippedDuplicates = 0;
+        $balanceSnapshotsSaved = 0;
+        $positionSnapshotsSaved = 0;
+        $plansCreated = 0;
+        $hasPlansTable = CorporateActionEngine::hasTable($this->pdo, 'pension_account_plans');
+        $hasDailyPrices = CorporateActionEngine::hasTable($this->pdo, 'daily_prices');
+        $hasGlobalAssets = CorporateActionEngine::hasTable($this->pdo, 'global_assets');
+
+        $findBalSameDate = $this->pdo->prepare(
+            "SELECT id, balance_sek FROM account_balance_snapshots
+             WHERE family_id = :fid AND account_id = :aid AND snapshot_date = :dt
+             ORDER BY id DESC LIMIT 1"
+        );
+        $insertBal = $this->pdo->prepare(
+            "INSERT INTO account_balance_snapshots (
+                family_id, account_id, snapshot_date, balance_sek, source, import_batch_id, note
+             ) VALUES (
+                :fid, :aid, :dt, :bal, 'IMPORT', :bid, :note
+             )"
+        );
+        $updateBal = $this->pdo->prepare(
+            "UPDATE account_balance_snapshots
+             SET balance_sek = :bal, source = 'IMPORT', import_batch_id = :bid, note = :note
+             WHERE id = :id AND family_id = :fid"
+        );
+        $selectPosByDate = $this->pdo->prepare(
+            'SELECT family_asset_id, quantity, market_price_native, market_value_sek
+             FROM position_snapshots
+             WHERE family_id = :fid AND account_id = :aid AND snapshot_date = :dt'
+        );
+        $delPosByDate = $this->pdo->prepare(
+            'DELETE FROM position_snapshots WHERE family_id = :fid AND account_id = :aid AND snapshot_date = :dt'
+        );
+        $insertPos = $this->pdo->prepare(
+            'INSERT INTO position_snapshots (
+                family_id, account_id, family_asset_id, snapshot_date,
+                quantity, avg_cost_sek, market_price_native, fx_rate, market_value_sek, unrealized_pnl_sek, import_batch_id
+             ) VALUES (
+                :fid, :aid, :faid, :dt,
+                :qty, 0.000000, :price, 1.000000, :mkt, 0.00, :bid
+             )'
+        );
+        $chkPlan = $hasPlansTable ? $this->pdo->prepare(
+            'SELECT account_id FROM pension_account_plans WHERE account_id = :aid LIMIT 1'
+        ) : null;
+        $insertPlan = $hasPlansTable ? $this->pdo->prepare(
+            'INSERT INTO pension_account_plans (
+                account_id, family_id, pension_category, pension_subtype,
+                expected_annual_return_pct, payout_start_month,
+                payout_duration_type, payout_duration_years,
+                divisor_override, fixed_monthly_payout_sek
+             ) VALUES (
+                :aid, :fid, :cat, :sub,
+                :ret, :start_m,
+                :dur_type, :dur_yrs,
+                NULL, :fixed_pmt
+             )'
+        ) : null;
+
+        Database::transaction(function () use (
+            $resolvedAccounts,
+            $familyId,
+            $batchId,
+            $sourceName,
+            $hasGlobalAssets,
+            $hasDailyPrices,
+            $findBalSameDate,
+            $insertBal,
+            $updateBal,
+            $selectPosByDate,
+            $delPosByDate,
+            $insertPos,
+            $chkPlan,
+            $insertPlan,
+            &$totalRows,
+            &$insertedNew,
+            &$skippedDuplicates,
+            &$balanceSnapshotsSaved,
+            &$positionSnapshotsSaved,
+            &$plansCreated
+        ): void {
+            foreach ($resolvedAccounts as $acc) {
+                $aid = (int) ($acc['target_account_id'] ?? 0);
+                if ($aid <= 0) {
+                    continue;
+                }
+                $valDate = (string) ($acc['value_date'] ?? date('Y-m-d'));
+                $capitalSek = DecimalMath::normalize((string) ($acc['capital_sek'] ?? '0.00'), 2);
+                $funds = is_array($acc['funds'] ?? null) ? $acc['funds'] : [];
+                $validFunds = [];
+                foreach ($funds as $f) {
+                    if (!is_array($f)) {
+                        continue;
+                    }
+                    $qtyStr = (string) ($f['units'] ?? '0');
+                    $valStr = (string) ($f['value_sek'] ?? '0');
+                    try {
+                        $qty = DecimalMath::normalize($qtyStr, 6);
+                        $val = DecimalMath::normalize($valStr, 2);
+                    } catch (\InvalidArgumentException) {
+                        continue;
+                    }
+                    if (DecimalMath::compare($qty, '0', 6) <= 0) {
+                        continue;
+                    }
+                    $navRaw = (string) ($f['nav_price'] ?? '0');
+                    try {
+                        $nav = DecimalMath::normalize($navRaw, 6);
+                    } catch (\InvalidArgumentException) {
+                        $nav = '0.000000';
+                    }
+                    if (DecimalMath::compare($nav, '0', 6) <= 0) {
+                        $nav = DecimalMath::div($val, $qty, 6);
+                    }
+                    $validFunds[] = [
+                        'fund_name'  => trim((string) ($f['fund_name'] ?? 'Fond')),
+                        'value_sek'  => $val,
+                        'units'      => $qty,
+                        'nav_price'  => $nav,
+                        'value_date' => preg_match('/^\d{4}-\d{2}-\d{2}$/', (string) ($f['value_date'] ?? '')) === 1
+                            ? (string) $f['value_date']
+                            : $valDate,
+                    ];
+                }
+
+                if ($validFunds !== []) {
+                    $resolvedFunds = [];
+                    $newSignatureParts = [];
+                    foreach ($validFunds as $vf) {
+                        $globalId = $hasGlobalAssets ? $this->upsertGlobalFundByName($vf['fund_name']) : null;
+                        $familyAssetId = $this->upsertFamilyFundByName($familyId, $globalId, $vf['fund_name']);
+                        $vf['global_asset_id'] = $globalId;
+                        $vf['family_asset_id'] = $familyAssetId;
+                        $resolvedFunds[] = $vf;
+                        $newSignatureParts[] = $familyAssetId . '|' . $vf['units'] . '|' . $vf['nav_price'] . '|' . $vf['value_sek'];
+                    }
+                    sort($newSignatureParts);
+
+                    $selectPosByDate->execute([':fid' => $familyId, ':aid' => $aid, ':dt' => $valDate]);
+                    $existingPosRows = $selectPosByDate->fetchAll();
+                    $existingSignatureParts = [];
+                    foreach ($existingPosRows as $epr) {
+                        $existingSignatureParts[] = (int) $epr['family_asset_id']
+                            . '|' . DecimalMath::normalize((string) $epr['quantity'], 6)
+                            . '|' . DecimalMath::normalize((string) $epr['market_price_native'], 6)
+                            . '|' . DecimalMath::normalize((string) $epr['market_value_sek'], 2);
+                    }
+                    sort($existingSignatureParts);
+
+                    if ($existingSignatureParts !== [] && $existingSignatureParts === $newSignatureParts) {
+                        // Exakt samma fondsnapshot finns redan för konto + datum — behåll ursprunglig import_batch_id
+                        foreach ($resolvedFunds as $vf) {
+                            $totalRows++;
+                            $skippedDuplicates++;
+                        }
+                    } else {
+                        $delPosByDate->execute([':fid' => $familyId, ':aid' => $aid, ':dt' => $valDate]);
+                        foreach ($resolvedFunds as $vf) {
+                            $totalRows++;
+                            $globalId = $vf['global_asset_id'];
+                            $familyAssetId = $vf['family_asset_id'];
+
+                            $insertPos->execute([
+                                ':fid'   => $familyId,
+                                ':aid'   => $aid,
+                                ':faid'  => $familyAssetId,
+                                ':dt'    => $valDate,
+                                ':qty'   => $vf['units'],
+                                ':price' => $vf['nav_price'],
+                                ':mkt'   => $vf['value_sek'],
+                                ':bid'   => $batchId,
+                            ]);
+
+                            if ($hasDailyPrices && $globalId !== null && DecimalMath::compare($vf['nav_price'], '0', 6) > 0) {
+                                $this->upsertMinPensionDailyPrice($globalId, $vf['value_date'], $vf['nav_price']);
+                            }
+
+                            $positionSnapshotsSaved++;
+                            $insertedNew++;
+                        }
+                    }
+                } else {
+                    $totalRows++;
+                    $note = mb_substr(PiiScrubber::scrubString(
+                        trim(sprintf('%s (%s)', (string) ($acc['product_name'] ?? 'Pension'), $sourceName))
+                    ), 0, 255);
+                    $findBalSameDate->execute([':fid' => $familyId, ':aid' => $aid, ':dt' => $valDate]);
+                    $existingBal = $findBalSameDate->fetch();
+                    if (is_array($existingBal)) {
+                        $existingVal = DecimalMath::normalize((string) $existingBal['balance_sek'], 2);
+                        if (DecimalMath::compare($existingVal, $capitalSek, 2) === 0) {
+                            $skippedDuplicates++;
+                        } else {
+                            $updateBal->execute([
+                                ':bal'  => $capitalSek,
+                                ':bid'  => $batchId,
+                                ':note' => $note,
+                                ':id'   => (int) $existingBal['id'],
+                                ':fid'  => $familyId,
+                            ]);
+                            $balanceSnapshotsSaved++;
+                            $insertedNew++;
+                        }
+                    } else {
+                        $insertBal->execute([
+                            ':fid'  => $familyId,
+                            ':aid'  => $aid,
+                            ':dt'   => $valDate,
+                            ':bal'  => $capitalSek,
+                            ':bid'  => $batchId,
+                            ':note' => $note,
+                        ]);
+                        $balanceSnapshotsSaved++;
+                        $insertedNew++;
+                    }
+                }
+
+                // Förifyll pension_account_plans ENDAST om rad saknas (skriv aldrig över användarens manuella plan!)
+                if ($chkPlan !== null && $insertPlan !== null) {
+                    $chkPlan->execute([':aid' => $aid]);
+                    if ($chkPlan->fetchColumn() === false) {
+                        $pCat = strtoupper((string) ($acc['pension_category'] ?? 'OCCUPATIONAL'));
+                        if (!in_array($pCat, ['PUBLIC', 'OCCUPATIONAL', 'PRIVATE'], true)) {
+                            $pCat = 'OCCUPATIONAL';
+                        }
+                        $pSub = strtoupper((string) ($acc['pension_subtype'] ?? ($validFunds !== [] ? 'FUND' : 'TRADITIONAL')));
+                        if (!in_array($pSub, ['INCOME_PENSION', 'PREMIUM_PENSION', 'DEFINED_BENEFIT', 'TRADITIONAL', 'FUND', 'DEPOT'], true)) {
+                            $pSub = $validFunds !== [] ? 'FUND' : 'TRADITIONAL';
+                        }
+                        $defaultRet = $pSub === 'INCOME_PENSION' ? '1.60' : '2.10';
+                        $startMonth = isset($acc['agreed_payout_start_month']) && preg_match('/^\d{4}-\d{2}$/', (string) $acc['agreed_payout_start_month']) === 1
+                            ? (string) $acc['agreed_payout_start_month']
+                            : null;
+                        $durType = strtoupper((string) ($acc['agreed_payout_duration_type'] ?? 'LIFETIME')) === 'FIXED_YEARS'
+                            ? 'FIXED_YEARS'
+                            : 'LIFETIME';
+                        $durYears = ($durType === 'FIXED_YEARS' && isset($acc['agreed_payout_duration_years']) && (int) $acc['agreed_payout_duration_years'] > 0)
+                            ? (int) $acc['agreed_payout_duration_years']
+                            : null;
+                        if ($durType === 'FIXED_YEARS' && $durYears === null) {
+                            $durType = 'LIFETIME';
+                        }
+                        $fixedPmt = isset($acc['earned_monthly_pension_sek']) && $acc['earned_monthly_pension_sek'] !== null && $acc['earned_monthly_pension_sek'] !== ''
+                            ? DecimalMath::normalize((string) $acc['earned_monthly_pension_sek'], 2)
+                            : null;
+
+                        $insertPlan->execute([
+                            ':aid'       => $aid,
+                            ':fid'       => $familyId,
+                            ':cat'       => $pCat,
+                            ':sub'       => $pSub,
+                            ':ret'       => $defaultRet,
+                            ':start_m'   => $startMonth,
+                            ':dur_type'  => $durType,
+                            ':dur_yrs'   => $durYears,
+                            ':fixed_pmt' => $fixedPmt,
+                        ]);
+                        $plansCreated++;
+                    }
+                }
+            }
+        });
+
+        $summary = [
+            'source_name'              => $sourceName,
+            'target_domain'            => 'PENSION_SNAPSHOT',
+            'total_rows'               => $totalRows,
+            'inserted_new'             => $insertedNew,
+            'skipped_duplicates'       => $skippedDuplicates,
+            'skipped_ignored_accounts' => $skippedIgnored,
+            'quarantined_rows'         => 0,
+            'balance_snapshots_saved'  => $balanceSnapshotsSaved,
+            'position_snapshots_saved' => $positionSnapshotsSaved,
+            'plans_created'            => $plansCreated,
+            'accounts_processed'       => count($resolvedAccounts),
+        ];
+
+        $this->finalizeBatch($batchId, $familyId, $summary, $singleAccountId > 0 ? $singleAccountId : null);
+        Auth::auditLog($familyId, $ctx->userId, $ctx->actorRole(), 'MINPENSION_IMPORT_COMMITTED', 'import_batch', (string) $batchId, $summary);
+
+        return array_merge([
+            'status'       => 'COMMITTED',
+            'batch_id'     => $batchId,
+            'source_type'  => 'PENSION_SNAPSHOT',
+            'filename'     => $safeFilename,
+            'account_id'   => $singleAccountId > 0 ? $singleAccountId : null,
+        ], $summary);
+    }
+
+    private function upsertGlobalFundByName(string $fundName): ?int
+    {
+        $clean = mb_substr(trim($fundName), 0, 160);
+        if ($clean === '') {
+            return null;
+        }
+        try {
+            $stmt = $this->pdo->prepare(
+                "SELECT id FROM global_assets WHERE asset_type = 'FUND' AND LOWER(TRIM(name)) = LOWER(:name) LIMIT 1"
+            );
+            $stmt->execute([':name' => $clean]);
+            $id = $stmt->fetchColumn();
+            if ($id !== false) {
+                return (int) $id;
+            }
+            $this->pdo->prepare(
+                "INSERT INTO global_assets (isin, ticker, name, asset_type, currency, is_active)
+                 VALUES (NULL, NULL, :name, 'FUND', 'SEK', 1)"
+            )->execute([':name' => $clean]);
+            return (int) $this->pdo->lastInsertId();
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private function upsertFamilyFundByName(int $familyId, ?int $globalAssetId, string $fundName): int
+    {
+        $clean = mb_substr(trim($fundName), 0, 160);
+        $stmt = $this->pdo->prepare(
+            "SELECT id, global_asset_id FROM family_assets
+             WHERE family_id = :fid AND LOWER(TRIM(name)) = LOWER(:name)
+             LIMIT 1"
+        );
+        $stmt->execute([':fid' => $familyId, ':name' => $clean]);
+        $row = $stmt->fetch();
+        if (is_array($row)) {
+            $fidAsset = (int) $row['id'];
+            if ($row['global_asset_id'] === null && $globalAssetId !== null) {
+                $this->pdo->prepare('UPDATE family_assets SET global_asset_id = :gid WHERE id = :id AND family_id = :fid')
+                    ->execute([':gid' => $globalAssetId, ':id' => $fidAsset, ':fid' => $familyId]);
+            }
+            return $fidAsset;
+        }
+
+        $hasStatus = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'status');
+        if ($hasStatus) {
+            $this->pdo->prepare(
+                "INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active, status)
+                 VALUES (:fid, :gid, NULL, NULL, :name, 'FUND', 'SEK', 1, 'ACTIVE')"
+            )->execute([':fid' => $familyId, ':gid' => $globalAssetId, ':name' => $clean]);
+        } else {
+            $this->pdo->prepare(
+                "INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active)
+                 VALUES (:fid, :gid, NULL, NULL, :name, 'FUND', 'SEK', 1)"
+            )->execute([':fid' => $familyId, ':gid' => $globalAssetId, ':name' => $clean]);
+        }
+        return (int) $this->pdo->lastInsertId();
+    }
+
+    private function upsertMinPensionDailyPrice(int $globalAssetId, string $priceDate, string $navPrice): void
+    {
+        if (DecimalMath::compare($navPrice, '0', 6) <= 0) {
+            return;
+        }
+        // Spara inte över en nyare extern marknadskurs
+        $newerExt = $this->pdo->prepare(
+            "SELECT id FROM daily_prices
+             WHERE global_asset_id = :gid AND price_date >= :dt
+               AND source NOT IN ('MINPENSION_SNAPSHOT', 'FALLBACK_LAST_KNOWN', 'AVANZA_SNAPSHOT', 'AVANZA_POSITION')
+               AND (close_price + 0) > 0
+             LIMIT 1"
+        );
+        $newerExt->execute([':gid' => $globalAssetId, ':dt' => $priceDate]);
+        if ($newerExt->fetchColumn() !== false) {
+            return;
+        }
+
+        $sameDay = $this->pdo->prepare(
+            'SELECT id, source FROM daily_prices WHERE global_asset_id = :gid AND price_date = :dt LIMIT 1'
+        );
+        $sameDay->execute([':gid' => $globalAssetId, ':dt' => $priceDate]);
+        $existing = $sameDay->fetch();
+        if (is_array($existing)) {
+            $src = strtoupper((string) ($existing['source'] ?? ''));
+            if (in_array($src, ['MINPENSION_SNAPSHOT', 'FALLBACK_LAST_KNOWN', 'AVANZA_SNAPSHOT', 'AVANZA_POSITION'], true)) {
+                $this->pdo->prepare(
+                    "UPDATE daily_prices SET close_price = :p, currency = 'SEK', source = 'MINPENSION_SNAPSHOT' WHERE id = :id"
+                )->execute([':p' => $navPrice, ':id' => (int) $existing['id']]);
+            }
+            return;
+        }
+
+        $this->pdo->prepare(
+            "INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source)
+             VALUES (:gid, :dt, :p, 'SEK', 'MINPENSION_SNAPSHOT')"
+        )->execute([
+            ':gid' => $globalAssetId,
+            ':dt'  => $priceDate,
+            ':p'   => $navPrice,
+        ]);
+    }
+
+    /**
      * @param array<string, mixed> $meta
      */
     private static function resolveBatchSourceType(array $meta): string
     {
-        $allowed = ['UNIVERSAL_IMPORT', 'AI_DOCUMENT', 'VISION_OCR', 'PDF_TEXT'];
+        $allowed = ['UNIVERSAL_IMPORT', 'AI_DOCUMENT', 'VISION_OCR', 'PDF_TEXT', 'PENSION_SNAPSHOT'];
         $candidate = strtoupper(trim((string) ($meta['source_type'] ?? 'UNIVERSAL_IMPORT')));
         return in_array($candidate, $allowed, true) ? $candidate : 'UNIVERSAL_IMPORT';
     }

@@ -931,6 +931,135 @@ window.MinEkonomiCharts = (() => {
     });
   }
 
+  /**
+   * Stackat stapeldiagram för pensionsuttagsprognos (minPensions modell).
+   * Färger: Allmän pension (#2563EB), Tjänstepension (#0F766E), Privat pension (#D97706).
+   */
+  function renderPensionPayoutChart(el, projection, mode = 'monthly', opts = {}) {
+    if (!el || typeof window.ApexCharts === 'undefined') return null;
+    const chartKey = (opts && opts.chartKey) ? String(opts.chartKey) : 'pension_payout_projection';
+    destroyKey(chartKey);
+
+    const isYearly = mode === 'yearly_avg';
+    const monthly = Array.isArray(projection?.monthly_series) ? projection.monthly_series : [];
+    const yearly = Array.isArray(projection?.yearly_summary) ? projection.yearly_summary : [];
+    const src = isYearly ? yearly : monthly;
+
+    if (src.length === 0) {
+      el.innerHTML = '<div class="flex h-64 items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Inga planerade pensionsuttag i valt tidsfönster. Ange uttagsstart på ett eller flera konton nedan.</div>';
+      return null;
+    }
+
+    const categories = isYearly
+      ? yearly.map((y) => String(y.year))
+      : monthly.map((m) => String(m.ym));
+    const pubData = isYearly
+      ? yearly.map((y) => Math.round(Number(y.avg_monthly_public_sek || 0)))
+      : monthly.map((m) => Math.round(Number(m.public_sek || 0)));
+    const occData = isYearly
+      ? yearly.map((y) => Math.round(Number(y.avg_monthly_occupational_sek || 0)))
+      : monthly.map((m) => Math.round(Number(m.occupational_sek || 0)));
+    const prvData = isYearly
+      ? yearly.map((y) => Math.round(Number(y.avg_monthly_private_sek || 0)))
+      : monthly.map((m) => Math.round(Number(m.private_sek || 0)));
+    const totals = categories.map((_, i) => (pubData[i] || 0) + (occData[i] || 0) + (prvData[i] || 0));
+
+    const maxTicks = isYearly ? Math.min(30, categories.length) : Math.min(18, categories.length);
+    const barWidth = isYearly ? '60%' : (categories.length > 120 ? '92%' : '76%');
+
+    return mount(chartKey, el, {
+      chart: {
+        type: 'bar',
+        stacked: true,
+        height: 340,
+        width: '100%',
+        fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+        toolbar: { show: false },
+        animations: { enabled: true, speed: 240 },
+      },
+      series: [
+        { name: 'Allmän pension', data: pubData },
+        { name: 'Tjänstepension', data: occData },
+        { name: 'Privat pension', data: prvData },
+      ],
+      colors: ['#2563EB', '#0F766E', '#D97706'],
+      plotOptions: {
+        bar: {
+          horizontal: false,
+          columnWidth: barWidth,
+          borderRadius: isYearly ? 2 : 0,
+        },
+      },
+      dataLabels: { enabled: false },
+      grid: {
+        borderColor: '#E2E8F0',
+        strokeDashArray: 4,
+        xaxis: { lines: { show: false } },
+      },
+      xaxis: {
+        categories,
+        tickAmount: maxTicks,
+        axisBorder: { show: false },
+        axisTicks: { show: false },
+        labels: {
+          rotate: -35,
+          style: { colors: '#64748B', fontSize: '10.5px' },
+          formatter: (val) => (isYearly ? String(val) : formatYmLabelSv(val, val)),
+        },
+      },
+      yaxis: {
+        labels: {
+          style: { colors: '#64748B', fontSize: '11px' },
+          formatter: (v) => `${formatNumber(v / 1000, 0)} tkr`,
+        },
+      },
+      legend: {
+        position: 'top',
+        horizontalAlign: 'left',
+        fontSize: '11.5px',
+        labels: { colors: '#334155' },
+        markers: { width: 10, height: 10, radius: 2 },
+        itemMargin: { horizontal: 10, vertical: 4 },
+      },
+      tooltip: {
+        theme: 'light',
+        shared: true,
+        intersect: false,
+        custom: ({ dataPointIndex }) => {
+          const idx = dataPointIndex ?? 0;
+          const lbl = isYearly
+            ? `${categories[idx]} (snitt/mån)`
+            : formatYmLabelSv(categories[idx], categories[idx]);
+          const pub = pubData[idx] || 0;
+          const occ = occData[idx] || 0;
+          const prv = prvData[idx] || 0;
+          const tot = totals[idx] || 0;
+          return `
+            <div style="padding:10px 12px;font-family:Inter,sans-serif;font-size:12px;min-width:210px;">
+              <div style="font-weight:600;color:#0F172A;margin-bottom:6px;border-bottom:1px solid #E2E8F0;padding-bottom:4px;">${lbl}</div>
+              <div style="display:flex;justify-content:space-between;gap:14px;margin:3px 0;">
+                <span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:#2563EB;margin-right:6px;"></span>Allmän pension</span>
+                <span style="font-variant-numeric:tabular-nums;font-weight:600;color:#0F172A;">${formatSekChart(pub, 0)}</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;gap:14px;margin:3px 0;">
+                <span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:#0F766E;margin-right:6px;"></span>Tjänstepension</span>
+                <span style="font-variant-numeric:tabular-nums;font-weight:600;color:#0F172A;">${formatSekChart(occ, 0)}</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;gap:14px;margin:3px 0;">
+                <span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:#D97706;margin-right:6px;"></span>Privat pension</span>
+                <span style="font-variant-numeric:tabular-nums;font-weight:600;color:#0F172A;">${formatSekChart(prv, 0)}</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;gap:14px;margin-top:6px;padding-top:5px;border-top:1px solid #E2E8F0;">
+                <span style="font-weight:700;color:#0F172A;">Totalt / mån</span>
+                <span style="font-variant-numeric:tabular-nums;font-weight:700;color:#0F766E;">${formatSekChart(tot, 0)}</span>
+              </div>
+            </div>
+          `;
+        },
+      },
+    });
+  }
+
   return {
     PALETTE,
     formatNumber,
@@ -944,5 +1073,6 @@ window.MinEkonomiCharts = (() => {
     renderAssetDetailChart,
     renderPortfolioAllocationChart,
     renderValueCreationChart,
+    renderPensionPayoutChart,
   };
 })();

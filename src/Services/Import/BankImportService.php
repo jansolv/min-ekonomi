@@ -250,7 +250,7 @@ final class BankImportService
              FROM import_batches b
              LEFT JOIN accounts a ON a.id = b.account_id AND a.family_id = b.family_id
              WHERE b.family_id = :fid
-               AND b.source_type IN ('SKANDIABANKEN_XLSX', 'SKANDIABANKEN_CSV', 'GENERIC_CSV', 'PDF_TEXT', 'ACCOUNT_BALANCES', 'UNIVERSAL_IMPORT', 'AI_DOCUMENT', 'VISION_OCR', 'AVANZA_TRANSACTIONS', 'AVANZA_POSITIONS')
+               AND b.source_type IN ('SKANDIABANKEN_XLSX', 'SKANDIABANKEN_CSV', 'GENERIC_CSV', 'PDF_TEXT', 'ACCOUNT_BALANCES', 'UNIVERSAL_IMPORT', 'AI_DOCUMENT', 'VISION_OCR', 'AVANZA_TRANSACTIONS', 'AVANZA_POSITIONS', 'PENSION_SNAPSHOT')
              ORDER BY b.created_at DESC, b.id DESC
              LIMIT {$limit}"
         );
@@ -493,7 +493,54 @@ final class BankImportService
             $sourceType = strtoupper((string) $batch['source_type']);
             $isAvanzaBatch = in_array($sourceType, ['AVANZA_TRANSACTIONS', 'AVANZA_CSV', 'AVANZA_POSITIONS'], true);
             $isBalanceBatch = ($sourceType === 'ACCOUNT_BALANCES');
+            $isPensionSnapshotBatch = ($sourceType === 'PENSION_SNAPSHOT');
             $isUniversalBatch = in_array($sourceType, ['UNIVERSAL_IMPORT', 'AI_DOCUMENT', 'VISION_OCR'], true);
+
+            if ($isPensionSnapshotBatch) {
+                $deletedBalanceSnaps = 0;
+                $deletedPositionSnaps = 0;
+                try {
+                    $delBalSnap = $tx->prepare(
+                        'DELETE FROM account_balance_snapshots WHERE family_id = :fid AND import_batch_id = :bid'
+                    );
+                    $delBalSnap->execute([':fid' => $familyId, ':bid' => $batchId]);
+                    $deletedBalanceSnaps = $delBalSnap->rowCount();
+                } catch (\Throwable) {
+                }
+                try {
+                    $delPosSnap = $tx->prepare(
+                        'DELETE FROM position_snapshots WHERE family_id = :fid AND import_batch_id = :bid'
+                    );
+                    $delPosSnap->execute([':fid' => $familyId, ':bid' => $batchId]);
+                    $deletedPositionSnaps = $delPosSnap->rowCount();
+                } catch (\Throwable) {
+                }
+
+                $delStaging = $tx->prepare(
+                    'DELETE FROM import_staging_rows WHERE family_id = :fid AND import_batch_id = :bid'
+                );
+                $delStaging->execute([':fid' => $familyId, ':bid' => $batchId]);
+                $deletedStaging = $delStaging->rowCount();
+
+                $tx->prepare(
+                    "UPDATE import_batches
+                     SET status = 'ROLLED_BACK', rolled_back_at = CURRENT_TIMESTAMP
+                     WHERE id = :bid AND family_id = :fid"
+                )->execute([':bid' => $batchId, ':fid' => $familyId]);
+
+                return [
+                    'batch_id'                   => $batchId,
+                    'source_type'                => $sourceType,
+                    'status'                     => 'ROLLED_BACK',
+                    'deleted_transactions'       => $deletedBalanceSnaps + $deletedPositionSnaps,
+                    'deleted_balance_snapshots'  => $deletedBalanceSnaps,
+                    'deleted_position_snapshots' => $deletedPositionSnaps,
+                    'deleted_splits'             => 0,
+                    'deleted_suggestions'        => 0,
+                    'deleted_transfer_links'     => 0,
+                    'deleted_staging_rows'       => $deletedStaging,
+                ];
+            }
 
             if ($isBalanceBatch) {
                 $delBalSnap = $tx->prepare(
