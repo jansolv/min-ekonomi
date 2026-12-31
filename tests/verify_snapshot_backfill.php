@@ -898,6 +898,135 @@ $assert(
     sprintf('v2.13.2 Test E: SECURITY_TRANSFER_IN med informativt belopp (max=%.4f%%), 5y-intervall & diagnose --masked/--account-id', $maxE)
 );
 
+// ---------------------------------------------------------------------------
+// 9. Regressionskontroller v2.13.3: Avanza ****8575 (Bancolombia -> Grupo Cibest SA ADR)
+//    - 9A: Utländskt köp utan daily_prices med fx_rate=1.000000 + utdelning i okt + Byte till ny ISIN
+//    - 9B: Byte (-95 / +95) på samma root_asset_id / parent_asset_id bevarar cost_basis_sek (35 697,30 kr)
+// ---------------------------------------------------------------------------
+$cPdo = createInMemoryBackfillDb();
+Database::setConnection($cPdo);
+
+$cPdo->exec("INSERT INTO families (id, name) VALUES (1, 'Cibesttestfamiljen')");
+$cPdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@cibest.se')");
+$cPdo->exec("INSERT INTO family_members (family_id, user_id, role) VALUES (1, 1, 'FAMILY_ADMIN')");
+$cPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, owner_user_id, is_active) VALUES
+    (80, 1, 'INVESTMENT', 'Avanza', 'Avanza 8575', '****8575', 1, 1)");
+$cPdo->exec("INSERT INTO global_assets (id, isin, ticker, yahoo_symbol, name, asset_type, currency, is_active) VALUES
+    (1, 'SE0000744195', 'OMXSPI', '^OMXSPI', 'OMX Stockholm PI', 'BENCHMARK', 'SEK', 1),
+    (30, 'US40053A1079', 'CIB', 'CIB', 'Grupo Cibest SA ADR', 'STOCK', 'USD', 1)");
+$cPdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, parent_asset_id, isin, ticker, name, asset_type, currency, is_active, status) VALUES
+    (601, 1, NULL, NULL, 'US05968L1026', 'BANCOL', 'Bancolombia ADR', 'STOCK', 'USD', 0, 'EXITED'),
+    (602, 1, 30, NULL, 'US40053A1079', 'CIB', 'Grupo Cibest SA ADR', 'STOCK', 'USD', 1, 'ACTIVE')");
+
+$cInsPrice = $cPdo->prepare('INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES (?, ?, ?, ?, ?)');
+$cInsPrice->execute([1, '2024-05-30', '1000.000000', 'SEK', 'YAHOO']);
+$cInsPrice->execute([30, '2025-05-19', '45.000000', 'USD', 'YAHOO']);
+$cInsPrice->execute([30, '2025-05-20', '45.000000', 'USD', 'YAHOO']);
+$cPdo->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate, source) VALUES ('USD', 'SEK', '2025-05-19', '10.000000', 'YAHOO_FX')");
+
+$cInsTx = $cPdo->prepare(
+    'INSERT INTO investment_transactions
+        (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code,
+         quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate, currency, intra_day_seq, row_hash, is_quarantined)
+     VALUES (1, 80, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)'
+);
+$cInsTx->execute([null, '2024-05-30', 'Insättning', 'CASH_DEPOSIT', '0', null, '200000.00', '0', '0', '1', 'SEK', 1, 'c1']);
+$cInsTx->execute([601, '2024-05-31', 'Köp', 'BUY', '95', '35.530000', '-35697.30', '0', '0', '1.000000', 'USD', 2, 'c2']);
+$cInsTx->execute([601, '2024-10-03', 'Utdelning', 'DIVIDEND', '95', '0.850000', '800.00', '0', '0', '1.000000', 'SEK', 1, 'c3']);
+$cInsTx->execute([601, '2025-05-19', 'Byte', 'SECURITY_QTY_ADJUST', '-95', '0.000000', '0.00', '0', '0', '1.000000', 'USD', 1, 'c4']);
+$cInsTx->execute([602, '2025-05-19', 'Byte', 'SECURITY_QTY_ADJUST', '95', '0.000000', '0.00', '0', '0', '1.000000', 'USD', 2, 'c5']);
+
+(new SnapshotBackfillService($cPdo))->backfillForFamily(1, '2024-05-30', '2025-05-20', '3Y');
+
+$cSnaps = $cPdo->query('SELECT snapshot_date, total_market_value_sek, total_cost_basis_sek, twr_index FROM investment_performance_snapshots WHERE family_id = 1 AND account_id = 80 ORDER BY snapshot_date ASC')->fetchAll() ?: [];
+$cByDate = [];
+$cDailyRet = [];
+$cMaxAbs = 0.0;
+for ($i = 0, $n = count($cSnaps); $i < $n; $i++) {
+    $dt = (string) $cSnaps[$i]['snapshot_date'];
+    $cByDate[$dt] = $cSnaps[$i];
+    if ($i > 0) {
+        $prev = (float) $cSnaps[$i - 1]['twr_index'];
+        $cur = (float) $cSnaps[$i]['twr_index'];
+        $ret = $prev > 0.0 ? (($cur / $prev) - 1.0) * 100.0 : 0.0;
+        $cDailyRet[$dt] = $ret;
+        if (abs($ret) > $cMaxAbs) {
+            $cMaxAbs = abs($ret);
+        }
+    }
+}
+
+$assert(
+    isset($cByDate['2024-05-31'])
+    && (string) $cByDate['2024-05-31']['total_market_value_sek'] === '35697.30'
+    && abs((float) ($cDailyRet['2024-05-31'] ?? 99.0)) < 0.05,
+    sprintf(
+        'v2.13.3 9A: 2024-05-31 foreign BUY uses SEK anchor 35697.30 (mv=%s, r=%.4f%%)',
+        $cByDate['2024-05-31']['total_market_value_sek'] ?? 'null',
+        $cDailyRet['2024-05-31'] ?? 99.0
+    )
+);
+$assert(
+    abs((float) ($cDailyRet['2024-10-03'] ?? 99.0)) < 1.0,
+    sprintf(
+        'v2.13.3 9A: 2024-10-03 DIVIDEND does not corrupt price/FX (r=%.4f%%)',
+        $cDailyRet['2024-10-03'] ?? 99.0
+    )
+);
+$assert(
+    isset($cByDate['2025-05-19'])
+    && (string) $cByDate['2025-05-19']['total_market_value_sek'] === '42750.00'
+    && (string) $cByDate['2025-05-19']['total_cost_basis_sek'] === '35697.30'
+    && abs((float) ($cDailyRet['2025-05-19'] ?? 99.0)) < 2.0,
+    sprintf(
+        'v2.13.3 9A: 2025-05-19 Byte swap transitions smoothly (mv=%s, cost=%s, r=%.4f%%)',
+        $cByDate['2025-05-19']['total_market_value_sek'] ?? 'null',
+        $cByDate['2025-05-19']['total_cost_basis_sek'] ?? 'null',
+        $cDailyRet['2025-05-19'] ?? 99.0
+    )
+);
+$assert(
+    $cMaxAbs < 2.0,
+    sprintf('v2.13.3 9A: max |daily_return| across entire 2024-05-30..2025-05-20 range < 2.0%% (max=%.4f%%)', $cMaxAbs)
+);
+
+// 9B: Byte (-95 / +95) där Bancolombia (601) har parent_asset_id = 602 (samma root_asset_id)
+$cPdo->exec('UPDATE family_assets SET parent_asset_id = 602 WHERE id = 601');
+$cPdo->exec('DELETE FROM investment_performance_snapshots');
+(new SnapshotBackfillService($cPdo))->backfillForFamily(1, '2024-05-30', '2025-05-20', '3Y');
+
+$cbSnaps = $cPdo->query('SELECT snapshot_date, total_market_value_sek, total_cost_basis_sek, twr_index FROM investment_performance_snapshots WHERE family_id = 1 AND account_id = 80 ORDER BY snapshot_date ASC')->fetchAll() ?: [];
+$cbByDate = [];
+$cbDailyRet = [];
+for ($i = 0, $n = count($cbSnaps); $i < $n; $i++) {
+    $dt = (string) $cbSnaps[$i]['snapshot_date'];
+    $cbByDate[$dt] = $cbSnaps[$i];
+    if ($i > 0) {
+        $prev = (float) $cbSnaps[$i - 1]['twr_index'];
+        $cur = (float) $cbSnaps[$i]['twr_index'];
+        $cbDailyRet[$dt] = $prev > 0.0 ? (($cur / $prev) - 1.0) * 100.0 : 0.0;
+    }
+}
+
+$caeRes = (new CorporateActionEngine($cPdo))->recalculateForFamily(1, false);
+$caePos = $caeRes['positions_by_account_asset']['80:602'] ?? [];
+$caeCost = isset($caePos['cost_basis_sek']) ? DecimalMath::round((string) $caePos['cost_basis_sek'], 2) : '0.00';
+
+$assert(
+    isset($cbByDate['2025-05-19'])
+    && (string) $cbByDate['2025-05-19']['total_cost_basis_sek'] === '35697.30'
+    && $caeCost === '35697.30'
+    && abs((float) ($cbDailyRet['2024-05-31'] ?? 99.0)) < 2.0
+    && abs((float) ($cbDailyRet['2025-05-19'] ?? 99.0)) < 2.0,
+    sprintf(
+        'v2.13.3 9B: same-root Byte preserves cost_basis_sek=35697.30 (backfill=%s, engine=%s, r_buy=%.4f%%, r_swap=%.4f%%)',
+        $cbByDate['2025-05-19']['total_cost_basis_sek'] ?? 'null',
+        $caeCost,
+        $cbDailyRet['2024-05-31'] ?? 99.0,
+        $cbDailyRet['2025-05-19'] ?? 99.0
+    )
+);
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);
 

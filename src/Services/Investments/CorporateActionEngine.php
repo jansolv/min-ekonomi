@@ -499,6 +499,12 @@ final class CorporateActionEngine
             }
             $accountSummaries[$accountId]['tx_count']++;
 
+            $absQty = DecimalMath::abs($qty, 6);
+            $absAmt = DecimalMath::abs($amtSek, 2);
+            $absFee = DecimalMath::abs($feeSek, 2);
+            $absTax = DecimalMath::abs($taxSek, 2);
+            $txRealized = '0.00';
+
             if ($rootAssetId !== null) {
                 $key = $accountId . ':' . $rootAssetId;
                 if (!isset($accAssetState[$key])) {
@@ -509,6 +515,7 @@ final class CorporateActionEngine
                         'cost_basis_sek'       => '0.000000',
                         'avg_cost_sek'         => '0.000000',
                         'last_tx_price_native' => '0.000000',
+                        'last_tx_price_sek'    => '0.000000',
                         'last_tx_fx_rate'      => '1.000000',
                         'realized_pnl_sek'     => '0.00',
                         'dividends_sek'        => '0.00',
@@ -516,22 +523,40 @@ final class CorporateActionEngine
                         'taxes_sek'            => '0.00',
                     ];
                 }
-                if (DecimalMath::compare($priceNative, '0', 6) > 0) {
-                    $accAssetState[$key]['last_tx_price_native'] = $priceNative;
-                }
-                $txCcyUp = strtoupper(trim((string) ($tx['currency'] ?? 'SEK')));
-                if (DecimalMath::compare($fxRate, '0', 6) > 0 && ($txCcyUp === 'SEK' || DecimalMath::compare($fxRate, '1.000000', 6) !== 0)) {
-                    $accAssetState[$key]['last_tx_fx_rate'] = $fxRate;
+                // Uppdatera senaste transaktionskurs & FX enbart på faktiska köp-/säljaffärer
+                // (aldrig på utdelningar, skatter, avgifter eller SECURITY_QTY_ADJUST)
+                $isRealTrade = in_array($code, ['BUY', 'TRADE_BUY', 'SELL', 'TRADE_SELL'], true);
+                if ($isRealTrade && !$isSubAsset) {
+                    $unitSekFromTrade = '0.000000';
+                    if (DecimalMath::compare($absQty, self::DUST_THRESHOLD, 6) > 0 && DecimalMath::compare($absAmt, '0', 2) > 0) {
+                        $unitSekFromTrade = DecimalMath::div($absAmt, $absQty, 6);
+                        $accAssetState[$key]['last_tx_price_sek'] = $unitSekFromTrade;
+                    }
+                    if (DecimalMath::compare($priceNative, '0', 6) > 0) {
+                        $accAssetState[$key]['last_tx_price_native'] = $priceNative;
+                    }
+                    $txCcyUp = strtoupper(trim((string) ($tx['currency'] ?? ($rawAssetMeta['currency'] ?? 'SEK'))));
+                    $effectiveFx = $fxRate;
+                    if (
+                        $txCcyUp !== ''
+                        && $txCcyUp !== 'SEK'
+                        && DecimalMath::compare($fxRate, '1.000000', 6) === 0
+                        && DecimalMath::compare($unitSekFromTrade, '0', 6) > 0
+                        && DecimalMath::compare($priceNative, '0', 6) > 0
+                    ) {
+                        $impliedFx = DecimalMath::div($unitSekFromTrade, $priceNative, 6);
+                        $impliedF = (float) $impliedFx;
+                        if ($impliedF > 1.5 || ($impliedF > 0.0 && $impliedF < 0.7)) {
+                            $effectiveFx = $impliedFx;
+                        }
+                    }
+                    if (DecimalMath::compare($effectiveFx, '0', 6) > 0 && ($txCcyUp === 'SEK' || DecimalMath::compare($effectiveFx, '1.000000', 6) !== 0)) {
+                        $accAssetState[$key]['last_tx_fx_rate'] = $effectiveFx;
+                    }
                 }
             } else {
                 $key = null;
             }
-
-            $absQty = DecimalMath::abs($qty, 6);
-            $absAmt = DecimalMath::abs($amtSek, 2);
-            $absFee = DecimalMath::abs($feeSek, 2);
-            $absTax = DecimalMath::abs($taxSek, 2);
-            $txRealized = '0.00';
 
             $prevQtyForEv = ($key !== null && isset($accAssetState[$key])) ? (string) $accAssetState[$key]['quantity'] : '0.000000';
             $prevCostForEv = ($key !== null && isset($accAssetState[$key])) ? (string) $accAssetState[$key]['cost_basis_sek'] : '0.000000';
@@ -845,8 +870,10 @@ final class CorporateActionEngine
                             // Om kontantbeloppet är 0, parkera borttaget anskaffningsvärde i dagens bytespool
                             if (DecimalMath::compare($absAmt, '0', 2) === 0 && DecimalMath::compare($costRemoved, '0', 6) > 0 && $rootAssetId !== null) {
                                 $pendingSwapCostByAccDate[$swapPoolKey][] = [
-                                    'from_root_id' => $rootAssetId,
-                                    'cost_sek'     => $costRemoved,
+                                    'from_root_id'      => $rootAssetId,
+                                    'cost_sek'          => $costRemoved,
+                                    'last_tx_price_sek' => (string) ($accAssetState[$key]['last_tx_price_sek'] ?? '0.000000'),
+                                    'last_tx_fx_rate'   => (string) ($accAssetState[$key]['last_tx_fx_rate'] ?? '1.000000'),
                                 ];
                             }
                         } else {
@@ -855,12 +882,38 @@ final class CorporateActionEngine
                             $costAdd = DecimalMath::compare($absAmt, '0', 2) > 0 ? $absAmt : '0.000000';
 
                             if (DecimalMath::compare($absAmt, '0', 2) === 0 && !empty($pendingSwapCostByAccDate[$swapPoolKey]) && $rootAssetId !== null) {
+                                $matchedIdx = null;
                                 foreach ($pendingSwapCostByAccDate[$swapPoolKey] as $pIdx => $swapItem) {
                                     if ((int) $swapItem['from_root_id'] !== $rootAssetId) {
-                                        $costAdd = DecimalMath::add($costAdd, (string) $swapItem['cost_sek'], 6);
-                                        unset($pendingSwapCostByAccDate[$swapPoolKey][$pIdx]);
+                                        $matchedIdx = $pIdx;
                                         break;
                                     }
+                                }
+                                if ($matchedIdx === null) {
+                                    foreach ($pendingSwapCostByAccDate[$swapPoolKey] as $pIdx => $swapItem) {
+                                        if ((int) $swapItem['from_root_id'] === $rootAssetId) {
+                                            $matchedIdx = $pIdx;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ($matchedIdx !== null) {
+                                    $swapItem = $pendingSwapCostByAccDate[$swapPoolKey][$matchedIdx];
+                                    $costAdd = DecimalMath::add($costAdd, (string) $swapItem['cost_sek'], 6);
+                                    if (
+                                        DecimalMath::compare((string) ($accAssetState[$key]['last_tx_price_sek'] ?? '0'), '0', 6) <= 0
+                                        && DecimalMath::compare((string) ($swapItem['last_tx_price_sek'] ?? '0'), '0', 6) > 0
+                                    ) {
+                                        $accAssetState[$key]['last_tx_price_sek'] = (string) $swapItem['last_tx_price_sek'];
+                                    }
+                                    if (
+                                        DecimalMath::compare((string) ($accAssetState[$key]['last_tx_fx_rate'] ?? '1'), '1.000000', 6) === 0
+                                        && DecimalMath::compare((string) ($swapItem['last_tx_fx_rate'] ?? '1'), '1.000000', 6) !== 0
+                                        && DecimalMath::compare((string) ($swapItem['last_tx_fx_rate'] ?? '1'), '0', 6) > 0
+                                    ) {
+                                        $accAssetState[$key]['last_tx_fx_rate'] = (string) $swapItem['last_tx_fx_rate'];
+                                    }
+                                    unset($pendingSwapCostByAccDate[$swapPoolKey][$matchedIdx]);
                                 }
                             }
 
@@ -1335,9 +1388,11 @@ final class CorporateActionEngine
      */
     private function loadChronologicalTransactions(int $familyId): array
     {
+        $hasCurrency = self::hasColumn($this->pdo, 'investment_transactions', 'currency');
+        $ccySql = $hasCurrency ? ', currency' : '';
         $stmt = $this->pdo->prepare(
             "SELECT id, account_id, family_asset_id, transaction_date, broker_type_raw,
-                    canonical_behavior_code, quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate
+                    canonical_behavior_code, quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate{$ccySql}
              FROM investment_transactions
              WHERE family_id = :fid AND is_quarantined = 0
              " . self::CHRONOLOGICAL_ORDER_SQL
@@ -1543,7 +1598,8 @@ final class CorporateActionEngine
             string $qty,
             string $cost,
             string $txPriceNative = '0.000000',
-            string $txFxRate = '1.000000'
+            string $txFxRate = '1.000000',
+            string $txPriceSek = '0.000000'
         ) use ($latestPrices, $latestFx, $snapPrices): ?string {
             $globalId = is_array($asset) && $asset['global_asset_id'] !== null ? (int) $asset['global_asset_id'] : null;
             $currency = strtoupper((string) ($asset['currency'] ?? 'SEK'));
@@ -1569,6 +1625,9 @@ final class CorporateActionEngine
                     $spFx = DecimalMath::compare((string) ($sp['fx_rate'] ?? '0'), '0', 6) > 0 ? (string) $sp['fx_rate'] : $fx;
                     return DecimalMath::mul((string) $sp['market_price_native'], $spFx, 6);
                 }
+            }
+            if (DecimalMath::compare($txPriceSek, '0', 6) > 0) {
+                return $txPriceSek;
             }
             if (DecimalMath::compare($txPriceNative, '0', 6) > 0) {
                 return DecimalMath::mul($txPriceNative, $fx, 6);
@@ -1641,7 +1700,8 @@ final class CorporateActionEngine
                 $qty,
                 $cost,
                 (string) ($st['last_tx_price_native'] ?? '0.000000'),
-                (string) ($st['last_tx_fx_rate'] ?? '1.000000')
+                (string) ($st['last_tx_fx_rate'] ?? '1.000000'),
+                (string) ($st['last_tx_price_sek'] ?? '0.000000')
             );
             $marketVal = $unitSek !== null ? DecimalMath::mul($qty, $unitSek, 2) : $cost;
             $accountMarket[$aid] = DecimalMath::add($accountMarket[$aid] ?? '0.00', $marketVal, 2);

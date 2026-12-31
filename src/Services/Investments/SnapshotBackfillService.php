@@ -112,6 +112,15 @@ final class SnapshotBackfillService
         // Pre-scanna transaktioner för sömlösa kursankare & bakåtjusterad split-detektion (0 extra SQL-frågor)
         $tradeAnchorsByKey = $this->buildTradePriceAnchors($transactions, $assets, $rootMap);
         $preSplitEventsByGlobal = $this->detectBackwardAdjustedSplits($transactions, $assets, $rootMap, $pricesByGlobal);
+        $this->enrichSwapAnchors(
+            $tradeAnchorsByKey,
+            $transactions,
+            $assets,
+            $rootMap,
+            $pricesByGlobal,
+            $fxByCurrency,
+            $preSplitEventsByGlobal
+        );
 
         // Framåt-pekare för O(N+D) helgsäker uppslagning
         $priceIdx = [];
@@ -542,10 +551,12 @@ final class SnapshotBackfillService
             ));
         $isWarrantTo = CorporateActionEngine::isWarrantToName($rawAssetName);
 
-        $txCcyUp = strtoupper(trim((string) ($tx['currency'] ?? 'SEK')));
-        if ($txCcyUp !== '' && $txCcyUp !== 'SEK' && DecimalMath::compare($fxRate, '1.000000', 6) !== 0 && DecimalMath::compare($fxRate, '0', 6) > 0) {
-            $lastTxFxByCurrency[$txCcyUp] = $fxRate;
-        }
+        $absQty = DecimalMath::abs($qty, 6);
+        $absAmt = DecimalMath::abs($amtSek, 2);
+        $absFee = DecimalMath::abs($feeSek, 2);
+        $absTax = DecimalMath::abs($taxSek, 2);
+        $txCcyUp = strtoupper(trim((string) ($tx['currency'] ?? ($rawAssetMeta['currency'] ?? 'SEK'))));
+        $isRealTrade = in_array($code, ['BUY', 'TRADE_BUY', 'SELL', 'TRADE_SELL'], true);
 
         $key = null;
         if ($rootAssetId !== null && $rootAssetId > 0) {
@@ -558,6 +569,7 @@ final class SnapshotBackfillService
                     'cost_basis_sek'       => '0.000000',
                     'avg_cost_sek'         => '0.000000',
                     'last_tx_price_native' => '0.000000',
+                    'last_tx_price_sek'    => '0.000000',
                     'last_tx_fx_rate'      => '1.000000',
                     'realized_pnl_sek'     => '0.00',
                     'dividends_sek'        => '0.00',
@@ -565,11 +577,37 @@ final class SnapshotBackfillService
                     'taxes_sek'            => '0.00',
                 ];
             }
-            if (DecimalMath::compare($priceNative, '0', 6) > 0) {
-                $accAssetState[$key]['last_tx_price_native'] = $priceNative;
-            }
-            if (DecimalMath::compare($fxRate, '0', 6) > 0 && ($txCcyUp === 'SEK' || DecimalMath::compare($fxRate, '1.000000', 6) !== 0)) {
-                $accAssetState[$key]['last_tx_fx_rate'] = $fxRate;
+            // Uppdatera senaste transaktionskurs & FX enbart på faktiska köp-/säljaffärer
+            // (aldrig på utdelningar, skatter, avgifter eller SECURITY_QTY_ADJUST)
+            if ($isRealTrade && !$isSubAsset) {
+                $unitSekFromTrade = '0.000000';
+                if (DecimalMath::compare($absQty, CorporateActionEngine::DUST_THRESHOLD, 6) > 0 && DecimalMath::compare($absAmt, '0', 2) > 0) {
+                    $unitSekFromTrade = DecimalMath::div($absAmt, $absQty, 6);
+                    $accAssetState[$key]['last_tx_price_sek'] = $unitSekFromTrade;
+                }
+                if (DecimalMath::compare($priceNative, '0', 6) > 0) {
+                    $accAssetState[$key]['last_tx_price_native'] = $priceNative;
+                }
+                $effectiveFx = $fxRate;
+                if (
+                    $txCcyUp !== ''
+                    && $txCcyUp !== 'SEK'
+                    && DecimalMath::compare($fxRate, '1.000000', 6) === 0
+                    && DecimalMath::compare($unitSekFromTrade, '0', 6) > 0
+                    && DecimalMath::compare($priceNative, '0', 6) > 0
+                ) {
+                    $impliedFx = DecimalMath::div($unitSekFromTrade, $priceNative, 6);
+                    $impliedF = (float) $impliedFx;
+                    if ($impliedF > 1.5 || ($impliedF > 0.0 && $impliedF < 0.7)) {
+                        $effectiveFx = $impliedFx;
+                    }
+                }
+                if ($txCcyUp !== '' && $txCcyUp !== 'SEK' && DecimalMath::compare($effectiveFx, '1.000000', 6) !== 0 && DecimalMath::compare($effectiveFx, '0', 6) > 0) {
+                    $lastTxFxByCurrency[$txCcyUp] = $effectiveFx;
+                }
+                if (DecimalMath::compare($effectiveFx, '0', 6) > 0 && ($txCcyUp === 'SEK' || DecimalMath::compare($effectiveFx, '1.000000', 6) !== 0)) {
+                    $accAssetState[$key]['last_tx_fx_rate'] = $effectiveFx;
+                }
             }
         }
 
@@ -607,10 +645,6 @@ final class SnapshotBackfillService
             }
         };
 
-        $absQty = DecimalMath::abs($qty, 6);
-        $absAmt = DecimalMath::abs($amtSek, 2);
-        $absFee = DecimalMath::abs($feeSek, 2);
-        $absTax = DecimalMath::abs($taxSek, 2);
         $prevQtyForEv = ($key !== null && isset($accAssetState[$key])) ? (string) $accAssetState[$key]['quantity'] : '0.000000';
         $prevCostForEv = ($key !== null && isset($accAssetState[$key])) ? (string) $accAssetState[$key]['cost_basis_sek'] : '0.000000';
 
@@ -902,8 +936,10 @@ final class SnapshotBackfillService
 
                         if (DecimalMath::compare($absAmt, '0', 2) === 0 && DecimalMath::compare($costRemoved, '0', 6) > 0 && $rootAssetId !== null) {
                             $pendingSwapCostByAccDate[$swapPoolKey][] = [
-                                'from_root_id' => $rootAssetId,
-                                'cost_sek'     => $costRemoved,
+                                'from_root_id'      => $rootAssetId,
+                                'cost_sek'          => $costRemoved,
+                                'last_tx_price_sek' => (string) ($accAssetState[$key]['last_tx_price_sek'] ?? '0.000000'),
+                                'last_tx_fx_rate'   => (string) ($accAssetState[$key]['last_tx_fx_rate'] ?? '1.000000'),
                             ];
                         }
                     } else {
@@ -911,12 +947,38 @@ final class SnapshotBackfillService
                         $costAdd = DecimalMath::compare($absAmt, '0', 2) > 0 ? $absAmt : '0.000000';
 
                         if (DecimalMath::compare($absAmt, '0', 2) === 0 && !empty($pendingSwapCostByAccDate[$swapPoolKey]) && $rootAssetId !== null) {
+                            $matchedIdx = null;
                             foreach ($pendingSwapCostByAccDate[$swapPoolKey] as $pIdx => $swapItem) {
                                 if ((int) $swapItem['from_root_id'] !== $rootAssetId) {
-                                    $costAdd = DecimalMath::add($costAdd, (string) $swapItem['cost_sek'], 6);
-                                    unset($pendingSwapCostByAccDate[$swapPoolKey][$pIdx]);
+                                    $matchedIdx = $pIdx;
                                     break;
                                 }
+                            }
+                            if ($matchedIdx === null) {
+                                foreach ($pendingSwapCostByAccDate[$swapPoolKey] as $pIdx => $swapItem) {
+                                    if ((int) $swapItem['from_root_id'] === $rootAssetId) {
+                                        $matchedIdx = $pIdx;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ($matchedIdx !== null) {
+                                $swapItem = $pendingSwapCostByAccDate[$swapPoolKey][$matchedIdx];
+                                $costAdd = DecimalMath::add($costAdd, (string) $swapItem['cost_sek'], 6);
+                                if (
+                                    DecimalMath::compare((string) ($accAssetState[$key]['last_tx_price_sek'] ?? '0'), '0', 6) <= 0
+                                    && DecimalMath::compare((string) ($swapItem['last_tx_price_sek'] ?? '0'), '0', 6) > 0
+                                ) {
+                                    $accAssetState[$key]['last_tx_price_sek'] = (string) $swapItem['last_tx_price_sek'];
+                                }
+                                if (
+                                    DecimalMath::compare((string) ($accAssetState[$key]['last_tx_fx_rate'] ?? '1'), '1.000000', 6) === 0
+                                    && DecimalMath::compare((string) ($swapItem['last_tx_fx_rate'] ?? '1'), '1.000000', 6) !== 0
+                                    && DecimalMath::compare((string) ($swapItem['last_tx_fx_rate'] ?? '1'), '0', 6) > 0
+                                ) {
+                                    $accAssetState[$key]['last_tx_fx_rate'] = (string) $swapItem['last_tx_fx_rate'];
+                                }
+                                unset($pendingSwapCostByAccDate[$swapPoolKey][$matchedIdx]);
                             }
                         }
 
@@ -1193,42 +1255,77 @@ final class SnapshotBackfillService
         if ($firstDaily !== null) {
             $fCcy = strtoupper(trim((string) $firstDaily['currency'])) ?: $assetCcy;
             $fFx = $resolveFx($fCcy);
+            if ($fCcy !== 'SEK' && !empty($fxByCurrency[$fCcy]) && $firstDailyDate !== null) {
+                $matchedFx = null;
+                foreach ($fxByCurrency[$fCcy] as $fxRow) {
+                    if ($fxRow['rate_date'] <= $firstDailyDate && DecimalMath::compare($fxRow['rate'], '0', 6) > 0) {
+                        $matchedFx = $fxRow['rate'];
+                    } elseif ($fxRow['rate_date'] > $firstDailyDate) {
+                        break;
+                    }
+                }
+                if ($matchedFx !== null) {
+                    $fFx = $matchedFx;
+                }
+            }
             $fMult = $getSplitMultiplier($globalId, $currentDate);
             $firstDailyUnitSek = DecimalMath::mul(DecimalMath::mul((string) $firstDaily['close_price'], $fFx, 6), $fMult, 6);
         }
 
         if ($currentDate !== '' && $tradeAnchors !== []) {
-            $hasMidAnchorBeforeFirst = false;
-            if ($firstDailyDate !== null) {
+            // 2a) Saknar daily_prices helt: använd även ett enda SEK-ankare direkt (multipliceras aldrig med FX)
+            if ($firstDailyDate === null) {
+                $points = $tradeAnchors;
+                $lastAncDate = $points[count($points) - 1]['date'];
+                if (isset($snapCur[$stateKey])) {
+                    $sp = $snapCur[$stateKey];
+                    if ((string) $sp['snapshot_date'] > $lastAncDate) {
+                        $spUnitSek = null;
+                        if (DecimalMath::compare((string) $sp['market_value_sek'], '0', 2) > 0 && DecimalMath::compare((string) $sp['quantity'], '0', 6) > 0) {
+                            $spUnitSek = DecimalMath::div((string) $sp['market_value_sek'], (string) $sp['quantity'], 6);
+                        } elseif (DecimalMath::compare((string) $sp['market_price_native'], '0', 6) > 0) {
+                            $spFx = DecimalMath::compare((string) ($sp['fx_rate'] ?? '0'), '0', 6) > 0 ? (string) $sp['fx_rate'] : $resolveFx($assetCcy);
+                            $spUnitSek = DecimalMath::mul((string) $sp['market_price_native'], $spFx, 6);
+                        }
+                        if ($spUnitSek !== null && DecimalMath::compare($spUnitSek, '0', 6) > 0) {
+                            $points[] = ['date' => (string) $sp['snapshot_date'], 'unit_sek' => $spUnitSek];
+                        }
+                    }
+                }
+                $interp = $this->interpolateAnchors($points, $currentDate);
+                if ($interp !== null) {
+                    return $interp;
+                }
+            } else {
+                // 2b) daily_prices finns senare: interpolera endast om det finns affärsankare inuti (startDate, firstDailyDate)
+                $hasMidAnchorBeforeFirst = false;
                 foreach ($tradeAnchors as $anc) {
                     if ($anc['date'] > $startDate && $anc['date'] < $firstDailyDate) {
                         $hasMidAnchorBeforeFirst = true;
                         break;
                     }
                 }
-            }
-            $useAnchors = ($firstDailyDate === null && count($tradeAnchors) >= 2) || $hasMidAnchorBeforeFirst;
-
-            if ($useAnchors) {
-                $points = [];
-                foreach ($tradeAnchors as $anc) {
-                    if ($firstDailyDate === null || $anc['date'] < $firstDailyDate) {
-                        $points[] = $anc;
+                if ($hasMidAnchorBeforeFirst) {
+                    $points = [];
+                    foreach ($tradeAnchors as $anc) {
+                        if ($anc['date'] < $firstDailyDate) {
+                            $points[] = $anc;
+                        }
                     }
-                }
-                if ($firstDailyDate !== null && $firstDailyUnitSek !== null) {
-                    $points[] = ['date' => $firstDailyDate, 'unit_sek' => $firstDailyUnitSek];
-                }
-                if ($points !== []) {
-                    $interp = $this->interpolateAnchors($points, $currentDate);
-                    if ($interp !== null) {
-                        return $interp;
+                    if ($firstDailyUnitSek !== null) {
+                        $points[] = ['date' => $firstDailyDate, 'unit_sek' => $firstDailyUnitSek];
+                    }
+                    if ($points !== []) {
+                        $interp = $this->interpolateAnchors($points, $currentDate);
+                        if ($interp !== null) {
+                            return $interp;
+                        }
                     }
                 }
             }
         }
 
-        // 2b) Bilspar-bevarande regel: om inga affärer skett inne i (startDate, firstDailyDate), använd tidigaste kurs
+        // 2c) Bilspar-bevarande regel: om inga affärer skett inne i (startDate, firstDailyDate), använd tidigaste kurs
         if ($firstDailyUnitSek !== null) {
             return $firstDailyUnitSek;
         }
@@ -1242,6 +1339,12 @@ final class SnapshotBackfillService
                 $spFx = DecimalMath::compare((string) ($sp['fx_rate'] ?? '0'), '0', 6) > 0 ? (string) $sp['fx_rate'] : $resolveFx($assetCcy);
                 return DecimalMath::mul((string) $sp['market_price_native'], $spFx, 6);
             }
+        }
+
+        // 4) Sista transaktionspris (prioritera färdigräknat SEK-pris så FX aldrig tappas eller dubbelmultipliceras)
+        $txPriceSek = (string) ($state['last_tx_price_sek'] ?? '0.000000');
+        if (DecimalMath::compare($overrideTxPriceNative, '0', 6) <= 0 && DecimalMath::compare($txPriceSek, '0', 6) > 0) {
+            return $txPriceSek;
         }
 
         $txPrice = DecimalMath::compare($overrideTxPriceNative, '0', 6) > 0
@@ -1316,6 +1419,243 @@ final class SnapshotBackfillService
             }
         }
         return $anchors;
+    }
+
+    /**
+     * Berikar transaktionspris-ankare över ISIN-/namnbyten (Byte / SECURITY_QTY_ADJUST med amount_sek = 0)
+     * när den utgående tillgången saknar daily_prices före bytesdatumet medan den inkommande tillgången
+     * har marknadskurs eller transaktionsankare. Säkerställer mjuk övergång utan vertikalt byteshopp.
+     *
+     * @param array<string, list<array{date: string, unit_sek: string}>> $tradeAnchorsByKey
+     * @param list<array<string, mixed>> $transactions
+     * @param array<int, array<string, mixed>> $assets
+     * @param array<int, int> $rootMap
+     * @param array<int, list<array{price_date: string, close_price: string, currency: string}>> $pricesByGlobal
+     * @param array<string, list<array{rate_date: string, rate: string}>> $fxByCurrency
+     * @param array<int, list<array{split_date: string, ratio: string}>> $preSplitEventsByGlobal
+     */
+    private function enrichSwapAnchors(
+        array &$tradeAnchorsByKey,
+        array $transactions,
+        array $assets,
+        array $rootMap,
+        array $pricesByGlobal,
+        array $fxByCurrency,
+        array $preSplitEventsByGlobal
+    ): void {
+        $nearestFx = static function (string $ccy, string $date) use ($fxByCurrency): string {
+            $ccyUp = strtoupper(trim($ccy)) ?: 'SEK';
+            if ($ccyUp === 'SEK' || empty($fxByCurrency[$ccyUp])) {
+                return '1.000000';
+            }
+            $matched = null;
+            foreach ($fxByCurrency[$ccyUp] as $row) {
+                if ($row['rate_date'] <= $date && DecimalMath::compare($row['rate'], '0', 6) > 0) {
+                    $matched = $row['rate'];
+                } elseif ($row['rate_date'] > $date) {
+                    break;
+                }
+            }
+            if ($matched !== null) {
+                return $matched;
+            }
+            return DecimalMath::compare($fxByCurrency[$ccyUp][0]['rate'], '0', 6) > 0
+                ? $fxByCurrency[$ccyUp][0]['rate']
+                : '1.000000';
+        };
+
+        $getSplitMult = static function (?int $gid, string $dt) use ($preSplitEventsByGlobal): string {
+            if ($gid === null || $dt === '' || empty($preSplitEventsByGlobal[$gid])) {
+                return '1.000000';
+            }
+            $mult = '1.000000';
+            foreach ($preSplitEventsByGlobal[$gid] as $ev) {
+                if ($dt < $ev['split_date']) {
+                    $mult = DecimalMath::mul($mult, $ev['ratio'], 6);
+                }
+            }
+            return $mult;
+        };
+
+        $hasDailyBefore = static function (int $rootId, string $date) use ($assets, $pricesByGlobal): bool {
+            $meta = $assets[$rootId] ?? null;
+            $gid = is_array($meta) && $meta['global_asset_id'] !== null ? (int) $meta['global_asset_id'] : 0;
+            if ($gid <= 0 || empty($pricesByGlobal[$gid])) {
+                return false;
+            }
+            return (string) $pricesByGlobal[$gid][0]['price_date'] < $date;
+        };
+
+        $lookupUnitSekOnDate = static function (int $accountId, int $rootId, string $date) use ($assets, $pricesByGlobal, &$tradeAnchorsByKey, $nearestFx, $getSplitMult): ?string {
+            $meta = $assets[$rootId] ?? null;
+            $assetCcy = strtoupper(trim((string) ($meta['currency'] ?? 'SEK'))) ?: 'SEK';
+            $gid = is_array($meta) && $meta['global_asset_id'] !== null ? (int) $meta['global_asset_id'] : 0;
+
+            if ($gid > 0 && !empty($pricesByGlobal[$gid])) {
+                $chosen = null;
+                foreach ($pricesByGlobal[$gid] as $pr) {
+                    if ($pr['price_date'] <= $date) {
+                        $chosen = $pr;
+                    } else {
+                        if ($chosen === null) {
+                            $chosen = $pr;
+                        }
+                        break;
+                    }
+                }
+                if ($chosen !== null) {
+                    $pCcy = strtoupper(trim((string) $chosen['currency'])) ?: $assetCcy;
+                    $fx = $nearestFx($pCcy, $date);
+                    $mult = $getSplitMult($gid, $date);
+                    $unit = DecimalMath::mul(DecimalMath::mul((string) $chosen['close_price'], $fx, 6), $mult, 6);
+                    if (DecimalMath::compare($unit, '0', 6) > 0) {
+                        return $unit;
+                    }
+                }
+            }
+
+            $key = $accountId . ':' . $rootId;
+            if (!empty($tradeAnchorsByKey[$key])) {
+                $bestAnc = null;
+                $bestDiff = PHP_INT_MAX;
+                $targetTs = strtotime($date . ' 12:00:00 UTC') ?: 0;
+                foreach ($tradeAnchorsByKey[$key] as $anc) {
+                    $aTs = strtotime($anc['date'] . ' 12:00:00 UTC') ?: 0;
+                    $diff = abs($aTs - $targetTs);
+                    if ($diff < $bestDiff) {
+                        $bestDiff = $diff;
+                        $bestAnc = $anc;
+                    }
+                }
+                if ($bestAnc !== null && DecimalMath::compare($bestAnc['unit_sek'], '0', 6) > 0) {
+                    return $bestAnc['unit_sek'];
+                }
+            }
+
+            return null;
+        };
+
+        $upsertAnchor = static function (string $key, string $date, string $unitSek) use (&$tradeAnchorsByKey): void {
+            if (DecimalMath::compare($unitSek, '0', 6) <= 0) {
+                return;
+            }
+            $list = $tradeAnchorsByKey[$key] ?? [];
+            $replaced = false;
+            foreach ($list as $idx => $item) {
+                if ($item['date'] === $date) {
+                    $list[$idx]['unit_sek'] = $unitSek;
+                    $replaced = true;
+                    break;
+                }
+            }
+            if (!$replaced) {
+                $list[] = ['date' => $date, 'unit_sek' => $unitSek];
+            }
+            usort($list, static fn (array $a, array $b): int => strcmp($a['date'], $b['date']));
+            $tradeAnchorsByKey[$key] = $list;
+        };
+
+        $buckets = [];
+        foreach ($transactions as $tx) {
+            $code = strtoupper(trim((string) ($tx['canonical_behavior_code'] ?? '')));
+            if ($code !== 'SECURITY_QTY_ADJUST') {
+                continue;
+            }
+            $absAmt = DecimalMath::abs(DecimalMath::normalize((string) ($tx['amount_sek'] ?? '0'), 2), 2);
+            if (DecimalMath::compare($absAmt, '0', 2) !== 0) {
+                continue;
+            }
+            $qty = DecimalMath::normalize((string) ($tx['quantity'] ?? '0'), 6);
+            $absQty = DecimalMath::abs($qty, 6);
+            if (DecimalMath::compare($absQty, CorporateActionEngine::DUST_THRESHOLD, 6) <= 0) {
+                continue;
+            }
+            $rawAssetId = $tx['family_asset_id'] !== null ? (int) $tx['family_asset_id'] : null;
+            if ($rawAssetId === null || $rawAssetId <= 0) {
+                continue;
+            }
+            $rootId = $rootMap[$rawAssetId] ?? $rawAssetId;
+            $rawMeta = $assets[$rawAssetId] ?? null;
+            $rawType = strtoupper((string) ($rawMeta['asset_type'] ?? ''));
+            $rawName = (string) ($rawMeta['name'] ?? '');
+            $rawIsin = (string) ($rawMeta['isin'] ?? '');
+            if (
+                $rawType === 'CORPORATE_ACTION_SUB'
+                || ($rawAssetId !== $rootId && (
+                    CorporateActionEngine::isCorporateActionSubName($rawName)
+                    || CorporateActionEngine::isCorporateActionSubName((string) ($tx['broker_type_raw'] ?? ''))
+                    || CorporateActionEngine::isCorporateActionSubIsin($rawIsin)
+                ))
+            ) {
+                continue;
+            }
+            $dt = (string) ($tx['transaction_date'] ?? '');
+            $aid = (int) ($tx['account_id'] ?? 0);
+            if ($dt === '' || $aid <= 0) {
+                continue;
+            }
+            $bKey = $aid . '|' . $dt;
+            $side = DecimalMath::compare($qty, '0', 6) < 0 ? 'out' : 'in';
+            $buckets[$bKey]['account_id'] = $aid;
+            $buckets[$bKey]['date'] = $dt;
+            $buckets[$bKey][$side][] = [
+                'root_id' => $rootId,
+                'qty'     => $absQty,
+            ];
+        }
+
+        foreach ($buckets as $bucket) {
+            if (empty($bucket['out']) || empty($bucket['in'])) {
+                continue;
+            }
+            $aid = (int) $bucket['account_id'];
+            $dt = (string) $bucket['date'];
+            $usedIn = [];
+
+            foreach ($bucket['out'] as $outLeg) {
+                $oldRootId = (int) $outLeg['root_id'];
+                $qOut = (string) $outLeg['qty'];
+                foreach ($bucket['in'] as $inIdx => $inLeg) {
+                    if (isset($usedIn[$inIdx])) {
+                        continue;
+                    }
+                    $newRootId = (int) $inLeg['root_id'];
+                    if ($newRootId === $oldRootId) {
+                        continue;
+                    }
+                    $qIn = (string) $inLeg['qty'];
+                    $usedIn[$inIdx] = true;
+
+                    if (!$hasDailyBefore($oldRootId, $dt)) {
+                        $newUnitSek = $lookupUnitSekOnDate($aid, $newRootId, $dt);
+                        if ($newUnitSek !== null && DecimalMath::compare($qOut, CorporateActionEngine::DUST_THRESHOLD, 6) > 0) {
+                            $oldEndUnitSek = DecimalMath::mul($newUnitSek, DecimalMath::div($qIn, $qOut, 8), 6);
+                            $upsertAnchor($aid . ':' . $oldRootId, $dt, $oldEndUnitSek);
+                        }
+                    }
+
+                    $newMeta = $assets[$newRootId] ?? null;
+                    $newGid = is_array($newMeta) && $newMeta['global_asset_id'] !== null ? (int) $newMeta['global_asset_id'] : 0;
+                    $newHasDailyOnOrBefore = $newGid > 0 && !empty($pricesByGlobal[$newGid]) && (string) $pricesByGlobal[$newGid][0]['price_date'] <= $dt;
+                    $newKey = $aid . ':' . $newRootId;
+                    $newHasAnchorOnDate = false;
+                    foreach ($tradeAnchorsByKey[$newKey] ?? [] as $anc) {
+                        if ($anc['date'] === $dt) {
+                            $newHasAnchorOnDate = true;
+                            break;
+                        }
+                    }
+                    if (!$newHasDailyOnOrBefore && !$newHasAnchorOnDate) {
+                        $oldUnitSek = $lookupUnitSekOnDate($aid, $oldRootId, $dt);
+                        if ($oldUnitSek !== null && DecimalMath::compare($qIn, CorporateActionEngine::DUST_THRESHOLD, 6) > 0) {
+                            $inStartUnitSek = DecimalMath::mul($oldUnitSek, DecimalMath::div($qOut, $qIn, 8), 6);
+                            $upsertAnchor($newKey, $dt, $inStartUnitSek);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     /**
