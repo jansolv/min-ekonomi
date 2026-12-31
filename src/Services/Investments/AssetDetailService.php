@@ -31,7 +31,7 @@ final class AssetDetailService
     /**
      * @return array<string, mixed>
      */
-    public function getAssetDetail(int $familyId, int $assetId, ?int $userId = null): array
+    public function getAssetDetail(int $familyId, int $assetId, ?int $userId = null, ?string $userRole = null): array
     {
         $assets = $this->loadFamilyAssets($familyId);
         if (!isset($assets[$assetId])) {
@@ -230,10 +230,12 @@ final class AssetDetailService
         } else {
             $ph = implode(',', array_fill(0, count($treeAssetIds), '?'));
             $accPh = implode(',', array_fill(0, count($visibleAccIds), '?'));
+            $hasManualCb = CorporateActionEngine::hasColumn($this->pdo, 'investment_transactions', 'manual_cost_basis_sek');
+            $manualCbCol = $hasManualCb ? 'it.manual_cost_basis_sek' : 'NULL AS manual_cost_basis_sek';
             $txStmt = $this->pdo->prepare(
                 "SELECT it.id, it.account_id, it.family_asset_id, it.transaction_date, it.settlement_date,
                         it.broker_type_raw, it.canonical_behavior_code, it.quantity, it.price_native,
-                        it.amount_native, it.amount_sek, it.fee_sek, it.tax_sek, it.fx_rate, it.currency,
+                        it.amount_native, it.amount_sek, {$manualCbCol}, it.fee_sek, it.tax_sek, it.fx_rate, it.currency,
                         a.display_name AS account_display_name, a.account_number_masked, a.account_category,
                         fa.isin AS asset_isin, fa.name AS asset_name
                  FROM investment_transactions it
@@ -247,30 +249,47 @@ final class AssetDetailService
             $txStmt->execute(array_merge([$familyId], $treeAssetIds, $visibleAccIds));
             $txRows = $txStmt->fetchAll();
         }
-        $transactions = array_map(static function (array $r) use ($calc): array {
+        $canEditByAcc = [];
+        if ($userId !== null && $userRole !== null) {
+            foreach ($visibleAccIds as $vAid) {
+                $canEditByAcc[$vAid] = $visibility->canManageAccount($familyId, $userId, $userRole, $vAid);
+            }
+        }
+        $transactions = array_map(static function (array $r) use ($calc, $canEditByAcc): array {
             $txId = (int) $r['id'];
+            $aid = (int) $r['account_id'];
             $run = $calc['tx_running_state'][$txId] ?? [];
+            $isInKind = !empty($run['is_external_in_kind_deposit']);
+            $manualCb = isset($run['manual_cost_basis_sek']) && $run['manual_cost_basis_sek'] !== null
+                ? (string) $run['manual_cost_basis_sek']
+                : ($r['manual_cost_basis_sek'] !== null ? DecimalMath::normalize((string) $r['manual_cost_basis_sek'], 2) : null);
             return [
-                'id'                      => $txId,
-                'account_id'              => (int) $r['account_id'],
-                'account_display_name'    => (string) $r['account_display_name'],
-                'account_number_masked'   => (string) ($r['account_number_masked'] ?? ''),
-                'family_asset_id'         => (int) $r['family_asset_id'],
-                'asset_isin'              => $r['asset_isin'] !== null ? (string) $r['asset_isin'] : null,
-                'asset_name'              => $r['asset_name'] !== null ? (string) $r['asset_name'] : null,
-                'transaction_date'        => (string) $r['transaction_date'],
-                'broker_type_raw'         => (string) $r['broker_type_raw'],
-                'canonical_behavior_code' => (string) $r['canonical_behavior_code'],
-                'quantity'                => DecimalMath::normalize((string) $r['quantity'], 6),
-                'price_native'            => $r['price_native'] !== null ? DecimalMath::normalize((string) $r['price_native'], 2) : null,
-                'amount_sek'              => DecimalMath::normalize((string) $r['amount_sek'], 2),
-                'fee_sek'                 => DecimalMath::normalize((string) $r['fee_sek'], 2),
-                'tax_sek'                 => DecimalMath::normalize((string) $r['tax_sek'], 2),
-                'fx_rate'                 => DecimalMath::normalize((string) $r['fx_rate'], 4),
-                'currency'                => (string) $r['currency'],
-                'quantity_after'          => $run['quantity_after'] ?? '0.000000',
-                'avg_cost_sek_after'      => isset($run['avg_cost_sek_after']) ? DecimalMath::round((string) $run['avg_cost_sek_after'], 2) : '0.00',
-                'realized_pnl_sek'        => $run['realized_pnl_sek'] ?? '0.00',
+                'id'                          => $txId,
+                'account_id'                  => $aid,
+                'account_display_name'        => (string) $r['account_display_name'],
+                'account_number_masked'       => (string) ($r['account_number_masked'] ?? ''),
+                'family_asset_id'             => (int) $r['family_asset_id'],
+                'asset_isin'                  => $r['asset_isin'] !== null ? (string) $r['asset_isin'] : null,
+                'asset_name'                  => $r['asset_name'] !== null ? (string) $r['asset_name'] : null,
+                'transaction_date'            => (string) $r['transaction_date'],
+                'broker_type_raw'             => (string) $r['broker_type_raw'],
+                'canonical_behavior_code'     => (string) $r['canonical_behavior_code'],
+                'quantity'                    => DecimalMath::normalize((string) $r['quantity'], 6),
+                'price_native'                => $r['price_native'] !== null ? DecimalMath::normalize((string) $r['price_native'], 2) : null,
+                'amount_sek'                  => DecimalMath::normalize((string) $r['amount_sek'], 2),
+                'fee_sek'                     => DecimalMath::normalize((string) $r['fee_sek'], 2),
+                'tax_sek'                     => DecimalMath::normalize((string) $r['tax_sek'], 2),
+                'fx_rate'                     => DecimalMath::normalize((string) $r['fx_rate'], 4),
+                'currency'                    => (string) $r['currency'],
+                'quantity_after'              => $run['quantity_after'] ?? '0.000000',
+                'avg_cost_sek_after'          => isset($run['avg_cost_sek_after']) ? DecimalMath::round((string) $run['avg_cost_sek_after'], 2) : '0.00',
+                'realized_pnl_sek'            => $run['realized_pnl_sek'] ?? '0.00',
+                'is_external_in_kind_deposit' => $isInKind,
+                'can_edit_cost_basis'         => $isInKind && !empty($canEditByAcc[$aid]),
+                'manual_cost_basis_sek'       => $manualCb,
+                'effective_cost_basis_sek'    => $isInKind ? ($run['effective_cost_basis_sek'] ?? null) : null,
+                'effective_unit_cost_sek'     => $isInKind ? ($run['effective_unit_cost_sek'] ?? null) : null,
+                'cost_basis_source'           => $isInKind ? ($run['cost_basis_source'] ?? null) : null,
             ];
         }, $txRows);
 

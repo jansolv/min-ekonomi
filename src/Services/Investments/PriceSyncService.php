@@ -578,6 +578,8 @@ final class PriceSyncService
             ];
         }
 
+        $inKindWindows = $this->backfillInKindDepositDatesForFamily($familyId, $preserveExisting);
+
         return [
             'range'               => $range,
             'fx_currencies'       => $currencies,
@@ -587,6 +589,249 @@ final class PriceSyncService
             'assets_processed'    => $assetsProcessed,
             'asset_days_inserted' => $assetDaysInserted,
             'details'             => $details,
+            'in_kind_windows'     => $inKindWindows,
+        ];
+    }
+
+    /**
+     * Hämtar historiskt kursfönster (±$windowDays dagar runt $targetDate) från Yahoo Finance
+     * med period1/period2 — t.ex. för externa värdepappersinbokningar från 2015–2022.
+     */
+    public function backfillHistoricalWindowForAsset(
+        int $globalAssetId,
+        string $targetDate,
+        int $windowDays = 5,
+        ?string $priceSymbol = null,
+        string $defaultCurrency = 'SEK',
+        bool $preserveExisting = true
+    ): int {
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($targetDate)) !== 1 || !$this->isYahooEnabled()) {
+            return 0;
+        }
+        $targetTs = strtotime(trim($targetDate) . ' 12:00:00 UTC');
+        if ($targetTs === false || $targetTs <= 0) {
+            return 0;
+        }
+        $safeDays = max(1, min(30, $windowDays));
+        $period1 = $targetTs - ($safeDays * 86400);
+        $period2 = $targetTs + (($safeDays + 1) * 86400);
+
+        $stmt = $this->pdo->prepare('SELECT yahoo_symbol, isin, ticker, asset_type, currency FROM global_assets WHERE id = :id LIMIT 1');
+        $stmt->execute([':id' => $globalAssetId]);
+        $ga = $stmt->fetch() ?: [];
+        $candidate = trim((string) ($priceSymbol ?: ($ga['yahoo_symbol'] ?? '')));
+        $ySym = self::convertSymbolToYahoo(
+            $candidate,
+            (string) ($ga['asset_type'] ?? ''),
+            (string) ($ga['ticker'] ?? '')
+        );
+        if ($ySym === null || $ySym === '') {
+            $ySym = $this->resolveYahooSymbol((string) ($ga['isin'] ?? ''), (string) ($ga['ticker'] ?? ''));
+            if ($ySym !== null && $ySym !== '' && empty($ga['yahoo_symbol'])) {
+                $this->pdo->prepare('UPDATE global_assets SET yahoo_symbol = :sym WHERE id = :id')
+                    ->execute([':sym' => $ySym, ':id' => $globalAssetId]);
+            }
+        }
+        if ($ySym === null || $ySym === '') {
+            return 0;
+        }
+
+        $url = 'https://query1.finance.yahoo.com/v8/finance/chart/' . rawurlencode($ySym)
+            . '?interval=1d&period1=' . $period1 . '&period2=' . $period2;
+        $raw = ($this->httpGet)($url);
+        $json = is_string($raw) ? json_decode($raw, true) : null;
+        $res = $json['chart']['result'][0] ?? null;
+        if (!is_array($res)) {
+            return 0;
+        }
+
+        $ccy = strtoupper(trim((string) ($res['meta']['currency'] ?? $ga['currency'] ?? $defaultCurrency))) ?: $defaultCurrency;
+        $timestamps = is_array($res['timestamp'] ?? null) ? $res['timestamp'] : [];
+        $closes = is_array($res['indicators']['quote'][0]['close'] ?? null) ? $res['indicators']['quote'][0]['close'] : [];
+        $inserted = 0;
+
+        foreach ($timestamps as $idx => $ts) {
+            $c = $closes[$idx] ?? null;
+            if (!is_numeric($ts) || !is_numeric($c) || (float) $c <= 0) {
+                continue;
+            }
+            $dt = date('Y-m-d', (int) $ts);
+            $price = DecimalMath::normalize((string) $c, 6);
+            if ($this->upsertDailyPrice($globalAssetId, $dt, $price, mb_substr($ccy, 0, 3), 'YAHOO', $preserveExisting)) {
+                $inserted++;
+            }
+        }
+
+        return $inserted;
+    }
+
+    /**
+     * Hämtar historiskt FX-fönster (±$windowDays dagar runt $targetDate) från Yahoo Finance ({CCY}SEK=X).
+     */
+    public function backfillFxWindow(
+        string $currency,
+        string $targetDate,
+        int $windowDays = 5,
+        bool $preserveExisting = true
+    ): int {
+        $ccy = strtoupper(trim($currency));
+        if ($ccy === '' || $ccy === 'SEK' || preg_match('/^[A-Z]{3}$/', $ccy) !== 1) {
+            return 0;
+        }
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($targetDate)) !== 1 || !$this->isYahooEnabled()) {
+            return 0;
+        }
+        $targetTs = strtotime(trim($targetDate) . ' 12:00:00 UTC');
+        if ($targetTs === false || $targetTs <= 0) {
+            return 0;
+        }
+        $safeDays = max(1, min(30, $windowDays));
+        $period1 = $targetTs - ($safeDays * 86400);
+        $period2 = $targetTs + (($safeDays + 1) * 86400);
+
+        $url = 'https://query1.finance.yahoo.com/v8/finance/chart/' . rawurlencode($ccy . 'SEK=X')
+            . '?interval=1d&period1=' . $period1 . '&period2=' . $period2;
+        $raw = ($this->httpGet)($url);
+        $json = is_string($raw) ? json_decode($raw, true) : null;
+        $res = $json['chart']['result'][0] ?? null;
+        if (!is_array($res)) {
+            return 0;
+        }
+
+        $timestamps = is_array($res['timestamp'] ?? null) ? $res['timestamp'] : [];
+        $closes = is_array($res['indicators']['quote'][0]['close'] ?? null) ? $res['indicators']['quote'][0]['close'] : [];
+        $written = 0;
+
+        foreach ($timestamps as $idx => $ts) {
+            $c = $closes[$idx] ?? null;
+            if (!is_numeric($ts) || !is_numeric($c) || (float) $c <= 0) {
+                continue;
+            }
+            $dt = date('Y-m-d', (int) $ts);
+            $rate = DecimalMath::normalize((string) $c, 6);
+            if ($this->upsertFxRate($ccy, $dt, $rate, 'YAHOO_FX', $preserveExisting)) {
+                $written++;
+            }
+        }
+
+        return $written;
+    }
+
+    /**
+     * Skannar familjens externa värdepappersinsättningar utan manuellt anskaffningsvärde
+     * och hämtar saknade historiska kurser/FX-fönster ([d-7d, d+5d]) via Yahoo period1/period2.
+     *
+     * @return array{deposits_checked: int, windows_fetched: int, prices_inserted: int, fx_inserted: int}
+     */
+    public function backfillInKindDepositDatesForFamily(int $familyId, bool $preserveExisting = true): array
+    {
+        if (
+            !CorporateActionEngine::hasTable($this->pdo, 'investment_transactions')
+            || !CorporateActionEngine::hasTable($this->pdo, 'family_assets')
+            || !CorporateActionEngine::hasTable($this->pdo, 'daily_prices')
+        ) {
+            return ['deposits_checked' => 0, 'windows_fetched' => 0, 'prices_inserted' => 0, 'fx_inserted' => 0];
+        }
+
+        $hasManualCb = CorporateActionEngine::hasColumn($this->pdo, 'investment_transactions', 'manual_cost_basis_sek');
+        $manualCol = $hasManualCb ? 'it.manual_cost_basis_sek' : 'NULL AS manual_cost_basis_sek';
+        $hasSym = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'price_symbol');
+        $symCol = $hasSym ? 'fa.price_symbol' : 'NULL AS price_symbol';
+
+        $stmt = $this->pdo->prepare(
+            "SELECT it.id, it.account_id, it.family_asset_id, it.transaction_date, it.broker_type_raw,
+                    it.canonical_behavior_code, it.quantity, it.amount_sek, it.currency, {$manualCol},
+                    fa.global_asset_id, fa.asset_type, fa.name AS asset_name, fa.isin AS asset_isin,
+                    fa.parent_asset_id, fa.currency AS asset_currency, {$symCol}, ga.yahoo_symbol
+             FROM investment_transactions it
+             LEFT JOIN family_assets fa ON fa.id = it.family_asset_id AND fa.family_id = it.family_id
+             LEFT JOIN global_assets ga ON ga.id = fa.global_asset_id
+             WHERE it.family_id = :fid AND it.is_quarantined = 0
+             ORDER BY it.transaction_date ASC, it.id ASC"
+        );
+        $stmt->execute([':fid' => $familyId]);
+        $allTxs = $stmt->fetchAll() ?: [];
+
+        $sameDay = [];
+        foreach ($allTxs as $r) {
+            $sameDay[((int) $r['account_id']) . '|' . (string) $r['transaction_date']][] = $r;
+        }
+
+        $depositsChecked = 0;
+        $windowsFetched = 0;
+        $pricesInserted = 0;
+        $fxInserted = 0;
+        $seenAssetDates = [];
+        $seenFxDates = [];
+
+        $chkPriceStmt = $this->pdo->prepare(
+            'SELECT id FROM daily_prices WHERE global_asset_id = :gid AND price_date >= :dfrom AND price_date <= :dto AND (close_price + 0) > 0 LIMIT 1'
+        );
+        $chkFxStmt = $this->pdo->prepare(
+            "SELECT id FROM fx_rates WHERE base_currency = :ccy AND quote_currency = 'SEK' AND rate_date >= :dfrom AND rate_date <= :dto AND (rate + 0) > 0 LIMIT 1"
+        );
+
+        foreach ($allTxs as $tx) {
+            $hasManual = $tx['manual_cost_basis_sek'] !== null && trim((string) $tx['manual_cost_basis_sek']) !== '';
+            if ($hasManual) {
+                continue;
+            }
+            $isSub = (strtoupper((string) ($tx['asset_type'] ?? '')) === 'CORPORATE_ACTION_SUB')
+                || ($tx['parent_asset_id'] !== null && (
+                    CorporateActionEngine::isCorporateActionSubName((string) ($tx['asset_name'] ?? ''))
+                    || CorporateActionEngine::isCorporateActionSubName((string) ($tx['broker_type_raw'] ?? ''))
+                    || CorporateActionEngine::isCorporateActionSubIsin((string) ($tx['asset_isin'] ?? ''))
+                ));
+            $dt = (string) ($tx['transaction_date'] ?? '');
+            $pool = $sameDay[((int) $tx['account_id']) . '|' . $dt] ?? [];
+            if (!CorporateActionEngine::isExternalInKindDeposit($tx, $pool, $isSub)) {
+                continue;
+            }
+            $depositsChecked++;
+            $gid = $tx['global_asset_id'] !== null ? (int) $tx['global_asset_id'] : 0;
+            $ts = strtotime($dt . ' 12:00:00 UTC');
+            if ($gid <= 0 || $ts === false) {
+                continue;
+            }
+            $dFrom = date('Y-m-d', $ts - 7 * 86400);
+            $dTo = date('Y-m-d', $ts + 5 * 86400);
+            $ccy = strtoupper(trim((string) ($tx['asset_currency'] ?? $tx['currency'] ?? 'SEK'))) ?: 'SEK';
+
+            $aKey = $gid . '|' . $dt;
+            if (!isset($seenAssetDates[$aKey])) {
+                $seenAssetDates[$aKey] = true;
+                $chkPriceStmt->execute([':gid' => $gid, ':dfrom' => $dFrom, ':dto' => $dTo]);
+                if ($chkPriceStmt->fetchColumn() === false) {
+                    $sym = trim((string) ($tx['price_symbol'] ?: ($tx['yahoo_symbol'] ?? '')));
+                    $pricesInserted += $this->backfillHistoricalWindowForAsset(
+                        $gid,
+                        $dt,
+                        5,
+                        $sym !== '' ? $sym : null,
+                        $ccy,
+                        $preserveExisting
+                    );
+                    $windowsFetched++;
+                }
+            }
+
+            if ($ccy !== 'SEK' && CorporateActionEngine::hasTable($this->pdo, 'fx_rates')) {
+                $fKey = $ccy . '|' . $dt;
+                if (!isset($seenFxDates[$fKey])) {
+                    $seenFxDates[$fKey] = true;
+                    $chkFxStmt->execute([':ccy' => $ccy, ':dfrom' => $dFrom, ':dto' => $dTo]);
+                    if ($chkFxStmt->fetchColumn() === false) {
+                        $fxInserted += $this->backfillFxWindow($ccy, $dt, 5, $preserveExisting);
+                    }
+                }
+            }
+        }
+
+        return [
+            'deposits_checked' => $depositsChecked,
+            'windows_fetched'  => $windowsFetched,
+            'prices_inserted'  => $pricesInserted,
+            'fx_inserted'      => $fxInserted,
         ];
     }
 

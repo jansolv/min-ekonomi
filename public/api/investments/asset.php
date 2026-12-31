@@ -21,7 +21,7 @@ if ($assetId <= 0) {
 $service = new PortfolioOverviewService();
 
 try {
-    $detail = $service->getAssetDetail($familyId, $assetId, $ctx->userId);
+    $detail = $service->getAssetDetail($familyId, $assetId, $ctx->userId, $ctx->actorRole());
     Response::ok($detail);
 } catch (RuntimeException $e) {
     $status = $e->getCode() === 403 ? 403 : 404;

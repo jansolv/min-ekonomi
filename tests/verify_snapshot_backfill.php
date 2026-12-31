@@ -1027,6 +1027,190 @@ $assert(
     )
 );
 
+// ---------------------------------------------------------------------------
+// 10. Regressionskontroller v2.14.0: Externa värdepappersinsättningar (in-kind)
+//     - 10A: AUTO med daily_prices (2016-08-31 Övrigt +530 Ericsson B @ 60,50 -> Sälj 2016-09-02 för 32 178,00)
+//     - 10B: AUTO utan daily_prices (±45d säljkursfallback)
+//     - 10C: MANUAL överskrivning (25 000,00 kr) & återställning till NULL/AUTO
+//     - 10D: Skydd mot falska träffar (Byte, Övrigt med motpost, Teckning likvid, CORPORATE_ACTION_SUB)
+//     - 10E: PriceSyncService::backfillHistoricalWindowForAsset() (Yahoo period1/period2) + endpoint-sanity
+// ---------------------------------------------------------------------------
+$ikPdo = createInMemoryBackfillDb();
+Database::setConnection($ikPdo);
+
+$ikPdo->exec("INSERT INTO families (id, name) VALUES (1, 'InKind-familjen')");
+$ikPdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@inkind.se')");
+$ikPdo->exec("INSERT INTO family_members (family_id, user_id, role) VALUES (1, 1, 'FAMILY_ADMIN')");
+$ikPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, owner_user_id, is_active) VALUES
+    (90, 1, 'INVESTMENT', 'Avanza', 'Avanza InKind', '****9090', 1, 1)");
+$ikPdo->exec("INSERT INTO global_assets (id, isin, ticker, yahoo_symbol, name, asset_type, currency, is_active) VALUES
+    (1, 'SE0000744195', 'OMXSPI', '^OMXSPI', 'OMX Stockholm PI', 'BENCHMARK', 'SEK', 1),
+    (40, 'SE0000108656', 'ERIC-B', 'ERIC-B.ST', 'Ericsson B', 'STOCK', 'SEK', 1)");
+$ikPdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, parent_asset_id, isin, ticker, name, asset_type, currency, is_active, status) VALUES
+    (701, 1, 40, NULL, 'SE0000108656', 'ERIC-B', 'Ericsson B', 'STOCK', 'SEK', 1, 'ACTIVE')");
+
+$ikInsPrice = $ikPdo->prepare('INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES (?, ?, ?, ?, ?)');
+$ikInsPrice->execute([1, '2016-08-30', '500.000000', 'SEK', 'YAHOO']);
+$ikInsPrice->execute([40, '2016-08-31', '60.500000', 'SEK', 'YAHOO']);
+
+$ikInsTx = $ikPdo->prepare(
+    'INSERT INTO investment_transactions
+        (family_id, account_id, family_asset_id, transaction_date, broker_type_raw, canonical_behavior_code,
+         quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate, currency, intra_day_seq, row_hash, is_quarantined)
+     VALUES (1, 90, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)'
+);
+$ikInsTx->execute([701, '2016-08-31', 'Övrigt', 'SECURITY_QTY_ADJUST', '530.000000', '0.000000', '0.00', '0.00', '0.00', '1.000000', 'SEK', 1, 'ik1']);
+$ikInKindId = (int) $ikPdo->lastInsertId();
+$ikInsTx->execute([701, '2016-09-02', 'Sälj', 'SELL', '-530.000000', '60.713208', '32178.00', '0.00', '0.00', '1.000000', 'SEK', 1, 'ik2']);
+
+// 10A: AUTO med daily_prices
+$ikEng = new CorporateActionEngine($ikPdo);
+$ikCalcA = $ikEng->recalculateForFamily(1, false);
+$ikSumA = $ikCalcA['account_summaries'][90] ?? [];
+$ikRunA = $ikCalcA['tx_running_state'][$ikInKindId] ?? [];
+$assert(
+    ($ikSumA['deposited_sek'] ?? '') === '32065.00'
+    && ($ikSumA['realized_pnl_sek'] ?? '') === '113.00'
+    && ($ikSumA['cash_balance_sek'] ?? '') === '32178.00'
+    && !empty($ikRunA['is_external_in_kind_deposit'])
+    && ($ikRunA['cost_basis_source'] ?? '') === 'AUTO'
+    && ($ikRunA['effective_cost_basis_sek'] ?? '') === '32065.00',
+    sprintf(
+        'v2.14.0 10A: AUTO daily_prices sets INSATT=32065.00, REALISERAT=113.00, cash=32178.00 (got dep=%s, real=%s, cash=%s, src=%s)',
+        $ikSumA['deposited_sek'] ?? 'null',
+        $ikSumA['realized_pnl_sek'] ?? 'null',
+        $ikSumA['cash_balance_sek'] ?? 'null',
+        $ikRunA['cost_basis_source'] ?? 'null'
+    )
+);
+
+// SnapshotBackfillService TWR neutral på inbokningsdagen 2016-08-31
+(new SnapshotBackfillService($ikPdo))->backfillForFamily(1, '2016-08-30', '2016-09-02', '3M');
+$ikTwr30 = (string) $ikPdo->query("SELECT twr_index FROM investment_performance_snapshots WHERE family_id = 1 AND account_id = 90 AND snapshot_date = '2016-08-30'")->fetchColumn();
+$ikTwr31 = (string) $ikPdo->query("SELECT twr_index FROM investment_performance_snapshots WHERE family_id = 1 AND account_id = 90 AND snapshot_date = '2016-08-31'")->fetchColumn();
+$ikDep31 = (string) $ikPdo->query("SELECT net_deposits_sek FROM investment_performance_snapshots WHERE family_id = 1 AND account_id = 90 AND snapshot_date = '2016-08-31'")->fetchColumn();
+$assert(
+    DecimalMath::compare($ikTwr30, '100.000000', 4) === 0
+    && DecimalMath::compare($ikTwr31, '100.000000', 4) === 0
+    && $ikDep31 === '32065.00',
+    sprintf('v2.14.0 10A: SnapshotBackfillService keeps TWR neutral on in-kind deposit day (twr30=%s, twr31=%s, dep31=%s)', $ikTwr30, $ikTwr31, $ikDep31)
+);
+
+// 10B: AUTO utan daily_prices (±45d säljkursfallback -> 32 178,00 kr, REALISERAT = 0,00 kr)
+$ikPdo->exec('DELETE FROM daily_prices WHERE global_asset_id = 40');
+$ikCalcB = $ikEng->recalculateForFamily(1, false);
+$ikSumB = $ikCalcB['account_summaries'][90] ?? [];
+$assert(
+    ($ikSumB['deposited_sek'] ?? '') === '32178.00'
+    && ($ikSumB['realized_pnl_sek'] ?? '') === '0.00'
+    && ($ikSumB['cash_balance_sek'] ?? '') === '32178.00',
+    sprintf(
+        'v2.14.0 10B: AUTO sell-price fallback without daily_prices sets INSATT=32178.00, REALISERAT=0.00, cash=32178.00 (got dep=%s, real=%s, cash=%s)',
+        $ikSumB['deposited_sek'] ?? 'null',
+        $ikSumB['realized_pnl_sek'] ?? 'null',
+        $ikSumB['cash_balance_sek'] ?? 'null'
+    )
+);
+
+// Återställ daily_prices för 10C
+$ikInsPrice->execute([40, '2016-08-31', '60.500000', 'SEK', 'YAHOO']);
+
+// 10C: MANUAL överskrivning (25 000,00 kr) -> GAV = 47,17, INSATT = 25 000,00, REALISERAT = 7 178,00, cash = 32 178,00
+$ikPdo->prepare('UPDATE investment_transactions SET manual_cost_basis_sek = ? WHERE id = ?')->execute(['25000.00', $ikInKindId]);
+$ikCalcC = $ikEng->recalculateForFamily(1, false);
+$ikSumC = $ikCalcC['account_summaries'][90] ?? [];
+$ikRunC = $ikCalcC['tx_running_state'][$ikInKindId] ?? [];
+$ikDetailC = (new \MinEkonomi\Services\Investments\AssetDetailService($ikPdo))->getAssetDetail(1, 701, 1, 'FAMILY_ADMIN');
+$ikDetailTxC = null;
+foreach ($ikDetailC['transactions'] as $dtRow) {
+    if ((int) $dtRow['id'] === $ikInKindId) {
+        $ikDetailTxC = $dtRow;
+    }
+}
+$ikPdo->exec("CREATE TABLE IF NOT EXISTS bank_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, review_status TEXT NOT NULL DEFAULT 'AUTO', is_internal_transfer INTEGER NOT NULL DEFAULT 0, is_extraordinary INTEGER NOT NULL DEFAULT 0)");
+$ikPdo->exec("CREATE TABLE IF NOT EXISTS transaction_splits (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, bank_transaction_id INTEGER NOT NULL, is_extraordinary INTEGER NOT NULL DEFAULT 0)");
+$ikTxListC = (new \MinEkonomi\Services\Transactions\TransactionService($ikPdo))->listTransactions(1, ['account_id' => 90], 1, 'FAMILY_ADMIN');
+$ikListTxC = null;
+foreach ($ikTxListC['transactions'] as $ltRow) {
+    if ((int) $ltRow['id'] === $ikInKindId) {
+        $ikListTxC = $ltRow;
+    }
+}
+$assert(
+    ($ikSumC['deposited_sek'] ?? '') === '25000.00'
+    && ($ikSumC['realized_pnl_sek'] ?? '') === '7178.00'
+    && ($ikSumC['cash_balance_sek'] ?? '') === '32178.00'
+    && DecimalMath::round((string) ($ikRunC['avg_cost_sek_after'] ?? '0'), 2) === '47.17'
+    && ($ikRunC['cost_basis_source'] ?? '') === 'MANUAL'
+    && is_array($ikDetailTxC) && $ikDetailTxC['can_edit_cost_basis'] === true && $ikDetailTxC['cost_basis_source'] === 'MANUAL'
+    && is_array($ikListTxC) && $ikListTxC['can_edit_cost_basis'] === true && $ikListTxC['effective_cost_basis_sek'] === '25000.00',
+    sprintf(
+        'v2.14.0 10C: MANUAL=25000.00 updates INSATT=25000.00, GAV=47.17, REALISERAT=7178.00, cash=32178.00 & exposes API metadata (got dep=%s, gav=%s, real=%s)',
+        $ikSumC['deposited_sek'] ?? 'null',
+        DecimalMath::round((string) ($ikRunC['avg_cost_sek_after'] ?? '0'), 2),
+        $ikSumC['realized_pnl_sek'] ?? 'null'
+    )
+);
+
+// Återställning till NULL -> tillbaka till AUTO (32 065,00 / 113,00)
+$ikPdo->prepare('UPDATE investment_transactions SET manual_cost_basis_sek = NULL WHERE id = ?')->execute([$ikInKindId]);
+$ikCalcR = $ikEng->recalculateForFamily(1, false);
+$ikSumR = $ikCalcR['account_summaries'][90] ?? [];
+$ikRunR = $ikCalcR['tx_running_state'][$ikInKindId] ?? [];
+$assert(
+    ($ikSumR['deposited_sek'] ?? '') === '32065.00'
+    && ($ikSumR['realized_pnl_sek'] ?? '') === '113.00'
+    && ($ikRunR['cost_basis_source'] ?? '') === 'AUTO',
+    'v2.14.0 10C: Resetting manual_cost_basis_sek to NULL reverts to AUTO (32065.00 / 113.00)'
+);
+
+// 10D: Skydd mot falska träffar
+$byteTx = ['id' => 1, 'account_id' => 90, 'family_asset_id' => 701, 'transaction_date' => '2025-05-19', 'broker_type_raw' => 'Byte', 'canonical_behavior_code' => 'SECURITY_QTY_ADJUST', 'quantity' => '95.000000', 'amount_sek' => '0.00'];
+$ovrPos = ['id' => 2, 'account_id' => 90, 'family_asset_id' => 701, 'transaction_date' => '2016-05-10', 'broker_type_raw' => 'Övrigt', 'canonical_behavior_code' => 'SECURITY_QTY_ADJUST', 'quantity' => '100.000000', 'amount_sek' => '0.00'];
+$ovrNeg = ['id' => 3, 'account_id' => 90, 'family_asset_id' => 701, 'transaction_date' => '2016-05-10', 'broker_type_raw' => 'Övrigt', 'canonical_behavior_code' => 'SECURITY_QTY_ADJUST', 'quantity' => '-100.000000', 'amount_sek' => '0.00'];
+$teckLikvid = ['id' => 4, 'account_id' => 90, 'family_asset_id' => 701, 'transaction_date' => '2016-05-10', 'broker_type_raw' => 'Teckning likvid', 'canonical_behavior_code' => 'SUBSCRIPTION_PAYMENT_CASH', 'quantity' => '0.000000', 'amount_sek' => '-1000.00'];
+$inbokning = ['id' => 5, 'account_id' => 90, 'family_asset_id' => 701, 'transaction_date' => '2016-08-31', 'broker_type_raw' => 'Inbokning', 'canonical_behavior_code' => 'SECURITY_TRANSFER_IN', 'quantity' => '50.000000', 'amount_sek' => '0.00'];
+$assert(
+    CorporateActionEngine::isExternalInKindDeposit($byteTx, [], false) === false
+    && CorporateActionEngine::isExternalInKindDeposit($ovrPos, [$ovrPos, $ovrNeg], false) === false
+    && CorporateActionEngine::isExternalInKindDeposit($ovrPos, [$ovrPos, $teckLikvid], false) === false
+    && CorporateActionEngine::isExternalInKindDeposit($inbokning, [], true) === false
+    && CorporateActionEngine::isExternalInKindDeposit($inbokning, [], false) === true,
+    'v2.14.0 10D: Byte, paired Övrigt (neg/Teckning likvid) & CORPORATE_ACTION_SUB rejected; Inbokning accepted'
+);
+
+// 10E: PriceSyncService::backfillHistoricalWindowForAsset (period1/period2) & statisk API-kontroll
+$winUrls = [];
+$winTs = strtotime('2016-08-31 16:00:00 UTC');
+$winHttp = static function (string $url) use (&$winUrls, $winTs): ?string {
+    $winUrls[] = $url;
+    return json_encode([
+        'chart' => [
+            'result' => [[
+                'meta' => ['currency' => 'SEK'],
+                'timestamp' => [$winTs],
+                'indicators' => ['quote' => [['close' => [60.75]]]],
+            ]],
+        ],
+    ]);
+};
+$ikPdo->exec('DELETE FROM daily_prices WHERE global_asset_id = 40');
+$winCount = (new PriceSyncService($ikPdo, $winHttp))->backfillHistoricalWindowForAsset(40, '2016-08-31', 5, 'ERIC-B.ST', 'SEK', true);
+$epPath = dirname(__DIR__) . '/public/api/investments/transaction-cost-basis.php';
+$epSrc = (string) file_get_contents($epPath);
+$assert(
+    $winCount === 1
+    && count($winUrls) === 1
+    && str_contains($winUrls[0], 'period1=')
+    && str_contains($winUrls[0], 'period2=')
+    && is_file($epPath)
+    && str_contains($epSrc, 'declare(strict_types=1);')
+    && str_contains($epSrc, 'TenantGuard::requireFamilyContext(true)')
+    && str_contains($epSrc, 'canManageAccount')
+    && $findDupNamedParams($epPath) === [],
+    'v2.14.0 10E: PriceSyncService period1/period2 window fetch & transaction-cost-basis.php security/param checks pass'
+);
+
 echo "\nSummary: {$passed} passed, {$failed} failed\n";
 exit($failed > 0 ? 1 : 0);
 
@@ -1126,13 +1310,17 @@ function createInMemoryBackfillDb(): PDO
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         family_id INTEGER NOT NULL,
         account_id INTEGER NOT NULL,
+        import_batch_id INTEGER NULL,
         family_asset_id INTEGER NULL,
         transaction_date TEXT NOT NULL,
+        settlement_date TEXT NULL,
         broker_type_raw TEXT NOT NULL,
         canonical_behavior_code TEXT NOT NULL,
         quantity TEXT NOT NULL DEFAULT '0.000000',
         price_native TEXT NULL,
+        amount_native TEXT NULL,
         amount_sek TEXT NOT NULL DEFAULT '0.00',
+        manual_cost_basis_sek TEXT NULL,
         fee_sek TEXT NOT NULL DEFAULT '0.00',
         tax_sek TEXT NOT NULL DEFAULT '0.00',
         fx_rate TEXT NOT NULL DEFAULT '1.000000',

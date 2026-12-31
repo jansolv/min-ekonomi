@@ -47,6 +47,7 @@ window.MinEkonomiTransactions = (() => {
     extraModal: null, // { tx }
     splitModal: null, // { tx, rows: [{category_id, amount_sek, note, is_extraordinary, extraordinary_note}] }
     ruleModal: null,  // { tx }
+    costBasisModal: null, // { tx, lastEdited: 'total' | 'unit', saving: false }
     lastRecategorizeResult: null,
     container: null,
   };
@@ -529,6 +530,31 @@ window.MinEkonomiTransactions = (() => {
     bindEvents();
   }
 
+  function parseSvDecimalInput(raw) {
+    const clean = String(raw ?? '').trim().replace(/[\u00A0\u202F\s]|kr|SEK/gi, '').replace(',', '.');
+    if (clean === '') return null;
+    if (!/^\d+(?:\.\d+)?$/.test(clean)) return NaN;
+    return Number.parseFloat(clean);
+  }
+
+  function renderInKindCostPill(tx) {
+    if (!tx || !tx.is_external_in_kind_deposit) return '';
+    const isManual = String(tx.cost_basis_source || '').toUpperCase() === 'MANUAL';
+    const effVal = tx.effective_cost_basis_sek !== null && tx.effective_cost_basis_sek !== undefined
+      ? tx.effective_cost_basis_sek
+      : '0';
+    const label = `Anskaffning: ${formatKr(effVal, 0)} · ${isManual ? 'Manuellt' : 'Auto'}`;
+    const pillCls = isManual
+      ? 'border-teal-200 bg-teal-50 text-teal-800'
+      : 'border-slate-200 bg-slate-50 text-slate-700';
+    return `
+      <div class="mt-1 flex flex-wrap items-center gap-1">
+        <span class="inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium tabular-nums ${pillCls}">${esc(label)}</span>
+        ${tx.can_edit_cost_basis ? `<button type="button" data-edit-cost-basis="${tx.id}" title="Justera anskaffningsvärde" class="inline-flex h-5 w-5 items-center justify-center rounded border border-slate-200 bg-white text-[11px] leading-none text-slate-600 hover:border-teal-300 hover:text-teal-800" aria-label="Justera anskaffningsvärde">✎</button>` : ''}
+      </div>
+    `;
+  }
+
   function renderInvestmentTransactionRow(tx) {
     const amtNum = Number.parseFloat(tx.amount_sek || '0');
     const amtCls = amtNum > 0 ? 'text-emerald-700' : (amtNum < 0 ? 'text-slate-900' : 'text-slate-500');
@@ -554,6 +580,7 @@ window.MinEkonomiTransactions = (() => {
             <span class="inline-flex items-center rounded-full border border-teal-200 bg-teal-50 px-2 py-0.5 text-[11px] font-medium text-teal-800">Investering</span>
             <span class="text-xs font-medium text-slate-700">${esc(tx.broker_type_raw || tx.canonical_behavior_code || '—')}</span>
           </div>
+          ${renderInKindCostPill(tx)}
         </td>
         <td class="whitespace-nowrap px-3 py-2.5 text-right text-xs tabular-nums text-slate-700">${qtyStr}</td>
         <td class="whitespace-nowrap px-3 py-2.5 text-right text-xs tabular-nums text-slate-600">${priceStr}</td>
@@ -952,6 +979,68 @@ window.MinEkonomiTransactions = (() => {
               <div class="flex justify-end gap-2 pt-2">
                 <button type="button" data-close-modal="1" class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
                 <button type="submit" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">Spara regel</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    if (state.costBasisModal && state.costBasisModal.tx) {
+      const m = state.costBasisModal;
+      const t = m.tx;
+      const isManual = String(t.cost_basis_source || '').toUpperCase() === 'MANUAL';
+      const qty = Number.parseFloat(String(t.quantity || '0')) || 0;
+      const initTotal = t.effective_cost_basis_sek !== null && t.effective_cost_basis_sek !== undefined
+        ? Number.parseFloat(String(t.effective_cost_basis_sek))
+        : 0;
+      const initUnit = t.effective_unit_cost_sek !== null && t.effective_unit_cost_sek !== undefined
+        ? Number.parseFloat(String(t.effective_unit_cost_sek))
+        : (qty > 0 ? initTotal / qty : 0);
+      const totalValStr = Number.isFinite(initTotal) ? initTotal.toFixed(2).replace('.', ',') : '';
+      const unitValStr = Number.isFinite(initUnit) ? initUnit.toFixed(4).replace(/\.?0+$/, '').replace('.', ',') : '';
+
+      html += `
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
+          <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <h3 class="text-sm font-semibold text-slate-900">Anskaffningsvärde för inbokning</h3>
+                <p class="mt-0.5 text-xs text-slate-500">
+                  ${esc(t.description_clean || 'Värdepapper')} · <span class="tabular-nums">${esc(t.booking_date)}</span>
+                </p>
+              </div>
+              <button type="button" data-close-modal="1" class="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700" aria-label="Stäng">✕</button>
+            </div>
+            <div class="mt-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-600 tabular-nums">
+              <span>Typ: <strong class="text-slate-800">${esc(t.broker_type_raw || '')}</strong></span>
+              <span>·</span>
+              <span>Antal: <strong class="text-slate-800">${formatQtySv(t.quantity)} st</strong></span>
+              <span>·</span>
+              <span>Källa: <strong class="${isManual ? 'text-teal-700' : 'text-slate-800'}">${isManual ? 'Manuellt' : 'Auto'}</strong></span>
+            </div>
+            <form id="tx-cb-form" class="mt-4 space-y-3">
+              <div>
+                <label for="tx-cb-total-input" class="block text-xs font-medium text-slate-700">Totalt anskaffningsvärde (SEK)</label>
+                <input id="tx-cb-total-input" type="text" inputmode="decimal" value="${esc(totalValStr)}" placeholder="t.ex. 25 000,00"
+                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-teal-600 focus:outline-none">
+              </div>
+              <div>
+                <label for="tx-cb-unit-input" class="block text-xs font-medium text-slate-700">GAV per aktie (SEK)</label>
+                <input id="tx-cb-unit-input" type="text" inputmode="decimal" value="${esc(unitValStr)}" placeholder="t.ex. 47,17"
+                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums focus:border-teal-600 focus:outline-none">
+              </div>
+              <p class="text-[11px] leading-relaxed text-slate-500">
+                Påverkar endast GAV, Realiserat och kapitalmatrisens <strong>Insatt</strong> — importerat <code>amount_sek</code> och kontosaldo förblir helt oförändrade.
+              </p>
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
+                <div>
+                  ${isManual ? `<button type="button" id="tx-cb-reset-btn" ${m.saving ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Återställ till Auto</button>` : ''}
+                </div>
+                <div class="flex gap-2">
+                  <button type="button" data-close-modal="1" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
+                  <button type="submit" id="tx-cb-save-btn" ${m.saving ? 'disabled' : ''} class="rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">${m.saving ? 'Sparar…' : 'Spara'}</button>
+                </div>
               </div>
             </form>
           </div>
@@ -1453,11 +1542,96 @@ window.MinEkonomiTransactions = (() => {
       }
     });
 
+    c.querySelectorAll('[data-edit-cost-basis]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const tx = findTx(btn.getAttribute('data-edit-cost-basis'));
+        if (!tx) return;
+        state.costBasisModal = { tx, lastEdited: 'total', saving: false };
+        render();
+        document.getElementById('tx-cb-total-input')?.focus();
+      });
+    });
+
+    const txCbTotalInp = document.getElementById('tx-cb-total-input');
+    const txCbUnitInp = document.getElementById('tx-cb-unit-input');
+    if (txCbTotalInp && txCbUnitInp && state.costBasisModal?.tx) {
+      const cbQty = Number.parseFloat(String(state.costBasisModal.tx.quantity || '0')) || 0;
+      txCbTotalInp.addEventListener('input', () => {
+        if (!state.costBasisModal) return;
+        state.costBasisModal.lastEdited = 'total';
+        const v = parseSvDecimalInput(txCbTotalInp.value);
+        if (v !== null && Number.isFinite(v) && cbQty > 0) {
+          txCbUnitInp.value = (v / cbQty).toFixed(4).replace(/\.?0+$/, '').replace('.', ',');
+        }
+      });
+      txCbUnitInp.addEventListener('input', () => {
+        if (!state.costBasisModal) return;
+        state.costBasisModal.lastEdited = 'unit';
+        const v = parseSvDecimalInput(txCbUnitInp.value);
+        if (v !== null && Number.isFinite(v) && cbQty > 0) {
+          txCbTotalInp.value = (v * cbQty).toFixed(2).replace('.', ',');
+        }
+      });
+    }
+
+    document.getElementById('tx-cb-reset-btn')?.addEventListener('click', async () => {
+      const m = state.costBasisModal;
+      if (!m?.tx || m.saving) return;
+      m.saving = true;
+      render();
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/investments/transaction-cost-basis.php', {
+          method: 'PATCH',
+          body: { transaction_id: Number(m.tx.id), manual_cost_basis_sek: null },
+        });
+        state.costBasisModal = null;
+        window.MinEkonomiApp.toast('Anskaffningsvärdet återställdes till Auto.', 'success');
+        await loadData();
+      } catch (err) {
+        if (state.costBasisModal) state.costBasisModal.saving = false;
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte återställa anskaffningsvärdet.', 'error');
+        render();
+      }
+    });
+
+    document.getElementById('tx-cb-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const m = state.costBasisModal;
+      if (!m?.tx || m.saving) return;
+      const totalRaw = String(document.getElementById('tx-cb-total-input')?.value || '').trim();
+      const unitRaw = String(document.getElementById('tx-cb-unit-input')?.value || '').trim();
+      const payload = { transaction_id: Number(m.tx.id) };
+      if (totalRaw === '' && unitRaw === '') {
+        payload.manual_cost_basis_sek = null;
+      } else if (m.lastEdited === 'unit' && unitRaw !== '') {
+        payload.unit_cost_sek = unitRaw;
+      } else {
+        payload.manual_cost_basis_sek = totalRaw;
+      }
+      m.saving = true;
+      render();
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/investments/transaction-cost-basis.php', {
+          method: 'PATCH',
+          body: payload,
+        });
+        state.costBasisModal = null;
+        window.MinEkonomiApp.toast('Anskaffningsvärdet uppdaterades.', 'success');
+        await loadData();
+      } catch (err) {
+        if (state.costBasisModal) state.costBasisModal.saving = false;
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara anskaffningsvärdet.', 'error');
+        render();
+      }
+    });
+
     c.querySelectorAll('[data-close-modal]').forEach((btn) => {
       btn.addEventListener('click', () => {
         state.extraModal = null;
         state.splitModal = null;
         state.ruleModal = null;
+        state.costBasisModal = null;
         render();
       });
     });

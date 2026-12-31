@@ -810,7 +810,7 @@ $assert(count($annaInvOnly['holdings']) === 0, 'PortfolioOverviewService(only) d
 $assertThrowsCode(static fn () => $poSvc->getOverview(1, (int) $bjornPensionSec['id'], false, 'ACTIVE', 1, 'include'), 403, 'PortfolioOverviewService nekar explicit privat account_id (403)');
 $assertThrowsCode(static fn () => $adSvc->getAssetDetail(1, 2, 1), 403, 'AssetDetailService nekar privat-pensions-unik aktie för Anna (403)');
 
-$annaTx = $txSvc->listTransactions(1, [], 1, 50, 1);
+$annaTx = $txSvc->listTransactions(1, ['page' => 1, 'per_page' => 50], 1, 'FAMILY_ADMIN');
 $annaTxDescs = array_map(static fn (array $t): string => (string) ($t['description_clean'] ?? ''), $annaTx['transactions']);
 $assert(!in_array('Hemlig pensionsinsättning', $annaTxDescs, true), 'TransactionService döljer Björns privata pensionstransaktion för Anna');
 

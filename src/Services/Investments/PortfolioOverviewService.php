@@ -1127,9 +1127,9 @@ final class PortfolioOverviewService
      *
      * @return array<string, mixed>
      */
-    public function getAssetDetail(int $familyId, int $assetId, ?int $userId = null): array
+    public function getAssetDetail(int $familyId, int $assetId, ?int $userId = null, ?string $userRole = null): array
     {
-        return (new AssetDetailService($this->pdo))->getAssetDetail($familyId, $assetId, $userId);
+        return (new AssetDetailService($this->pdo))->getAssetDetail($familyId, $assetId, $userId, $userRole);
     }
 
     /**
@@ -2764,6 +2764,14 @@ final class PortfolioOverviewService
                 $asset = $assets[$rid] ?? null;
                 $status = strtoupper((string) ($asset['status'] ?? 'ACTIVE'));
                 if ($status === 'DELISTED_FROZEN' || $status === 'INDIRECT_HOLDING') {
+                    continue;
+                }
+                if (array_key_exists('manual_cost_basis_sek', $ev) && $ev['manual_cost_basis_sek'] !== null) {
+                    $sum = DecimalMath::add($sum, (string) $ev['manual_cost_basis_sek'], 2);
+                    continue;
+                }
+                if (!empty($ev['is_in_kind_deposit']) && isset($ev['in_kind_value_sek']) && $ev['in_kind_value_sek'] !== null) {
+                    $sum = DecimalMath::add($sum, (string) $ev['in_kind_value_sek'], 2);
                     continue;
                 }
                 $qtyDelta = (string) ($ev['qty_delta'] ?? '0.000000');

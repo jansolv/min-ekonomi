@@ -750,6 +750,7 @@ CREATE TABLE IF NOT EXISTS `investment_transactions` (
     `price_native` DECIMAL(18,6) NULL,
     `amount_native` DECIMAL(16,2) NULL,
     `amount_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
+    `manual_cost_basis_sek` DECIMAL(16,2) NULL DEFAULT NULL COMMENT 'Valfritt manuellt anskaffningsvärde i SEK för externa värdepappersinbokningar',
     `fee_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
     `tax_sek` DECIMAL(16,2) NOT NULL DEFAULT 0.00,
     `fx_rate` DECIMAL(18,6) NOT NULL DEFAULT 1.000000,

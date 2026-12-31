@@ -10,6 +10,7 @@ use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\Accounts\AccountVisibilityService;
+use MinEkonomi\Services\Investments\CorporateActionEngine;
 use PDO;
 use RuntimeException;
 
@@ -49,7 +50,7 @@ final class TransactionService
      * @param array<string, mixed> $filters
      * @return array<string, mixed>
      */
-    public function listTransactions(int $familyId, array $filters = [], ?int $userId = null): array
+    public function listTransactions(int $familyId, array $filters = [], ?int $userId = null, ?string $userRole = null): array
     {
         $visibility = new AccountVisibilityService($this->pdo);
         $visibleAccountIds = $visibility->getVisibleAccountIds($familyId, $userId, 'include', true);
@@ -156,6 +157,8 @@ final class TransactionService
                     'institution'           => (string) $accRow['institution'],
                 ];
                 if (in_array(strtoupper($selectedAccount['account_category']), ['INVESTMENT', 'PENSION'], true)) {
+                    $canManageSelected = ($userId !== null && $userRole !== null)
+                        && $visibility->canManageAccount($familyId, $userId, $userRole, (int) $selectedAccount['id']);
                     return $this->listInvestmentTransactionsForAccount(
                         $familyId,
                         $selectedAccount,
@@ -169,7 +172,8 @@ final class TransactionService
                         $maxAmount,
                         $absAmount,
                         $rawSortBy,
-                        $sortDir
+                        $sortDir,
+                        $canManageSelected
                     );
                 }
             }
@@ -394,7 +398,8 @@ final class TransactionService
         ?string $maxAmount = null,
         bool $absAmount = false,
         string $rawSortBy = 'date',
-        string $sortDir = 'desc'
+        string $sortDir = 'desc',
+        bool $canManageAccount = false
     ): array {
         $sqlDir = $sortDir === 'asc' ? 'ASC' : 'DESC';
         $invSortMap = [
@@ -455,10 +460,13 @@ final class TransactionService
         $countStmt->execute($params);
         $total = (int) $countStmt->fetchColumn();
 
+        $hasManualCb = CorporateActionEngine::hasColumn($this->pdo, 'investment_transactions', 'manual_cost_basis_sek');
+        $manualCbCol = $hasManualCb ? 'it.manual_cost_basis_sek' : 'NULL AS manual_cost_basis_sek';
+
         $sql = "SELECT it.id, it.account_id, it.import_batch_id, it.family_asset_id,
                        it.transaction_date, it.settlement_date, it.broker_type_raw,
                        it.canonical_behavior_code, it.quantity, it.price_native,
-                       it.amount_native, it.amount_sek, it.fee_sek, it.tax_sek,
+                       it.amount_native, it.amount_sek, {$manualCbCol}, it.fee_sek, it.tax_sek,
                        it.fx_rate, it.currency,
                        fa.name AS asset_name, fa.isin AS asset_isin
                 FROM investment_transactions it
@@ -471,7 +479,31 @@ final class TransactionService
         $stmt->execute($params);
         $rows = $stmt->fetchAll();
 
-        $items = array_map(static function (array $r) use ($account): array {
+        $needsInKindMeta = false;
+        foreach ($rows as $rCheck) {
+            if (
+                $rCheck['family_asset_id'] !== null
+                && DecimalMath::compare((string) ($rCheck['quantity'] ?? '0'), CorporateActionEngine::DUST_THRESHOLD, 6) > 0
+                && DecimalMath::compare(DecimalMath::abs((string) ($rCheck['amount_sek'] ?? '0'), 2), '0', 2) === 0
+            ) {
+                $needsInKindMeta = true;
+                break;
+            }
+        }
+        $txRunState = [];
+        if ($needsInKindMeta) {
+            $calc = (new CorporateActionEngine($this->pdo))->recalculateForFamily($familyId, false);
+            $txRunState = is_array($calc['tx_running_state'] ?? null) ? $calc['tx_running_state'] : [];
+        }
+
+        $items = array_map(static function (array $r) use ($account, $txRunState, $canManageAccount): array {
+            $txId = (int) $r['id'];
+            $run = $txRunState[$txId] ?? [];
+            $isInKind = !empty($run['is_external_in_kind_deposit']);
+            $manualCb = isset($run['manual_cost_basis_sek']) && $run['manual_cost_basis_sek'] !== null
+                ? (string) $run['manual_cost_basis_sek']
+                : ($r['manual_cost_basis_sek'] !== null ? DecimalMath::normalize((string) $r['manual_cost_basis_sek'], 2) : null);
+
             $assetName = $r['asset_name'] !== null && trim((string) $r['asset_name']) !== ''
                 ? (string) $r['asset_name']
                 : null;
@@ -479,28 +511,34 @@ final class TransactionService
             $desc = $assetName !== null ? $assetName : $brokerType;
 
             return [
-                'id'                      => (int) $r['id'],
-                'is_investment'           => true,
-                'read_only'               => true,
-                'account_id'              => (int) $r['account_id'],
-                'account_display_name'    => (string) $account['display_name'],
-                'account_number_masked'   => $account['account_number_masked'],
-                'account_category'        => (string) ($account['account_category'] ?? 'INVESTMENT'),
-                'import_batch_id'         => $r['import_batch_id'] !== null ? (int) $r['import_batch_id'] : null,
-                'family_asset_id'         => $r['family_asset_id'] !== null ? (int) $r['family_asset_id'] : null,
-                'instrument_name'         => $assetName,
-                'asset_isin'              => $r['asset_isin'] !== null ? (string) $r['asset_isin'] : null,
-                'booking_date'            => (string) $r['transaction_date'],
-                'value_date'              => $r['settlement_date'] !== null ? (string) $r['settlement_date'] : null,
-                'description_clean'       => $desc,
-                'broker_type_raw'         => $brokerType,
-                'canonical_behavior_code' => (string) $r['canonical_behavior_code'],
-                'quantity'                => DecimalMath::normalize((string) ($r['quantity'] ?? '0'), 6),
-                'price_native'            => $r['price_native'] !== null ? DecimalMath::normalize((string) $r['price_native'], 2) : null,
-                'currency'                => (string) ($r['currency'] ?? 'SEK'),
-                'amount_sek'              => DecimalMath::normalize((string) ($r['amount_sek'] ?? '0'), 2),
-                'fee_sek'                 => DecimalMath::normalize((string) ($r['fee_sek'] ?? '0'), 2),
-                'tax_sek'                 => DecimalMath::normalize((string) ($r['tax_sek'] ?? '0'), 2),
+                'id'                          => $txId,
+                'is_investment'               => true,
+                'read_only'                   => true,
+                'account_id'                  => (int) $r['account_id'],
+                'account_display_name'        => (string) $account['display_name'],
+                'account_number_masked'       => $account['account_number_masked'],
+                'account_category'            => (string) ($account['account_category'] ?? 'INVESTMENT'),
+                'import_batch_id'             => $r['import_batch_id'] !== null ? (int) $r['import_batch_id'] : null,
+                'family_asset_id'             => $r['family_asset_id'] !== null ? (int) $r['family_asset_id'] : null,
+                'instrument_name'             => $assetName,
+                'asset_isin'                  => $r['asset_isin'] !== null ? (string) $r['asset_isin'] : null,
+                'booking_date'                => (string) $r['transaction_date'],
+                'value_date'                  => $r['settlement_date'] !== null ? (string) $r['settlement_date'] : null,
+                'description_clean'           => $desc,
+                'broker_type_raw'             => $brokerType,
+                'canonical_behavior_code'     => (string) $r['canonical_behavior_code'],
+                'quantity'                    => DecimalMath::normalize((string) ($r['quantity'] ?? '0'), 6),
+                'price_native'                => $r['price_native'] !== null ? DecimalMath::normalize((string) $r['price_native'], 2) : null,
+                'currency'                    => (string) ($r['currency'] ?? 'SEK'),
+                'amount_sek'                  => DecimalMath::normalize((string) ($r['amount_sek'] ?? '0'), 2),
+                'fee_sek'                     => DecimalMath::normalize((string) ($r['fee_sek'] ?? '0'), 2),
+                'tax_sek'                     => DecimalMath::normalize((string) ($r['tax_sek'] ?? '0'), 2),
+                'is_external_in_kind_deposit' => $isInKind,
+                'can_edit_cost_basis'         => $isInKind && $canManageAccount,
+                'manual_cost_basis_sek'       => $manualCb,
+                'effective_cost_basis_sek'    => $isInKind ? ($run['effective_cost_basis_sek'] ?? null) : null,
+                'effective_unit_cost_sek'     => $isInKind ? ($run['effective_unit_cost_sek'] ?? null) : null,
+                'cost_basis_source'           => $isInKind ? ($run['cost_basis_source'] ?? null) : null,
             ];
         }, $rows);
 

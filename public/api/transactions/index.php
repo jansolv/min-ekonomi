@@ -20,7 +20,7 @@ if ($method === 'GET') {
 
     $service = new TransactionService();
     try {
-        $result = $service->listTransactions($familyId, $_GET, $ctx->userId);
+        $result = $service->listTransactions($familyId, $_GET, $ctx->userId, $ctx->actorRole());
     } catch (RuntimeException $e) {
         $status = $e->getCode() === 403 ? 403 : 404;
         Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'TRANSACTION_ERROR');

@@ -198,6 +198,293 @@ final class CorporateActionEngine
         return preg_match('/(v[aä]rdepappersins[aä]ttn|v[aä]rdepappersuttag|aktieins[aä]ttn|aktieuttag|fondins[aä]ttn|fonduttag|utskiftning|flytt\s+fr[aå]n\s+annat\s+pensionsbolag|flytt|[oö]verf[oö]r|inbokning|utbokning|transfer)/iu', $rawTypeLower) === 1;
     }
 
+    /**
+     * Avgör deterministiskt om en transaktion är en extern värdepappersinsättning (in-kind deposit)
+     * som ska få ett anskaffningsvärde (GAV) och redovisas som INSATT utan att påverka kontosaldot.
+     *
+     * @param array<string, mixed> $tx
+     * @param list<array<string, mixed>> $sameDayAccountTxs Övriga transaktioner på samma (account_id, transaction_date)
+     */
+    public static function isExternalInKindDeposit(array $tx, array $sameDayAccountTxs = [], bool $isSubAsset = false): bool
+    {
+        if ($isSubAsset) {
+            return false;
+        }
+        $assetId = $tx['family_asset_id'] ?? null;
+        if ($assetId === null || (int) $assetId <= 0) {
+            return false;
+        }
+
+        $qty = DecimalMath::normalize((string) ($tx['quantity'] ?? '0'), 6);
+        if (DecimalMath::compare($qty, self::DUST_THRESHOLD, 6) <= 0) {
+            return false;
+        }
+
+        $absAmt = DecimalMath::abs(DecimalMath::normalize((string) ($tx['amount_sek'] ?? '0'), 2), 2);
+        if (DecimalMath::compare($absAmt, '0', 2) !== 0) {
+            return false;
+        }
+
+        $code = strtoupper(trim((string) ($tx['canonical_behavior_code'] ?? '')));
+        $rawTypeLower = mb_strtolower(trim((string) ($tx['broker_type_raw'] ?? '')), 'UTF-8');
+
+        // Explicit exkludering av bolagshändelser, köp/sälj, interna flyttar och utdelningar
+        $excludedCodes = [
+            'SPLIT', 'SPLIT_ISIN_CHANGE', 'REVERSE_SPLIT', 'NAME_OR_ISIN_CHANGE', 'MERGER',
+            'SPINOFF', 'STOCK_DIVIDEND_IN_KIND', 'RIGHTS_ALLOTMENT', 'SUBSCRIPTION',
+            'SUBSCRIPTION_DELIVERY_IN', 'RIGHTS_ISSUE', 'RIGHTS_EXERCISE_OUT',
+            'SECURITY_CONVERSION', 'SUBSCRIPTION_PAYMENT_CASH', 'COST_ADJUST_ONLY',
+            'INTERNAL_TRANSFER', 'BUY', 'TRADE_BUY', 'SELL', 'TRADE_SELL',
+            'DIVIDEND', 'INCOME_CASH', 'IGNORE_INFO_ROW',
+        ];
+        if (in_array($code, $excludedCodes, true)) {
+            return false;
+        }
+
+        if (preg_match('/(byte|split|omvandl|inl[oö]sen|nyemission|emission|teckn|tilldeln|fusion|avknopp|sakutdeln|utdeln)/iu', $rawTypeLower) === 1) {
+            return false;
+        }
+
+        // Tydliga externa värdepappersinsättningar (Inbokning, Värdepappersinsättning, Flytt, etc.)
+        if (in_array($code, ['SECURITY_TRANSFER', 'SECURITY_TRANSFER_IN'], true)) {
+            return true;
+        }
+        if ($code === 'SECURITY_QTY_ADJUST' && self::isExternalSecurityTransferEvent($code, $rawTypeLower, $absAmt)) {
+            return true;
+        }
+
+        // Fristående historisk positiv "Övrigt"-rad utan motpost på samma (konto, datum)
+        if ($code === 'SECURITY_QTY_ADJUST' && preg_match('/^([oö]vrigt|[oö]vrig\s+transaktion|other|diverse|misc)$/iu', $rawTypeLower) === 1) {
+            $selfId = isset($tx['id']) ? (int) $tx['id'] : 0;
+            $selfAccountId = isset($tx['account_id']) ? (int) $tx['account_id'] : 0;
+            $selfDate = (string) ($tx['transaction_date'] ?? '');
+
+            foreach ($sameDayAccountTxs as $other) {
+                $otherId = isset($other['id']) ? (int) $other['id'] : 0;
+                if ($selfId > 0 && $otherId === $selfId) {
+                    continue;
+                }
+                if ($selfAccountId > 0 && isset($other['account_id']) && (int) $other['account_id'] !== $selfAccountId) {
+                    continue;
+                }
+                if ($selfDate !== '' && isset($other['transaction_date']) && (string) $other['transaction_date'] !== $selfDate) {
+                    continue;
+                }
+
+                $otherCode = strtoupper(trim((string) ($other['canonical_behavior_code'] ?? '')));
+                $otherRawLower = mb_strtolower(trim((string) ($other['broker_type_raw'] ?? '')), 'UTF-8');
+                $otherQty = DecimalMath::normalize((string) ($other['quantity'] ?? '0'), 6);
+
+                if (
+                    in_array($otherCode, ['SUBSCRIPTION_PAYMENT_CASH', 'SUBSCRIPTION', 'RIGHTS_ISSUE', 'RIGHTS_ALLOTMENT'], true)
+                    || preg_match('/(teckning\s+r[aä]tter|teckning\s+likvid|nyemission|byte)/iu', $otherRawLower) === 1
+                ) {
+                    return false;
+                }
+
+                if (DecimalMath::compare($otherQty, '0', 6) < 0) {
+                    if (
+                        in_array($otherCode, ['SECURITY_QTY_ADJUST', 'RIGHTS_EXERCISE_OUT', 'SECURITY_CONVERSION', 'SPLIT', 'NAME_OR_ISIN_CHANGE', 'MERGER'], true)
+                        || preg_match('/([oö]vrigt|byte|teckn|emission|omvandl)/iu', $otherRawLower) === 1
+                    ) {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Löser anskaffningsvärde (SEK) för en extern värdepappersinsättning enligt prioritetsordningen:
+     *   1) Manuellt anskaffningsvärde (manual_cost_basis_sek >= 0) -> source = 'MANUAL'
+     *   2) Automatisk marknadsvärdering (daily_prices <= d inom 7 dgr / >= d inom 5 dgr × FX) -> source = 'AUTO'
+     *   3) Deterministisk fallback: närmaste BUY/SELL-transaktionskurs i SEK inom ±45 dagar -> source = 'AUTO'
+     *   4) Sekundär fallback: price_native på själva transaktionen × FX -> source = 'AUTO'
+     *
+     * @param array<string, mixed> $tx
+     * @param array<int, array<string, mixed>> $assets
+     * @param array<int, list<array{price_date: string, close_price: string, currency: string}>> $pricesByGlobal
+     * @param array<string, list<array{rate_date: string, rate: string}>> $fxByCurrency
+     * @param array<int, list<array{date: string, unit_sek: string}>> $tradePointsByRoot
+     * @param array<int, list<array{split_date: string, ratio: string}>> $preSplitEventsByGlobal
+     * @return array{value_sek: string, unit_sek: string, source: string}
+     */
+    public static function resolveExternalInKindValuation(
+        array $tx,
+        int $rootAssetId,
+        array $assets,
+        array $pricesByGlobal,
+        array $fxByCurrency,
+        array $tradePointsByRoot = [],
+        array $preSplitEventsByGlobal = []
+    ): array {
+        $absQty = DecimalMath::abs(DecimalMath::normalize((string) ($tx['quantity'] ?? '0'), 6), 6);
+
+        // Prioritet 1: Manuellt angivet anskaffningsvärde (0.00 är giltig manuell överskrivning)
+        if (array_key_exists('manual_cost_basis_sek', $tx) && $tx['manual_cost_basis_sek'] !== null && trim((string) $tx['manual_cost_basis_sek']) !== '') {
+            $manualVal = DecimalMath::normalize((string) $tx['manual_cost_basis_sek'], 2);
+            if (DecimalMath::compare($manualVal, '0', 2) >= 0) {
+                $unitSek = DecimalMath::compare($absQty, self::DUST_THRESHOLD, 6) > 0
+                    ? DecimalMath::div($manualVal, $absQty, 6)
+                    : '0.000000';
+                return [
+                    'value_sek' => $manualVal,
+                    'unit_sek'  => $unitSek,
+                    'source'    => 'MANUAL',
+                ];
+            }
+        }
+
+        // Prioritet 2: Automatisk marknadsvärdering
+        $txDate = (string) ($tx['transaction_date'] ?? '');
+        $txTs = $txDate !== '' ? (strtotime($txDate . ' 12:00:00 UTC') ?: 0) : 0;
+        $asset = $assets[$rootAssetId] ?? null;
+        $gid = (is_array($asset) && $asset['global_asset_id'] !== null) ? (int) $asset['global_asset_id'] : 0;
+        $assetCcy = strtoupper(trim((string) ($asset['currency'] ?? ($tx['currency'] ?? 'SEK')))) ?: 'SEK';
+        $txFxRate = DecimalMath::normalize((string) ($tx['fx_rate'] ?? '1.000000'), 6);
+
+        $resolveFx = static function (string $ccy) use ($fxByCurrency, $txDate, $txTs, $txFxRate): string {
+            $ccyUp = strtoupper(trim($ccy)) ?: 'SEK';
+            if ($ccyUp === 'SEK') {
+                return '1.000000';
+            }
+            $series = $fxByCurrency[$ccyUp] ?? [];
+            if ($series !== [] && $txTs > 0) {
+                $bestBefore7 = null;
+                $bestBeforeAny = null;
+                $bestAfter5 = null;
+                foreach ($series as $row) {
+                    $rate = (string) ($row['rate'] ?? '0');
+                    if (DecimalMath::compare($rate, '0', 6) <= 0) {
+                        continue;
+                    }
+                    $rDate = (string) ($row['rate_date'] ?? '');
+                    $rTs = strtotime($rDate . ' 12:00:00 UTC') ?: 0;
+                    if ($rDate <= $txDate) {
+                        $bestBeforeAny = $rate;
+                        if (($txTs - $rTs) <= 7 * 86400) {
+                            $bestBefore7 = $rate;
+                        }
+                    } elseif ($bestAfter5 === null && ($rTs - $txTs) <= 5 * 86400) {
+                        $bestAfter5 = $rate;
+                    }
+                }
+                if ($bestBefore7 !== null) {
+                    return $bestBefore7;
+                }
+                if ($bestAfter5 !== null) {
+                    return $bestAfter5;
+                }
+                if ($bestBeforeAny !== null) {
+                    return $bestBeforeAny;
+                }
+                if (DecimalMath::compare((string) ($series[0]['rate'] ?? '0'), '0', 6) > 0) {
+                    return (string) $series[0]['rate'];
+                }
+            }
+            if (DecimalMath::compare($txFxRate, '0', 6) > 0 && DecimalMath::compare($txFxRate, '1.000000', 6) !== 0) {
+                return $txFxRate;
+            }
+            return '1.000000';
+        };
+
+        $getSplitMult = static function (?int $globalId, string $dt) use ($preSplitEventsByGlobal): string {
+            if ($globalId === null || $globalId <= 0 || $dt === '' || empty($preSplitEventsByGlobal[$globalId])) {
+                return '1.000000';
+            }
+            $mult = '1.000000';
+            foreach ($preSplitEventsByGlobal[$globalId] as $ev) {
+                if ($dt < $ev['split_date']) {
+                    $mult = DecimalMath::mul($mult, $ev['ratio'], 6);
+                }
+            }
+            return $mult;
+        };
+
+        $unitSek = null;
+
+        // 2a) daily_prices + fx_rates (price_date <= d inom 7 dgr, annars >= d inom 5 dgr)
+        if ($gid > 0 && !empty($pricesByGlobal[$gid]) && $txTs > 0) {
+            $bestBefore = null;
+            $bestAfter = null;
+            foreach ($pricesByGlobal[$gid] as $pr) {
+                $cp = (string) ($pr['close_price'] ?? '0');
+                if (DecimalMath::compare($cp, '0', 6) <= 0) {
+                    continue;
+                }
+                $pDate = (string) ($pr['price_date'] ?? '');
+                $pTs = strtotime($pDate . ' 12:00:00 UTC') ?: 0;
+                if ($pDate <= $txDate) {
+                    if (($txTs - $pTs) <= 7 * 86400) {
+                        $bestBefore = $pr;
+                    }
+                } elseif ($bestAfter === null && ($pTs - $txTs) <= 5 * 86400) {
+                    $bestAfter = $pr;
+                }
+            }
+            $chosen = $bestBefore ?? $bestAfter;
+            if ($chosen !== null) {
+                $pCcy = strtoupper(trim((string) ($chosen['currency'] ?? $assetCcy))) ?: $assetCcy;
+                $fx = $resolveFx($pCcy);
+                $splitMult = $getSplitMult($gid, $txDate);
+                $unitSek = DecimalMath::mul(DecimalMath::mul((string) $chosen['close_price'], $fx, 8), $splitMult, 8);
+            }
+        }
+
+        // 2b) Deterministisk ±45-dagars transaktionsfallback (vid lika avstånd föredra efterföljande)
+        if ($unitSek === null && !empty($tradePointsByRoot[$rootAssetId]) && $txTs > 0) {
+            $bestDiff = PHP_INT_MAX;
+            $bestIsAfter = false;
+            $bestUnit = null;
+            foreach ($tradePointsByRoot[$rootAssetId] as $tp) {
+                $tpDate = (string) ($tp['date'] ?? '');
+                $tpUnit = (string) ($tp['unit_sek'] ?? '0');
+                if ($tpDate === '' || DecimalMath::compare($tpUnit, '0', 8) <= 0) {
+                    continue;
+                }
+                $tpTs = strtotime($tpDate . ' 12:00:00 UTC') ?: 0;
+                $diffDays = (int) round(abs($tpTs - $txTs) / 86400);
+                if ($diffDays > 45) {
+                    continue;
+                }
+                $isAfter = $tpDate >= $txDate;
+                if (
+                    $diffDays < $bestDiff
+                    || ($diffDays === $bestDiff && $isAfter && !$bestIsAfter)
+                ) {
+                    $bestDiff = $diffDays;
+                    $bestIsAfter = $isAfter;
+                    $bestUnit = $tpUnit;
+                }
+            }
+            if ($bestUnit !== null) {
+                $unitSek = $bestUnit;
+            }
+        }
+
+        // 2c) Sekundär fallback: price_native på själva transaktionen × FX
+        if ($unitSek === null) {
+            $priceNative = $tx['price_native'] !== null ? DecimalMath::normalize((string) $tx['price_native'], 6) : '0.000000';
+            if (DecimalMath::compare($priceNative, '0', 6) > 0) {
+                $unitSek = DecimalMath::mul($priceNative, $resolveFx($assetCcy), 8);
+            }
+        }
+
+        $valueSek = ($unitSek !== null && DecimalMath::compare($unitSek, '0', 8) > 0 && DecimalMath::compare($absQty, self::DUST_THRESHOLD, 6) > 0)
+            ? DecimalMath::mul($absQty, $unitSek, 2)
+            : '0.00';
+
+        return [
+            'value_sek' => $valueSek,
+            'unit_sek'  => DecimalMath::normalize($unitSek ?? '0', 6),
+            'source'    => 'AUTO',
+        ];
+    }
+
     public static function isCorporateActionSubName(?string $name): bool
     {
         if ($name === null || trim($name) === '') {
@@ -384,9 +671,94 @@ final class CorporateActionEngine
 
         $transactions = $this->loadChronologicalTransactions($familyId);
 
+        // Förgruppera transaktioner per (konto, datum) samt bygg 8-dec transaktionsprispunkter för ±45d in-kind fallback
+        $sameDayTxsByAccDate = [];
+        $tradePointsByRoot = [];
+        foreach ($transactions as $preTx) {
+            $preAid = (int) $preTx['account_id'];
+            $preDate = (string) ($preTx['transaction_date'] ?? '');
+            $sameDayTxsByAccDate[$preAid . '|' . $preDate][] = $preTx;
+
+            $preCode = strtoupper(trim((string) ($preTx['canonical_behavior_code'] ?? '')));
+            if (!in_array($preCode, ['BUY', 'TRADE_BUY', 'SELL', 'TRADE_SELL'], true)) {
+                continue;
+            }
+            $preRawAssetId = $preTx['family_asset_id'] !== null ? (int) $preTx['family_asset_id'] : null;
+            if ($preRawAssetId === null || $preRawAssetId <= 0) {
+                continue;
+            }
+            $preRootId = $rootMap[$preRawAssetId] ?? $preRawAssetId;
+            $preMeta = $assets[$preRawAssetId] ?? null;
+            $preType = strtoupper((string) ($preMeta['asset_type'] ?? ''));
+            $preName = (string) ($preMeta['name'] ?? '');
+            $preIsin = (string) ($preMeta['isin'] ?? '');
+            $preIsSub = ($preType === 'CORPORATE_ACTION_SUB')
+                || ($preRawAssetId !== $preRootId && (
+                    self::isCorporateActionSubName($preName)
+                    || self::isCorporateActionSubName((string) ($preTx['broker_type_raw'] ?? ''))
+                    || self::isCorporateActionSubIsin($preIsin)
+                ));
+            if ($preIsSub) {
+                continue;
+            }
+            $preAbsQty = DecimalMath::abs(DecimalMath::normalize((string) ($preTx['quantity'] ?? '0'), 6), 6);
+            $preAbsAmt = DecimalMath::abs(DecimalMath::normalize((string) ($preTx['amount_sek'] ?? '0'), 2), 2);
+            if (DecimalMath::compare($preAbsQty, self::DUST_THRESHOLD, 6) > 0 && DecimalMath::compare($preAbsAmt, '0', 2) > 0) {
+                $tradePointsByRoot[$preRootId][] = [
+                    'date'     => $preDate,
+                    'unit_sek' => DecimalMath::div($preAbsAmt, $preAbsQty, 8),
+                ];
+            }
+        }
+
+        // Ladda historiska daily_prices/fx_rates i batch ENDAST om det finns automatiskt värderade in-kind-insättningar
+        $inKindGlobalIds = [];
+        $inKindMaxDate = '';
+        $hasAutoInKind = false;
+        foreach ($transactions as $preTx) {
+            $preRawAssetId = $preTx['family_asset_id'] !== null ? (int) $preTx['family_asset_id'] : null;
+            $preRootId = ($preRawAssetId !== null && isset($rootMap[$preRawAssetId])) ? $rootMap[$preRawAssetId] : $preRawAssetId;
+            $preMeta = ($preRawAssetId !== null && isset($assets[$preRawAssetId])) ? $assets[$preRawAssetId] : null;
+            $preIsChild = ($preRawAssetId !== null && $preRootId !== null && $preRawAssetId !== $preRootId);
+            $preIsSub = (strtoupper((string) ($preMeta['asset_type'] ?? '')) === 'CORPORATE_ACTION_SUB')
+                || ($preIsChild && (
+                    self::isCorporateActionSubName((string) ($preMeta['name'] ?? ''))
+                    || self::isCorporateActionSubName((string) ($preTx['broker_type_raw'] ?? ''))
+                    || self::isCorporateActionSubIsin((string) ($preMeta['isin'] ?? ''))
+                ));
+            $preDate = (string) ($preTx['transaction_date'] ?? '');
+            $preSameDay = $sameDayTxsByAccDate[((int) $preTx['account_id']) . '|' . $preDate] ?? [];
+            if (!self::isExternalInKindDeposit($preTx, $preSameDay, $preIsSub)) {
+                continue;
+            }
+            $hasManual = array_key_exists('manual_cost_basis_sek', $preTx)
+                && $preTx['manual_cost_basis_sek'] !== null
+                && trim((string) $preTx['manual_cost_basis_sek']) !== '';
+            if (!$hasManual) {
+                $hasAutoInKind = true;
+                $rootMeta = ($preRootId !== null && isset($assets[$preRootId])) ? $assets[$preRootId] : null;
+                $gid = is_array($rootMeta) && $rootMeta['global_asset_id'] !== null ? (int) $rootMeta['global_asset_id'] : 0;
+                if ($gid > 0) {
+                    $inKindGlobalIds[$gid] = $gid;
+                }
+                if ($preDate > $inKindMaxDate) {
+                    $inKindMaxDate = $preDate;
+                }
+            }
+        }
+        $inKindPricesByGlobal = [];
+        $inKindFxByCurrency = [];
+        if ($hasAutoInKind && $inKindMaxDate !== '') {
+            $loadUntil = date('Y-m-d', (strtotime($inKindMaxDate . ' 12:00:00 UTC') ?: time()) + 7 * 86400);
+            if ($inKindGlobalIds !== []) {
+                $inKindPricesByGlobal = $this->loadHistoricalPricesForInKind(array_values($inKindGlobalIds), $loadUntil);
+            }
+            $inKindFxByCurrency = $this->loadFxRatesForInKind($loadUntil);
+        }
+
         /** @var array<string, array<string, string|int>> $accAssetState */
         $accAssetState = [];
-        /** @var array<int, array<string, string>> $txRunningState */
+        /** @var array<int, array<string, mixed>> $txRunningState */
         $txRunningState = [];
         // Isolerade buckets för CORPORATE_ACTION_SUB (UR/TR/BTU/BTA/TO) per konto+root
         /** @var array<string, array<int, string>> $subQtyByKey */
@@ -567,6 +939,27 @@ final class CorporateActionEngine
             $prevOther = (string) $accountSummaries[$accountId]['other_sek'];
             $prevTax = (string) $accountSummaries[$accountId]['tax_fees_sek'];
 
+            $txDateStrForInKind = (string) ($tx['transaction_date'] ?? '');
+            $sameDayAccountTxs = $sameDayTxsByAccDate[$accountId . '|' . $txDateStrForInKind] ?? [];
+            $isInKindDeposit = ($rootAssetId !== null && $key !== null)
+                && self::isExternalInKindDeposit($tx, $sameDayAccountTxs, $isSubAsset);
+            $manualCostBasisSek = (
+                array_key_exists('manual_cost_basis_sek', $tx)
+                && $tx['manual_cost_basis_sek'] !== null
+                && trim((string) $tx['manual_cost_basis_sek']) !== ''
+            ) ? DecimalMath::normalize((string) $tx['manual_cost_basis_sek'], 2) : null;
+            $inKindValRes = null;
+            if ($isInKindDeposit && $rootAssetId !== null) {
+                $inKindValRes = self::resolveExternalInKindValuation(
+                    $tx,
+                    $rootAssetId,
+                    $assets,
+                    $inKindPricesByGlobal,
+                    $inKindFxByCurrency,
+                    $tradePointsByRoot
+                );
+            }
+
             switch ($code) {
                 case 'IGNORE_INFO_ROW':
                     break;
@@ -661,15 +1054,21 @@ final class CorporateActionEngine
                     }
 
                     if ($key !== null && DecimalMath::compare($absQty, '0', 6) > 0) {
-                        $costAdd = DecimalMath::compare($absAmt, '0', 2) > 0
-                            ? $absAmt
-                            : (in_array($code, ['BUY', 'TRADE_BUY'], true)
-                                ? DecimalMath::add(
-                                    DecimalMath::mul(DecimalMath::mul($absQty, $priceNative, 6), $fxRate, 6),
-                                    $absFee,
-                                    6
-                                )
-                                : '0.000000');
+                        if ($isInKindDeposit && $inKindValRes !== null) {
+                            $costAdd = DecimalMath::normalize($inKindValRes['value_sek'], 6);
+                            $accountSummaries[$accountId]['deposited_sek'] = DecimalMath::add($accountSummaries[$accountId]['deposited_sek'], $inKindValRes['value_sek'], 2);
+                            $accountSummaries[$accountId]['net_deposits_sek'] = DecimalMath::add($accountSummaries[$accountId]['net_deposits_sek'], $inKindValRes['value_sek'], 2);
+                        } else {
+                            $costAdd = DecimalMath::compare($absAmt, '0', 2) > 0
+                                ? $absAmt
+                                : (in_array($code, ['BUY', 'TRADE_BUY'], true)
+                                    ? DecimalMath::add(
+                                        DecimalMath::mul(DecimalMath::mul($absQty, $priceNative, 6), $fxRate, 6),
+                                        $absFee,
+                                        6
+                                    )
+                                    : '0.000000');
+                        }
 
                         if (DecimalMath::compare($qty, '0', 6) >= 0) {
                             $newQty = DecimalMath::add((string) $accAssetState[$key]['quantity'], $absQty, 6);
@@ -879,41 +1278,47 @@ final class CorporateActionEngine
                         } else {
                             // Inkommande ben (Byte in, Nyemission-leverans, Teckning inlägg, OMVANDLING INLÄGG, Inbokning)
                             $newQty = DecimalMath::add($curQty, $absQty, 6);
-                            $costAdd = DecimalMath::compare($absAmt, '0', 2) > 0 ? $absAmt : '0.000000';
+                            if ($isInKindDeposit && $inKindValRes !== null) {
+                                $costAdd = DecimalMath::normalize($inKindValRes['value_sek'], 6);
+                                $accountSummaries[$accountId]['deposited_sek'] = DecimalMath::add($accountSummaries[$accountId]['deposited_sek'], $inKindValRes['value_sek'], 2);
+                                $accountSummaries[$accountId]['net_deposits_sek'] = DecimalMath::add($accountSummaries[$accountId]['net_deposits_sek'], $inKindValRes['value_sek'], 2);
+                            } else {
+                                $costAdd = DecimalMath::compare($absAmt, '0', 2) > 0 ? $absAmt : '0.000000';
 
-                            if (DecimalMath::compare($absAmt, '0', 2) === 0 && !empty($pendingSwapCostByAccDate[$swapPoolKey]) && $rootAssetId !== null) {
-                                $matchedIdx = null;
-                                foreach ($pendingSwapCostByAccDate[$swapPoolKey] as $pIdx => $swapItem) {
-                                    if ((int) $swapItem['from_root_id'] !== $rootAssetId) {
-                                        $matchedIdx = $pIdx;
-                                        break;
-                                    }
-                                }
-                                if ($matchedIdx === null) {
+                                if (DecimalMath::compare($absAmt, '0', 2) === 0 && !empty($pendingSwapCostByAccDate[$swapPoolKey]) && $rootAssetId !== null) {
+                                    $matchedIdx = null;
                                     foreach ($pendingSwapCostByAccDate[$swapPoolKey] as $pIdx => $swapItem) {
-                                        if ((int) $swapItem['from_root_id'] === $rootAssetId) {
+                                        if ((int) $swapItem['from_root_id'] !== $rootAssetId) {
                                             $matchedIdx = $pIdx;
                                             break;
                                         }
                                     }
-                                }
-                                if ($matchedIdx !== null) {
-                                    $swapItem = $pendingSwapCostByAccDate[$swapPoolKey][$matchedIdx];
-                                    $costAdd = DecimalMath::add($costAdd, (string) $swapItem['cost_sek'], 6);
-                                    if (
-                                        DecimalMath::compare((string) ($accAssetState[$key]['last_tx_price_sek'] ?? '0'), '0', 6) <= 0
-                                        && DecimalMath::compare((string) ($swapItem['last_tx_price_sek'] ?? '0'), '0', 6) > 0
-                                    ) {
-                                        $accAssetState[$key]['last_tx_price_sek'] = (string) $swapItem['last_tx_price_sek'];
+                                    if ($matchedIdx === null) {
+                                        foreach ($pendingSwapCostByAccDate[$swapPoolKey] as $pIdx => $swapItem) {
+                                            if ((int) $swapItem['from_root_id'] === $rootAssetId) {
+                                                $matchedIdx = $pIdx;
+                                                break;
+                                            }
+                                        }
                                     }
-                                    if (
-                                        DecimalMath::compare((string) ($accAssetState[$key]['last_tx_fx_rate'] ?? '1'), '1.000000', 6) === 0
-                                        && DecimalMath::compare((string) ($swapItem['last_tx_fx_rate'] ?? '1'), '1.000000', 6) !== 0
-                                        && DecimalMath::compare((string) ($swapItem['last_tx_fx_rate'] ?? '1'), '0', 6) > 0
-                                    ) {
-                                        $accAssetState[$key]['last_tx_fx_rate'] = (string) $swapItem['last_tx_fx_rate'];
+                                    if ($matchedIdx !== null) {
+                                        $swapItem = $pendingSwapCostByAccDate[$swapPoolKey][$matchedIdx];
+                                        $costAdd = DecimalMath::add($costAdd, (string) $swapItem['cost_sek'], 6);
+                                        if (
+                                            DecimalMath::compare((string) ($accAssetState[$key]['last_tx_price_sek'] ?? '0'), '0', 6) <= 0
+                                            && DecimalMath::compare((string) ($swapItem['last_tx_price_sek'] ?? '0'), '0', 6) > 0
+                                        ) {
+                                            $accAssetState[$key]['last_tx_price_sek'] = (string) $swapItem['last_tx_price_sek'];
+                                        }
+                                        if (
+                                            DecimalMath::compare((string) ($accAssetState[$key]['last_tx_fx_rate'] ?? '1'), '1.000000', 6) === 0
+                                            && DecimalMath::compare((string) ($swapItem['last_tx_fx_rate'] ?? '1'), '1.000000', 6) !== 0
+                                            && DecimalMath::compare((string) ($swapItem['last_tx_fx_rate'] ?? '1'), '0', 6) > 0
+                                        ) {
+                                            $accAssetState[$key]['last_tx_fx_rate'] = (string) $swapItem['last_tx_fx_rate'];
+                                        }
+                                        unset($pendingSwapCostByAccDate[$swapPoolKey][$matchedIdx]);
                                     }
-                                    unset($pendingSwapCostByAccDate[$swapPoolKey][$matchedIdx]);
                                 }
                             }
 
@@ -1141,7 +1546,8 @@ final class CorporateActionEngine
                     && $rootAssetId !== null
                     && DecimalMath::compare($absQty, '0', 6) > 0
                     && (
-                        self::isExternalSecurityTransferEvent($code, $rawTypeLower, $absAmt)
+                        $isInKindDeposit
+                        || self::isExternalSecurityTransferEvent($code, $rawTypeLower, $absAmt)
                         || ($code === 'INTERNAL_TRANSFER' && DecimalMath::compare($absAmt, '0', 2) === 0)
                     )
                 ) {
@@ -1149,30 +1555,50 @@ final class CorporateActionEngine
                     $costDeltaEv = DecimalMath::sub((string) $accAssetState[$key]['cost_basis_sek'], $prevCostForEv, 2);
                     if (DecimalMath::compare($qtyDeltaEv, '0', 6) !== 0) {
                         $secTransferEvents[$accountId][$txDateForCash][] = [
-                            'root_asset_id'   => $rootAssetId,
-                            'qty_delta'       => $qtyDeltaEv,
-                            'tx_price_native' => $priceNative,
-                            'tx_fx_rate'      => $fxRate,
-                            'cost_delta'      => $costDeltaEv,
-                            'is_internal'     => ($code === 'INTERNAL_TRANSFER'),
+                            'root_asset_id'         => $rootAssetId,
+                            'qty_delta'             => $qtyDeltaEv,
+                            'tx_price_native'       => $priceNative,
+                            'tx_fx_rate'            => $fxRate,
+                            'cost_delta'            => $costDeltaEv,
+                            'is_internal'           => ($code === 'INTERNAL_TRANSFER'),
+                            'is_in_kind_deposit'    => $isInKindDeposit,
+                            'manual_cost_basis_sek' => $manualCostBasisSek,
+                            'in_kind_value_sek'     => $inKindValRes['value_sek'] ?? null,
+                            'cost_basis_source'     => $inKindValRes['source'] ?? null,
                         ];
                     }
                 }
             }
 
+            $effCostBasis = ($isInKindDeposit && $inKindValRes !== null) ? $inKindValRes['value_sek'] : null;
+            $effUnitCost = ($isInKindDeposit && $inKindValRes !== null && DecimalMath::compare($absQty, self::DUST_THRESHOLD, 6) > 0)
+                ? DecimalMath::div($inKindValRes['value_sek'], $absQty, 4)
+                : null;
+            $cbSource = ($isInKindDeposit && $inKindValRes !== null) ? $inKindValRes['source'] : null;
+
             if ($key !== null && isset($accAssetState[$key])) {
                 $txRunningState[$txId] = [
-                    'quantity_after'     => (string) $accAssetState[$key]['quantity'],
-                    'avg_cost_sek_after' => (string) $accAssetState[$key]['avg_cost_sek'],
-                    'cost_basis_after'   => DecimalMath::round((string) $accAssetState[$key]['cost_basis_sek'], 2),
-                    'realized_pnl_sek'   => $txRealized,
+                    'quantity_after'              => (string) $accAssetState[$key]['quantity'],
+                    'avg_cost_sek_after'          => (string) $accAssetState[$key]['avg_cost_sek'],
+                    'cost_basis_after'            => DecimalMath::round((string) $accAssetState[$key]['cost_basis_sek'], 2),
+                    'realized_pnl_sek'            => $txRealized,
+                    'is_external_in_kind_deposit' => $isInKindDeposit,
+                    'manual_cost_basis_sek'       => $manualCostBasisSek,
+                    'effective_cost_basis_sek'    => $effCostBasis,
+                    'effective_unit_cost_sek'     => $effUnitCost,
+                    'cost_basis_source'           => $cbSource,
                 ];
             } else {
                 $txRunningState[$txId] = [
-                    'quantity_after'     => '0.000000',
-                    'avg_cost_sek_after' => '0.000000',
-                    'cost_basis_after'   => '0.00',
-                    'realized_pnl_sek'   => $txRealized,
+                    'quantity_after'              => '0.000000',
+                    'avg_cost_sek_after'          => '0.000000',
+                    'cost_basis_after'            => '0.00',
+                    'realized_pnl_sek'            => $txRealized,
+                    'is_external_in_kind_deposit' => $isInKindDeposit,
+                    'manual_cost_basis_sek'       => $manualCostBasisSek,
+                    'effective_cost_basis_sek'    => $effCostBasis,
+                    'effective_unit_cost_sek'     => $effUnitCost,
+                    'cost_basis_source'           => $cbSource,
                 ];
             }
         }
@@ -1389,16 +1815,82 @@ final class CorporateActionEngine
     private function loadChronologicalTransactions(int $familyId): array
     {
         $hasCurrency = self::hasColumn($this->pdo, 'investment_transactions', 'currency');
+        $hasManualCb = self::hasColumn($this->pdo, 'investment_transactions', 'manual_cost_basis_sek');
         $ccySql = $hasCurrency ? ', currency' : '';
+        $manualCbSql = $hasManualCb ? ', manual_cost_basis_sek' : ', NULL AS manual_cost_basis_sek';
         $stmt = $this->pdo->prepare(
             "SELECT id, account_id, family_asset_id, transaction_date, broker_type_raw,
-                    canonical_behavior_code, quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate{$ccySql}
+                    canonical_behavior_code, quantity, price_native, amount_sek, fee_sek, tax_sek, fx_rate{$ccySql}{$manualCbSql}
              FROM investment_transactions
              WHERE family_id = :fid AND is_quarantined = 0
              " . self::CHRONOLOGICAL_ORDER_SQL
         );
         $stmt->execute([':fid' => $familyId]);
         return $stmt->fetchAll();
+    }
+
+    /**
+     * @param list<int> $globalIds
+     * @return array<int, list<array{price_date: string, close_price: string, currency: string}>>
+     */
+    private function loadHistoricalPricesForInKind(array $globalIds, string $maxDate): array
+    {
+        if ($globalIds === [] || !self::hasTable($this->pdo, 'daily_prices')) {
+            return [];
+        }
+        $out = [];
+        foreach (array_chunk($globalIds, 200) as $chunk) {
+            $ph = implode(',', array_fill(0, count($chunk), '?'));
+            $stmt = $this->pdo->prepare(
+                "SELECT global_asset_id, price_date, close_price, currency
+                 FROM daily_prices
+                 WHERE global_asset_id IN ({$ph})
+                   AND price_date <= ?
+                   AND (close_price + 0) > 0
+                 ORDER BY global_asset_id ASC, price_date ASC, id ASC"
+            );
+            $stmt->execute(array_merge($chunk, [$maxDate]));
+            foreach ($stmt->fetchAll() ?: [] as $r) {
+                $gid = (int) $r['global_asset_id'];
+                $out[$gid][] = [
+                    'price_date'  => (string) $r['price_date'],
+                    'close_price' => DecimalMath::normalize((string) $r['close_price'], 6),
+                    'currency'    => strtoupper(trim((string) ($r['currency'] ?? 'SEK'))) ?: 'SEK',
+                ];
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * @return array<string, list<array{rate_date: string, rate: string}>>
+     */
+    private function loadFxRatesForInKind(string $maxDate): array
+    {
+        if (!self::hasTable($this->pdo, 'fx_rates')) {
+            return [];
+        }
+        $stmt = $this->pdo->prepare(
+            "SELECT base_currency, rate_date, rate
+             FROM fx_rates
+             WHERE quote_currency = 'SEK'
+               AND rate_date <= :dto
+               AND (rate + 0) > 0
+             ORDER BY base_currency ASC, rate_date ASC, id ASC"
+        );
+        $stmt->execute([':dto' => $maxDate]);
+        $out = [];
+        foreach ($stmt->fetchAll() ?: [] as $r) {
+            $ccy = strtoupper(trim((string) $r['base_currency']));
+            if ($ccy === '' || $ccy === 'SEK') {
+                continue;
+            }
+            $out[$ccy][] = [
+                'rate_date' => (string) $r['rate_date'],
+                'rate'      => DecimalMath::normalize((string) $r['rate'], 6),
+            ];
+        }
+        return $out;
     }
 
     /**
@@ -1649,6 +2141,15 @@ final class CorporateActionEngine
                     $asset = $assets[$rid] ?? null;
                     $status = strtoupper((string) ($asset['status'] ?? 'ACTIVE'));
                     if ($status === 'DELISTED_FROZEN' || $status === 'INDIRECT_HOLDING') {
+                        continue;
+                    }
+                    // Prioritet 1: manuellt anskaffningsvärde, Prioritet 2: förberäknat AUTO in-kind värde
+                    if (array_key_exists('manual_cost_basis_sek', $ev) && $ev['manual_cost_basis_sek'] !== null) {
+                        $sum = DecimalMath::add($sum, (string) $ev['manual_cost_basis_sek'], 2);
+                        continue;
+                    }
+                    if (!empty($ev['is_in_kind_deposit']) && isset($ev['in_kind_value_sek']) && $ev['in_kind_value_sek'] !== null) {
+                        $sum = DecimalMath::add($sum, (string) $ev['in_kind_value_sek'], 2);
                         continue;
                     }
                     $qtyDelta = (string) ($ev['qty_delta'] ?? '0.000000');
