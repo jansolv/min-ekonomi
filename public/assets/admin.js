@@ -3143,8 +3143,8 @@ window.MinEkonomiAdmin = (() => {
                   <input type="text" name="name" required value="${esc(a.name || '')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
                 </div>
                 <div>
-                  <label class="block text-xs font-medium text-slate-600">ISIN</label>
-                  <input type="text" name="isin" maxlength="12" ${isEdit ? 'readonly' : ''} value="${esc(a.isin || '')}" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm uppercase ${isEdit ? 'bg-slate-50 text-slate-500' : ''}">
+                  <label class="block text-xs font-medium text-slate-600">ISIN (12 tecken, valfri)</label>
+                  <input type="text" name="isin" maxlength="12" value="${esc(a.isin || '')}" placeholder="SE0012673267" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm uppercase tabular-nums">
                 </div>
                 <div>
                   <label class="block text-xs font-medium text-slate-600">Ticker</label>
@@ -3332,8 +3332,15 @@ window.MinEkonomiAdmin = (() => {
       e.preventDefault();
       const fd = new FormData(e.target);
       const isEdit = state.invAssetModal?.mode === 'edit';
+      const rawIsin = String(fd.get('isin') || '').replace(/\s+/g, '').toUpperCase();
+      const normalizedIsin = rawIsin === '' ? null : rawIsin;
+      if (normalizedIsin !== null && !/^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(normalizedIsin)) {
+        window.MinEkonomiApp.toast('Ogiltigt ISIN-format. Ange exakt 12 tecken (t.ex. SE0012673267) eller lämna tomt.', 'error');
+        return;
+      }
       const payload = {
         name: String(fd.get('name') || '').trim(),
+        isin: normalizedIsin,
         ticker: String(fd.get('ticker') || '').trim() || null,
         status: String(fd.get('status') || 'WATCHLIST'),
         asset_type: String(fd.get('asset_type') || 'STOCK'),
@@ -3344,7 +3351,6 @@ window.MinEkonomiAdmin = (() => {
         underlying_asset_id: fd.get('underlying_asset_id') ? Number(fd.get('underlying_asset_id')) : null,
       };
       if (isEdit) payload.id = Number(fd.get('id'));
-      else payload.isin = String(fd.get('isin') || '').trim().toUpperCase() || null;
 
       try {
         await window.MinEkonomiApp.apiFetch('/api/investments/assets.php', { method: isEdit ? 'PATCH' : 'POST', body: payload });

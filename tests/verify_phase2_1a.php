@@ -113,6 +113,8 @@ $pdo->exec("
         account_number_masked TEXT NULL,
         opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
         opening_balance_date TEXT NULL,
+        owner_user_id INTEGER NULL,
+        is_private INTEGER NOT NULL DEFAULT 0,
         include_in_net_worth INTEGER NOT NULL DEFAULT 1,
         is_active INTEGER NOT NULL DEFAULT 1
     );
@@ -753,6 +755,103 @@ $assert(
     'Inga Response::ok(..., <int>) med heltal som $meta i public/api/'
         . ($badResponseCalls !== [] ? ' — hittade: ' . implode(', ', $badResponseCalls) : '')
 );
+
+echo "\n=== 7. Redigerbart ISIN i AssetRegistryService (validering, krock & pensionsägare) ===\n";
+$isinTestReg = new AssetRegistryService($pdo);
+$isinAsset = $isinTestReg->createAsset($adminCtx, [
+    'name'       => 'Testfond Utan ISIN',
+    'status'     => 'ACTIVE',
+    'asset_type' => 'FUND',
+    'currency'   => 'SEK',
+]);
+$isinAssetId = (int) $isinAsset['id'];
+$isinAssetGid = (int) ($isinAsset['global_asset_id'] ?? 0);
+$assert(
+    $isinAsset['isin'] === null && $isinAssetGid > 0
+        && $pdo->query("SELECT isin FROM global_assets WHERE id = {$isinAssetGid}")->fetchColumn() === null,
+    'Ny fond utan ISIN skapas med isin=NULL i både family_assets och global_assets'
+);
+
+$isinUpdated = $isinTestReg->updateAsset($adminCtx, $isinAssetId, ['isin' => ' se0000123456 ']);
+$gIsinAfter = $pdo->query("SELECT isin FROM global_assets WHERE id = {$isinAssetGid}")->fetchColumn();
+$assert(
+    $isinUpdated['isin'] === 'SE0000123456' && $gIsinAfter === 'SE0000123456',
+    'updateAsset() normaliserar och sparar giltigt ISIN i både family_assets och global_assets'
+);
+
+$badIsin1 = false;
+try {
+    $isinTestReg->updateAsset($adminCtx, $isinAssetId, ['isin' => 'BAD123']);
+} catch (InvalidArgumentException) {
+    $badIsin1 = true;
+}
+$badIsin2 = false;
+try {
+    $isinTestReg->updateAsset($adminCtx, $isinAssetId, ['isin' => 'SE000012345X']);
+} catch (InvalidArgumentException) {
+    $badIsin2 = true;
+}
+$assert($badIsin1 && $badIsin2, 'Ogiltigt ISIN-format (kort eller bokstav som kontrollsiffra) avvisas med InvalidArgumentException');
+
+$dupIsinErr = '';
+try {
+    $isinTestReg->updateAsset($adminCtx, $isinAssetId, ['isin' => 'SE0000108656']);
+} catch (DomainException $e) {
+    $dupIsinErr = $e->getMessage();
+}
+$assert(
+    str_starts_with($dupIsinErr, 'CONFLICT_ISIN:') && str_contains($dupIsinErr, 'Ericsson'),
+    'Dubblett-ISIN avvisas rent med CONFLICT_ISIN och namnet på krockande tillgång'
+);
+
+// Dubblett enbart i global_assets (ej i family_assets)
+$pdo->exec("INSERT INTO global_assets (isin, ticker, name, asset_type, currency) VALUES ('SE0000888881', 'GLOB', 'Globalt Bolag AB', 'STOCK', 'SEK')");
+$globDupErr = '';
+try {
+    $isinTestReg->updateAsset($adminCtx, $isinAssetId, ['isin' => 'SE0000888881']);
+} catch (DomainException $e) {
+    $globDupErr = $e->getMessage();
+}
+$assert(
+    str_starts_with($globDupErr, 'CONFLICT_ISIN:') && str_contains($globDupErr, 'Globalt Bolag AB'),
+    'Krock mot global_assets.UNIQUE(isin) fångas före UPDATE med CONFLICT_ISIN och bolagsnamn'
+);
+
+$isinCleared = $isinTestReg->updateAsset($adminCtx, $isinAssetId, ['isin' => '   ']);
+$gIsinCleared = $pdo->query("SELECT isin FROM global_assets WHERE id = {$isinAssetGid}")->fetchColumn();
+$assert(
+    $isinCleared['isin'] === null && $gIsinCleared === null,
+    'Tomt ISIN rensar fältet till NULL i både family_assets och global_assets'
+);
+
+// Test: FAMILY_MEMBER som äger PENSION-konto med innehavet får redigera ISIN; annan medlem nekas
+$pdo->exec("INSERT INTO accounts (family_id, account_category, institution, display_name, account_number_masked, opening_balance_sek, owner_user_id, is_private) VALUES (1, 'PENSION', 'SEB', 'Tjänstepension Medlem', '****-9', '50000.00', 2, 0)");
+$pensionAccId = (int) $pdo->lastInsertId();
+$pdo->exec("INSERT INTO position_snapshots (family_id, account_id, family_asset_id, snapshot_date, quantity, market_value_sek) VALUES (1, {$pensionAccId}, {$isinAssetId}, '2026-12-30', '10.000000', '1500.00')");
+$pdo->exec("INSERT INTO users (email, display_name) VALUES ('other@test.se', 'Annan Medlem')");
+$otherMemberId = (int) $pdo->lastInsertId();
+$otherMemberCtx = new TenantContext($otherMemberId, 'other@test.se', 'Annan Medlem', false, 1, 'Testfamilj A', 'FAMILY_MEMBER', 120, 'csrf4');
+
+$ownerUpd = $isinTestReg->updateAsset($memberCtx, $isinAssetId, ['isin' => 'SE0000777772']);
+$assert($ownerUpd['isin'] === 'SE0000777772', 'FAMILY_MEMBER som äger PENSION-kontot får uppdatera fondens ISIN');
+
+$ownerStatusBlocked = false;
+try {
+    $isinTestReg->updateAsset($memberCtx, $isinAssetId, ['status' => 'EXITED']);
+} catch (DomainException $e) {
+    $ownerStatusBlocked = str_starts_with($e->getMessage(), 'FORBIDDEN_STATUS_CHANGE:');
+}
+$assert($ownerStatusBlocked, 'FAMILY_MEMBER som äger PENSION-kontot nekas att ändra status');
+
+$nonOwnerBlocked = false;
+try {
+    $isinTestReg->updateAsset($otherMemberCtx, $isinAssetId, ['isin' => 'SE0000666663']);
+} catch (RuntimeException $e) {
+    $nonOwnerBlocked = str_starts_with($e->getMessage(), 'NOT_FOUND:');
+} catch (DomainException $e) {
+    $nonOwnerBlocked = str_starts_with($e->getMessage(), 'FORBIDDEN_');
+}
+$assert($nonOwnerBlocked, 'Annan FAMILY_MEMBER som inte äger PENSION-kontot nekas (NOT_FOUND/FORBIDDEN) att redigera ISIN');
 
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";

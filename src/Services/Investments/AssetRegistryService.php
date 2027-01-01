@@ -174,10 +174,7 @@ final class AssetRegistryService
             throw new DomainException('FORBIDDEN_WATCHLIST_ONLY: Som familjemedlem får du endast lägga till bevakningskandidater (WATCHLIST).');
         }
 
-        $isin = $this->normalizeOptionalUpper($input['isin'] ?? null, 20);
-        if ($isin !== null && preg_match('/^[A-Z0-9]{12}$/', $isin) !== 1) {
-            throw new InvalidArgumentException('ISIN måste bestå av exakt 12 tecken (bokstäver/siffror).');
-        }
+        $isin = $this->normalizeValidatedIsin($input['isin'] ?? null);
 
         $ticker = $this->normalizeOptionalUpper($input['ticker'] ?? null, 24);
         $currency = strtoupper(trim((string) ($input['currency'] ?? 'SEK'))) ?: 'SEK';
@@ -319,16 +316,27 @@ final class AssetRegistryService
             throw new RuntimeException('NOT_FOUND: Tillgången hittades inte i din familj.');
         }
 
+        $hiddenAssetIds = (new AccountVisibilityService($this->pdo))->getHiddenPrivatePensionAssetIds($familyId, $ctx->userId);
+        if (in_array($assetId, $hiddenAssetIds, true)) {
+            throw new RuntimeException('NOT_FOUND: Tillgången hittades inte i din familj.');
+        }
+
         $txCount = $this->countAssetTransactions($familyId, $assetId);
         $currentStatus = strtoupper((string) ($existing['status'] ?? (((int) $existing['is_active'] === 1) ? 'ACTIVE' : 'EXITED')));
 
-        // RBAC: FAMILY_MEMBER får endast ändra WATCHLIST med 0 transaktioner
+        // RBAC: FAMILY_MEMBER får endast ändra WATCHLIST (0 tx) eller egna PENSION-innehav
         if (!$ctx->isFamilyAdmin()) {
-            if ($currentStatus !== 'WATCHLIST' || $txCount > 0) {
+            $isWatchlistCandidate = ($currentStatus === 'WATCHLIST' && $txCount === 0);
+            if ($isWatchlistCandidate) {
+                if (array_key_exists('status', $input) && strtoupper(trim((string) $input['status'])) !== 'WATCHLIST') {
+                    throw new DomainException('FORBIDDEN_WATCHLIST_ONLY: Som familjemedlem får du inte ändra status bort från WATCHLIST.');
+                }
+            } elseif ($this->isOwnPensionAssetOwner($ctx, $familyId, $assetId)) {
+                if (array_key_exists('status', $input) && strtoupper(trim((string) $input['status'])) !== $currentStatus) {
+                    throw new DomainException('FORBIDDEN_STATUS_CHANGE: Endast familjeadministratörer får ändra tillgångens status.');
+                }
+            } else {
                 throw new DomainException('FORBIDDEN_WATCHLIST_ONLY: Som familjemedlem får du endast redigera bevakningskandidater (WATCHLIST) utan transaktioner.');
-            }
-            if (array_key_exists('status', $input) && strtoupper(trim((string) $input['status'])) !== 'WATCHLIST') {
-                throw new DomainException('FORBIDDEN_WATCHLIST_ONLY: Som familjemedlem får du inte ändra status bort från WATCHLIST.');
             }
         }
 
@@ -336,25 +344,71 @@ final class AssetRegistryService
         $params = [':id' => $assetId, ':fid' => $familyId];
         $needsRecalc = false;
 
+        $existingGid = $existing['global_asset_id'] !== null ? (int) $existing['global_asset_id'] : null;
+        $hasIsinUpdate = false;
+        $newIsin = $existing['isin'] !== null ? strtoupper(trim((string) $existing['isin'])) : null;
+        if (array_key_exists('isin', $input)) {
+            $hasIsinUpdate = true;
+            $newIsin = $this->normalizeValidatedIsin($input['isin']);
+            if ($newIsin !== null) {
+                $famDupStmt = $this->pdo->prepare(
+                    'SELECT id, name FROM family_assets WHERE family_id = :fid AND UPPER(isin) = :isin AND id <> :aid LIMIT 1'
+                );
+                $famDupStmt->execute([':fid' => $familyId, ':isin' => $newIsin, ':aid' => $assetId]);
+                $famDup = $famDupStmt->fetch();
+                if (is_array($famDup)) {
+                    throw new DomainException(
+                        'CONFLICT_ISIN: ISIN ' . $newIsin . ' används redan av "' . (string) $famDup['name'] . '" i familjens register.'
+                    );
+                }
+
+                if ($existingGid !== null) {
+                    $gDupStmt = $this->pdo->prepare(
+                        'SELECT id, name FROM global_assets WHERE UPPER(isin) = :isin AND id <> :gid LIMIT 1'
+                    );
+                    $gDupStmt->execute([':isin' => $newIsin, ':gid' => $existingGid]);
+                } else {
+                    $gDupStmt = $this->pdo->prepare(
+                        'SELECT id, name FROM global_assets WHERE UPPER(isin) = :isin LIMIT 1'
+                    );
+                    $gDupStmt->execute([':isin' => $newIsin]);
+                }
+                $gDup = $gDupStmt->fetch();
+                if (is_array($gDup)) {
+                    throw new DomainException(
+                        'CONFLICT_ISIN: ISIN ' . $newIsin . ' används redan av tillgången "' . (string) $gDup['name'] . '".'
+                    );
+                }
+            }
+            $sets[] = 'isin = :isin';
+            $params[':isin'] = $newIsin;
+        }
+
+        $effectiveName = (string) $existing['name'];
         if (array_key_exists('name', $input)) {
             $name = trim((string) $input['name']);
             if ($name === '') {
                 throw new InvalidArgumentException('Namn kan inte vara tomt.');
             }
+            $effectiveName = mb_substr($name, 0, 200);
             $sets[] = 'name = :name';
-            $params[':name'] = mb_substr($name, 0, 200);
+            $params[':name'] = $effectiveName;
         }
 
+        $effectiveTicker = $existing['ticker'] !== null ? (string) $existing['ticker'] : null;
         if (array_key_exists('ticker', $input)) {
+            $effectiveTicker = $this->normalizeOptionalUpper($input['ticker'], 24);
             $sets[] = 'ticker = :ticker';
-            $params[':ticker'] = $this->normalizeOptionalUpper($input['ticker'], 24);
+            $params[':ticker'] = $effectiveTicker;
         }
 
+        $effectiveCurrency = strtoupper((string) ($existing['currency'] ?? 'SEK'));
         if (array_key_exists('currency', $input)) {
             $ccy = strtoupper(trim((string) $input['currency']));
             if (preg_match('/^[A-Z]{3}$/', $ccy) !== 1) {
                 throw new InvalidArgumentException('Valuta måste vara en 3-ställig ISO-kod.');
             }
+            $effectiveCurrency = $ccy;
             $sets[] = 'currency = :ccy';
             $params[':ccy'] = $ccy;
         }
@@ -426,9 +480,11 @@ final class AssetRegistryService
             $params[':country'] = $this->normalizeOptionalTrim($input['country'], 64);
         }
 
+        $effectivePriceSymbol = $existing['price_symbol'] !== null ? (string) $existing['price_symbol'] : null;
         $newPriceSymbol = null;
         if (array_key_exists('price_symbol', $input) && CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'price_symbol')) {
             $newPriceSymbol = $this->normalizeOptionalTrim($input['price_symbol'], 64);
+            $effectivePriceSymbol = $newPriceSymbol;
             $sets[] = 'price_symbol = :price_symbol';
             $params[':price_symbol'] = $newPriceSymbol;
         }
@@ -443,17 +499,48 @@ final class AssetRegistryService
             $params[':sp_updated'] = date('Y-m-d H:i:s');
         }
 
+        // Om tillgången saknar global_asset_id men nu får ett giltigt ISIN: skapa/länka global_asset
+        if ($hasIsinUpdate && $existingGid === null && $newIsin !== null) {
+            $createdGid = $this->resolveOrCreateGlobalAsset(
+                $newIsin,
+                $effectiveTicker,
+                $effectiveName,
+                $effectiveType,
+                $effectiveCurrency,
+                $effectivePriceSymbol
+            );
+            if ($createdGid !== null && $createdGid > 0) {
+                $sets[] = 'global_asset_id = :gid';
+                $params[':gid'] = $createdGid;
+                $existingGid = $createdGid;
+            }
+        }
+
         if ($sets !== []) {
             $sql = 'UPDATE family_assets SET ' . implode(', ', $sets) . ' WHERE id = :id AND family_id = :fid';
             $stmt = $this->pdo->prepare($sql);
             $stmt->execute($params);
         }
 
-        // Synka eventuell ny price_symbol / ticker mot kopplad global_asset
-        if ($existing['global_asset_id'] !== null && ($newPriceSymbol !== null || array_key_exists('ticker', $input))) {
-            $gid = (int) $existing['global_asset_id'];
+        // Synka eventuell ny isin / price_symbol / ticker mot kopplad global_asset
+        if ($existingGid !== null && ($hasIsinUpdate || $newPriceSymbol !== null || array_key_exists('ticker', $input))) {
             $gSets = [];
-            $gParams = [':gid' => $gid];
+            $gParams = [':gid' => $existingGid];
+            if ($hasIsinUpdate) {
+                if ($newIsin !== null) {
+                    $gSets[] = 'isin = :gisin';
+                    $gParams[':gisin'] = $newIsin;
+                } else {
+                    $otherStmt = $this->pdo->prepare(
+                        'SELECT COUNT(*) FROM family_assets WHERE global_asset_id = :gid AND family_id <> :fid'
+                    );
+                    $otherStmt->execute([':gid' => $existingGid, ':fid' => $familyId]);
+                    if ((int) $otherStmt->fetchColumn() === 0) {
+                        $gSets[] = 'isin = :gisin';
+                        $gParams[':gisin'] = null;
+                    }
+                }
+            }
             if ($newPriceSymbol !== null && $newPriceSymbol !== '') {
                 $ySym = PriceSyncService::extractAvanzaOrderbookId($newPriceSymbol) !== null
                     ? $newPriceSymbol
@@ -1350,6 +1437,62 @@ final class AssetRegistryService
             $stmt->execute([':fid' => $familyId, ':name' => $name]);
         }
         return (int) $stmt->fetchColumn() > 0;
+    }
+
+    private function isOwnPensionAssetOwner(TenantContext $ctx, int $familyId, int $assetId): bool
+    {
+        $accIds = [];
+        if (CorporateActionEngine::hasTable($this->pdo, 'position_snapshots')) {
+            $psStmt = $this->pdo->prepare(
+                "SELECT DISTINCT ps.account_id
+                 FROM position_snapshots ps
+                 INNER JOIN accounts a ON a.id = ps.account_id AND a.family_id = ps.family_id
+                 WHERE ps.family_id = :fid AND ps.family_asset_id = :faid AND a.account_category = 'PENSION'"
+            );
+            $psStmt->execute([':fid' => $familyId, ':faid' => $assetId]);
+            foreach ($psStmt->fetchAll() ?: [] as $r) {
+                $accIds[] = (int) $r['account_id'];
+            }
+        }
+        if (CorporateActionEngine::hasTable($this->pdo, 'investment_transactions')) {
+            $txStmt = $this->pdo->prepare(
+                "SELECT DISTINCT it.account_id
+                 FROM investment_transactions it
+                 INNER JOIN accounts a ON a.id = it.account_id AND a.family_id = it.family_id
+                 WHERE it.family_id = :fid AND it.family_asset_id = :faid AND a.account_category = 'PENSION'"
+            );
+            $txStmt->execute([':fid' => $familyId, ':faid' => $assetId]);
+            foreach ($txStmt->fetchAll() ?: [] as $r) {
+                $accIds[] = (int) $r['account_id'];
+            }
+        }
+        $accIds = array_values(array_unique($accIds));
+        if ($accIds === []) {
+            return false;
+        }
+
+        $visibility = new AccountVisibilityService($this->pdo);
+        foreach ($accIds as $aid) {
+            if ($visibility->canManageAccount($familyId, $ctx->userId, $ctx->actorRole(), $aid)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function normalizeValidatedIsin(mixed $val): ?string
+    {
+        if ($val === null) {
+            return null;
+        }
+        $isin = strtoupper((string) (preg_replace('/\s+/', '', (string) $val) ?? ''));
+        if ($isin === '') {
+            return null;
+        }
+        if (preg_match('/^[A-Z]{2}[A-Z0-9]{9}[0-9]$/', $isin) !== 1) {
+            throw new InvalidArgumentException('Ogiltigt ISIN-format. Ange exakt 12 tecken (t.ex. SE0000108656) eller lämna tomt.');
+        }
+        return $isin;
     }
 
     private function normalizeOptionalUpper(mixed $val, int $maxLen): ?string

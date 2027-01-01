@@ -1661,7 +1661,11 @@ window.MinEkonomiInvestments = (() => {
     const uCls = uNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
     const rNum = Number.parseFloat(s.realized_pnl_sek || '0');
     const rCls = rNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
-    const canEdit = isAdmin() || (a.status === 'WATCHLIST' && Number(a.tx_count || 0) === 0);
+    const me = window.MinEkonomiApp.getUser ? window.MinEkonomiApp.getUser() : null;
+    const isOwnPensionHolding = perAcc.some(
+      (p) => p.account_category === 'PENSION' && p.owner_user_id != null && Number(p.owner_user_id) === Number(me?.id)
+    );
+    const canEdit = isAdmin() || (a.status === 'WATCHLIST' && Number(a.tx_count || 0) === 0) || isOwnPensionHolding;
     const canDelete = (isAdmin() || a.status === 'WATCHLIST') && Number(a.tx_count || 0) === 0;
 
     // Gruppera switcher per status
@@ -2197,7 +2201,11 @@ window.MinEkonomiInvestments = (() => {
     const uCls = uNum >= 0 ? 'text-emerald-700' : 'text-rose-700';
     const rNum = Number.parseFloat(s.realized_pnl_sek || '0');
     const rCls = rNum >= 0 ? 'text-emerald-700' : 'text-rose-700';
-    const canEdit = isAdmin() || (a.status === 'WATCHLIST' && Number(a.tx_count || 0) === 0);
+    const me = window.MinEkonomiApp.getUser ? window.MinEkonomiApp.getUser() : null;
+    const isOwnPensionHolding = perAcc.some(
+      (p) => p.account_category === 'PENSION' && p.owner_user_id != null && Number(p.owner_user_id) === Number(me?.id)
+    );
+    const canEdit = isAdmin() || (a.status === 'WATCHLIST' && Number(a.tx_count || 0) === 0) || isOwnPensionHolding;
     const canDelete = (isAdmin() || a.status === 'WATCHLIST') && Number(a.tx_count || 0) === 0;
 
     const groups = ['ACTIVE', 'INDIRECT_HOLDING', 'WATCHLIST', 'EXITED', 'DELISTED_FROZEN'];
@@ -2571,7 +2579,7 @@ window.MinEkonomiInvestments = (() => {
               </div>
               <div>
                 <label class="block text-xs font-medium text-slate-600">ISIN (12 tecken, valfri)</label>
-                <input type="text" name="isin" maxlength="12" ${isEdit ? 'readonly' : ''} value="${esc(a.isin || '')}" placeholder="SE0012673267" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm uppercase tabular-nums ${isEdit ? 'bg-slate-50 text-slate-500' : ''}">
+                <input type="text" name="isin" maxlength="12" value="${esc(a.isin || '')}" placeholder="SE0012673267" class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm uppercase tabular-nums">
               </div>
               <div>
                 <label class="block text-xs font-medium text-slate-600">Ticker</label>
@@ -3287,8 +3295,15 @@ window.MinEkonomiInvestments = (() => {
       e.preventDefault();
       const fd = new FormData(e.target);
       const isEdit = state.assetModal?.mode === 'edit';
+      const rawIsin = String(fd.get('isin') || '').replace(/\s+/g, '').toUpperCase();
+      const normalizedIsin = rawIsin === '' ? null : rawIsin;
+      if (normalizedIsin !== null && !/^[A-Z]{2}[A-Z0-9]{9}[0-9]$/.test(normalizedIsin)) {
+        window.MinEkonomiApp.toast('Ogiltigt ISIN-format. Ange exakt 12 tecken (t.ex. SE0012673267) eller lämna tomt.', 'error');
+        return;
+      }
       const payload = {
         name: String(fd.get('name') || '').trim(),
+        isin: normalizedIsin,
         ticker: String(fd.get('ticker') || '').trim() || null,
         asset_type: String(fd.get('asset_type') || 'STOCK'),
         currency: String(fd.get('currency') || 'SEK').trim().toUpperCase(),
@@ -3299,13 +3314,11 @@ window.MinEkonomiInvestments = (() => {
       if (isAdmin()) {
         payload.status = String(fd.get('status') || 'WATCHLIST');
         payload.underlying_asset_id = fd.get('underlying_asset_id') ? Number(fd.get('underlying_asset_id')) : null;
-      } else {
+      } else if (!isEdit) {
         payload.status = 'WATCHLIST';
       }
       if (isEdit) {
         payload.id = Number(fd.get('id'));
-      } else {
-        payload.isin = String(fd.get('isin') || '').trim().toUpperCase() || null;
       }
 
       try {
