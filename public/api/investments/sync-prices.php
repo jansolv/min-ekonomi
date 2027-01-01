@@ -19,10 +19,11 @@ if (!$ctx->isFamilyAdmin() && !$ctx->isSystemAdmin) {
 
 $body = Response::readJsonBody();
 $force = array_key_exists('force', $body) ? (bool) $body['force'] : true;
+$historyRange = PriceSyncService::normalizeHistoryRange(isset($body['history_range']) ? (string) $body['history_range'] : '1y');
 
 try {
     $syncService = new PriceSyncService();
-    $syncRes = $syncService->syncAll($force);
+    $syncRes = $syncService->syncAll($force, null, $historyRange);
 
     if ($ctx->activeFamilyId !== null && $ctx->activeFamilyId > 0) {
         (new CorporateActionEngine())->recalculateForFamily($ctx->activeFamilyId, true);

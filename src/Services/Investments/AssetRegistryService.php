@@ -542,7 +542,7 @@ final class AssetRegistryService
                 }
             }
             if ($newPriceSymbol !== null && $newPriceSymbol !== '') {
-                $ySym = PriceSyncService::extractAvanzaOrderbookId($newPriceSymbol) !== null
+                $ySym = (PriceSyncService::extractAvanzaOrderbookId($newPriceSymbol) !== null || PriceSyncService::extractAvanzaFundOrderbookId($newPriceSymbol) !== null)
                     ? $newPriceSymbol
                     : PriceSyncService::convertSymbolToYahoo($newPriceSymbol, $effectiveType, (string) ($params[':ticker'] ?? $existing['ticker'] ?? ''));
                 if ($ySym !== null && $ySym !== '') {
@@ -1376,7 +1376,7 @@ final class AssetRegistryService
 
         $yahooSym = null;
         if ($priceSymbol !== null && $priceSymbol !== '') {
-            $yahooSym = PriceSyncService::extractAvanzaOrderbookId($priceSymbol) !== null
+            $yahooSym = (PriceSyncService::extractAvanzaOrderbookId($priceSymbol) !== null || PriceSyncService::extractAvanzaFundOrderbookId($priceSymbol) !== null)
                 ? $priceSymbol
                 : PriceSyncService::convertSymbolToYahoo($priceSymbol, $assetType, $ticker ?? '');
         }

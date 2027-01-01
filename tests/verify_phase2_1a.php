@@ -853,6 +853,136 @@ try {
 }
 $assert($nonOwnerBlocked, 'Annan FAMILY_MEMBER som inte äger PENSION-kontot nekas (NOT_FOUND/FORBIDDEN) att redigera ISIN');
 
+echo "\n=== 8. Automatisk ISIN-backfill för fonder (Yahoo Search + Avanza Fond-API) ===\n";
+$fundBase = new DateTimeImmutable('2026-11-01 12:00:00 UTC');
+
+// 8a. FUND med enbart ISIN -> Yahoo Search (prioritera MUTUALFUND 0P...ST) -> 25 historiska kurser + RSI(14)
+$pdo->exec("INSERT INTO global_assets (isin, ticker, yahoo_symbol, name, asset_type, currency, is_active) VALUES ('SE0000991122', NULL, NULL, 'Skandia Global Fond Test', 'FUND', 'SEK', 1)");
+$yFundGid = (int) $pdo->lastInsertId();
+$pdo->exec("INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, status, is_active, price_symbol) VALUES (1, {$yFundGid}, 'SE0000991122', NULL, 'Skandia Global Fond Test', 'FUND', 'SEK', 'ACTIVE', 1, NULL)");
+$yFundFaId = (int) $pdo->lastInsertId();
+$pdo->exec("INSERT INTO position_snapshots (family_id, account_id, family_asset_id, snapshot_date, quantity, market_value_sek) VALUES (1, {$pensionAccId}, {$yFundFaId}, '2026-12-30', '20.000000', '4000.00')");
+
+$yTimestamps = [];
+$yCloses = [];
+for ($i = 0; $i < 25; $i++) {
+    $yTimestamps[] = $fundBase->modify("+{$i} days")->getTimestamp();
+    $yCloses[] = round(100.0 + $i * 0.8 + (($i % 3 === 0) ? -0.3 : 0.2), 4);
+}
+$ySearchHit = json_encode([
+    'quotes' => [
+        ['symbol' => 'WRONG.ST', 'quoteType' => 'EQUITY', 'currency' => 'SEK', 'isYahooFinance' => true],
+        ['symbol' => '0P00009NT9.ST', 'quoteType' => 'MUTUALFUND', 'currency' => 'SEK', 'isYahooFinance' => true],
+    ],
+]);
+$yChartHit = json_encode([
+    'chart' => [
+        'result' => [[
+            'meta'       => ['currency' => 'SEK'],
+            'timestamp'  => $yTimestamps,
+            'indicators' => ['quote' => [['close' => $yCloses]]],
+        ]],
+    ],
+]);
+
+// 8b. FUND med enbart ISIN där Yahoo saknar träff -> Avanza Fond-API fallback (procentserie -> bcmath NAV)
+$pdo->exec("INSERT INTO global_assets (isin, ticker, yahoo_symbol, name, asset_type, currency, is_active) VALUES ('SE0000993344', NULL, NULL, 'AMF Aktiefond Sverige Test', 'FUND', 'SEK', 1)");
+$aFundGid = (int) $pdo->lastInsertId();
+$pdo->exec("INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, status, is_active, price_symbol) VALUES (1, {$aFundGid}, 'SE0000993344', NULL, 'AMF Aktiefond Sverige Test', 'FUND', 'SEK', 'ACTIVE', 1, NULL)");
+$aFundFaId = (int) $pdo->lastInsertId();
+
+$avzSerie = [];
+for ($i = 0; $i < 22; $i++) {
+    $tsMs = $fundBase->modify("+{$i} days")->getTimestamp() * 1000;
+    if ($i === 0) {
+        $y = 0.0;
+    } elseif ($i === 3) {
+        $y = -1.5;
+    } elseif ($i === 21) {
+        $y = 10.0;
+    } else {
+        $y = round(($i / 21.0) * 10.0, 4);
+    }
+    $avzSerie[] = ['x' => $tsMs, 'y' => $y];
+}
+$avzSerie[] = ['x' => $fundBase->modify('+22 days')->getTimestamp() * 1000, 'y' => null];
+
+$fundSyncMock = new PriceSyncService($pdo, static function (string $url) use ($ySearchHit, $yChartHit, $avzSerie): ?string {
+    if (str_contains($url, 'query1.finance.yahoo.com/v1/finance/search') && str_contains($url, 'SE0000991122')) {
+        return $ySearchHit;
+    }
+    if (str_contains($url, 'query1.finance.yahoo.com/v8/finance/chart/0P00009NT9.ST')) {
+        return $yChartHit;
+    }
+    if (str_contains($url, 'query1.finance.yahoo.com/v1/finance/search') && str_contains($url, 'SE0000993344')) {
+        return json_encode(['quotes' => []]);
+    }
+    if (str_contains($url, 'avanza.se/_api/search/global-search') && str_contains($url, 'SE0000993344')) {
+        return json_encode([
+            'resultGroups' => [[
+                'instrumentType' => 'FUND',
+                'hits' => [['orderBookId' => '41567', 'isin' => 'SE0000993344', 'name' => 'AMF Aktiefond Sverige Test']],
+            ]],
+        ]);
+    }
+    if (str_contains($url, 'avanza.se/_api/fund-guide/guide/41567')) {
+        return json_encode(['nav' => 220.00, 'currency' => 'SEK', 'navLastUpdated' => '2026-11-22']);
+    }
+    if (str_contains($url, 'avanza.se/_api/fund-guide/chart/41567/one_year')) {
+        return json_encode(['currency' => 'SEK', 'dataSerie' => $avzSerie]);
+    }
+    return null;
+});
+
+$bfRes = $fundSyncMock->backfillMarketHistoryForFamily(1, '1y', true);
+$yCachedGa = $pdo->query("SELECT yahoo_symbol FROM global_assets WHERE id = {$yFundGid}")->fetchColumn();
+$yCachedFa = $pdo->query("SELECT price_symbol FROM family_assets WHERE id = {$yFundFaId}")->fetchColumn();
+$yDays = (int) $pdo->query("SELECT COUNT(*) FROM daily_prices WHERE global_asset_id = {$yFundGid} AND source = 'YAHOO' AND (close_price + 0) > 0")->fetchColumn();
+$yLastInd = $pdo->query("SELECT rsi_14, change_1v_pct FROM daily_prices WHERE global_asset_id = {$yFundGid} ORDER BY price_date DESC LIMIT 1")->fetch();
+
+$assert(
+    $yCachedGa === '0P00009NT9.ST' && $yCachedFa === '0P00009NT9.ST',
+    'Yahoo Search prioriterade MUTUALFUND (0P00009NT9.ST) och cachade symbolen i global_assets och family_assets'
+);
+$assert($yDays >= 20, "backfillMarketHistoryForFamily inkluderade pensionsfond med enbart ISIN och sparade {$yDays} Yahoo-kurser");
+$assert(
+    is_array($yLastInd) && $yLastInd['rsi_14'] !== null && $yLastInd['change_1v_pct'] !== null,
+    'Wilder RSI(14) och 1V % beräknades deterministiskt för Yahoo-backfillad fond'
+);
+
+$aCachedGa = $pdo->query("SELECT yahoo_symbol FROM global_assets WHERE id = {$aFundGid}")->fetchColumn();
+$aCachedFa = $pdo->query("SELECT price_symbol FROM family_assets WHERE id = {$aFundFaId}")->fetchColumn();
+$aRows = $pdo->query("SELECT price_date, close_price, source, rsi_14 FROM daily_prices WHERE global_asset_id = {$aFundGid} ORDER BY price_date ASC")->fetchAll();
+$aCount = count($aRows);
+$aMinPrice = $aCount > 0 ? min(array_map(static fn (array $r): float => (float) $r['close_price'], $aRows)) : 0.0;
+$aFirstPrice = $aCount > 0 ? (string) $aRows[0]['close_price'] : '0';
+$aLastPrice = $aCount > 0 ? (string) $aRows[$aCount - 1]['close_price'] : '0';
+$aLastRsi = $aCount > 0 ? $aRows[$aCount - 1]['rsi_14'] : null;
+
+$assert(
+    $aCachedGa === 'AVANZA_FUND:41567' && $aCachedFa === 'AVANZA_FUND:41567',
+    'Avanza Fond-API fallback cachade AVANZA_FUND:41567 när Yahoo saknade träff'
+);
+$assert(
+    $aCount === 22 && $aMinPrice > 0.0 && $aRows[0]['source'] === 'AVANZA_FUND',
+    "Avanza Fond-API sparade {$aCount} giltiga NAV-kurser (source='AVANZA_FUND', samtliga > 0, skippade null)"
+);
+$assert(
+    \MinEkonomi\Core\DecimalMath::compare($aFirstPrice, '200.000000', 6) === 0
+        && \MinEkonomi\Core\DecimalMath::compare($aLastPrice, '220.000000', 6) === 0
+        && $aLastRsi !== null,
+    'Avanza procentserie ankrades exakt i DecimalMath (200.00 -> 220.00 SEK) och RSI(14) beräknades'
+);
+
+// 8c. Felscenario: trasig/saknad HTTP-respons får aldrig skriva 0.00
+$brokenSync = new PriceSyncService($pdo, static fn (string $url): ?string => null);
+$brokenSync->syncAll(true, '2026-12-31');
+$aAfterFail = (string) $pdo->query("SELECT close_price FROM daily_prices WHERE global_asset_id = {$aFundGid} AND price_date = '2026-12-31'")->fetchColumn();
+$assert(
+    \MinEkonomi\Core\DecimalMath::compare($aAfterFail, '220.000000', 6) === 0,
+    'Misslyckad Avanza Fond-API-synk skriver aldrig 0.00 utan behåller senaste kända NAV (220.000000)'
+);
+
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "====================================\n";
