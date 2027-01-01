@@ -1080,6 +1080,50 @@ $fkPdo = null;
 unset($fkGate, $mockFkAi);
 @unlink($fkDbPath);
 
+echo "\n=== 8. Väntande staging-sessioner: filtrera utgångna, återuppta & avbryt ===\n";
+$pdfPend = $tmpStorage . '/tmp_uploads/pending_doc.pdf';
+buildTextlessPrintPdf(makeUtf16BeHexTitle('Tjänstepension - minPension'), $pdfPend);
+$pendRes = $gate->processUpload($ctxFam1Sys, $pdfPend, 'pending_doc.pdf');
+$pendSessionId = (int) $pendRes['staging_session_id'];
+
+// Skapa en utgången session (expires_at i det förflutna) som aldrig får räknas med
+$pdo->prepare(
+    "INSERT INTO import_staging_sessions (token_hash, family_id, created_by_user_id, original_filename_clean, file_kind, proposed_profile_json, payload_enc, gate_reasons_json, status, expires_at)
+     VALUES (:th, 1, 1, 'expired.pdf', 'PDF_AI', '{}', 'dummy', '[]', 'AWAITING_CONFIRMATION', :exp)"
+)->execute([
+    ':th'  => hash('sha256', 'expired-token-test'),
+    ':exp' => date('Y-m-d H:i:s', time() - 3600),
+]);
+
+$pendingList = $gate->listPendingStagingSessions(1, 1, true);
+$assert(
+    count($pendingList) === 1 && (int) ($pendingList[0]['id'] ?? 0) === $pendSessionId,
+    'listPendingStagingSessions exkluderade utgången session och returnerade enbart aktiv session'
+);
+
+$resumed = $gate->resumeStagingSessionById($ctxFam1Sys, $pendSessionId);
+$assert(
+    ($resumed['status'] ?? '') === 'NEEDS_CONFIRMATION'
+    && (int) ($resumed['staging_session_id'] ?? 0) === $pendSessionId
+    && !empty($resumed['staging_token'])
+    && ($resumed['staging_token'] ?? '') !== ($pendRes['staging_token'] ?? '')
+    && count($resumed['pension_accounts'] ?? []) === 2,
+    'resumeStagingSessionById roterade staging_token och returnerade komplett granskningsvy'
+);
+
+$cancelRes = $gate->cancelStagingSessionById($ctxFam1Sys, $pendSessionId);
+$sessCancelled = $pdo->query("SELECT status, payload_enc, source_document_enc FROM import_staging_sessions WHERE id = {$pendSessionId}")->fetch();
+$assert(
+    ($cancelRes['status'] ?? '') === 'CANCELLED'
+    && ($sessCancelled['status'] ?? '') === 'CANCELLED'
+    && ($sessCancelled['payload_enc'] ?? 'x') === ''
+    && $sessCancelled['source_document_enc'] === null,
+    'cancelStagingSessionById markerade CANCELLED och satte source_document_enc = NULL'
+);
+
+$pendingAfterCancel = $gate->listPendingStagingSessions(1, 1, true);
+$assert(count($pendingAfterCancel) === 0, 'listPendingStagingSessions returnerade 0 aktiva sessioner efter avbryt');
+
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "====================================\n";

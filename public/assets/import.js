@@ -2,14 +2,13 @@
 
 /**
  * Min Ekonomi — Import & Avstämning (/import)
- * Stöder Skandiabanken (.xlsx, .csv, text-PDF), Generisk bank-CSV/Excel med konfigurerbar
- * kolumnmappning, Karantän och Batchhistorik med One-Click Rollback.
+ * Enhetlig tvåspårsimport (CSV/XLSX/XLSM/TXT + självlärande dokumentmallar för PDF/bild),
+ * Formatprofiler & Alias, Karantän och Batchhistorik med One-Click Rollback.
  */
 window.MinEkonomiImport = (() => {
   const state = {
     activeTab: 'upload', // upload | profiles | quarantine | history
     loading: false,
-    uploading: false,
     universalUploading: false,
     universalFile: null,
     selectedDocumentProfileId: '',
@@ -19,6 +18,8 @@ window.MinEkonomiImport = (() => {
     profiles: [],
     importAliases: [],
     pendingSessions: [],
+    pendingSessionsOpen: true,
+    pendingActionBusyId: null,
     canManageProfiles: false,
     isSystemAdmin: false,
     promoteProfileModal: null, // { profile, sourceName, overwrite, conflictMsg, busy }
@@ -31,25 +32,12 @@ window.MinEkonomiImport = (() => {
     accounts: [],
     aliases: [],
     canRollback: false,
-    importerMode: 'AUTO', // AUTO | GENERIC_CSV
-    selectedAccountId: '',
-    sourceProfile: 'GENERIC_BANK',
-    invertAmounts: false,
-    selectedFile: null,
     avanzaFile: null,
     avanzaType: 'AUTO', // AUTO | AVANZA_TRANSACTIONS | AVANZA_POSITIONS
     avanzaSnapshotDate: new Date().toISOString().slice(0, 10),
     avanzaUploading: false,
     lastAvanzaReceipt: null,
     gateModal: null, // null | { batch_id, source_type, filename, unknown_accounts, known_accounts_count, ignored_rows_count, decisions: {} }
-    inspection: null, // { headers, sample_rows, suggested_mapping }
-    columnMapping: {
-      booking_date: '',
-      description: '',
-      amount_sek: '',
-      running_balance_sek: '',
-    },
-    lastReceipt: null,
     rollbackModalBatch: null,
     container: null,
   };
@@ -177,12 +165,18 @@ window.MinEkonomiImport = (() => {
   }
 
   function renderUploadTab() {
-    const isGeneric = state.importerMode === 'GENERIC_CSV';
     const univ = state.lastUniversalReceipt;
+    const domains = {
+      BANK_TRANSACTIONS: 'Banktransaktioner',
+      INVESTMENT_TRANSACTIONS: 'Investeringstransaktioner',
+      INVESTMENT_POSITIONS: 'Investeringspositioner',
+      ACCOUNT_BALANCES: 'Kontosaldon',
+      PENSION_SNAPSHOT: 'Pensionsöversikt',
+    };
 
     return `
       <div class="space-y-5">
-        <!-- Enhetlig självlärande import (Tvåspårsmodell + Dokumentmallar v2.20.0) -->
+        <!-- Enhetlig självlärande import (Tvåspårsmodell + Dokumentmallar) -->
         <div class="grid grid-cols-12 gap-5">
           <div class="col-span-7 space-y-4 rounded-xl border border-teal-200 bg-white p-6">
             <div class="flex items-start justify-between gap-3">
@@ -228,13 +222,53 @@ window.MinEkonomiImport = (() => {
 
             <div class="flex items-center justify-between gap-2 pt-1">
               <div class="text-xs text-slate-500">
-                ${state.pendingSessions.length > 0 ? `<span class="rounded-full bg-amber-50 border border-amber-200 px-2.5 py-0.5 font-medium text-amber-800">${state.pendingSessions.length} fil(er) väntar på bekräftelse</span>` : ''}
+                ${state.pendingSessions.length > 0 ? `
+                  <button type="button" id="toggle-pending-sessions-btn"
+                    class="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-3 py-1 font-semibold text-amber-900 hover:bg-amber-100 transition-colors"
+                    aria-expanded="${state.pendingSessionsOpen ? 'true' : 'false'}">
+                    <span>${state.pendingSessions.length} fil(er) väntar på bekräftelse</span>
+                    <span class="text-[10px]">${state.pendingSessionsOpen ? '▴' : '▾'}</span>
+                  </button>
+                ` : ''}
               </div>
               <button type="button" id="start-universal-import-btn" ${!state.universalFile || state.universalUploading ? 'disabled' : ''}
                 class="rounded-lg bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-40 disabled:cursor-not-allowed">
                 ${state.universalUploading ? 'Analyserar fil…' : 'Analysera & importera'}
               </button>
             </div>
+
+            ${state.pendingSessions.length > 0 && state.pendingSessionsOpen ? `
+              <div class="rounded-lg border border-amber-200 bg-amber-50/70 p-3 space-y-2">
+                <div class="flex items-center justify-between gap-2 text-[11px] font-medium text-amber-900">
+                  <span>Väntande granskningar (raderas automatiskt efter 24 h)</span>
+                </div>
+                <div class="divide-y divide-amber-200/70 rounded-md border border-amber-200 bg-white">
+                  ${state.pendingSessions.map((s) => {
+                    const busy = state.pendingActionBusyId === Number(s.id);
+                    return `
+                      <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                        <div class="min-w-0">
+                          <div class="truncate font-semibold text-slate-900">${esc(s.filename)}</div>
+                          <div class="text-[11px] text-slate-500 tabular-nums">
+                            ${esc(s.source_name || 'Okänd källa')}${s.target_domain ? ` · ${esc(domains[s.target_domain] || s.target_domain)}` : ''} · Skapad ${esc(String(s.created_at || '').slice(0, 16))}
+                          </div>
+                        </div>
+                        <div class="flex shrink-0 items-center gap-1.5">
+                          <button type="button" data-resume-pending="${s.id}" ${busy ? 'disabled' : ''}
+                            class="rounded border border-teal-300 bg-teal-50 px-2.5 py-1 text-[11px] font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50">
+                            ${busy ? 'Laddar…' : 'Återuppta granskning'}
+                          </button>
+                          <button type="button" data-cancel-pending="${s.id}" ${busy ? 'disabled' : ''}
+                            class="rounded border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50">
+                            Avbryt &amp; radera
+                          </button>
+                        </div>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              </div>
+            ` : ''}
           </div>
 
           <div class="col-span-5 space-y-4">
@@ -278,95 +312,6 @@ window.MinEkonomiImport = (() => {
             `}
           </div>
         </div>
-
-        <!-- Klassisk / manuell bankimport (bakåtkompatibel) -->
-        <details class="rounded-xl border border-slate-200 bg-white">
-          <summary class="cursor-pointer select-none px-6 py-4 text-sm font-semibold text-slate-700 hover:text-slate-900">
-            Avancerad / klassisk bankimport (Skandiabanken &amp; manuell CSV-mappning)
-          </summary>
-          <div class="border-t border-slate-100 p-6">
-            <div class="grid grid-cols-12 gap-5">
-              <div class="col-span-7 space-y-4">
-                <div class="grid grid-cols-2 gap-3">
-                  <div>
-                    <label class="block text-xs font-medium text-slate-600">Importformat / Bank</label>
-                    <select id="import-mode-select" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:outline-none">
-                      <option value="AUTO" ${state.importerMode === 'AUTO' ? 'selected' : ''}>Skandiabanken (.xlsx / .csv / text-PDF)</option>
-                      <option value="GENERIC_CSV" ${state.importerMode === 'GENERIC_CSV' ? 'selected' : ''}>Generisk bank-CSV / Excel (SHB, SEB, Swedbank, Nordea)</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label class="block text-xs font-medium text-slate-600">Målkonto</label>
-                    <select id="import-account-select" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:outline-none">
-                      <option value="">Automatisk kontoidentifiering (Blind Index)</option>
-                      ${state.accounts.map((a) => `
-                        <option value="${a.id}" ${String(state.selectedAccountId) === String(a.id) ? 'selected' : ''}>
-                          ${esc(a.display_name)}${a.account_number_masked ? ' (' + esc(a.account_number_masked) + ')' : ''} — ${esc(a.institution)}
-                        </option>
-                      `).join('')}
-                    </select>
-                  </div>
-                </div>
-
-                ${isGeneric ? `
-                  <div class="grid grid-cols-2 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5">
-                    <div>
-                      <label class="block text-xs font-medium text-slate-600">Bankprofil (för sparad kolumnmappning)</label>
-                      <select id="import-profile-select" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
-                        <option value="GENERIC_BANK" ${state.sourceProfile === 'GENERIC_BANK' ? 'selected' : ''}>Generisk bank</option>
-                        <option value="SHB" ${state.sourceProfile === 'SHB' ? 'selected' : ''}>Handelsbanken (SHB)</option>
-                        <option value="SEB" ${state.sourceProfile === 'SEB' ? 'selected' : ''}>SEB</option>
-                        <option value="SWEDBANK" ${state.sourceProfile === 'SWEDBANK' ? 'selected' : ''}>Swedbank</option>
-                        <option value="NORDEA" ${state.sourceProfile === 'NORDEA' ? 'selected' : ''}>Nordea</option>
-                      </select>
-                    </div>
-                    <div class="flex items-end">
-                      <label class="flex items-center gap-2 text-xs font-medium text-slate-700 pb-2">
-                        <input type="checkbox" id="import-invert-cb" ${state.invertAmounts ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
-                        Invertera tecken (om köp har +tecken)
-                      </label>
-                    </div>
-                  </div>
-                ` : ''}
-
-                <div id="bank-dropzone"
-                  class="flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/70 px-6 py-6 text-center transition-colors hover:border-teal-500 hover:bg-teal-50/30 cursor-pointer">
-                  <p class="text-sm font-medium text-slate-800">
-                    ${state.selectedFile ? `Vald fil: ${esc(state.selectedFile.name)}` : 'Släpp fil här eller klicka för att välja'}
-                  </p>
-                  <p class="mt-1 text-xs text-slate-500">Accepterar .xlsx, .csv eller text-.pdf (max 15 MB)</p>
-                  <input type="file" id="bank-file-input" accept=".csv,.xlsx,.xlsm,.pdf,.txt" class="hidden">
-                </div>
-
-                ${isGeneric && state.selectedFile && !state.inspection ? `
-                  <div class="flex justify-end">
-                    <button type="button" id="inspect-columns-btn"
-                      class="rounded-lg border border-teal-700 bg-white px-4 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-50">
-                      Förhandsgranska &amp; mappa kolumner
-                    </button>
-                  </div>
-                ` : ''}
-
-                ${isGeneric && state.inspection ? renderColumnMappingPanel() : ''}
-
-                <div class="flex items-center justify-end gap-2 pt-2">
-                  <button type="button" id="start-bank-import-btn" ${!state.selectedFile || state.uploading ? 'disabled' : ''}
-                    class="rounded-lg bg-slate-800 px-5 py-2 text-xs font-semibold text-white hover:bg-slate-900 disabled:opacity-40 disabled:cursor-not-allowed">
-                    ${state.uploading ? 'Importerar…' : 'Importera transaktioner'}
-                  </button>
-                </div>
-              </div>
-
-              <div class="col-span-5">
-                ${state.lastReceipt ? renderReceiptCard(state.lastReceipt) : `
-                  <div class="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
-                    Använd detta alternativ endast om du vill tvinga klassisk Skandiabanken- eller manuell CSV-mappning förbi den enhetliga importen.
-                  </div>
-                `}
-              </div>
-            </div>
-          </div>
-        </details>
       </div>
     `;
   }
@@ -387,15 +332,28 @@ window.MinEkonomiImport = (() => {
             <h3 class="text-sm font-semibold text-amber-900">Väntande importsessioner (${state.pendingSessions.length})</h3>
             <p class="text-xs text-amber-800">Dessa uppladdningar har pausats i Universal Pre-Import Gate och raderas automatiskt efter 24 timmar om de inte bekräftas.</p>
             <div class="divide-y divide-amber-200/70 rounded-lg border border-amber-200 bg-white">
-              ${state.pendingSessions.map((s) => `
-                <div class="flex items-center justify-between gap-3 px-4 py-2.5 text-xs">
-                  <div>
-                    <span class="font-semibold text-slate-900">${esc(s.filename)}</span>
-                    <span class="ml-2 text-slate-500">${esc(s.source_name)} · ${esc(domains[s.target_domain] || s.target_domain)}</span>
+              ${state.pendingSessions.map((s) => {
+                const busy = state.pendingActionBusyId === Number(s.id);
+                return `
+                  <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
+                    <div>
+                      <span class="font-semibold text-slate-900">${esc(s.filename)}</span>
+                      <span class="ml-2 text-slate-500">${esc(s.source_name)} · ${esc(domains[s.target_domain] || s.target_domain)}</span>
+                      <span class="ml-2 text-[11px] text-amber-800 tabular-nums">Löper ut ${esc(s.expires_at)}</span>
+                    </div>
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <button type="button" data-resume-pending="${s.id}" ${busy ? 'disabled' : ''}
+                        class="rounded border border-teal-300 bg-teal-50 px-2.5 py-1 text-[11px] font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50">
+                        ${busy ? 'Laddar…' : 'Återuppta granskning'}
+                      </button>
+                      <button type="button" data-cancel-pending="${s.id}" ${busy ? 'disabled' : ''}
+                        class="rounded border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50">
+                        Avbryt &amp; radera
+                      </button>
+                    </div>
                   </div>
-                  <span class="text-[11px] text-amber-800">Löper ut ${esc(s.expires_at)}</span>
-                </div>
-              `).join('')}
+                `;
+              }).join('')}
             </div>
           </div>
         ` : ''}
@@ -1612,99 +1570,6 @@ window.MinEkonomiImport = (() => {
     `;
   }
 
-  function renderColumnMappingPanel() {
-    const insp = state.inspection;
-    const headers = insp.headers || [];
-    const fields = [
-      { key: 'booking_date', label: 'Bokföringsdag *' },
-      { key: 'description', label: 'Beskrivning *' },
-      { key: 'amount_sek', label: 'Belopp *' },
-      { key: 'running_balance_sek', label: 'Saldo (valfri)' },
-    ];
-
-    return `
-      <div class="rounded-xl border border-teal-200 bg-teal-50/40 p-4 space-y-3">
-        <div class="text-xs font-semibold text-teal-900">Kolumnmappning (sparas för profilen ${esc(state.sourceProfile)})</div>
-        <div class="grid grid-cols-2 gap-2.5">
-          ${fields.map((f) => `
-            <div>
-              <label class="block text-[11px] font-medium text-slate-600">${esc(f.label)}</label>
-              <select data-map-field="${f.key}" class="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                <option value="">— Välj kolumn —</option>
-                ${headers.map((h) => `
-                  <option value="${esc(h)}" ${state.columnMapping[f.key] === h ? 'selected' : ''}>${esc(h)}</option>
-                `).join('')}
-              </select>
-            </div>
-          `).join('')}
-        </div>
-
-        ${(insp.sample_rows || []).length > 0 ? `
-          <div class="overflow-x-auto rounded-lg border border-slate-200 bg-white">
-            <table class="min-w-full text-[11px] divide-y divide-slate-200">
-              <thead class="bg-slate-50">
-                <tr>${headers.map((h) => `<th class="px-2 py-1.5 text-left font-medium text-slate-600">${esc(h)}</th>`).join('')}</tr>
-              </thead>
-              <tbody class="divide-y divide-slate-100">
-                ${insp.sample_rows.map((r) => `
-                  <tr>${r.map((cell) => `<td class="px-2 py-1 text-slate-700 whitespace-nowrap">${esc(cell)}</td>`).join('')}</tr>
-                `).join('')}
-              </tbody>
-            </table>
-          </div>
-        ` : ''}
-      </div>
-    `;
-  }
-
-  function renderReceiptCard(r) {
-    const pip = r.pipeline || {};
-    const cat = pip.categorized || {};
-    return `
-      <div class="rounded-xl border border-emerald-200 bg-white p-6 space-y-4">
-        <div class="flex items-center justify-between">
-          <h3 class="text-sm font-semibold text-emerald-900">✓ Importkvitto (Batch #${r.batch_id})</h3>
-          <span class="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">Källfil raderad</span>
-        </div>
-
-        <div class="text-xs text-slate-600">
-          Konto: <strong class="text-slate-900">${esc(r.account_display_name)}</strong>
-          ${r.account_number_masked ? `<span class="tabular-nums text-slate-400">(${esc(r.account_number_masked)})</span>` : ''}
-        </div>
-
-        <div class="grid grid-cols-2 gap-2.5 text-center">
-          <div class="rounded-lg bg-emerald-50 p-3">
-            <div class="text-lg font-bold tabular-nums text-emerald-800">${r.inserted_new}</div>
-            <div class="text-[11px] text-emerald-700">Nya transaktioner</div>
-          </div>
-          <div class="rounded-lg bg-slate-50 p-3">
-            <div class="text-lg font-bold tabular-nums text-slate-700">${r.skipped_duplicates}</div>
-            <div class="text-[11px] text-slate-500">Överhoppade dubbletter</div>
-          </div>
-          <div class="rounded-lg bg-amber-50 p-3">
-            <div class="text-lg font-bold tabular-nums text-amber-800">${r.quarantined_rows}</div>
-            <div class="text-[11px] text-amber-700">Karantänrader</div>
-          </div>
-          <div class="rounded-lg bg-indigo-50 p-3">
-            <div class="text-lg font-bold tabular-nums text-indigo-800">${(cat.static_matched || 0) + (cat.context_matched || 0) + (cat.ai_auto || 0)}</div>
-            <div class="text-[11px] text-indigo-700">Auto-kategoriserade</div>
-          </div>
-        </div>
-
-        <div class="flex gap-2 pt-1">
-          <a href="/transactions" data-spa-link class="flex-1 rounded-lg bg-teal-700 px-3 py-2 text-center text-xs font-semibold text-white hover:bg-teal-800">
-            Öppna Transaktioner →
-          </a>
-          ${r.quarantined_rows > 0 ? `
-            <button type="button" data-import-tab="quarantine" class="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 hover:bg-amber-100">
-              Granska karantän
-            </button>
-          ` : ''}
-        </div>
-      </div>
-    `;
-  }
-
   function renderAvanzaTab() {
     const pendingGateBatches = state.avanzaBatches.filter((b) => b.status === 'AWAITING_ACCOUNT_GATE');
 
@@ -2131,115 +1996,53 @@ window.MinEkonomiImport = (() => {
       });
     });
 
-    document.getElementById('import-mode-select')?.addEventListener('change', (e) => {
-      state.importerMode = e.target.value;
-      state.inspection = null;
+    document.getElementById('toggle-pending-sessions-btn')?.addEventListener('click', () => {
+      state.pendingSessionsOpen = !state.pendingSessionsOpen;
       render();
     });
 
-    document.getElementById('import-account-select')?.addEventListener('change', (e) => {
-      state.selectedAccountId = e.target.value;
-    });
-
-    document.getElementById('import-profile-select')?.addEventListener('change', (e) => {
-      state.sourceProfile = e.target.value;
-    });
-
-    document.getElementById('import-invert-cb')?.addEventListener('change', (e) => {
-      state.invertAmounts = e.target.checked;
-    });
-
-    const dropzone = document.getElementById('bank-dropzone');
-    const fileInput = document.getElementById('bank-file-input');
-
-    dropzone?.addEventListener('click', () => fileInput?.click());
-    dropzone?.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      dropzone.classList.add('border-teal-600', 'bg-teal-50/50');
-    });
-    dropzone?.addEventListener('dragleave', () => {
-      dropzone.classList.remove('border-teal-600', 'bg-teal-50/50');
-    });
-    dropzone?.addEventListener('drop', (e) => {
-      e.preventDefault();
-      dropzone.classList.remove('border-teal-600', 'bg-teal-50/50');
-      const file = e.dataTransfer?.files?.[0];
-      if (file) {
-        state.selectedFile = file;
-        state.inspection = null;
+    c.querySelectorAll('[data-resume-pending]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const sid = Number(btn.getAttribute('data-resume-pending') || 0);
+        if (sid <= 0) return;
+        state.pendingActionBusyId = sid;
         render();
-      }
-    });
-
-    fileInput?.addEventListener('change', (e) => {
-      const file = e.target.files?.[0];
-      if (file) {
-        state.selectedFile = file;
-        state.inspection = null;
-        render();
-      }
-    });
-
-    document.getElementById('inspect-columns-btn')?.addEventListener('click', async () => {
-      if (!state.selectedFile) return;
-      const fd = new FormData();
-      fd.append('file', state.selectedFile);
-      fd.append('action', 'inspect');
-      fd.append('source_profile', state.sourceProfile);
-      try {
-        const res = await window.MinEkonomiApp.apiUpload('/api/import/bank.php', fd);
-        state.inspection = res.data;
-        const sugg = res.data?.suggested_mapping || {};
-        state.columnMapping = {
-          booking_date: sugg.booking_date || '',
-          description: sugg.description || '',
-          amount_sek: sugg.amount_sek || '',
-          running_balance_sek: sugg.running_balance_sek || '',
-        };
-        render();
-      } catch (err) {
-        window.MinEkonomiApp.toast(err.message || 'Kunde inte läsa kolumner.', 'error');
-      }
-    });
-
-    c.querySelectorAll('[data-map-field]').forEach((sel) => {
-      sel.addEventListener('change', () => {
-        const f = sel.getAttribute('data-map-field');
-        if (f) state.columnMapping[f] = sel.value;
+        try {
+          const res = await window.MinEkonomiApp.apiFetch('/api/import/universal-confirm.php', {
+            method: 'POST',
+            body: { action: 'resume', staging_session_id: sid },
+          });
+          state.pendingActionBusyId = null;
+          openUniversalGateModal(res.data);
+        } catch (err) {
+          state.pendingActionBusyId = null;
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte återuppta granskningen.', 'error');
+          await loadAll();
+        }
       });
     });
 
-    document.getElementById('start-bank-import-btn')?.addEventListener('click', async () => {
-      if (!state.selectedFile) return;
-      state.uploading = true;
-      render();
-
-      const fd = new FormData();
-      fd.append('file', state.selectedFile);
-      fd.append('importer_mode', state.importerMode);
-      if (state.selectedAccountId) {
-        fd.append('account_id', state.selectedAccountId);
-      }
-      if (state.importerMode === 'GENERIC_CSV') {
-        fd.append('source_profile', state.sourceProfile);
-        fd.append('invert_amounts', state.invertAmounts ? '1' : '0');
-        fd.append('column_mapping', JSON.stringify(state.columnMapping));
-      }
-
-      try {
-        const res = await window.MinEkonomiApp.apiUpload('/api/import/bank.php', fd);
-        state.lastReceipt = res.data;
-        state.selectedFile = null;
-        state.inspection = null;
-        window.MinEkonomiApp.toast(`Import klar: ${res.data.inserted_new} nya transaktioner.`, 'success');
-        await loadAll();
-      } catch (err) {
-        state.uploading = false;
-        window.MinEkonomiApp.toast(err.message || 'Bankimporten misslyckades.', 'error');
+    c.querySelectorAll('[data-cancel-pending]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const sid = Number(btn.getAttribute('data-cancel-pending') || 0);
+        if (sid <= 0) return;
+        state.pendingActionBusyId = sid;
         render();
-      } finally {
-        state.uploading = false;
-      }
+        try {
+          await window.MinEkonomiApp.apiFetch('/api/import/universal-confirm.php', {
+            method: 'POST',
+            body: { action: 'cancel', staging_session_id: sid },
+          });
+          state.pendingSessions = state.pendingSessions.filter((s) => Number(s.id) !== sid);
+          state.pendingActionBusyId = null;
+          window.MinEkonomiApp.toast('Väntande importsession avbruten och raderad.', 'info');
+          render();
+        } catch (err) {
+          state.pendingActionBusyId = null;
+          window.MinEkonomiApp.toast(err.message || 'Kunde inte avbryta importsessionen.', 'error');
+          render();
+        }
+      });
     });
 
     c.querySelectorAll('[data-q-import]').forEach((btn) => {

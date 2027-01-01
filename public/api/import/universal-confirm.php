@@ -17,14 +17,25 @@ $body = Response::readJsonBody();
 
 $action = strtolower(trim((string) ($body['action'] ?? 'preview')));
 $stagingToken = trim((string) ($body['staging_token'] ?? ''));
+$stagingSessionId = isset($body['staging_session_id']) && is_numeric($body['staging_session_id'])
+    ? (int) $body['staging_session_id']
+    : 0;
 
-if ($stagingToken === '') {
+if (!in_array($action, ['resume', 'cancel'], true) && $stagingToken === '') {
     Response::error('staging_token saknas.', 400, 'MISSING_STAGING_TOKEN');
 }
 
 $gate = new UniversalImportGate();
 
 try {
+    if ($action === 'resume') {
+        if ($stagingSessionId <= 0) {
+            Response::error('staging_session_id saknas.', 400, 'MISSING_SESSION_ID');
+        }
+        $res = $gate->resumeStagingSessionById($ctx, $stagingSessionId);
+        Response::ok($res);
+    }
+
     if ($action === 'preview') {
         $adjustedProfile = is_array($body['profile'] ?? null) ? $body['profile'] : [];
         foreach (['snapshot_date', 'rows', 'pension_accounts', 'document_total_sek', 'blueprint', 'source_name', 'target_domain', 'invert_amount_sign', 'transaction_type_mappings', 'deduplicate_paired_issue_qty'] as $passKey) {
@@ -52,11 +63,17 @@ try {
     }
 
     if ($action === 'cancel') {
-        $res = $gate->cancelStagingSession($ctx, $stagingToken);
+        if ($stagingToken !== '') {
+            $res = $gate->cancelStagingSession($ctx, $stagingToken);
+        } elseif ($stagingSessionId > 0) {
+            $res = $gate->cancelStagingSessionById($ctx, $stagingSessionId);
+        } else {
+            Response::error('staging_token eller staging_session_id saknas.', 400, 'MISSING_STAGING_TOKEN');
+        }
         Response::ok($res);
     }
 
-    Response::error('Ogiltig åtgärd. Använd preview, refine_template, commit, reanalyze_ai eller cancel.', 400, 'INVALID_ACTION');
+    Response::error('Ogiltig åtgärd. Använd preview, refine_template, commit, reanalyze_ai, resume eller cancel.', 400, 'INVALID_ACTION');
 } catch (PDOException $e) {
     $errorId = Response::logError($e);
     $driverCode = isset($e->errorInfo[1]) ? (int) $e->errorInfo[1] : 0;

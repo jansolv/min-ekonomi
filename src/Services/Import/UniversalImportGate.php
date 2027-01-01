@@ -1001,19 +1001,221 @@ final class UniversalImportGate
     }
 
     /**
+     * Avbryter en väntande staging-session via session-ID (för direkt rensning i /import).
+     *
+     * @return array<string, mixed>
+     */
+    public function cancelStagingSessionById(TenantContext $ctx, int $sessionId): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        if ($sessionId <= 0) {
+            throw new InvalidArgumentException('Ogiltigt session-ID.');
+        }
+
+        $stmt = $this->db()->prepare(
+            'SELECT id, family_id, created_by_user_id, status
+             FROM import_staging_sessions
+             WHERE id = :id AND family_id = :fid
+             LIMIT 1'
+        );
+        $stmt->execute([':id' => $sessionId, ':fid' => $familyId]);
+        $row = $stmt->fetch();
+
+        if (!is_array($row)) {
+            throw new RuntimeException('Import-sessionen hittades inte eller tillhör inte din familj.', 422);
+        }
+        if (!$ctx->isFamilyAdmin() && (int) ($row['created_by_user_id'] ?? 0) !== $ctx->userId) {
+            throw new RuntimeException('Du kan endast avbryta dina egna väntande importsessioner.', 403);
+        }
+
+        $this->finalizeStagingSession($sessionId, $familyId, 'CANCELLED');
+
+        return [
+            'status'             => 'CANCELLED',
+            'staging_session_id' => $sessionId,
+        ];
+    }
+
+    /**
+     * Återupptar en väntande staging-session i Universal Pre-Import Gate genom att rotera
+     * en ny `staging_token` och bygga upp granskningspayloaden ur krypterad staging.
+     *
+     * @return array<string, mixed>
+     */
+    public function resumeStagingSessionById(TenantContext $ctx, int $sessionId): array
+    {
+        $familyId = $ctx->requireFamilyId();
+        if ($sessionId <= 0) {
+            throw new InvalidArgumentException('Ogiltigt session-ID.');
+        }
+
+        $pdo = $this->db();
+        $hasSourceDocCol = CorporateActionEngine::hasColumn($pdo, 'import_staging_sessions', 'source_document_enc');
+        $hasMatchedProfCol = CorporateActionEngine::hasColumn($pdo, 'import_staging_sessions', 'matched_profile_id');
+        $extraCols = ($hasMatchedProfCol ? ', matched_profile_id' : ', NULL AS matched_profile_id')
+            . ($hasSourceDocCol ? ', source_document_enc' : ', NULL AS source_document_enc');
+
+        $stmt = $pdo->prepare(
+            "SELECT id, family_id, created_by_user_id, original_filename_clean, file_kind,
+                    proposed_profile_json, payload_enc, gate_reasons_json, status, expires_at{$extraCols}
+             FROM import_staging_sessions
+             WHERE id = :id AND family_id = :fid
+             LIMIT 1"
+        );
+        $stmt->execute([':id' => $sessionId, ':fid' => $familyId]);
+        $session = $stmt->fetch();
+
+        if (!is_array($session)) {
+            throw new RuntimeException('Import-sessionen hittades inte eller tillhör inte din familj.', 422);
+        }
+        if ((string) $session['status'] !== 'AWAITING_CONFIRMATION') {
+            throw new RuntimeException('Import-sessionen är redan slutförd, avbruten eller har löpt ut.', 422);
+        }
+        if ((string) $session['expires_at'] < date('Y-m-d H:i:s')) {
+            $this->finalizeStagingSession($sessionId, $familyId, 'EXPIRED');
+            throw new RuntimeException('Import-sessionen har löpt ut och har rensats. Ladda upp filen igen.', 422);
+        }
+        if (!$ctx->isFamilyAdmin() && (int) ($session['created_by_user_id'] ?? 0) !== $ctx->userId) {
+            throw new RuntimeException('Du har inte behörighet att återuppta denna importsession.', 403);
+        }
+
+        $proposedMeta = is_string($session['proposed_profile_json'])
+            ? (json_decode($session['proposed_profile_json'], true) ?: [])
+            : (is_array($session['proposed_profile_json']) ? $session['proposed_profile_json'] : []);
+        $gateReasons = is_string($session['gate_reasons_json'])
+            ? (json_decode($session['gate_reasons_json'], true) ?: [])
+            : (is_array($session['gate_reasons_json']) ? $session['gate_reasons_json'] : []);
+        $payload = $this->crypto->decryptJsonPayload($familyId, (string) $session['payload_enc'], 'import_staging');
+
+        $newRawToken = bin2hex(random_bytes(32));
+        $newTokenHash = hash('sha256', $newRawToken);
+        $this->db()->prepare(
+            'UPDATE import_staging_sessions SET token_hash = :th WHERE id = :id AND family_id = :fid'
+        )->execute([
+            ':th'  => $newTokenHash,
+            ':id'  => $sessionId,
+            ':fid' => $familyId,
+        ]);
+
+        if (($proposedMeta['extraction_mode'] ?? '') === 'AI_DOCUMENT') {
+            $sourceName = (string) ($proposedMeta['source_name'] ?? 'Okänd källa');
+            $targetDomain = (string) ($proposedMeta['target_domain'] ?? 'BANK_TRANSACTIONS');
+            $suggestedCategory = (string) ($proposedMeta['suggested_account_category'] ?? 'LIQUID_BANK');
+            $docAcctId = isset($payload['document_account_identifier']) && is_string($payload['document_account_identifier'])
+                ? $payload['document_account_identifier']
+                : null;
+            $docAcctName = isset($payload['document_account_name']) && is_string($payload['document_account_name'])
+                ? $payload['document_account_name']
+                : null;
+            $rows = is_array($payload['rows'] ?? null) ? $payload['rows'] : [];
+            $pensionAccounts = is_array($payload['pension_accounts'] ?? null) ? $payload['pension_accounts'] : [];
+            $documentTotalSek = $payload['document_total_sek'] ?? ($proposedMeta['document_total_sek'] ?? null);
+
+            if ($targetDomain === 'PENSION_SNAPSHOT') {
+                $balanceCheck = AiDocumentExtractor::verifyPensionSnapshot($pensionAccounts, is_scalar($documentTotalSek) ? (string) $documentTotalSek : null);
+                $acctEval = $this->evaluatePensionDocumentAccounts($familyId, $sourceName, $pensionAccounts, $ctx->userId, $ctx->isFamilyAdmin());
+                $parseStats = self::computePensionAccountStats($pensionAccounts);
+            } else {
+                $balanceCheck = AiDocumentExtractor::verifyRunningBalances($rows, $targetDomain);
+                $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $rows, $docAcctId, $docAcctName, $suggestedCategory, $ctx->userId);
+                $parseStats = self::computeAiRowStats($rows);
+            }
+
+            return $this->buildAiDocumentGateResponse(
+                $ctx,
+                $sessionId,
+                $newRawToken,
+                (string) $session['original_filename_clean'],
+                (string) $session['file_kind'],
+                (string) ($payload['mime_type'] ?? 'application/pdf'),
+                $proposedMeta,
+                $rows,
+                $pensionAccounts,
+                $balanceCheck,
+                $parseStats,
+                $acctEval,
+                is_array($gateReasons) ? array_values($gateReasons) : [],
+                (string) $session['expires_at'],
+                true,
+                '0.000000'
+            );
+        }
+
+        // TABULAR_PROFILE
+        $preview = $this->previewStagingSession($ctx, $newRawToken, []);
+        $extracted = is_array($payload['extracted'] ?? null) ? $payload['extracted'] : ['rows' => []];
+        $profile = is_array($preview['profile'] ?? null) ? $preview['profile'] : (is_array($proposedMeta['profile'] ?? null) ? $proposedMeta['profile'] : []);
+        $targetDomain = (string) ($profile['target_domain'] ?? 'BANK_TRANSACTIONS');
+        $requiresFormatConfirmation = !$ctx->isFamilyAdmin() ? !empty($proposedMeta['requires_format_step']) : true;
+        $unknownTypeSuggestions = is_array($proposedMeta['unknown_type_suggestions'] ?? null) ? $proposedMeta['unknown_type_suggestions'] : [];
+        $unknownAccounts = is_array($preview['unknown_accounts'] ?? null) ? $preview['unknown_accounts'] : [];
+        $needsDefault = !empty($preview['needs_default_account']);
+
+        return [
+            'status'                     => 'NEEDS_CONFIRMATION',
+            'extraction_mode'            => 'TABULAR_PROFILE',
+            'staging_session_id'         => $sessionId,
+            'staging_token'              => $newRawToken,
+            'can_confirm'                => $ctx->isFamilyAdmin() || !$requiresFormatConfirmation,
+            'member_pension_only_mode'   => !$ctx->isFamilyAdmin(),
+            'current_user_id'            => $ctx->userId,
+            'family_members'             => $this->visibility->listActiveFamilyMembers($familyId),
+            'rb_message'                 => $ctx->isFamilyAdmin()
+                ? null
+                : ($requiresFormatConfirmation
+                    ? 'Nytt filformat kräver bekräftelse av Familjeadministratör innan import.'
+                    : 'Som familjemedlem kan du importera och skapa dina egna privata pensionskonton (PENSION). Delade familjekonton kräver Familjeadministratör.'),
+            'filename'                   => (string) $session['original_filename_clean'],
+            'file_kind'                  => (string) $session['file_kind'],
+            'source_deleted'             => true,
+            'match_type'                 => (string) ($proposedMeta['match_type'] ?? 'NEW_FORMAT'),
+            'confidence_pct'             => (int) ($proposedMeta['confidence_pct'] ?? 0),
+            'uncertainties'              => is_array($proposedMeta['uncertainties'] ?? null) ? $proposedMeta['uncertainties'] : [],
+            'gate_reasons'               => is_array($gateReasons) ? array_values($gateReasons) : [],
+            'requires_format_step'       => !empty($proposedMeta['requires_format_step']),
+            'requires_account_step'      => ($unknownAccounts !== [] || $needsDefault),
+            'needs_default_account'      => $needsDefault,
+            'suggested_account_category' => self::defaultCategoryForDomain($targetDomain),
+            'profile'                    => $profile,
+            'available_headers'          => is_array($preview['available_headers'] ?? null) ? $preview['available_headers'] : [],
+            'raw_header_candidates'      => $this->buildHeaderCandidates(is_array($extracted['rows'] ?? null) ? $extracted['rows'] : []),
+            'preview_rows'               => is_array($preview['preview_rows'] ?? null) ? $preview['preview_rows'] : [],
+            'parse_stats'                => is_array($preview['parse_stats'] ?? null) ? $preview['parse_stats'] : [],
+            'unknown_transaction_types'  => is_array($proposedMeta['unknown_transaction_types'] ?? null) ? $proposedMeta['unknown_transaction_types'] : [],
+            'unknown_type_suggestions'   => $unknownTypeSuggestions,
+            'primitive_options'          => ImportPrimitiveRegistry::getUiOptions(),
+            'paired_issue_duplicates'    => is_array($preview['paired_issue_duplicates'] ?? null) ? $preview['paired_issue_duplicates'] : ['count' => 0, 'samples' => [], 'deduplicate_active' => true],
+            'requires_type_step'         => ($unknownTypeSuggestions !== []),
+            'unknown_accounts'           => $unknownAccounts,
+            'known_accounts_count'       => (int) ($preview['known_accounts_count'] ?? 0),
+            'ignored_rows_count'         => (int) ($preview['ignored_rows_count'] ?? 0),
+            'family_accounts'            => $this->loadFamilyAccountsForUi($familyId, $ctx->userId, $ctx->isFamilyAdmin()),
+            'snapshot_date_resolved'     => $preview['snapshot_date_resolved'] ?? null,
+            'expires_at'                 => (string) $session['expires_at'],
+        ];
+    }
+
+    /**
      * @return list<array<string, mixed>>
      */
-    public function listPendingStagingSessions(int $familyId): array
+    public function listPendingStagingSessions(int $familyId, ?int $userId = null, bool $isFamilyAdmin = true): array
     {
-        $stmt = $this->db()->prepare(
-            "SELECT id, original_filename_clean, file_kind, proposed_profile_json, gate_reasons_json,
-                    status, expires_at, created_at
-             FROM import_staging_sessions
-             WHERE family_id = :fid AND status = 'AWAITING_CONFIRMATION'
-               AND expires_at >= CURRENT_TIMESTAMP
-             ORDER BY created_at DESC"
-        );
-        $stmt->execute([':fid' => $familyId]);
+        $now = date('Y-m-d H:i:s');
+        $sql = "SELECT id, original_filename_clean, file_kind, proposed_profile_json, gate_reasons_json,
+                       status, expires_at, created_at
+                FROM import_staging_sessions
+                WHERE family_id = :fid AND status = 'AWAITING_CONFIRMATION'
+                  AND expires_at > :now";
+        $params = [':fid' => $familyId, ':now' => $now];
+
+        if (!$isFamilyAdmin && $userId !== null && $userId > 0) {
+            $sql .= ' AND created_by_user_id = :uid';
+            $params[':uid'] = $userId;
+        }
+        $sql .= ' ORDER BY created_at DESC';
+
+        $stmt = $this->db()->prepare($sql);
+        $stmt->execute($params);
 
         return array_map(static function (array $r): array {
             $prop = is_string($r['proposed_profile_json']) ? json_decode($r['proposed_profile_json'], true) : null;
@@ -1028,6 +1230,8 @@ final class UniversalImportGate
                 'gate_reasons'    => is_array($reasons) ? $reasons : [],
                 'expires_at'      => (string) $r['expires_at'],
                 'created_at'      => (string) $r['created_at'],
+                'can_resume'      => true,
+                'can_cancel'      => true,
             ];
         }, $stmt->fetchAll());
     }

@@ -22,7 +22,7 @@ if ($method === 'GET') {
     Response::ok([
         'profiles'         => $matcher->listProfiles($familyId, true),
         'aliases'          => $matcher->listAliases($familyId),
-        'pending_sessions' => $gate->listPendingStagingSessions($familyId),
+        'pending_sessions' => $gate->listPendingStagingSessions($familyId, $ctx->userId, $ctx->isFamilyAdmin()),
         'can_manage'       => $ctx->isFamilyAdmin(),
         'is_system_admin'  => $ctx->isSystemAdmin,
     ]);

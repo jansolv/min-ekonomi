@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.59)
+# Användarguide: Min Ekonomi (v1.60)
 
-> **Version:** v1.59 | **Senast uppdaterad:** 2027-01-01
+> **Version:** v1.60 | **Senast uppdaterad:** 2027-01-01
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -107,8 +107,8 @@
 - **Formatprofiler & Alias (`/import` → *Formatprofiler & Alias* — `FAMILY_ADMIN`, snabbpublicering `SYSTEM_ADMIN`):**
   - Här ser du både tabellmallar (**`Tabell · 0 AI`**) och dokumentmallar (**`Dokumentmall · AI`**) — inklusive aktiva globala systemmallar, kopplade maskade kontoalias samt eventuella väntande importsessioner. Klicka på **`Visa regler`** på en dokumentmall för att förhandsgranska dess PII-fria extraktions- och ignorera-regler, eller radera profiler/alias som inte längre används.
   - Profiler och mallar som matchar en aktiv global systemmall markeras med badgen **Global mall**. Om du är inloggad som `SYSTEM_ADMIN` visas snabbknappen **Publicera globalt** på verifierade familjeprofiler och dokumentmallar, så att övriga familjer kan återanvända mallen (helt utan privata data eller kontonummer).
-- **Avancerad / klassisk bankimport (`Skandiabanken` & `Generisk bank-CSV`):**
-  - Finns kvar under den ihopfällbara sektionen *Avancerad / klassisk bankimport* för direkt val av bankprofil och manuell kolumnmappning. Uppladdade källfiler raderas alltid omedelbart efter slutförd eller misslyckad import.
+- **Väntande importsessioner (`X fil(er) väntar på bekräftelse` — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
+  - Om en uppladdning pausats i Universal Pre-Import Gate visas en klickbar gul badge direkt under uppladdningszonen (och under *Formatprofiler & Alias*). Klicka på badgen för att fälla in/ut listan och välj **`Återuppta granskning`** för att öppna modalen igen eller **`Avbryt & radera`** för att rensa sessionen (inkl. krypterad källfil) direkt utan omladdning. Utgångna sessioner (`> 24 timmar`) räknas aldrig in i antalet.
 - **Dubblettskydd (`Intra_Day_Sequence` + `Row_Hash`):**
   - Överlappande datumintervall från tidigare exporter hoppas automatiskt över, medan flera identiska köp samma dag (t.ex. två köp på samma belopp hos samma butik) behålls via löpnummer per dag.
 - **Karantän (`/import` → *Karantän* — `FAMILY_ADMIN`, `FAMILY_MEMBER`):**
@@ -305,3 +305,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.57 | 2026-12-31 | Uppdaterade Avsnitt 2 (**v2.18.1**): ny PC-dashboardlayout (global kontrollrad → diagram med standardspann `−5 / +6 mån` → tidsperiod & årsspecifik budgetväljare + kompakt summeringstabell i vänsterkolumnen, samt **Nettoförmögenhet & Likviditet** flyttat till **Balans- & Kontostatus** i högerkolumnen). Mobilvyn oförändrad. |
 | v1.58 | 2026-12-31 | Uppdaterade Avsnitt 5 & 7 (**v2.19.0**): deterministisk import av PDF-utskrifter från **minPension.se** via `/import` (`PENSION_SNAPSHOT`, 0 AI-tokens, rollback av saldo- och fondsnapshots), ny flik **Uttagsprognos** på `/pension` med stackat diagram (*Allmän*, *Tjänstepension*, *Privat*), snabbval för tidsfönster, `Månadsvis \| Årssnitt/mån`, **`Ändra uttag` / `Inställningar`**-modal (skrivs aldrig över av nya importer), årssummeringstabell samt **`Ange ISIN`** på pensionsfonder för daglig kurssynk (endast ägaren kan ändra; `READ_ONLY`-fullmaktsinnehavare kan läsa). |
 | v1.59 | 2027-01-01 | Uppdaterade Avsnitt 5, 7 & 8 (**v2.20.0**): ersatte den hårdkodade minPension-PDF-importen med **generella självlärande dokumentmallar** för PDF och skärmdumpar över 5 kanoniska domäner (inkl. `PENSION_SNAPSHOT`). Lade till valfri mallväljare i `/import`, interaktiv svensk mallförfining (`↻ Uppdatera mall & testa igen`) utan omuppladdning, PII-fri mallagring, `bcmath`-kontrollsummor på försäkringar och fonder, `Dokumentmall · AI` / `Tabell · 0 AI` och `Visa regler` i *Formatprofiler & Alias*, global publicering för `SYSTEM_ADMIN`, `FAMILY_MEMBER`-stöd för egna pensionsmallar, knapptexten **Importera pensionsdokument** på `/pension` samt `ANALYZE_DOCUMENT_TEMPLATE` i AI-kostnadsvyn. |
+| v1.60 | 2027-01-01 | Uppdaterade Avsnitt 5 (**v2.20.4**): tog bort sektionen *Avancerad / klassisk bankimport* ur `/import`-gränssnittet och gjorde badgen **`X fil(er) väntar på bekräftelse`** interaktiv med knapparna **`Återuppta granskning`** och **`Avbryt & radera`** (utgångna sessioner räknas aldrig in). |

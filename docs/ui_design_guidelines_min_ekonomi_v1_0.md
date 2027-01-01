@@ -1,6 +1,6 @@
-# UI Design Guidelines: Min Ekonomi (v1.17)
+# UI Design Guidelines: Min Ekonomi (v1.18)
 
-> **Version:** v1.17 | **Senast uppdaterad:** 2027-01-01
+> **Version:** v1.18 | **Senast uppdaterad:** 2027-01-01
 
 ## 1. Designprinciper (Nordisk Fintech)
 Gränssnittet bygger vidare på en skandinavisk, lugn och datatät fintech-estetik optimerad för snabb ekonomisk överblick utan visuellt brus:
@@ -129,6 +129,7 @@ I en budgetapp betyder ett högre belopp *olika* saker beroende på om det är e
   * **Mallbanner överst:** Grön badge **`✓ Verifierad mall: ...`** vid matchning, indigofärgad **`✦ Förfinad mall`** efter användarjustering eller **`✦ Nytt dokumentformat — mall föreslagen`** vid nytt dokumentformat.
   * **Panel "Importmall & mappningsregler (0 PII)":** Automatiskt öppen vid nytt format eller vid `bcmath`-avvikelse, hopfällbar när en verifierad mall stämmer 100 %. Innehåller redigerbara fält för **Mallnamn**, **Källa**, **Måldomän** (alla 5 domäner inkl. `PENSION_SNAPSHOT`), **Extraktionsregler** och **Ignorera-regler**, svenskt återkopplingsfält + primärknapp **`↻ Uppdatera mall & testa igen`** (med laddningsindikator) samt kryssrutan *"Spara/uppdatera som verifierad dokumentmall för framtida importer"* (med påminnelse om 0 PII).
   * **Förhandsvisning & `bcmath`-kontroll:** För `PENSION_SNAPSHOT` visas redigerbara försäkringskort (Bolag, Produkt, maskat försäkringsnr, Kategori, Värdedatum, Kapital i `tabular-nums`, uttagsstart/längd, expanderbara fondrader med andelar & kurs) samt `Dokumentsumma (SEK)` och grön/amber **Kontrollsumma-badge (bcmath)**. För övriga 4 domäner behålls den inline-redigerbara radtabellen med rullande `bcmath`-saldokontroll. Informationslist bekräftar att originalfilen redan raderats från disk och att krypterad staging-kopia nollställs direkt vid import/avbryt. Steg B visar gröna matchade kontokort (Blind Index) och oförändrade åtgärdskort för okända konton.
+* **Väntande importsessioner (`X fil(er) väntar på bekräftelse`, v2.20.4):** Klickbar gul badge under uppladdningszonen som fäller in/ut en kompakt lista över aktiva (ej utgångna) staging-sessioner med **`Återuppta granskning`** och **`Avbryt & radera`** (samma knappar finns under *Formatprofiler & Alias*). Sektionen *Avancerad / klassisk bankimport* är borttagen ur `/import`.
 * **Importkvitto & Rollback:** Efter import visas ett koncist kvitto (`Nya rader`, `Överhoppade dubbletter`, `Ignorerade konton`, `Karantän`) och i batchhistoriken finns en skyddad knapp **Rulla tillbaka batch** (med bekräftelsedialog; omfattar `BANK_TRANSACTIONS`, Avanza samt `ACCOUNT_BALANCES` i Fas 1.4.5).
 
 ### 5.6 Investeringsportfölj (`/investments` & `/investments/asset/{id}` via `investments.js`)
@@ -202,3 +203,4 @@ Aktiveras automatiskt under `768px` (eller via `?view=mobile` på PC för testni
 | v1.15 | 2026-12-31 | Kompletterade Avsnitt 5.6 (**v2.13.0**): Okalens 10-kolumners innehavstabell (lokal kurs/GAV + FX, kompakt `1V / 1M / RSI`, `JMF`, `Mobilkort \| Tabell`) samt två bottendiagram sida vid sida (**Portföljallokering** och **Totalt värdeskapande**). |
 | v1.16 | 2026-12-31 | Uppdaterade Avsnitt 5.1 (**v2.18.1**): ny PC-dashboardlayout — global kontrollrad överst, fullbreddsdiagram (`−5 / +6 mån` standardspann) följt av 2-kolumnslayout med tidsperiod/årsspecifik budgetväljare + kompakt summeringstabell i vänsterkolumnen och **Nettoförmögenhet & Likviditet** integrerat överst i **Balans- & Kontostatus** i högerkolumnen. |
 | v1.17 | 2027-01-01 | Uppdaterade Avsnitt 5.5 (**v2.20.0**): valfri dokumentmallväljare ovanför uppladdningszonen (`Dokumentmall (PDF/bild)`), mallbanner (`✓ Verifierad mall` / `✦ Förfinad mall` / `✦ Nytt dokumentformat — mall föreslagen`), hopfällbar/auto-öppen panel **Importmall & mappningsregler (0 PII)** med svenskt återkopplingsfält + **`↻ Uppdatera mall & testa igen`**, redigerbara `PENSION_SNAPSHOT`-kort med expanderbara fonder & `bcmath`-kontrollsummebadge, samt badges **`Dokumentmall · AI`** / **`Tabell · 0 AI`** och **`Visa regler`**-modal i *Formatprofiler & Alias*. |
+| v1.18 | 2027-01-01 | Uppdaterade Avsnitt 5.5 (**v2.20.4**): tog bort *Avancerad / klassisk bankimport* ur `/import` och lade till interaktiv badge **`X fil(er) väntar på bekräftelse`** med knapparna **`Återuppta granskning`** och **`Avbryt & radera`**. |
