@@ -487,15 +487,15 @@ foreach ($proj['monthly_series'] as $ms) {
 }
 $assert(DecimalMath::compare($byYm['2028-05']['public_sek'], '0.00', 2) === 0, 'Före start (2028-05): 0 kr Allmän pension');
 $assert(DecimalMath::compare($byYm['2028-06']['public_sek'], '8000.00', 2) > 0, 'Fr.o.m. 2028-06: Inkomstpension (LIFETIME, delningstal 15) betalas ut');
-$assert(DecimalMath::compare($byYm['2035-12']['public_sek'], $byYm['2028-06']['public_sek'], 2) === 0, 'LIFETIME fortsätter oförändrat genom hela fönstret');
+$assert(DecimalMath::compare($byYm['2035-12']['public_sek'], $byYm['2028-06']['public_sek'], 2) > 0, 'LIFETIME (1,60 %) fortsätter och räknas upp månadsvis under uttagsfasen');
 
 // Handelsbanken (FIXED_YEARS = 5 år från 2028-07 -> sista månad 2033-06, därefter 0 kr)
 $shbInPlan = array_values(array_filter($proj['accounts_plan'], static fn ($x) => str_contains((string) $x['institution'], 'Handelsbanken')))[0] ?? null;
 $assert($shbInPlan !== null && ($shbInPlan['payout_end_month'] ?? '') === '2033-06', 'Handelsbanken 5 år slutar exakt 2033-06');
 $assert(DecimalMath::compare($byYm['2033-06']['occupational_sek'], $byYm['2033-07']['occupational_sek'], 2) > 0, 'Tjänstepension sjunker exakt när 5-årigt uttag tar slut i 2033-07');
 
-// Alecta (DEFINED_BENEFIT = 5 500 kr/mån fr.o.m. 2029-01)
-$assert(DecimalMath::compare($byYm['2033-07']['occupational_sek'], '5500.00', 2) === 0, 'Efter 5-årsuttaget återstår exakt Alecta ITP2 (5 500 kr/mån)');
+// Alecta (DEFINED_BENEFIT = 5 500 kr/mån bas, 3,50 % uppräkning från 2026-12)
+$assert(DecimalMath::compare($byYm['2033-07']['occupational_sek'], '5500.00', 2) > 0, 'Efter 5-årsuttaget återstår uppräknad Alecta ITP2 (> 5 500 kr/mån vid 3,50 %)');
 
 // RBAC: fullmaktsinnehavare får läsa men INTE ändra uttagsplan
 $vis = new AccountVisibilityService($pdo);
@@ -813,6 +813,127 @@ $assert(
 $assert(
     !$touchedPerfHistory && $projQueryCount < 15 && $projMs < 1000.0,
     sprintf('Perf-test getProjection(): %d SQL-frågor, 0 historikfrågor på %.1f ms', $projQueryCount, $projMs)
+);
+
+echo "\n=== 7. Matematiska tester för månatlig kapitaluppräkning i Uttagsprognos ===\n";
+$mathPdo = new PDO('sqlite::memory:', null, null, [
+    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+]);
+$mathPdo->exec("
+    CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, display_name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_category TEXT NOT NULL,
+        owner_user_id INTEGER NULL, institution TEXT NOT NULL, display_name TEXT NOT NULL,
+        account_number_masked TEXT NULL, opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
+        opening_balance_date TEXT NULL, include_in_net_worth INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE account_access_grants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL, access_level TEXT NOT NULL DEFAULT 'READ_ONLY'
+    );
+    CREATE TABLE account_balance_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        snapshot_date TEXT NOT NULL, balance_sek TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'MANUAL'
+    );
+    CREATE TABLE pension_account_plans (
+        account_id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL, pension_category TEXT NOT NULL DEFAULT 'OCCUPATIONAL',
+        pension_subtype TEXT NOT NULL DEFAULT 'FUND', expected_annual_return_pct TEXT NOT NULL DEFAULT '0.00',
+        payout_start_month TEXT NULL, payout_duration_type TEXT NOT NULL DEFAULT 'LIFETIME',
+        payout_duration_years INTEGER NULL, divisor_override TEXT NULL, fixed_monthly_payout_sek TEXT NULL
+    );
+    CREATE TABLE investment_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, is_quarantined INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE position_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, market_value_sek TEXT NOT NULL DEFAULT '0.00');
+");
+$mathPdo->exec("INSERT INTO families (id, name) VALUES (1, 'MathFam')");
+$mathPdo->exec("INSERT INTO users (id, email, display_name) VALUES (1, 'm@test.local', 'Math User')");
+$mathSvc = new PensionPayoutProjectionService($mathPdo);
+
+// 7a. FUND 100 000 kr, 0 % avkastning, FIXED_YEARS = 5 (60 månader fr.o.m. 2027-01)
+$mathPdo->exec("INSERT INTO accounts (id, family_id, account_category, owner_user_id, institution, display_name, opening_balance_sek, opening_balance_date) VALUES (1, 1, 'PENSION', 1, 'SEB', 'Fond 0%', '100000.00', '2027-01-01')");
+$mathPdo->exec("INSERT INTO pension_account_plans (account_id, family_id, pension_category, pension_subtype, expected_annual_return_pct, payout_start_month, payout_duration_type, payout_duration_years) VALUES (1, 1, 'OCCUPATIONAL', 'FUND', '0.00', '2027-01', 'FIXED_YEARS', 5)");
+$p7a = $mathSvc->getProjection(1, 1, 2027, 2032, null, '2027-01');
+$acc7a = $p7a['accounts_plan'][0];
+$sum7a = '0.00';
+$m7a = [];
+foreach ($p7a['monthly_series'] as $row) {
+    $m7a[$row['ym']] = $row['occupational_sek'];
+    $sum7a = bcadd($sum7a, $row['occupational_sek'], 2);
+}
+$yr7a = [];
+foreach ($p7a['yearly_summary'] as $y) {
+    $yr7a[$y['year']] = $y;
+}
+$assert(
+    $acc7a['projected_start_capital_sek'] === '100000.00'
+        && $m7a['2027-01'] === '1666.67'
+        && $sum7a === '100000.00'
+        && $acc7a['projected_end_capital_sek'] === '0.00'
+        && $yr7a[2031]['remaining_capital_year_end_sek'] === '0.00'
+        && $m7a['2032-01'] === '0.00',
+    'Test 7a (FUND 100k, 0%, 5 år): 1 666,67 kr/mån, summa exakt 100 000,00 kr och 0,00 kr kvar efter 60 mån'
+);
+
+// 7b. FUND 100 000 kr, 6 % avkastning, FIXED_YEARS = 5, start om 12 mån (2028-01), MED fixed_monthly_payout_sek satt
+$mathPdo->exec("UPDATE pension_account_plans SET expected_annual_return_pct = '6.00', payout_start_month = '2028-01', fixed_monthly_payout_sek = '500.00' WHERE account_id = 1");
+$p7b = $mathSvc->getProjection(1, 1, 2027, 2033, null, '2027-01');
+$acc7b = $p7b['accounts_plan'][0];
+$sum7b = '0.00';
+$m7b = [];
+foreach ($p7b['monthly_series'] as $row) {
+    $m7b[$row['ym']] = $row['occupational_sek'];
+    $sum7b = bcadd($sum7b, $row['occupational_sek'], 2);
+}
+$yr7b = [];
+foreach ($p7b['annual_summary'] as $y) {
+    $yr7b[$y['year']] = $y;
+}
+$startCap7b = (float) $acc7b['projected_start_capital_sek'];
+$assert(
+    abs($startCap7b - 106000.0) <= 1.0
+        && DecimalMath::compare($m7b['2027-12'], '0.00', 2) === 0
+        && DecimalMath::compare($m7b['2028-01'], '1700.00', 2) > 0
+        && DecimalMath::compare($m7b['2030-06'], $m7b['2028-01'], 2) > 0
+        && DecimalMath::compare($m7b['2032-12'], $m7b['2030-06'], 2) > 0
+        && DecimalMath::compare($sum7b, '118000.00', 2) > 0
+        && $acc7b['projected_end_capital_sek'] === '0.00'
+        && $yr7b[2027]['remaining_capital_year_end_sek'] === $acc7b['projected_start_capital_sek']
+        && DecimalMath::compare($yr7b[2029]['remaining_capital_year_end_sek'], '0.00', 2) > 0
+        && $yr7b[2032]['remaining_capital_year_end_sek'] === '0.00'
+        && $m7b['2033-01'] === '0.00',
+    sprintf(
+        'Test 7b (FUND 100k, 6%%, 5 år, ignorerar fixed=500): start=%.2f kr, mån1=%s < mån30=%s < mån60=%s, summa=%s kr, slut=0,00 kr',
+        $startCap7b,
+        $m7b['2028-01'],
+        $m7b['2030-06'],
+        $m7b['2032-12'],
+        $sum7b
+    )
+);
+
+// 7c. LIFETIME: 5 % vs 0 % avkastning
+$mathPdo->exec("UPDATE pension_account_plans SET payout_duration_type = 'LIFETIME', payout_duration_years = NULL, divisor_override = '20.00', fixed_monthly_payout_sek = NULL, expected_annual_return_pct = '0.00', payout_start_month = '2029-01' WHERE account_id = 1");
+$p7c0 = $mathSvc->getProjection(1, 1, 2027, 2035, null, '2027-01');
+$mathPdo->exec("UPDATE pension_account_plans SET expected_annual_return_pct = '5.00' WHERE account_id = 1");
+$p7c5 = $mathSvc->getProjection(1, 1, 2027, 2035, null, '2027-01');
+$m7c0 = array_column($p7c0['monthly_series'], 'occupational_sek', 'ym');
+$m7c5 = array_column($p7c5['monthly_series'], 'occupational_sek', 'ym');
+$assert(
+    DecimalMath::compare($p7c5['accounts_plan'][0]['projected_start_capital_sek'], $p7c0['accounts_plan'][0]['projected_start_capital_sek'], 2) > 0
+        && DecimalMath::compare($m7c5['2029-01'], $m7c0['2029-01'], 2) > 0
+        && DecimalMath::compare($m7c5['2035-12'], $m7c5['2029-01'], 2) > 0
+        && $m7c0['2035-12'] === $m7c0['2029-01'],
+    'Test 7c (LIFETIME 5% vs 0%): 5% ger högre startkapital och stigande utbetalningar under uttagsfasen'
+);
+
+// 7d. DEFINED_BENEFIT med 0 % avkastning förblir exakt konstant
+$mathPdo->exec("UPDATE pension_account_plans SET pension_subtype = 'DEFINED_BENEFIT', expected_annual_return_pct = '0.00', fixed_monthly_payout_sek = '4974.00', payout_start_month = '2028-06', divisor_override = NULL WHERE account_id = 1");
+$p7d = $mathSvc->getProjection(1, 1, 2027, 2032, null, '2027-01');
+$m7d = array_column($p7d['monthly_series'], 'occupational_sek', 'ym');
+$assert(
+    $m7d['2028-05'] === '0.00' && $m7d['2028-06'] === '4974.00' && $m7d['2032-12'] === '4974.00',
+    'Test 7d (DEFINED_BENEFIT, 0%): ger exakt konstant 4 974,00 kr/mån'
 );
 
 echo "\n====================================\n";

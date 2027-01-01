@@ -1153,7 +1153,7 @@ window.MinEkonomiPension = (() => {
           <div class="rounded-xl border border-slate-200 bg-white p-4">
             <div class="text-[11px] font-medium uppercase tracking-wider text-slate-500">Modell</div>
             <div class="mt-1 text-sm font-semibold text-slate-900">minPensions principer (bcmath)</div>
-            <div class="text-[11px] text-slate-500">Delningstal för livsvarigt · Annuitet för tidsbegränsat</div>
+            <div class="text-[11px] text-slate-500">Månatlig uppräkning av kvarvarande kapital (bcmath)</div>
           </div>
         </div>
 
@@ -1186,6 +1186,7 @@ window.MinEkonomiPension = (() => {
                   <th class="px-4 py-2.5 text-left">Konto</th>
                   <th class="px-3 py-2.5 text-left">Kategori / Typ</th>
                   <th class="px-3 py-2.5 text-right">Kapital idag</th>
+                  <th class="px-3 py-2.5 text-right">Kapital vid start</th>
                   <th class="px-3 py-2.5 text-right">Avkastn./år</th>
                   <th class="px-3 py-2.5 text-left">Uttagsstart</th>
                   <th class="px-3 py-2.5 text-left">Längd</th>
@@ -1196,8 +1197,12 @@ window.MinEkonomiPension = (() => {
               </thead>
               <tbody class="divide-y divide-slate-100 bg-white">
                 ${plans.length === 0 ? `
-                  <tr><td colspan="9" class="px-4 py-8 text-center text-slate-400">Inga pensionskonton att planera ännu.</td></tr>
-                ` : plans.map((pl) => `
+                  <tr><td colspan="10" class="px-4 py-8 text-center text-slate-400">Inga pensionskonton att planera ännu.</td></tr>
+                ` : plans.map((pl) => {
+                  const startCap = pl.projected_start_capital_sek ?? pl.projected_capital_at_start_sek;
+                  const hasStartCap = startCap !== null && startCap !== undefined && Number.parseFloat(String(startCap)) > 0;
+                  const hasPosRet = Number.parseFloat(String(pl.expected_annual_return_pct || '0')) > 0;
+                  return `
                   <tr class="hover:bg-slate-50/60">
                     <td class="px-4 py-2.5">
                       <div class="font-semibold text-slate-900">${esc(pl.display_name)}</div>
@@ -1208,11 +1213,14 @@ window.MinEkonomiPension = (() => {
                       <div class="mt-0.5 text-[10px] text-slate-500">${esc(SUBTYPE_LABELS[pl.pension_subtype] || pl.pension_subtype)}</div>
                     </td>
                     <td class="px-3 py-2.5 text-right tabular-nums text-slate-700">${formatKr(pl.current_value_sek, 0)}</td>
+                    <td class="px-3 py-2.5 text-right tabular-nums font-medium text-slate-800">${hasStartCap ? formatKr(startCap, 0) : '—'}</td>
                     <td class="px-3 py-2.5 text-right tabular-nums text-slate-700">${formatPlainPct(pl.expected_annual_return_pct, 2)}</td>
                     <td class="px-3 py-2.5 tabular-nums text-slate-800">${pl.payout_start_month ? esc(pl.payout_start_month) : '<span class="text-amber-700 font-medium">Ej satt</span>'}</td>
                     <td class="px-3 py-2.5 text-slate-700">${esc(formatDurationLabel(pl))}${pl.payout_end_month ? `<div class="text-[10px] text-slate-400 tabular-nums">t.o.m. ${esc(pl.payout_end_month)}</div>` : ''}</td>
                     <td class="px-3 py-2.5 text-right tabular-nums text-slate-600">${pl.effective_divisor ? esc(String(pl.effective_divisor).replace('.', ',')) : '—'}</td>
-                    <td class="px-3 py-2.5 text-right font-semibold tabular-nums text-teal-800">${pl.estimated_monthly_payout_sek !== null ? `${formatKr(pl.estimated_monthly_payout_sek, 0)}` : '—'}</td>
+                    <td class="px-3 py-2.5 text-right font-semibold tabular-nums text-teal-800">
+                      ${pl.estimated_monthly_payout_sek !== null ? `${formatKr(pl.estimated_monthly_payout_sek, 0)}${hasPosRet ? '<div class="text-[10px] font-normal text-slate-400">vid start</div>' : ''}` : '—'}
+                    </td>
                     <td class="px-4 py-2.5 text-right">
                       ${pl.is_owner ? `
                         <button type="button" data-pension-edit-plan="${pl.account_id}"
@@ -1222,7 +1230,8 @@ window.MinEkonomiPension = (() => {
                       ` : '<span class="text-[11px] text-slate-400">Endast läsning</span>'}
                     </td>
                   </tr>
-                `).join('')}
+                `;
+                }).join('')}
               </tbody>
             </table>
           </div>
@@ -1232,7 +1241,7 @@ window.MinEkonomiPension = (() => {
         <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
           <div class="border-b border-slate-200 bg-slate-50/70 px-5 py-3">
             <h2 class="text-sm font-semibold text-slate-900">Årssummering (${fromYr}–${toYr})</h2>
-            <p class="text-[11px] text-slate-500">Genomsnittlig månadsutbetalning samt total helårssumma före skatt.</p>
+            <p class="text-[11px] text-slate-500">Genomsnittlig månadsutbetalning, helårssumma före skatt och kvarvarande kapital vid årsskifte.</p>
           </div>
           <div class="overflow-x-auto max-h-96 overflow-y-auto">
             <table class="min-w-full divide-y divide-slate-200 text-xs">
@@ -1243,7 +1252,8 @@ window.MinEkonomiPension = (() => {
                   <th class="px-3 py-2.5 text-right" style="color:#0F766E;">Tjänstepension / mån</th>
                   <th class="px-3 py-2.5 text-right" style="color:#D97706;">Privat / mån</th>
                   <th class="px-3 py-2.5 text-right">Totalt / mån</th>
-                  <th class="px-4 py-2.5 text-right">Helårssumma</th>
+                  <th class="px-3 py-2.5 text-right">Helårssumma</th>
+                  <th class="px-4 py-2.5 text-right">Kvarvarande kapital</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-100 bg-white tabular-nums">
@@ -1254,7 +1264,8 @@ window.MinEkonomiPension = (() => {
                     <td class="px-3 py-2 text-right text-slate-700">${formatKr(y.avg_monthly_occupational_sek, 0)}</td>
                     <td class="px-3 py-2 text-right text-slate-700">${formatKr(y.avg_monthly_private_sek, 0)}</td>
                     <td class="px-3 py-2 text-right font-semibold text-slate-900">${formatKr(y.avg_monthly_total_sek, 0)}</td>
-                    <td class="px-4 py-2 text-right text-slate-600">${formatKr(y.annual_total_sek, 0)}</td>
+                    <td class="px-3 py-2 text-right text-slate-600">${formatKr(y.annual_total_sek, 0)}</td>
+                    <td class="px-4 py-2 text-right font-medium text-slate-800">${formatKr(y.remaining_capital_year_end_sek ?? 0, 0)}</td>
                   </tr>
                 `).join('')}
               </tbody>
@@ -1488,7 +1499,7 @@ window.MinEkonomiPension = (() => {
             </div>
 
             <p class="text-[11px] text-slate-500">
-              Manuellt ändrade inställningar skrivs aldrig över vid framtida PDF-importer från minPension.se.
+              Kapitalbaserade konton beräknas alltid från kapital + vald årsavkastning (även under uttag). <em>Fast månadsbelopp</em> används för <strong>Förmånsbestämd</strong> pension (eller om kapitalet är 0 kr) och räknas upp med vald avkastning (0 % = helt fast). Manuellt ändrade inställningar skrivs aldrig över vid framtida PDF-importer.
             </p>
 
             <div class="flex justify-end gap-2 border-t border-slate-100 pt-3">
@@ -2006,11 +2017,12 @@ window.MinEkonomiPension = (() => {
       if (!state.planModal) return;
       const fd = new FormData(e.target);
       const durType = String(fd.get('payout_duration_type') || 'LIFETIME');
+      const retRaw = fd.get('expected_annual_return_pct');
       const body = {
         account_id: state.planModal.account.id,
         pension_category: String(fd.get('pension_category') || 'OCCUPATIONAL'),
         pension_subtype: String(fd.get('pension_subtype') || 'FUND'),
-        expected_annual_return_pct: String(fd.get('expected_annual_return_pct') || '2.10').trim(),
+        expected_annual_return_pct: (retRaw !== null && String(retRaw).trim() !== '') ? String(retRaw).trim() : '2.10',
         payout_start_month: String(fd.get('payout_start_month') || '').trim() || null,
         payout_duration_type: durType,
         payout_duration_years: durType === 'FIXED_YEARS' ? (Number(fd.get('payout_duration_years') || 0) || null) : null,
