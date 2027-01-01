@@ -22,7 +22,7 @@ final class MindStudioClient
 {
     public const DEFAULT_MODEL_FALLBACK = 'mindstudio';
 
-    private ?PDO $pdo;
+    private ?PDO $injectedPdo;
     private AiUsageLogger $usageLogger;
 
     /** @var callable|null Valfritt test-transport för deterministisk verifiering utan nätverk */
@@ -30,9 +30,14 @@ final class MindStudioClient
 
     public function __construct(?PDO $pdo = null, ?callable $transport = null)
     {
-        $this->pdo = $pdo;
+        $this->injectedPdo = $pdo;
         $this->usageLogger = new AiUsageLogger($pdo);
         $this->transport = $transport;
+    }
+
+    private function db(): PDO
+    {
+        return Database::resolveLive($this->injectedPdo);
     }
 
     /**
@@ -512,9 +517,10 @@ final class MindStudioClient
             ],
         ];
 
+        $timeout = self::resolveTimeoutSeconds(true);
         $startedAt = microtime(true);
         try {
-            $response = $this->postJson('/apps/run', $payload);
+            $response = $this->postJson('/apps/run', $payload, $timeout, true, true);
             $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
 
             if (($response['success'] ?? null) !== true) {
@@ -652,9 +658,10 @@ final class MindStudioClient
             ],
         ];
 
+        $timeout = self::resolveTimeoutSeconds(true);
         $startedAt = microtime(true);
         try {
-            $response = $this->postJson('/apps/run', $payload);
+            $response = $this->postJson('/apps/run', $payload, $timeout, true, true);
             $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
 
             if (($response['success'] ?? null) !== true) {
@@ -1531,8 +1538,8 @@ final class MindStudioClient
     {
         $valid = [];
 
-        if ($this->pdo !== null) {
-            $stmt = $this->pdo->prepare('SELECT id FROM categories WHERE family_id = :fid');
+        if ($this->injectedPdo !== null) {
+            $stmt = $this->db()->prepare('SELECT id FROM categories WHERE family_id = :fid');
             $stmt->execute([':fid' => $familyId]);
             foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $id) {
                 $valid[(int) $id] = true;
@@ -1703,7 +1710,7 @@ final class MindStudioClient
         }
 
         $shouldReconnect = $reconnectDb || $timeout >= 90;
-        if ($shouldReconnect) {
+        if ($shouldReconnect && !Database::hasActiveTransaction()) {
             try {
                 Database::reset();
             } catch (Throwable) {
@@ -1749,16 +1756,9 @@ final class MindStudioClient
             $curlErr = curl_error($ch);
         } finally {
             curl_close($ch);
-            if ($shouldReconnect) {
+            if ($shouldReconnect && !Database::hasActiveTransaction()) {
                 try {
-                    $fresh = Database::reconnect();
-                    if ($this->pdo !== null) {
-                        $driver = strtolower((string) $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME));
-                        if ($driver === 'mysql') {
-                            $this->pdo = $fresh;
-                            $this->usageLogger = new AiUsageLogger($this->pdo);
-                        }
-                    }
+                    Database::reconnect();
                 } catch (Throwable) {
                     // Ignorera om anslutning hanteras externt
                 }

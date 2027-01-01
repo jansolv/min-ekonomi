@@ -176,12 +176,19 @@ final class Response
             }
 
             $scrubbedMsg = PiiScrubber::scrubString($e->getMessage());
+            $pdoMeta = '';
+            if ($e instanceof \PDOException) {
+                $sqlState = isset($e->errorInfo[0]) ? (string) $e->errorInfo[0] : (string) $e->getCode();
+                $driverCode = isset($e->errorInfo[1]) ? (int) $e->errorInfo[1] : 0;
+                $pdoMeta = sprintf(' [PDO sqlstate=%s driver_code=%d]', $sqlState, $driverCode);
+            }
             $line = sprintf(
-                "[%s] [%s] %s: %s in %s:%d\n",
+                "[%s] [%s] %s: %s%s in %s:%d\n",
                 date('Y-m-d H:i:s'),
                 $id,
                 $e::class,
                 $scrubbedMsg,
+                $pdoMeta,
                 basename($e->getFile()),
                 $e->getLine()
             );

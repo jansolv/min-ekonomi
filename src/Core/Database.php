@@ -93,12 +93,51 @@ final class Database
     }
 
     /**
+     * Returnerar true om den globala anslutningen finns och har en pågående transaktion.
+     */
+    public static function hasActiveTransaction(): bool
+    {
+        if (!(self::$connection instanceof PDO)) {
+            return false;
+        }
+        try {
+            return self::$connection->inTransaction();
+        } catch (\Throwable) {
+            return false;
+        }
+    }
+
+    /**
+     * Returnerar alltid en levande PDO-anslutning:
+     * - Om en injicerad SQLite-PDO skickas in (t.ex. CLI-tester i minnet) behålls den.
+     * - I produktion (MySQL eller null) hämtas alltid aktuell levande anslutning via ensureAlive(),
+     *   så inga tjänster kan råka hålla kvar en stängd/gammal PDO efter Database::reset()/reconnect().
+     */
+    public static function resolveLive(?PDO $injectedPdo = null): PDO
+    {
+        if ($injectedPdo !== null) {
+            try {
+                $driver = strtolower((string) $injectedPdo->getAttribute(PDO::ATTR_DRIVER_NAME));
+                if ($driver === 'sqlite') {
+                    return $injectedPdo;
+                }
+            } catch (\Throwable) {
+                // Faller vidare till ensureAlive() om den injicerade handtaget är trasigt
+            }
+        }
+        return self::ensureAlive();
+    }
+
+    /**
      * Verifierar att nuvarande PDO-anslutning lever (SELECT 1) och återansluter vid 2006/2013.
      */
     public static function ensureAlive(): PDO
     {
         $pdo = self::connection();
         try {
+            if ($pdo->inTransaction()) {
+                return $pdo;
+            }
             $pdo->query('SELECT 1');
             return $pdo;
         } catch (\Throwable $e) {

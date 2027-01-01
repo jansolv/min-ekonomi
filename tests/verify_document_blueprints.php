@@ -708,14 +708,224 @@ $assert(
     'Saknad nyckel loggades i app_errors.log'
 );
 
+echo "\n=== 6. Regressionstest: Database::reset() under AI-anrop + zlib-komprimerad source_document_enc ===\n";
+
+$reconnectDbPath = $tmpStorage . '/reconnect_test.sqlite';
+$reconnectDsn = 'sqlite:' . $reconnectDbPath;
+
+$pdoOld = createBlueprintTestDb($reconnectDsn, DisconnectableSqlitePdo::class);
+$pdoOld->exec("INSERT INTO families (id, name, slug) VALUES (1, 'Familj Reconnect', 'fam-rec')");
+$pdoOld->exec("INSERT INTO users (id, email, display_name, is_active, is_system_admin) VALUES (1, 'rec@test.local', 'Rec Admin', 1, 0)");
+$pdoOld->exec("INSERT INTO family_memberships (family_id, user_id, role, is_active) VALUES (1, 1, 'FAMILY_ADMIN', 1)");
+$pdoOld->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate) VALUES ('USD', 'SEK', '2027-01-01', '10.500000')");
+Database::setConnection($pdoOld);
+
+$pdoFresh = null;
+$pdoFresh2 = null;
+$capturedRefineBase64 = '';
+$reconnectCallNo = 0;
+
+$mockReconnectAi = new MindStudioClient(null, static function (string $path, array $payload) use (
+    &$pdoOld,
+    &$pdoFresh,
+    &$pdoFresh2,
+    &$capturedRefineBase64,
+    &$reconnectCallNo,
+    $reconnectDsn
+): array {
+    $reconnectCallNo++;
+    if ($reconnectCallNo === 1) {
+        // Simulera att den gamla PDO-anslutningen dör under långt AI-anrop och ersätts efter Database::reset()
+        $pdoOld->simulateDisconnect();
+        Database::reset();
+        $pdoFresh = new DisconnectableSqlitePdo($reconnectDsn, null, null, [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]);
+        $pdoFresh->exec('PRAGMA foreign_keys = ON');
+        Database::setConnection($pdoFresh);
+
+        return [
+            'success'     => true,
+            'model'       => 'claude-sonnet-4',
+            'billingCost' => '$0.002100',
+            'usage'       => ['tokensIn' => 900, 'tokensOut' => 300],
+            'result'      => [
+                'template_analysis_result' => [
+                    'matched_profile_id' => null,
+                    'blueprint'          => [
+                        'template_name'      => 'Reconnect Testmall',
+                        'source_name'        => 'minPension',
+                        'target_domain'      => 'PENSION_SNAPSHOT',
+                        'document_signature' => ['title_contains' => ['Reconnect'], 'filename_contains' => ['reconnect']],
+                        'extraction_rules'   => ['Läs kapital.'],
+                        'ignore_rules'       => [],
+                    ],
+                    'extracted_document' => [
+                        'snapshot_date'      => '2027-01-01',
+                        'warnings'           => [],
+                        'document_total_sek' => '500000.00',
+                        'pension_accounts'   => [
+                            [
+                                'institution'        => 'Alecta',
+                                'product_name'       => 'ITP2 Test',
+                                'account_identifier' => 'ALECTA-REC-1',
+                                'pension_category'   => 'OCCUPATIONAL',
+                                'pension_subtype'    => 'DEFINED_BENEFIT',
+                                'capital_sek'        => '500000.00',
+                                'funds'              => [],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ];
+    }
+
+    // Andra anropet (refine_template): simulera ny disconnect & fånga dekomprimerad file_base64
+    $capturedRefineBase64 = (string) ($payload['variables']['file_base64'] ?? '');
+    if ($pdoFresh instanceof DisconnectableSqlitePdo) {
+        $pdoFresh->simulateDisconnect();
+    }
+    Database::reset();
+    $pdoFresh2 = new DisconnectableSqlitePdo($reconnectDsn, null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    $pdoFresh2->exec('PRAGMA foreign_keys = ON');
+    Database::setConnection($pdoFresh2);
+
+    return [
+        'success'     => true,
+        'model'       => 'claude-sonnet-4',
+        'billingCost' => '$0.001900',
+        'usage'       => ['tokensIn' => 950, 'tokensOut' => 310],
+        'result'      => [
+            'template_analysis_result' => [
+                'matched_profile_id' => null,
+                'blueprint'          => [
+                    'template_name'      => 'Reconnect Testmall v2',
+                    'source_name'        => 'minPension',
+                    'target_domain'      => 'PENSION_SNAPSHOT',
+                    'document_signature' => ['title_contains' => ['Reconnect'], 'filename_contains' => ['reconnect']],
+                    'extraction_rules'   => ['Läs alltid intjänat kapital.'],
+                    'ignore_rules'       => [],
+                ],
+                'extracted_document' => [
+                    'snapshot_date'      => '2027-01-01',
+                    'warnings'           => [],
+                    'document_total_sek' => '500000.00',
+                    'pension_accounts'   => [
+                        [
+                            'institution'        => 'Alecta',
+                            'product_name'       => 'ITP2 Test',
+                            'account_identifier' => 'ALECTA-REC-1',
+                            'pension_category'   => 'OCCUPATIONAL',
+                            'pension_subtype'    => 'DEFINED_BENEFIT',
+                            'capital_sek'        => '500000.00',
+                            'funds'              => [],
+                        ],
+                    ],
+                ],
+            ],
+        ],
+    ];
+});
+
+$ctxRec = new TenantContext(1, 'rec@test.local', 'Rec Admin', false, 1, 'Familj Reconnect', 'FAMILY_ADMIN', 120, 'csrf-rec');
+$recGate = new UniversalImportGate(null, $crypto, $mockReconnectAi);
+
+$pdfRec = $tmpStorage . '/tmp_uploads/reconnect_doc.pdf';
+buildTextlessPrintPdf(makeUtf16BeHexTitle('Reconnect Pensionsrapport'), $pdfRec);
+$originalRecBytes = (string) file_get_contents($pdfRec);
+
+$recRes = $recGate->processUpload($ctxRec, $pdfRec, 'reconnect_doc.pdf');
+$assert(
+    ($recRes['status'] ?? '') === 'NEEDS_CONFIRMATION' && ($recRes['balance_check']['status'] ?? '') === 'VERIFIED',
+    'processUpload slutfördes via färsk PDO efter simulerad MySQL 2006 disconnect'
+);
+$recUsageCnt = (int) $pdoFresh->query("SELECT COUNT(*) FROM ai_usage_logs WHERE workflow_type = 'ANALYZE_DOCUMENT_TEMPLATE'")->fetchColumn();
+$assert($recUsageCnt === 1, 'AiUsageLogger loggade ANALYZE_DOCUMENT_TEMPLATE på nya PDO-anslutningen');
+
+$recSourceEnc = (string) $pdoFresh->query('SELECT source_document_enc FROM import_staging_sessions WHERE id = ' . (int) $recRes['staging_session_id'])->fetchColumn();
+$recSourceMeta = $crypto->decryptJsonPayload(1, $recSourceEnc, 'import_staging_source_doc');
+$assert(
+    ($recSourceMeta['encoding'] ?? '') === 'zlib_base64' && !empty($recSourceMeta['file_gz_base64']) && !isset($recSourceMeta['file_base64']),
+    'source_document_enc lagrades zlib-komprimerad (gzcompress nivå 6) före AES-256-GCM-kryptering'
+);
+
+$recRefRes = $recGate->refineDocumentTemplate($ctxRec, (string) $recRes['staging_token'], [
+    'blueprint'     => $recRes['blueprint'],
+    'user_feedback' => 'Förfina testmallen.',
+]);
+$assert(
+    ($recRefRes['blueprint_source'] ?? '') === 'REFINED' && ($recRefRes['balance_check']['status'] ?? '') === 'VERIFIED',
+    'refine_template fungerade via färsk PDO efter andra simulerade disconnecten'
+);
+$assert(
+    base64_decode($capturedRefineBase64, true) === $originalRecBytes,
+    'Dekomprimerat källdokument från source_document_enc matchar original-PDF byte-för-byte'
+);
+
+// Återställ ursprunglig in-memory DB och stäng temporära filhandtag (Windows cleanup)
+Database::setConnection($pdo);
+$pdoOld = null;
+$pdoFresh = null;
+$pdoFresh2 = null;
+unset($recGate, $mockReconnectAi);
+@unlink($reconnectDbPath);
+
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "====================================\n";
 exit($failed > 0 ? 1 : 0);
 
-function createBlueprintTestDb(): PDO
+final class DisconnectableSqlitePdo extends PDO
 {
-    $pdo = new PDO('sqlite::memory:', null, null, [
+    private bool $disconnected = false;
+
+    public function simulateDisconnect(): void
+    {
+        $this->disconnected = true;
+    }
+
+    private function throwGoneAway(): never
+    {
+        $e = new PDOException('SQLSTATE[HY000]: General error: 2006 MySQL server has gone away', 2006);
+        $e->errorInfo = ['HY000', 2006, 'MySQL server has gone away'];
+        throw $e;
+    }
+
+    public function prepare(string $query, array $options = []): PDOStatement|false
+    {
+        if ($this->disconnected) {
+            $this->throwGoneAway();
+        }
+        return parent::prepare($query, $options);
+    }
+
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false
+    {
+        if ($this->disconnected) {
+            $this->throwGoneAway();
+        }
+        return $fetchMode === null
+            ? parent::query($query)
+            : parent::query($query, $fetchMode, ...$fetchModeArgs);
+    }
+
+    public function exec(string $statement): int|false
+    {
+        if ($this->disconnected) {
+            $this->throwGoneAway();
+        }
+        return parent::exec($statement);
+    }
+}
+
+function createBlueprintTestDb(?string $dsn = null, string $pdoClass = PDO::class): PDO
+{
+    $pdo = new $pdoClass($dsn ?? 'sqlite::memory:', null, null, [
         PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
     ]);

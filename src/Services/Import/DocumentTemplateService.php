@@ -64,11 +64,16 @@ final class DocumentTemplateService
         'card_number',
     ];
 
-    private PDO $pdo;
+    private ?PDO $injectedPdo;
 
     public function __construct(?PDO $pdo = null)
     {
-        $this->pdo = $pdo ?? Database::connection();
+        $this->injectedPdo = $pdo;
+    }
+
+    private function db(): PDO
+    {
+        return Database::resolveLive($this->injectedPdo);
     }
 
     /**
@@ -108,7 +113,7 @@ final class DocumentTemplateService
      */
     public function findCandidateBlueprints(int $familyId): array
     {
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT id, family_id, source_name, file_kind, target_domain,
                     format_fingerprint, profile_json, is_verified, last_used_at,
                     created_at, updated_at
@@ -399,12 +404,12 @@ final class DocumentTemplateService
         // 1. Om användaren uppdaterar en befintlig mall inom samma tenant (aldrig skriva över global mall för en vanlig familj!)
         if ($existingProfileId !== null && $existingProfileId > 0) {
             if ($familyId === null) {
-                $chk = $this->pdo->prepare(
+                $chk = $this->db()->prepare(
                     'SELECT id FROM import_profiles WHERE id = :id AND family_id IS NULL LIMIT 1'
                 );
                 $chk->execute([':id' => $existingProfileId]);
             } else {
-                $chk = $this->pdo->prepare(
+                $chk = $this->db()->prepare(
                     'SELECT id FROM import_profiles WHERE id = :id AND family_id = :fid LIMIT 1'
                 );
                 $chk->execute([':id' => $existingProfileId, ':fid' => $familyId]);
@@ -418,12 +423,12 @@ final class DocumentTemplateService
         // 2. Annars leta på (family_id, format_fingerprint) för idempotent upsert
         if ($updateId === null) {
             if ($familyId === null) {
-                $find = $this->pdo->prepare(
+                $find = $this->db()->prepare(
                     'SELECT id FROM import_profiles WHERE family_id IS NULL AND format_fingerprint = :fp LIMIT 1'
                 );
                 $find->execute([':fp' => $fingerprint]);
             } else {
-                $find = $this->pdo->prepare(
+                $find = $this->db()->prepare(
                     'SELECT id FROM import_profiles WHERE family_id = :fid AND format_fingerprint = :fp LIMIT 1'
                 );
                 $find->execute([':fid' => $familyId, ':fp' => $fingerprint]);
@@ -435,7 +440,7 @@ final class DocumentTemplateService
         }
 
         if ($updateId !== null) {
-            $this->pdo->prepare(
+            $this->db()->prepare(
                 'UPDATE import_profiles
                  SET source_name = :src,
                      file_kind = :fk,
@@ -456,7 +461,7 @@ final class DocumentTemplateService
             ]);
             $profileId = $updateId;
         } else {
-            $this->pdo->prepare(
+            $this->db()->prepare(
                 'INSERT INTO import_profiles (
                     family_id, source_name, file_kind, target_domain, format_fingerprint,
                     profile_json, default_account_id, is_verified, created_by_user_id, last_used_at
@@ -473,10 +478,10 @@ final class DocumentTemplateService
                 ':pjson' => $encodedJson,
                 ':uid'   => $ctx->userId,
             ]);
-            $profileId = (int) $this->pdo->lastInsertId();
+            $profileId = (int) $this->db()->lastInsertId();
         }
 
-        $matcher = new ImportProfileMatcher($this->pdo);
+        $matcher = new ImportProfileMatcher($this->db());
         $saved = $matcher->getProfileById($profileId, $familyId);
         if (is_array($saved)) {
             $saved['template_name'] = (string) $sanitized['template_name'];

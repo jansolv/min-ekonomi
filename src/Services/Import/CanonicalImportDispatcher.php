@@ -79,13 +79,18 @@ final class CanonicalImportDispatcher
         'övrigt'                         => ['code' => 'SECURITY_QTY_ADJUST', 'qty' => 1, 'cost' => 0, 'cash' => 0],
     ];
 
-    private PDO $pdo;
+    private ?PDO $injectedPdo;
     private CryptoService $crypto;
 
     public function __construct(?PDO $pdo = null, ?CryptoService $crypto = null)
     {
-        $this->pdo = $pdo ?? Database::connection();
+        $this->injectedPdo = $pdo;
         $this->crypto = $crypto ?? new CryptoService();
+    }
+
+    private function db(): PDO
+    {
+        return Database::resolveLive($this->injectedPdo);
     }
 
     /**
@@ -163,8 +168,8 @@ final class CanonicalImportDispatcher
                 : (!isset($rules['deduplicate_paired_issue_qty']) || !empty($rules['deduplicate_paired_issue_qty'])));
 
         // Primitiv-mappning (4-nivås DB-uppslag + ev. session-overrides)
-        $hasTypeTable = CorporateActionEngine::hasTable($this->pdo, 'import_type_mappings');
-        $primitiveLookup = ImportPrimitiveRegistry::loadResolvedMappings($this->pdo, $familyId, $profileId);
+        $hasTypeTable = CorporateActionEngine::hasTable($this->db(), 'import_type_mappings');
+        $primitiveLookup = ImportPrimitiveRegistry::loadResolvedMappings($this->db(), $familyId, $profileId);
         foreach ($valueMappings as $rawVmKey => $vmCode) {
             $vmNorm = ImportPrimitiveRegistry::normalizeRawType((string) $rawVmKey);
             $vmPrim = ImportPrimitiveRegistry::toPrimitive((string) $vmCode);
@@ -658,7 +663,7 @@ final class CanonicalImportDispatcher
         $targetDomain = strtoupper(trim((string) ($profile['target_domain'] ?? 'BANK_TRANSACTIONS')));
 
         if ($targetDomain === 'ACCOUNT_BALANCES') {
-            return (new BalanceImportService($this->pdo))->importRows($ctx, $parsed['rows'], array_merge($meta, [
+            return (new BalanceImportService($this->db()))->importRows($ctx, $parsed['rows'], array_merge($meta, [
                 'source_name'              => (string) ($profile['source_name'] ?? 'Saldoimport'),
                 'import_profile_id'        => $profile['id'] ?? null,
                 'skipped_ignored_accounts' => (int) ($parsed['ignored_count'] ?? 0),
@@ -698,7 +703,7 @@ final class CanonicalImportDispatcher
         $sourceName = (string) ($profile['source_name'] ?? 'Generisk bank');
         $sourceType = self::resolveBatchSourceType($meta);
 
-        $this->pdo->prepare(
+        $this->db()->prepare(
             "INSERT INTO import_batches (
                 family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
                 status, uploaded_by_user_id
@@ -715,7 +720,7 @@ final class CanonicalImportDispatcher
             ':hash'  => $fileHash,
             ':uid'   => $ctx->userId,
         ]);
-        $batchId = (int) $this->pdo->lastInsertId();
+        $batchId = (int) $this->db()->lastInsertId();
 
         $totalRows = 0;
         $insertedNew = 0;
@@ -726,10 +731,10 @@ final class CanonicalImportDispatcher
         $resolvedAccountIds = [];
         $intraDayCounters = [];
 
-        $existsStmt = $this->pdo->prepare(
+        $existsStmt = $this->db()->prepare(
             'SELECT id FROM bank_transactions WHERE family_id = :fid AND row_hash = :hash LIMIT 1'
         );
-        $insertTxStmt = $this->pdo->prepare(
+        $insertTxStmt = $this->db()->prepare(
             "INSERT INTO bank_transactions (
                 family_id, account_id, import_batch_id, booking_date, value_date,
                 description_clean, amount_sek, running_balance_sek, intra_day_seq, row_hash,
@@ -740,7 +745,7 @@ final class CanonicalImportDispatcher
                 'UNASSIGNED', 'NEEDS_REVIEW', :raw
              )"
         );
-        $insertStaging = $this->pdo->prepare(
+        $insertStaging = $this->db()->prepare(
             "INSERT INTO import_staging_rows (
                 family_id, import_batch_id, row_index, row_type, status,
                 parsed_json, raw_row_json, error_message
@@ -827,7 +832,7 @@ final class CanonicalImportDispatcher
                     ':hash'  => $hash,
                     ':raw'   => $scrubbedRaw,
                 ]);
-                $insertedIds[] = (int) $this->pdo->lastInsertId();
+                $insertedIds[] = (int) $this->db()->lastInsertId();
                 $resolvedAccountIds[$acctId] = $acctId;
                 $insertedNew++;
             }
@@ -845,7 +850,7 @@ final class CanonicalImportDispatcher
         if ($insertedIds !== []) {
             if (class_exists(TransferMatcher::class)) {
                 try {
-                    $matchRes = (new TransferMatcher($this->pdo))->matchForFamily($ctx, $insertedIds);
+                    $matchRes = (new TransferMatcher($this->db()))->matchForFamily($ctx, $insertedIds);
                     $pipelineStats['transfers_linked'] = (int) ($matchRes['linked_pairs'] ?? 0);
                 } catch (\Throwable $e) {
                     Response::logError($e);
@@ -853,7 +858,7 @@ final class CanonicalImportDispatcher
             }
             if (class_exists(CategorizationPipeline::class)) {
                 try {
-                    $pipelineStats['categorized'] = (new CategorizationPipeline($this->pdo))->runForTransactions($ctx, $insertedIds, false);
+                    $pipelineStats['categorized'] = (new CategorizationPipeline($this->db()))->runForTransactions($ctx, $insertedIds, false);
                 } catch (\Throwable $e) {
                     Response::logError($e);
                 }
@@ -903,7 +908,7 @@ final class CanonicalImportDispatcher
         $sourceName = (string) ($profile['source_name'] ?? 'Investeringsimport');
         $sourceType = self::resolveBatchSourceType($meta);
 
-        $this->pdo->prepare(
+        $this->db()->prepare(
             "INSERT INTO import_batches (
                 family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
                 status, uploaded_by_user_id
@@ -920,7 +925,7 @@ final class CanonicalImportDispatcher
             ':hash'  => $fileHash,
             ':uid'   => $ctx->userId,
         ]);
-        $batchId = (int) $this->pdo->lastInsertId();
+        $batchId = (int) $this->db()->lastInsertId();
 
         $totalRows = 0;
         $insertedNew = 0;
@@ -930,10 +935,10 @@ final class CanonicalImportDispatcher
         $quarantinedRows = 0;
         $intraDayCounters = [];
 
-        $existsStmt = $this->pdo->prepare(
+        $existsStmt = $this->db()->prepare(
             'SELECT id FROM investment_transactions WHERE family_id = :fid AND row_hash = :hash LIMIT 1'
         );
-        $insertInv = $this->pdo->prepare(
+        $insertInv = $this->db()->prepare(
             'INSERT INTO investment_transactions (
                 family_id, account_id, import_batch_id, family_asset_id,
                 transaction_date, settlement_date, broker_type_raw, canonical_behavior_code,
@@ -946,7 +951,7 @@ final class CanonicalImportDispatcher
                 :seq, :hash, :quar, :qreason, :raw
              )'
         );
-        $insertStaging = $this->pdo->prepare(
+        $insertStaging = $this->db()->prepare(
             "INSERT INTO import_staging_rows (
                 family_id, import_batch_id, row_index, row_type, status,
                 parsed_json, raw_row_json, error_message
@@ -1165,7 +1170,7 @@ final class CanonicalImportDispatcher
 
         if ($insertedNew > 0) {
             try {
-                (new CorporateActionEngine($this->pdo))->recalculateForFamily($familyId, true);
+                (new CorporateActionEngine($this->db()))->recalculateForFamily($familyId, true);
             } catch (\Throwable $e) {
                 Response::logError($e);
             }
@@ -1215,7 +1220,7 @@ final class CanonicalImportDispatcher
         $sourceName = (string) ($profile['source_name'] ?? 'Positionsimport');
         $sourceType = self::resolveBatchSourceType($meta);
 
-        $this->pdo->prepare(
+        $this->db()->prepare(
             "INSERT INTO import_batches (
                 family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
                 status, uploaded_by_user_id
@@ -1232,7 +1237,7 @@ final class CanonicalImportDispatcher
             ':hash'  => $fileHash,
             ':uid'   => $ctx->userId,
         ]);
-        $batchId = (int) $this->pdo->lastInsertId();
+        $batchId = (int) $this->db()->lastInsertId();
 
         $totalRows = 0;
         $insertedNew = 0;
@@ -1240,10 +1245,10 @@ final class CanonicalImportDispatcher
         $skippedIgnored = (int) ($parsed['ignored_count'] ?? 0);
         $quarantinedRows = 0;
 
-        $findSnap = $this->pdo->prepare(
+        $findSnap = $this->db()->prepare(
             'SELECT id FROM position_snapshots WHERE family_id = :fid AND account_id = :aid AND family_asset_id = :faid AND snapshot_date = :dt LIMIT 1'
         );
-        $insertSnap = $this->pdo->prepare(
+        $insertSnap = $this->db()->prepare(
             'INSERT INTO position_snapshots (
                 family_id, account_id, family_asset_id, snapshot_date,
                 quantity, avg_cost_sek, market_price_native, fx_rate, market_value_sek, unrealized_pnl_sek, import_batch_id
@@ -1252,13 +1257,13 @@ final class CanonicalImportDispatcher
                 :qty, :gav, :price, 1.000000, :mkt, :unreal, :bid
              )'
         );
-        $updateSnap = $this->pdo->prepare(
+        $updateSnap = $this->db()->prepare(
             'UPDATE position_snapshots
              SET quantity = :qty, avg_cost_sek = :gav, market_price_native = :price,
                  market_value_sek = :mkt, unrealized_pnl_sek = :unreal, import_batch_id = :bid
              WHERE id = :id AND family_id = :fid'
         );
-        $insertPosStaging = $this->pdo->prepare(
+        $insertPosStaging = $this->db()->prepare(
             "INSERT INTO import_staging_rows (
                 family_id, import_batch_id, row_index, row_type, status,
                 parsed_json, raw_row_json, error_message
@@ -1410,7 +1415,7 @@ final class CanonicalImportDispatcher
             ? (int) ($resolvedAccounts[0]['target_account_id'] ?? 0)
             : 0;
 
-        $this->pdo->prepare(
+        $this->db()->prepare(
             "INSERT INTO import_batches (
                 family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
                 status, uploaded_by_user_id
@@ -1426,7 +1431,7 @@ final class CanonicalImportDispatcher
             ':hash'  => $fileHash,
             ':uid'   => $ctx->userId,
         ]);
-        $batchId = (int) $this->pdo->lastInsertId();
+        $batchId = (int) $this->db()->lastInsertId();
 
         $totalRows = 0;
         $insertedNew = 0;
@@ -1434,36 +1439,36 @@ final class CanonicalImportDispatcher
         $balanceSnapshotsSaved = 0;
         $positionSnapshotsSaved = 0;
         $plansCreated = 0;
-        $hasPlansTable = CorporateActionEngine::hasTable($this->pdo, 'pension_account_plans');
-        $hasDailyPrices = CorporateActionEngine::hasTable($this->pdo, 'daily_prices');
-        $hasGlobalAssets = CorporateActionEngine::hasTable($this->pdo, 'global_assets');
+        $hasPlansTable = CorporateActionEngine::hasTable($this->db(), 'pension_account_plans');
+        $hasDailyPrices = CorporateActionEngine::hasTable($this->db(), 'daily_prices');
+        $hasGlobalAssets = CorporateActionEngine::hasTable($this->db(), 'global_assets');
 
-        $findBalSameDate = $this->pdo->prepare(
+        $findBalSameDate = $this->db()->prepare(
             "SELECT id, balance_sek FROM account_balance_snapshots
              WHERE family_id = :fid AND account_id = :aid AND snapshot_date = :dt
              ORDER BY id DESC LIMIT 1"
         );
-        $insertBal = $this->pdo->prepare(
+        $insertBal = $this->db()->prepare(
             "INSERT INTO account_balance_snapshots (
                 family_id, account_id, snapshot_date, balance_sek, source, import_batch_id, note
              ) VALUES (
                 :fid, :aid, :dt, :bal, 'IMPORT', :bid, :note
              )"
         );
-        $updateBal = $this->pdo->prepare(
+        $updateBal = $this->db()->prepare(
             "UPDATE account_balance_snapshots
              SET balance_sek = :bal, source = 'IMPORT', import_batch_id = :bid, note = :note
              WHERE id = :id AND family_id = :fid"
         );
-        $selectPosByDate = $this->pdo->prepare(
+        $selectPosByDate = $this->db()->prepare(
             'SELECT family_asset_id, quantity, market_price_native, market_value_sek
              FROM position_snapshots
              WHERE family_id = :fid AND account_id = :aid AND snapshot_date = :dt'
         );
-        $delPosByDate = $this->pdo->prepare(
+        $delPosByDate = $this->db()->prepare(
             'DELETE FROM position_snapshots WHERE family_id = :fid AND account_id = :aid AND snapshot_date = :dt'
         );
-        $insertPos = $this->pdo->prepare(
+        $insertPos = $this->db()->prepare(
             'INSERT INTO position_snapshots (
                 family_id, account_id, family_asset_id, snapshot_date,
                 quantity, avg_cost_sek, market_price_native, fx_rate, market_value_sek, unrealized_pnl_sek, import_batch_id
@@ -1472,10 +1477,10 @@ final class CanonicalImportDispatcher
                 :qty, 0.000000, :price, 1.000000, :mkt, 0.00, :bid
              )'
         );
-        $chkPlan = $hasPlansTable ? $this->pdo->prepare(
+        $chkPlan = $hasPlansTable ? $this->db()->prepare(
             'SELECT account_id FROM pension_account_plans WHERE account_id = :aid LIMIT 1'
         ) : null;
-        $insertPlan = $hasPlansTable ? $this->pdo->prepare(
+        $insertPlan = $hasPlansTable ? $this->db()->prepare(
             'INSERT INTO pension_account_plans (
                 account_id, family_id, pension_category, pension_subtype,
                 expected_annual_return_pct, payout_start_month,
@@ -1731,14 +1736,14 @@ final class CanonicalImportDispatcher
         $cleanIsin = ($isin !== null && preg_match('/^[A-Z]{2}[A-Z0-9]{10}$/', $isin) === 1) ? $isin : null;
         try {
             if ($cleanIsin !== null) {
-                $byIsin = $this->pdo->prepare('SELECT id FROM global_assets WHERE isin = :isin LIMIT 1');
+                $byIsin = $this->db()->prepare('SELECT id FROM global_assets WHERE isin = :isin LIMIT 1');
                 $byIsin->execute([':isin' => $cleanIsin]);
                 $isinId = $byIsin->fetchColumn();
                 if ($isinId !== false) {
                     return (int) $isinId;
                 }
             }
-            $stmt = $this->pdo->prepare(
+            $stmt = $this->db()->prepare(
                 "SELECT id, isin FROM global_assets WHERE asset_type = 'FUND' AND LOWER(TRIM(name)) = LOWER(:name) LIMIT 1"
             );
             $stmt->execute([':name' => $clean]);
@@ -1746,16 +1751,16 @@ final class CanonicalImportDispatcher
             if (is_array($row)) {
                 $gid = (int) $row['id'];
                 if ($cleanIsin !== null && empty($row['isin'])) {
-                    $this->pdo->prepare('UPDATE global_assets SET isin = :isin WHERE id = :id')
+                    $this->db()->prepare('UPDATE global_assets SET isin = :isin WHERE id = :id')
                         ->execute([':isin' => $cleanIsin, ':id' => $gid]);
                 }
                 return $gid;
             }
-            $this->pdo->prepare(
+            $this->db()->prepare(
                 "INSERT INTO global_assets (isin, ticker, name, asset_type, currency, is_active)
                  VALUES (:isin, NULL, :name, 'FUND', 'SEK', 1)"
             )->execute([':isin' => $cleanIsin, ':name' => $clean]);
-            return (int) $this->pdo->lastInsertId();
+            return (int) $this->db()->lastInsertId();
         } catch (\Throwable) {
             return null;
         }
@@ -1765,7 +1770,7 @@ final class CanonicalImportDispatcher
     {
         $clean = mb_substr(trim($fundName), 0, 160);
         $cleanIsin = ($isin !== null && preg_match('/^[A-Z]{2}[A-Z0-9]{10}$/', $isin) === 1) ? $isin : null;
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT id, global_asset_id, isin FROM family_assets
              WHERE family_id = :fid AND LOWER(TRIM(name)) = LOWER(:name)
              LIMIT 1"
@@ -1775,29 +1780,29 @@ final class CanonicalImportDispatcher
         if (is_array($row)) {
             $fidAsset = (int) $row['id'];
             if ($row['global_asset_id'] === null && $globalAssetId !== null) {
-                $this->pdo->prepare('UPDATE family_assets SET global_asset_id = :gid WHERE id = :id AND family_id = :fid')
+                $this->db()->prepare('UPDATE family_assets SET global_asset_id = :gid WHERE id = :id AND family_id = :fid')
                     ->execute([':gid' => $globalAssetId, ':id' => $fidAsset, ':fid' => $familyId]);
             }
             if ($cleanIsin !== null && empty($row['isin'])) {
-                $this->pdo->prepare('UPDATE family_assets SET isin = :isin WHERE id = :id AND family_id = :fid')
+                $this->db()->prepare('UPDATE family_assets SET isin = :isin WHERE id = :id AND family_id = :fid')
                     ->execute([':isin' => $cleanIsin, ':id' => $fidAsset, ':fid' => $familyId]);
             }
             return $fidAsset;
         }
 
-        $hasStatus = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'status');
+        $hasStatus = CorporateActionEngine::hasColumn($this->db(), 'family_assets', 'status');
         if ($hasStatus) {
-            $this->pdo->prepare(
+            $this->db()->prepare(
                 "INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active, status)
                  VALUES (:fid, :gid, :isin, NULL, :name, 'FUND', 'SEK', 1, 'ACTIVE')"
             )->execute([':fid' => $familyId, ':gid' => $globalAssetId, ':isin' => $cleanIsin, ':name' => $clean]);
         } else {
-            $this->pdo->prepare(
+            $this->db()->prepare(
                 "INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active)
                  VALUES (:fid, :gid, :isin, NULL, :name, 'FUND', 'SEK', 1)"
             )->execute([':fid' => $familyId, ':gid' => $globalAssetId, ':isin' => $cleanIsin, ':name' => $clean]);
         }
-        return (int) $this->pdo->lastInsertId();
+        return (int) $this->db()->lastInsertId();
     }
 
     private function upsertMinPensionDailyPrice(int $globalAssetId, string $priceDate, string $navPrice): void
@@ -1806,7 +1811,7 @@ final class CanonicalImportDispatcher
             return;
         }
         // Spara inte över en nyare extern marknadskurs
-        $newerExt = $this->pdo->prepare(
+        $newerExt = $this->db()->prepare(
             "SELECT id FROM daily_prices
              WHERE global_asset_id = :gid AND price_date >= :dt
                AND source NOT IN ('MINPENSION_SNAPSHOT', 'FALLBACK_LAST_KNOWN', 'AVANZA_SNAPSHOT', 'AVANZA_POSITION')
@@ -1818,7 +1823,7 @@ final class CanonicalImportDispatcher
             return;
         }
 
-        $sameDay = $this->pdo->prepare(
+        $sameDay = $this->db()->prepare(
             'SELECT id, source FROM daily_prices WHERE global_asset_id = :gid AND price_date = :dt LIMIT 1'
         );
         $sameDay->execute([':gid' => $globalAssetId, ':dt' => $priceDate]);
@@ -1826,14 +1831,14 @@ final class CanonicalImportDispatcher
         if (is_array($existing)) {
             $src = strtoupper((string) ($existing['source'] ?? ''));
             if (in_array($src, ['MINPENSION_SNAPSHOT', 'FALLBACK_LAST_KNOWN', 'AVANZA_SNAPSHOT', 'AVANZA_POSITION'], true)) {
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     "UPDATE daily_prices SET close_price = :p, currency = 'SEK', source = 'MINPENSION_SNAPSHOT' WHERE id = :id"
                 )->execute([':p' => $navPrice, ':id' => (int) $existing['id']]);
             }
             return;
         }
 
-        $this->pdo->prepare(
+        $this->db()->prepare(
             "INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source)
              VALUES (:gid, :dt, :p, 'SEK', 'MINPENSION_SNAPSHOT')"
         )->execute([
@@ -1896,7 +1901,7 @@ final class CanonicalImportDispatcher
      */
     private function finalizeBatch(int $batchId, int $familyId, array $summary, ?int $resolvedAccountId = null): void
     {
-        $this->pdo->prepare(
+        $this->db()->prepare(
             "UPDATE import_batches
              SET account_id = COALESCE(account_id, :resolved_aid),
                  status = 'COMMITTED',
@@ -1938,7 +1943,7 @@ final class CanonicalImportDispatcher
         $cleanMic = $marketMic !== null && trim($marketMic) !== '' ? strtoupper(mb_substr(trim($marketMic), 0, 16)) : null;
 
         if ($cleanIsin !== null) {
-            $stmt = $this->pdo->prepare('SELECT id FROM family_assets WHERE family_id = :fid AND isin = :isin LIMIT 1');
+            $stmt = $this->db()->prepare('SELECT id FROM family_assets WHERE family_id = :fid AND isin = :isin LIMIT 1');
             $stmt->execute([':fid' => $familyId, ':isin' => $cleanIsin]);
             $id = $stmt->fetchColumn();
             if ($id !== false) {
@@ -1947,7 +1952,7 @@ final class CanonicalImportDispatcher
                 return $existingId;
             }
         } else {
-            $stmt = $this->pdo->prepare('SELECT id FROM family_assets WHERE family_id = :fid AND isin IS NULL AND LOWER(name) = LOWER(:name) LIMIT 1');
+            $stmt = $this->db()->prepare('SELECT id FROM family_assets WHERE family_id = :fid AND isin IS NULL AND LOWER(name) = LOWER(:name) LIMIT 1');
             $stmt->execute([':fid' => $familyId, ':name' => $cleanName]);
             $id = $stmt->fetchColumn();
             if ($id !== false) {
@@ -1960,13 +1965,13 @@ final class CanonicalImportDispatcher
         $globalAssetId = null;
         if ($cleanIsin !== null) {
             try {
-                $gStmt = $this->pdo->prepare('SELECT id FROM global_assets WHERE isin = :isin LIMIT 1');
+                $gStmt = $this->db()->prepare('SELECT id FROM global_assets WHERE isin = :isin LIMIT 1');
                 $gStmt->execute([':isin' => $cleanIsin]);
                 $gId = $gStmt->fetchColumn();
                 if ($gId !== false) {
                     $globalAssetId = (int) $gId;
                 } else {
-                    $this->pdo->prepare(
+                    $this->db()->prepare(
                         'INSERT INTO global_assets (isin, ticker, name, asset_type, currency, is_active) VALUES (:isin, :ticker, :name, :type, :curr, 1)'
                     )->execute([
                         ':isin'   => $cleanIsin,
@@ -1975,7 +1980,7 @@ final class CanonicalImportDispatcher
                         ':type'   => $assetType,
                         ':curr'   => substr($currency, 0, 3),
                     ]);
-                    $globalAssetId = (int) $this->pdo->lastInsertId();
+                    $globalAssetId = (int) $this->db()->lastInsertId();
                 }
             } catch (\Throwable) {
                 $globalAssetId = null;
@@ -1983,7 +1988,7 @@ final class CanonicalImportDispatcher
         }
 
         if ($this->familyAssetsHasMetadataColumns()) {
-            $this->pdo->prepare(
+            $this->db()->prepare(
                 'INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, country, market_mic, is_active)
                  VALUES (:fid, :gid, :isin, :ticker, :name, :type, :curr, :country, :mic, 1)'
             )->execute([
@@ -1998,7 +2003,7 @@ final class CanonicalImportDispatcher
                 ':mic'     => $cleanMic,
             ]);
         } else {
-            $this->pdo->prepare(
+            $this->db()->prepare(
                 'INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active)
                  VALUES (:fid, :gid, :isin, :ticker, :name, :type, :curr, 1)'
             )->execute([
@@ -2011,7 +2016,7 @@ final class CanonicalImportDispatcher
                 ':curr'   => substr($currency, 0, 3),
             ]);
         }
-        return (int) $this->pdo->lastInsertId();
+        return (int) $this->db()->lastInsertId();
     }
 
     private ?bool $hasAssetMetaCols = null;
@@ -2022,12 +2027,12 @@ final class CanonicalImportDispatcher
             return $this->hasAssetMetaCols;
         }
         try {
-            $driver = (string) $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+            $driver = (string) $this->db()->getAttribute(PDO::ATTR_DRIVER_NAME);
             if ($driver === 'sqlite') {
-                $cols = $this->pdo->query('PRAGMA table_info(family_assets)')->fetchAll(PDO::FETCH_COLUMN, 1);
+                $cols = $this->db()->query('PRAGMA table_info(family_assets)')->fetchAll(PDO::FETCH_COLUMN, 1);
                 $this->hasAssetMetaCols = in_array('country', $cols, true) && in_array('market_mic', $cols, true);
             } else {
-                $stmt = $this->pdo->query("SHOW COLUMNS FROM family_assets LIKE 'market_mic'");
+                $stmt = $this->db()->query("SHOW COLUMNS FROM family_assets LIKE 'market_mic'");
                 $this->hasAssetMetaCols = $stmt !== false && $stmt->fetch() !== false;
             }
         } catch (\Throwable) {
@@ -2049,7 +2054,7 @@ final class CanonicalImportDispatcher
         }
         try {
             if ($this->familyAssetsHasMetadataColumns()) {
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     "UPDATE family_assets
                      SET ticker = COALESCE(NULLIF(ticker, ''), :ticker),
                          country = COALESCE(NULLIF(country, ''), :country),
@@ -2437,7 +2442,7 @@ final class CanonicalImportDispatcher
         }
 
         try {
-            $stmt = $this->pdo->prepare(
+            $stmt = $this->db()->prepare(
                 'SELECT broker_type_raw, canonical_behavior_code, family_id
                  FROM transaction_type_mappings
                  WHERE is_active = 1

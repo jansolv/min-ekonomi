@@ -26,11 +26,16 @@ final class ImportProfileMatcher
         'PENSION_SNAPSHOT',
     ];
 
-    private PDO $pdo;
+    private ?PDO $injectedPdo;
 
     public function __construct(?PDO $pdo = null)
     {
-        $this->pdo = $pdo ?? Database::connection();
+        $this->injectedPdo = $pdo;
+    }
+
+    private function db(): PDO
+    {
+        return Database::resolveLive($this->injectedPdo);
     }
 
     /**
@@ -293,7 +298,7 @@ final class ImportProfileMatcher
         if ($profileId <= 0) {
             return;
         }
-        $this->pdo->prepare(
+        $this->db()->prepare(
             'UPDATE import_profiles SET last_used_at = CURRENT_TIMESTAMP WHERE id = :id'
         )->execute([':id' => $profileId]);
     }
@@ -337,7 +342,7 @@ final class ImportProfileMatcher
             ? (int) $profileData['default_account_id']
             : null;
         if ($defaultAccountId !== null && $familyId !== null) {
-            $chk = $this->pdo->prepare('SELECT id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
+            $chk = $this->db()->prepare('SELECT id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
             $chk->execute([':aid' => $defaultAccountId, ':fid' => $familyId]);
             if ($chk->fetch() === false) {
                 throw new InvalidArgumentException('Valt standardkonto tillhör inte din familj.');
@@ -352,12 +357,12 @@ final class ImportProfileMatcher
 
         // Kolla om profil med samma (family_id, format_fingerprint) redan finns
         if ($familyId === null) {
-            $find = $this->pdo->prepare(
+            $find = $this->db()->prepare(
                 'SELECT id FROM import_profiles WHERE family_id IS NULL AND format_fingerprint = :fp LIMIT 1'
             );
             $find->execute([':fp' => $fingerprint]);
         } else {
-            $find = $this->pdo->prepare(
+            $find = $this->db()->prepare(
                 'SELECT id FROM import_profiles WHERE family_id = :fid AND format_fingerprint = :fp LIMIT 1'
             );
             $find->execute([':fid' => $familyId, ':fp' => $fingerprint]);
@@ -366,7 +371,7 @@ final class ImportProfileMatcher
 
         if ($existingId !== false) {
             $profileId = (int) $existingId;
-            $this->pdo->prepare(
+            $this->db()->prepare(
                 'UPDATE import_profiles
                  SET source_name = :src,
                      file_kind = :fk,
@@ -386,7 +391,7 @@ final class ImportProfileMatcher
                 ':id'    => $profileId,
             ]);
         } else {
-            $this->pdo->prepare(
+            $this->db()->prepare(
                 'INSERT INTO import_profiles (
                     family_id, source_name, file_kind, target_domain, format_fingerprint,
                     profile_json, default_account_id, is_verified, created_by_user_id, last_used_at
@@ -405,7 +410,7 @@ final class ImportProfileMatcher
                 ':ver'   => $isVerified,
                 ':uid'   => $ctx->userId,
             ]);
-            $profileId = (int) $this->pdo->lastInsertId();
+            $profileId = (int) $this->db()->lastInsertId();
         }
 
         return $this->getProfileById($profileId, $familyId) ?? [];
@@ -434,7 +439,7 @@ final class ImportProfileMatcher
                 WHERE ' . ($includeGlobal ? '(p.family_id = :fid OR (p.family_id IS NULL AND p.is_verified = 1))' : 'p.family_id = :fid') . '
                 ORDER BY CASE WHEN p.family_id IS NULL THEN 1 ELSE 0 END ASC, p.last_used_at DESC, p.source_name ASC';
 
-        $stmt = $this->pdo->prepare($sql);
+        $stmt = $this->db()->prepare($sql);
         $stmt->execute([':fid' => $familyId, ':fid_cnt' => $familyId]);
 
         return array_map([$this, 'hydrateProfileRow'], $stmt->fetchAll());
@@ -460,7 +465,7 @@ final class ImportProfileMatcher
         }
         $sql .= ' LIMIT 1';
 
-        $stmt = $this->pdo->prepare($sql);
+        $stmt = $this->db()->prepare($sql);
         $stmt->execute($params);
         $row = $stmt->fetch();
         return is_array($row) ? $this->hydrateProfileRow($row) : null;
@@ -472,7 +477,7 @@ final class ImportProfileMatcher
      */
     public function updateProfile(TenantContext $ctx, int $profileId, array $updates): array
     {
-        $stmt = $this->pdo->prepare('SELECT id, family_id, profile_json FROM import_profiles WHERE id = :id LIMIT 1');
+        $stmt = $this->db()->prepare('SELECT id, family_id, profile_json FROM import_profiles WHERE id = :id LIMIT 1');
         $stmt->execute([':id' => $profileId]);
         $existing = $stmt->fetch();
         if (!is_array($existing)) {
@@ -520,7 +525,7 @@ final class ImportProfileMatcher
                 ? (int) $updates['default_account_id']
                 : null;
             if ($daid !== null) {
-                $chk = $this->pdo->prepare('SELECT id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
+                $chk = $this->db()->prepare('SELECT id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
                 $chk->execute([':aid' => $daid, ':fid' => (int) $existing['family_id']]);
                 if ($chk->fetch() === false) {
                     throw new InvalidArgumentException('Valt standardkonto tillhör inte din familj.');
@@ -539,7 +544,7 @@ final class ImportProfileMatcher
         }
 
         if ($sets !== []) {
-            $this->pdo->prepare('UPDATE import_profiles SET ' . implode(', ', $sets) . ' WHERE id = :id')
+            $this->db()->prepare('UPDATE import_profiles SET ' . implode(', ', $sets) . ' WHERE id = :id')
                 ->execute($params);
         }
 
@@ -549,7 +554,7 @@ final class ImportProfileMatcher
 
     public function deleteProfile(TenantContext $ctx, int $profileId): void
     {
-        $stmt = $this->pdo->prepare('SELECT id, family_id FROM import_profiles WHERE id = :id LIMIT 1');
+        $stmt = $this->db()->prepare('SELECT id, family_id FROM import_profiles WHERE id = :id LIMIT 1');
         $stmt->execute([':id' => $profileId]);
         $existing = $stmt->fetch();
         if (!is_array($existing)) {
@@ -566,7 +571,7 @@ final class ImportProfileMatcher
             }
         }
 
-        $this->pdo->prepare('DELETE FROM import_profiles WHERE id = :id')->execute([':id' => $profileId]);
+        $this->db()->prepare('DELETE FROM import_profiles WHERE id = :id')->execute([':id' => $profileId]);
     }
 
     /**
@@ -574,7 +579,7 @@ final class ImportProfileMatcher
      */
     public function listAliases(int $familyId): array
     {
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'SELECT aa.id, aa.account_id, aa.source_name, aa.alias_label_masked, aa.created_at,
                     a.display_name AS account_display_name, a.account_number_masked, a.account_category
              FROM account_import_aliases aa
@@ -598,7 +603,7 @@ final class ImportProfileMatcher
     public function deleteAlias(TenantContext $ctx, int $aliasId): void
     {
         $familyId = $ctx->requireFamilyId();
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'DELETE FROM account_import_aliases WHERE id = :id AND family_id = :fid'
         );
         $stmt->execute([':id' => $aliasId, ':fid' => $familyId]);
@@ -883,7 +888,7 @@ final class ImportProfileMatcher
         //   1 = aktiv global systemmall (family_id IS NULL AND is_verified = 1)
         //   2 = övriga (overifierad familjeprofil)
         // Inaktiverade globala mallar (family_id IS NULL AND is_verified = 0) matchas aldrig.
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'SELECT id, family_id, source_name, file_kind, target_domain,
                     format_fingerprint, profile_json, default_account_id,
                     is_verified, last_used_at, created_at, updated_at,
@@ -906,7 +911,7 @@ final class ImportProfileMatcher
         // så manuell inaktivering i /sysadmin alltid respekteras.
         $existingGlobalFps = [];
         try {
-            $gStmt = $this->pdo->prepare(
+            $gStmt = $this->db()->prepare(
                 'SELECT format_fingerprint FROM import_profiles WHERE family_id IS NULL AND file_kind = :fk'
             );
             $gStmt->execute([':fk' => $fileKind]);

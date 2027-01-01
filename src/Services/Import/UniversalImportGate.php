@@ -34,7 +34,7 @@ final class UniversalImportGate
     /** @var list<string> Filändelser som routas till Spår 2 (MindStudio extract_document_rows) */
     public const AI_DOCUMENT_EXTENSIONS = ['pdf', 'png', 'jpg', 'jpeg', 'webp'];
 
-    private PDO $pdo;
+    private ?PDO $injectedPdo;
     private CryptoService $crypto;
     private ?MindStudioClient $aiClient;
     private TabularFileExtractor $extractor;
@@ -49,15 +49,20 @@ final class UniversalImportGate
         ?CryptoService $crypto = null,
         ?MindStudioClient $aiClient = null
     ) {
-        $this->pdo = $pdo ?? Database::connection();
+        $this->injectedPdo = $pdo;
         $this->crypto = $crypto ?? new CryptoService();
         $this->aiClient = $aiClient;
         $this->extractor = new TabularFileExtractor();
-        $this->matcher = new ImportProfileMatcher($this->pdo);
-        $this->analyzer = new ImportFormatAnalyzer($this->pdo, $aiClient);
-        $this->dispatcher = new CanonicalImportDispatcher($this->pdo, $this->crypto);
-        $this->visibility = new AccountVisibilityService($this->pdo);
-        $this->templateService = new DocumentTemplateService($this->pdo);
+        $this->matcher = new ImportProfileMatcher($this->injectedPdo);
+        $this->analyzer = new ImportFormatAnalyzer($this->injectedPdo, $aiClient);
+        $this->dispatcher = new CanonicalImportDispatcher($this->injectedPdo, $this->crypto);
+        $this->visibility = new AccountVisibilityService($this->injectedPdo);
+        $this->templateService = new DocumentTemplateService($this->injectedPdo);
+    }
+
+    private function db(): PDO
+    {
+        return Database::resolveLive($this->injectedPdo);
     }
 
     public static function looksLikePensionAccountName(?string $name): bool
@@ -435,7 +440,7 @@ final class UniversalImportGate
             'detected_accounts' => $resolvedParse['detected_accounts'],
         ], 'import_staging');
 
-        $this->pdo->prepare(
+        $this->db()->prepare(
             "INSERT INTO import_staging_sessions (
                 token_hash, family_id, created_by_user_id, original_filename_clean,
                 file_kind, proposed_profile_json, payload_enc, gate_reasons_json,
@@ -457,7 +462,7 @@ final class UniversalImportGate
             ':exp'     => $expiresAt,
         ]);
 
-        $sessionId = (int) $this->pdo->lastInsertId();
+        $sessionId = (int) $this->db()->lastInsertId();
 
         $canConfirm = $ctx->isFamilyAdmin() || !$requiresFormatConfirmation;
         $memberPensionOnlyMode = !$ctx->isFamilyAdmin();
@@ -814,8 +819,8 @@ final class UniversalImportGate
             ], false);
             if (!empty($saved['id'])) {
                 $profile['id'] = (int) $saved['id'];
-                if (\MinEkonomi\Services\Investments\CorporateActionEngine::hasColumn($this->pdo, 'import_profiles', 'deduplicate_paired_issue_qty')) {
-                    $this->pdo->prepare('UPDATE import_profiles SET deduplicate_paired_issue_qty = :d WHERE id = :id')
+                if (\MinEkonomi\Services\Investments\CorporateActionEngine::hasColumn($this->db(), 'import_profiles', 'deduplicate_paired_issue_qty')) {
+                    $this->db()->prepare('UPDATE import_profiles SET deduplicate_paired_issue_qty = :d WHERE id = :id')
                         ->execute([':d' => $dedupPairedCommit ? 1 : 0, ':id' => (int) $saved['id']]);
                 }
             }
@@ -827,7 +832,7 @@ final class UniversalImportGate
         if ($isAdmin && $mappingsToPersistInNewTable !== []) {
             $targetProfileId = !empty($profile['id']) ? (int) $profile['id'] : null;
             // Spara inte in i global profil om en familj bara använder den globala mallen — bind till familjen!
-            ImportPrimitiveRegistry::saveMappings($this->pdo, $familyId, $targetProfileId, $mappingsToPersistInNewTable);
+            ImportPrimitiveRegistry::saveMappings($this->db(), $familyId, $targetProfileId, $mappingsToPersistInNewTable);
         }
 
         $receipt = $this->dispatcher->dispatch($ctx, $finalParse, $profile, [
@@ -942,7 +947,7 @@ final class UniversalImportGate
         $proposedMeta['ai_error'] = $aiError;
         $proposedMeta['ai_usage'] = $aiUsage;
 
-        $this->pdo->prepare(
+        $this->db()->prepare(
             'UPDATE import_staging_sessions
              SET proposed_profile_json = :pjson, gate_reasons_json = :reasons
              WHERE id = :id AND family_id = :fid'
@@ -999,7 +1004,7 @@ final class UniversalImportGate
      */
     public function listPendingStagingSessions(int $familyId): array
     {
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT id, original_filename_clean, file_kind, proposed_profile_json, gate_reasons_json,
                     status, expires_at, created_at
              FROM import_staging_sessions
@@ -1085,19 +1090,19 @@ final class UniversalImportGate
         $ownerSel = $hasOwnerCol ? ', owner_user_id' : ', NULL AS owner_user_id';
         $defaultCat = self::defaultCategoryForDomain($targetDomain);
 
-        $ignoredStmt = $this->pdo->prepare(
+        $ignoredStmt = $this->db()->prepare(
             'SELECT id, label_masked FROM ignored_external_accounts WHERE family_id = :fid AND account_number_bidx = :bidx LIMIT 1'
         );
-        $aliasStmt = $this->pdo->prepare(
+        $aliasStmt = $this->db()->prepare(
             'SELECT account_id FROM account_import_aliases WHERE family_id = :fid AND alias_bidx = :bidx LIMIT 1'
         );
-        $acctByBidxStmt = $this->pdo->prepare(
+        $acctByBidxStmt = $this->db()->prepare(
             "SELECT id, display_name, account_number_masked, account_category{$ownerSel} FROM accounts WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1 LIMIT 1"
         );
-        $legacyAliasStmt = $this->pdo->prepare(
+        $legacyAliasStmt = $this->db()->prepare(
             "SELECT canonical_field FROM column_header_aliases WHERE family_id = :fid AND source_profile = 'AVANZA_ACCOUNT_ALIAS' AND source_header = :bidx AND is_active = 1 LIMIT 1"
         );
-        $acctByIdStmt = $this->pdo->prepare(
+        $acctByIdStmt = $this->db()->prepare(
             "SELECT id, display_name, account_number_masked, account_category{$ownerSel} FROM accounts WHERE id = :id AND family_id = :fid AND is_active = 1 LIMIT 1"
         );
 
@@ -1236,11 +1241,11 @@ final class UniversalImportGate
         }
 
         $tokenHash = hash('sha256', trim($rawToken));
-        $hasSourceDocCol = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'source_document_enc');
-        $hasMatchedProfCol = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'matched_profile_id');
+        $hasSourceDocCol = CorporateActionEngine::hasColumn($this->db(), 'import_staging_sessions', 'source_document_enc');
+        $hasMatchedProfCol = CorporateActionEngine::hasColumn($this->db(), 'import_staging_sessions', 'matched_profile_id');
         $extraCols = ($hasMatchedProfCol ? ', matched_profile_id' : ', NULL AS matched_profile_id')
             . ($hasSourceDocCol ? ', source_document_enc' : ', NULL AS source_document_enc');
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT id, family_id, original_filename_clean, file_kind, proposed_profile_json,
                     payload_enc, gate_reasons_json, status, expires_at{$extraCols}
              FROM import_staging_sessions
@@ -1344,19 +1349,19 @@ final class UniversalImportGate
 
     private function upsertAccountAlias(int $familyId, int $accountId, string $sourceName, string $aliasBidx, string $labelMasked): void
     {
-        $chk = $this->pdo->prepare(
+        $chk = $this->db()->prepare(
             'SELECT id FROM account_import_aliases WHERE family_id = :fid AND source_name = :src AND alias_bidx = :bidx LIMIT 1'
         );
         $chk->execute([':fid' => $familyId, ':src' => $sourceName, ':bidx' => $aliasBidx]);
         $existingId = $chk->fetchColumn();
         if ($existingId !== false) {
-            $this->pdo->prepare(
+            $this->db()->prepare(
                 'UPDATE account_import_aliases SET account_id = :aid, alias_label_masked = :lbl WHERE id = :id AND family_id = :fid'
             )->execute([':aid' => $accountId, ':lbl' => $labelMasked, ':id' => (int) $existingId, ':fid' => $familyId]);
             return;
         }
 
-        $this->pdo->prepare(
+        $this->db()->prepare(
             'INSERT INTO account_import_aliases (family_id, account_id, source_name, alias_bidx, alias_label_masked)
              VALUES (:fid, :aid, :src, :bidx, :lbl)'
         )->execute([
@@ -1378,7 +1383,7 @@ final class UniversalImportGate
     {
         $known = [];
         $profileId = isset($profile['id']) && (int) $profile['id'] > 0 ? (int) $profile['id'] : null;
-        $resolved = ImportPrimitiveRegistry::loadResolvedMappings($this->pdo, $familyId, $profileId);
+        $resolved = ImportPrimitiveRegistry::loadResolvedMappings($this->db(), $familyId, $profileId);
         foreach ($resolved as $norm => $_meta) {
             $known[$norm] = true;
         }
@@ -1414,13 +1419,13 @@ final class UniversalImportGate
                 continue;
             }
             $scopeKey = sprintf('family:%d:%s:%s', $familyId, $inst, mb_strtolower($rt, 'UTF-8'));
-            $chk = $this->pdo->prepare('SELECT id FROM transaction_type_mappings WHERE scope_key = :sk LIMIT 1');
+            $chk = $this->db()->prepare('SELECT id FROM transaction_type_mappings WHERE scope_key = :sk LIMIT 1');
             $chk->execute([':sk' => mb_substr($scopeKey, 0, 160)]);
             if ($chk->fetchColumn() !== false) {
-                $this->pdo->prepare('UPDATE transaction_type_mappings SET canonical_behavior_code = :cc WHERE scope_key = :sk')
+                $this->db()->prepare('UPDATE transaction_type_mappings SET canonical_behavior_code = :cc WHERE scope_key = :sk')
                     ->execute([':cc' => $cc, ':sk' => mb_substr($scopeKey, 0, 160)]);
             } else {
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     'INSERT INTO transaction_type_mappings (family_id, scope_key, institution, broker_type_raw, canonical_behavior_code, is_active)
                      VALUES (:fid, :sk, :inst, :raw, :cc, 1)'
                 )->execute([
@@ -1531,7 +1536,7 @@ final class UniversalImportGate
         $hasOwner = $this->visibility->hasOwnerColumn();
         $ownerSel = $hasOwner ? ', owner_user_id' : ', NULL AS owner_user_id';
         $ph = implode(',', array_fill(0, count($visibleIds), '?'));
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT id, account_category, institution, display_name, account_number_enc, account_number_bidx, account_number_masked{$ownerSel}
              FROM accounts
              WHERE family_id = ? AND is_active = 1 AND id IN ({$ph})
@@ -1579,10 +1584,10 @@ final class UniversalImportGate
                 }
             }
             $candidateNumbers = array_values(array_unique([$strippedRawDigits, $rawDigits]));
-            $aliasStmt = $this->pdo->prepare(
+            $aliasStmt = $this->db()->prepare(
                 'SELECT account_id FROM account_import_aliases WHERE family_id = :fid AND alias_bidx = :bidx LIMIT 1'
             );
-            $acctBidxStmt = $this->pdo->prepare(
+            $acctBidxStmt = $this->db()->prepare(
                 'SELECT id FROM accounts WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1 LIMIT 1'
             );
 
@@ -1756,7 +1761,7 @@ final class UniversalImportGate
         }
         $ownerSel = $hasOwner ? ', owner_user_id' : ', NULL AS owner_user_id';
         $ph = implode(',', array_fill(0, count($visibleIds), '?'));
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT id, account_category, institution, display_name, account_number_masked{$ownerSel}
              FROM accounts
              WHERE family_id = ? AND is_active = 1 AND id IN ({$ph})
@@ -1792,7 +1797,7 @@ final class UniversalImportGate
         if (!$this->visibility->hasOwnerColumn()) {
             return false;
         }
-        $stmt = $this->pdo->prepare('SELECT account_category, owner_user_id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
+        $stmt = $this->db()->prepare('SELECT account_category, owner_user_id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1');
         $stmt->execute([':aid' => $accountId, ':fid' => $familyId]);
         $row = $stmt->fetch();
         if (!is_array($row)) {
@@ -1806,7 +1811,7 @@ final class UniversalImportGate
         $familyId = $ctx->requireFamilyId();
         $hasOwner = $this->visibility->hasOwnerColumn();
         $ownerSel = $hasOwner ? ', owner_user_id' : ', NULL AS owner_user_id';
-        $chk = $this->pdo->prepare("SELECT id, account_category{$ownerSel} FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1");
+        $chk = $this->db()->prepare("SELECT id, account_category{$ownerSel} FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1");
         $chk->execute([':aid' => $accountId, ':fid' => $familyId]);
         $row = $chk->fetch();
         if (!is_array($row)) {
@@ -1827,7 +1832,7 @@ final class UniversalImportGate
         $familyId = $ctx->requireFamilyId();
         $hasOwner = $this->visibility->hasOwnerColumn();
         $ownerSel = $hasOwner ? ', owner_user_id' : ', NULL AS owner_user_id';
-        $chk = $this->pdo->prepare("SELECT account_category{$ownerSel} FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1");
+        $chk = $this->db()->prepare("SELECT account_category{$ownerSel} FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1");
         $chk->execute([':aid' => $accountId, ':fid' => $familyId]);
         $row = $chk->fetch();
         if (!is_array($row)) {
@@ -1874,7 +1879,7 @@ final class UniversalImportGate
         $fileHashSha256 = $fileData['file_hash_sha256'];
         $pdfTitle = $fileData['pdf_title'];
 
-        $client = $this->aiClient ?? new MindStudioClient($this->pdo);
+        $client = $this->aiClient ?? new MindStudioClient($this->injectedPdo);
         $docExtractor = new AiDocumentExtractor($client);
 
         $candidates = $this->templateService->findCandidateBlueprints($familyId);
@@ -1903,7 +1908,6 @@ final class UniversalImportGate
                 $fileHashSha256,
                 $matchedProfile['blueprint']
             );
-            $this->refreshPdoIfMysql();
             $blueprint = $matchedProfile['blueprint'];
             $blueprintSource = 'MATCHED_PROFILE';
             $matchedProfileId = (int) ($matchedProfile['id'] ?? 0) ?: null;
@@ -1922,7 +1926,6 @@ final class UniversalImportGate
                 null,
                 ''
             );
-            $this->refreshPdoIfMysql();
             $blueprint = is_array($extracted['blueprint'] ?? null)
                 ? $extracted['blueprint']
                 : DocumentTemplateService::sanitizeBlueprint([], (string) $extracted['source_name'], (string) $extracted['target_domain']);
@@ -1950,14 +1953,16 @@ final class UniversalImportGate
             }
         }
 
-        // Kryptera källdokumentets bytes per tenant för ev. iterativ mallförfining (nollställs vid commit/cancel/expiry)
-        $sourceDocumentEnc = $this->crypto->encryptJsonPayload($familyId, [
-            'file_base64'    => $fileBase64,
-            'mime_type'      => $mimeType,
-            'file_kind'      => $fileKind,
-            'filename_clean' => $filenameClean,
-            'pdf_title'      => $pdfTitle,
-        ], 'import_staging_source_doc');
+        // Komprimera & kryptera källdokumentets bytes per tenant för ev. iterativ mallförfining
+        // (minskar MySQL-paketstorlek kraftigt; nollställs vid commit/cancel/expiry)
+        $sourceDocumentEnc = $this->encryptStagingSourceDocument(
+            $familyId,
+            $fileBase64,
+            $mimeType,
+            $fileKind,
+            $filenameClean,
+            $pdfTitle
+        );
         unset($fileBase64);
 
         $sourceName = (string) $extracted['source_name'];
@@ -2109,7 +2114,7 @@ final class UniversalImportGate
             throw new RuntimeException('Källdokumentet finns inte längre i staging-sessionen — ladda upp filen på nytt för att förfina mallen.', 422);
         }
 
-        $sourceDoc = $this->crypto->decryptJsonPayload($familyId, $sourceDocEnc, 'import_staging_source_doc');
+        $sourceDoc = $this->decryptStagingSourceDocument($familyId, $sourceDocEnc);
         $fileBase64 = (string) ($sourceDoc['file_base64'] ?? '');
         $mimeType = (string) ($sourceDoc['mime_type'] ?? 'application/pdf');
         $fileKind = (string) ($sourceDoc['file_kind'] ?? $session['file_kind'] ?? 'PDF_AI');
@@ -2138,7 +2143,7 @@ final class UniversalImportGate
         $candidates = $this->templateService->findCandidateBlueprints($familyId);
         $catalog = $this->templateService->buildCompactCatalogForAi($candidates);
 
-        $client = $this->aiClient ?? new MindStudioClient($this->pdo);
+        $client = $this->aiClient ?? new MindStudioClient($this->injectedPdo);
         $docExtractor = new AiDocumentExtractor($client);
 
         $extracted = $docExtractor->analyzeAndExtractDocument(
@@ -2152,7 +2157,6 @@ final class UniversalImportGate
             $previousBlueprint,
             $userFeedback
         );
-        $this->refreshPdoIfMysql();
         unset($fileBase64, $sourceDoc);
 
         $refinedBlueprint = is_array($extracted['blueprint'] ?? null)
@@ -2765,19 +2769,19 @@ final class UniversalImportGate
         $hasOwnerCol = $this->visibility->hasOwnerColumn();
         $ownerSel = $hasOwnerCol ? ', owner_user_id' : ', NULL AS owner_user_id';
 
-        $ignoredStmt = $this->pdo->prepare(
+        $ignoredStmt = $this->db()->prepare(
             'SELECT id FROM ignored_external_accounts WHERE family_id = :fid AND account_number_bidx = :bidx LIMIT 1'
         );
-        $aliasStmt = $this->pdo->prepare(
+        $aliasStmt = $this->db()->prepare(
             'SELECT account_id FROM account_import_aliases WHERE family_id = :fid AND alias_bidx = :bidx LIMIT 1'
         );
-        $acctByBidxStmt = $this->pdo->prepare(
+        $acctByBidxStmt = $this->db()->prepare(
             "SELECT id, display_name, account_number_masked, account_category{$ownerSel}
              FROM accounts
              WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1
              LIMIT 1"
         );
-        $acctByIdStmt = $this->pdo->prepare(
+        $acctByIdStmt = $this->db()->prepare(
             "SELECT id, display_name, account_number_masked, account_category{$ownerSel}
              FROM accounts
              WHERE id = :id AND family_id = :fid AND is_active = 1
@@ -3121,8 +3125,8 @@ final class UniversalImportGate
         array $gateReasons,
         string $expiresAt
     ): int {
-        $hasMatched = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'matched_profile_id');
-        $hasSourceDoc = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'source_document_enc');
+        $hasMatched = CorporateActionEngine::hasColumn($this->db(), 'import_staging_sessions', 'matched_profile_id');
+        $hasSourceDoc = CorporateActionEngine::hasColumn($this->db(), 'import_staging_sessions', 'source_document_enc');
 
         $cols = ['token_hash', 'family_id', 'created_by_user_id', 'original_filename_clean', 'file_kind'];
         $vals = [':th', ':fid', ':uid', ':fname', ':fk'];
@@ -3169,8 +3173,8 @@ final class UniversalImportGate
             implode(', ', $cols),
             implode(', ', $vals)
         );
-        $this->pdo->prepare($sql)->execute($params);
-        return (int) $this->pdo->lastInsertId();
+        $this->db()->prepare($sql)->execute($params);
+        return (int) $this->db()->lastInsertId();
     }
 
     /**
@@ -3185,7 +3189,7 @@ final class UniversalImportGate
         string $encryptedPayload,
         array $gateReasons
     ): void {
-        $hasMatched = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'matched_profile_id');
+        $hasMatched = CorporateActionEngine::hasColumn($this->db(), 'import_staging_sessions', 'matched_profile_id');
         $sets = [
             'proposed_profile_json = :pjson',
             'payload_enc = :penc',
@@ -3203,7 +3207,7 @@ final class UniversalImportGate
             $params[':mpid'] = $matchedProfileId;
         }
 
-        $this->pdo->prepare(
+        $this->db()->prepare(
             'UPDATE import_staging_sessions SET ' . implode(', ', $sets) . ' WHERE id = :id AND family_id = :fid'
         )->execute($params);
     }
@@ -3215,12 +3219,12 @@ final class UniversalImportGate
     private function finalizeStagingSession(int $sessionId, int $familyId, string $status): void
     {
         $safeStatus = in_array($status, ['COMMITTED', 'CANCELLED', 'EXPIRED'], true) ? $status : 'CANCELLED';
-        $hasSourceDoc = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'source_document_enc');
+        $hasSourceDoc = CorporateActionEngine::hasColumn($this->db(), 'import_staging_sessions', 'source_document_enc');
         try {
             $sql = $hasSourceDoc
                 ? "UPDATE import_staging_sessions SET status = :st, payload_enc = '', source_document_enc = NULL WHERE id = :id AND family_id = :fid"
                 : "UPDATE import_staging_sessions SET status = :st, payload_enc = '' WHERE id = :id AND family_id = :fid";
-            $this->pdo->prepare($sql)->execute([
+            $this->db()->prepare($sql)->execute([
                 ':st'  => $safeStatus,
                 ':id'  => $sessionId,
                 ':fid' => $familyId,
@@ -3447,7 +3451,7 @@ final class UniversalImportGate
                     ? $this->crypto->encryptAccountNumber($familyId, $rawId)
                     : null;
                 if ($this->visibility->hasOwnerColumn()) {
-                    $this->pdo->prepare(
+                    $this->db()->prepare(
                         'INSERT INTO accounts (
                             family_id, account_category, owner_user_id, institution, display_name,
                             account_number_enc, account_number_bidx, account_number_masked,
@@ -3468,7 +3472,7 @@ final class UniversalImportGate
                         ':masked'    => $maskedLabel,
                     ]);
                 } else {
-                    $this->pdo->prepare(
+                    $this->db()->prepare(
                         'INSERT INTO accounts (
                             family_id, account_category, institution, display_name,
                             account_number_enc, account_number_bidx, account_number_masked,
@@ -3488,7 +3492,7 @@ final class UniversalImportGate
                         ':masked' => $maskedLabel,
                     ]);
                 }
-                $newAcctId = (int) $this->pdo->lastInsertId();
+                $newAcctId = (int) $this->db()->lastInsertId();
                 $this->upsertAccountAlias($familyId, $newAcctId, $sourceName, (string) $bidx, $maskedLabel);
                 $explicitResolutionMap[(string) $bidx] = $newAcctId;
                 if ($resolvedAcctKey !== '') {
@@ -3496,12 +3500,12 @@ final class UniversalImportGate
                 }
             } elseif ($action === 'IGNORE_PERMANENT' || $action === 'IGNORE') {
                 $reason = mb_substr(trim((string) ($decision['reason'] ?? 'Ignorerat via importgate')), 0, 160);
-                $chkIgn = $this->pdo->prepare(
+                $chkIgn = $this->db()->prepare(
                     'SELECT id FROM ignored_external_accounts WHERE family_id = :fid AND account_number_bidx = :bidx LIMIT 1'
                 );
                 $chkIgn->execute([':fid' => $familyId, ':bidx' => (string) $bidx]);
                 if ($chkIgn->fetchColumn() === false) {
-                    $this->pdo->prepare(
+                    $this->db()->prepare(
                         'INSERT INTO ignored_external_accounts (
                             family_id, institution, account_number_bidx, label_masked, reason, created_by_user_id
                          ) VALUES (
@@ -3875,20 +3879,63 @@ final class UniversalImportGate
         ];
     }
 
-    private function refreshPdoIfMysql(): void
-    {
-        try {
-            $driver = strtolower((string) $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME));
-            if ($driver === 'mysql') {
-                $this->pdo = Database::ensureAlive();
-            }
-        } catch (\Throwable) {
-            try {
-                $this->pdo = Database::reconnect();
-            } catch (\Throwable) {
-                // Ignorera om anslutning hanteras externt
+    /**
+     * Komprimerar källdokumentets råbytes med zlib (nivå 6) före AES-256-GCM-kryptering
+     * så att lagring i `import_staging_sessions.source_document_enc` inte slår i MySQL `max_allowed_packet`.
+     */
+    private function encryptStagingSourceDocument(
+        int $familyId,
+        string $fileBase64,
+        string $mimeType,
+        string $fileKind,
+        string $filenameClean,
+        ?string $pdfTitle
+    ): string {
+        $rawBytes = base64_decode($fileBase64, true);
+        if ($rawBytes !== false && function_exists('gzcompress')) {
+            $compressed = @gzcompress($rawBytes, 6);
+            if ($compressed !== false) {
+                return $this->crypto->encryptJsonPayload($familyId, [
+                    'encoding'       => 'zlib_base64',
+                    'file_gz_base64' => base64_encode($compressed),
+                    'raw_size_bytes' => strlen($rawBytes),
+                    'mime_type'      => $mimeType,
+                    'file_kind'      => $fileKind,
+                    'filename_clean' => $filenameClean,
+                    'pdf_title'      => $pdfTitle,
+                ], 'import_staging_source_doc');
             }
         }
+
+        return $this->crypto->encryptJsonPayload($familyId, [
+            'encoding'       => 'base64',
+            'file_base64'    => $fileBase64,
+            'mime_type'      => $mimeType,
+            'file_kind'      => $fileKind,
+            'filename_clean' => $filenameClean,
+            'pdf_title'      => $pdfTitle,
+        ], 'import_staging_source_doc');
+    }
+
+    /**
+     * Dekrypterar och dekomprimerar `source_document_enc` (bakåtkompatibel med okomprimerade base64-sessioner).
+     *
+     * @return array<string, mixed>
+     */
+    private function decryptStagingSourceDocument(int $familyId, string $sourceDocEnc): array
+    {
+        $sourceDoc = $this->crypto->decryptJsonPayload($familyId, $sourceDocEnc, 'import_staging_source_doc');
+        if (isset($sourceDoc['file_gz_base64']) && is_string($sourceDoc['file_gz_base64']) && $sourceDoc['file_gz_base64'] !== '') {
+            $gzBytes = base64_decode($sourceDoc['file_gz_base64'], true);
+            $rawBytes = ($gzBytes !== false && function_exists('gzuncompress'))
+                ? @gzuncompress($gzBytes)
+                : false;
+            if ($rawBytes === false || $rawBytes === '') {
+                throw new RuntimeException('Kunde inte dekomprimera det lagrade källdokumentet — ladda upp filen på nytt.', 422);
+            }
+            $sourceDoc['file_base64'] = base64_encode($rawBytes);
+        }
+        return $sourceDoc;
     }
 
     /**

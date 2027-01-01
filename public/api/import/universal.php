@@ -5,6 +5,7 @@ declare(strict_types=1);
 require_once dirname(__DIR__, 3) . '/src/bootstrap.php';
 
 use MinEkonomi\Core\Config;
+use MinEkonomi\Core\PiiScrubber;
 use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantGuard;
 use MinEkonomi\Services\Import\UniversalImportGate;
@@ -77,6 +78,33 @@ try {
         Response::ok($result, [], 202);
     }
     Response::ok($result, [], 201);
+} catch (PDOException $e) {
+    if (is_file($tmpPath)) {
+        @unlink($tmpPath);
+    }
+    $errorId = Response::logError($e);
+    $driverCode = isset($e->errorInfo[1]) ? (int) $e->errorInfo[1] : 0;
+    $sqlState = isset($e->errorInfo[0]) ? (string) $e->errorInfo[0] : (string) $e->getCode();
+    $details = [];
+    if (Config::isLoaded() && Config::isDebug()) {
+        $details = [
+            'sqlstate'    => $sqlState,
+            'driver_code' => $driverCode,
+            'file'        => basename($e->getFile()),
+            'line'        => $e->getLine(),
+            'detail'      => PiiScrubber::scrubString($e->getMessage()),
+        ];
+    }
+    $hint = ($driverCode === 1153 || $driverCode === 2006)
+        ? ' Kontrollera MySQL wait_timeout och max_allowed_packet.'
+        : '';
+    Response::error(
+        sprintf('Databasfel efter dokumentanalys (felkod %d).%s Försök igen eller kontakta administratören.', $driverCode, $hint),
+        500,
+        'DATABASE_ERROR',
+        $details,
+        $errorId
+    );
 } catch (RuntimeException|InvalidArgumentException $e) {
     if (is_file($tmpPath)) {
         @unlink($tmpPath);

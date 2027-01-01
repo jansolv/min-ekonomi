@@ -25,21 +25,26 @@ use Throwable;
  */
 final class AccountVisibilityService
 {
-    private PDO $pdo;
+    private ?PDO $injectedPdo;
 
     public function __construct(?PDO $pdo = null)
     {
-        $this->pdo = $pdo ?? Database::connection();
+        $this->injectedPdo = $pdo;
+    }
+
+    private function db(): PDO
+    {
+        return Database::resolveLive($this->injectedPdo);
     }
 
     public function hasOwnerColumn(): bool
     {
-        return CorporateActionEngine::hasColumn($this->pdo, 'accounts', 'owner_user_id');
+        return CorporateActionEngine::hasColumn($this->db(), 'accounts', 'owner_user_id');
     }
 
     public function hasGrantsTable(): bool
     {
-        return CorporateActionEngine::hasTable($this->pdo, 'account_access_grants');
+        return CorporateActionEngine::hasTable($this->db(), 'account_access_grants');
     }
 
     public static function normalizePensionMode(?string $raw): string
@@ -68,13 +73,13 @@ final class AccountVisibilityService
             if ($mode === 'only') {
                 return [];
             }
-            $stmt = $this->pdo->prepare("SELECT a.id FROM accounts a WHERE a.family_id = :fid{$activeSql} AND a.account_category <> 'PENSION'");
+            $stmt = $this->db()->prepare("SELECT a.id FROM accounts a WHERE a.family_id = :fid{$activeSql} AND a.account_category <> 'PENSION'");
             $stmt->execute([':fid' => $familyId]);
             return array_map(static fn (array $r): int => (int) $r['id'], $stmt->fetchAll() ?: []);
         }
 
         if ($mode === 'exclude') {
-            $stmt = $this->pdo->prepare(
+            $stmt = $this->db()->prepare(
                 "SELECT a.id FROM accounts a
                  WHERE a.family_id = :fid{$activeSql} AND a.account_category <> 'PENSION'"
             );
@@ -93,7 +98,7 @@ final class AccountVisibilityService
             if ($mode === 'only') {
                 return [];
             }
-            $stmt = $this->pdo->prepare(
+            $stmt = $this->db()->prepare(
                 "SELECT a.id FROM accounts a
                  WHERE a.family_id = :fid{$activeSql} AND a.account_category <> 'PENSION'"
             );
@@ -125,7 +130,7 @@ final class AccountVisibilityService
             $params[':uid2'] = $safeUid;
         }
 
-        $stmt = $this->pdo->prepare($sql);
+        $stmt = $this->db()->prepare($sql);
         $stmt->execute($params);
         return array_map(static fn (array $r): int => (int) $r['id'], $stmt->fetchAll() ?: []);
     }
@@ -140,7 +145,7 @@ final class AccountVisibilityService
         if (!$this->hasOwnerColumn()) {
             return [];
         }
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT id FROM accounts WHERE family_id = :fid AND account_category = 'PENSION'"
         );
         $stmt->execute([':fid' => $familyId]);
@@ -166,7 +171,7 @@ final class AccountVisibilityService
             return false;
         }
         $select = $this->hasOwnerColumn() ? 'account_category, owner_user_id' : 'account_category, NULL AS owner_user_id';
-        $stmt = $this->pdo->prepare("SELECT {$select} FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1");
+        $stmt = $this->db()->prepare("SELECT {$select} FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1");
         $stmt->execute([':aid' => $accountId, ':fid' => $familyId]);
         $row = $stmt->fetch();
         if (!is_array($row)) {
@@ -185,7 +190,7 @@ final class AccountVisibilityService
         if (!$this->hasGrantsTable()) {
             return false;
         }
-        $gStmt = $this->pdo->prepare(
+        $gStmt = $this->db()->prepare(
             'SELECT 1 FROM account_access_grants
              WHERE family_id = :fid AND account_id = :aid AND granted_to_user_id = :uid
              LIMIT 1'
@@ -205,7 +210,7 @@ final class AccountVisibilityService
             return false;
         }
         $select = $this->hasOwnerColumn() ? 'account_category, owner_user_id' : 'account_category, NULL AS owner_user_id';
-        $stmt = $this->pdo->prepare("SELECT {$select} FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1");
+        $stmt = $this->db()->prepare("SELECT {$select} FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1");
         $stmt->execute([':aid' => $accountId, ':fid' => $familyId]);
         $row = $stmt->fetch();
         if (!is_array($row)) {
@@ -223,7 +228,7 @@ final class AccountVisibilityService
         if ($accountId <= 0 || !$this->hasOwnerColumn()) {
             return false;
         }
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT account_category FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1"
         );
         $stmt->execute([':aid' => $accountId, ':fid' => $familyId]);
@@ -249,22 +254,22 @@ final class AccountVisibilityService
             return [];
         }
         if (
-            !CorporateActionEngine::hasTable($this->pdo, 'family_assets')
-            || !CorporateActionEngine::hasTable($this->pdo, 'investment_transactions')
+            !CorporateActionEngine::hasTable($this->db(), 'family_assets')
+            || !CorporateActionEngine::hasTable($this->db(), 'investment_transactions')
         ) {
             return [];
         }
 
-        $hasPosSnaps = CorporateActionEngine::hasTable($this->pdo, 'position_snapshots');
-        $hasStatus = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'status');
-        $hasUnder = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'underlying_asset_id');
+        $hasPosSnaps = CorporateActionEngine::hasTable($this->db(), 'position_snapshots');
+        $hasStatus = CorporateActionEngine::hasColumn($this->db(), 'family_assets', 'status');
+        $hasUnder = CorporateActionEngine::hasColumn($this->db(), 'family_assets', 'underlying_asset_id');
 
         $hiddenSet = array_flip($hiddenPensionAccIds);
 
         $cols = 'id, parent_asset_id';
         $cols .= $hasStatus ? ', status' : ', NULL AS status';
         $cols .= $hasUnder ? ', underlying_asset_id' : ', NULL AS underlying_asset_id';
-        $aStmt = $this->pdo->prepare("SELECT {$cols} FROM family_assets WHERE family_id = :fid");
+        $aStmt = $this->db()->prepare("SELECT {$cols} FROM family_assets WHERE family_id = :fid");
         $aStmt->execute([':fid' => $familyId]);
         $assets = [];
         foreach ($aStmt->fetchAll() ?: [] as $r) {
@@ -292,7 +297,7 @@ final class AccountVisibilityService
         $rootsWithHiddenActivity = [];
         $rootsWithVisibleActivity = [];
 
-        $txStmt = $this->pdo->prepare(
+        $txStmt = $this->db()->prepare(
             'SELECT DISTINCT account_id, family_asset_id
              FROM investment_transactions
              WHERE family_id = :fid AND family_asset_id IS NOT NULL'
@@ -309,7 +314,7 @@ final class AccountVisibilityService
         }
 
         if ($hasPosSnaps) {
-            $psStmt = $this->pdo->prepare(
+            $psStmt = $this->db()->prepare(
                 'SELECT DISTINCT account_id, family_asset_id
                  FROM position_snapshots
                  WHERE family_id = :fid AND family_asset_id IS NOT NULL'
@@ -381,14 +386,14 @@ final class AccountVisibilityService
      */
     public function getAssetIdsWithActivityInAccounts(int $familyId, array $accountIds): array
     {
-        if ($accountIds === [] || !CorporateActionEngine::hasTable($this->pdo, 'investment_transactions')) {
+        if ($accountIds === [] || !CorporateActionEngine::hasTable($this->db(), 'investment_transactions')) {
             return [];
         }
         $ph = implode(',', array_fill(0, count($accountIds), '?'));
         $params = array_merge([$familyId], array_values($accountIds));
         $ids = [];
 
-        $txStmt = $this->pdo->prepare(
+        $txStmt = $this->db()->prepare(
             "SELECT DISTINCT family_asset_id FROM investment_transactions
              WHERE family_id = ? AND account_id IN ({$ph}) AND family_asset_id IS NOT NULL"
         );
@@ -397,8 +402,8 @@ final class AccountVisibilityService
             $ids[(int) $r['family_asset_id']] = true;
         }
 
-        if (CorporateActionEngine::hasTable($this->pdo, 'position_snapshots')) {
-            $psStmt = $this->pdo->prepare(
+        if (CorporateActionEngine::hasTable($this->db(), 'position_snapshots')) {
+            $psStmt = $this->db()->prepare(
                 "SELECT DISTINCT family_asset_id FROM position_snapshots
                  WHERE family_id = ? AND account_id IN ({$ph}) AND family_asset_id IS NOT NULL"
             );
@@ -422,7 +427,7 @@ final class AccountVisibilityService
             throw new InvalidArgumentException('Ogiltigt användar-ID för familjemedlem.');
         }
 
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'SELECT u.id AS user_id, u.display_name, u.email, fm.role
              FROM family_memberships fm
              INNER JOIN users u ON u.id = fm.user_id
@@ -449,12 +454,12 @@ final class AccountVisibilityService
      */
     public function listActiveFamilyMembers(int $familyId): array
     {
-        if (!CorporateActionEngine::hasTable($this->pdo, 'family_memberships')
-            || !CorporateActionEngine::hasTable($this->pdo, 'users')) {
+        if (!CorporateActionEngine::hasTable($this->db(), 'family_memberships')
+            || !CorporateActionEngine::hasTable($this->db(), 'users')) {
             return [];
         }
 
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'SELECT u.id, u.display_name, u.email, fm.role
              FROM family_memberships fm
              INNER JOIN users u ON u.id = fm.user_id
@@ -493,7 +498,7 @@ final class AccountVisibilityService
         }
 
         // Egna PENSION-konton
-        $ownStmt = $this->pdo->prepare(
+        $ownStmt = $this->db()->prepare(
             "SELECT id, institution, display_name, account_number_masked, currency, is_active, created_at
              FROM accounts
              WHERE family_id = :fid AND account_category = 'PENSION' AND owner_user_id = :uid AND is_active = 1
@@ -506,7 +511,7 @@ final class AccountVisibilityService
         if ($ownRows !== [] && $this->hasGrantsTable()) {
             $ownIds = array_map(static fn (array $r): int => (int) $r['id'], $ownRows);
             $ph = implode(',', array_fill(0, count($ownIds), '?'));
-            $gStmt = $this->pdo->prepare(
+            $gStmt = $this->db()->prepare(
                 "SELECT g.account_id, g.granted_to_user_id, g.access_level, g.created_at,
                         u.display_name, u.email
                  FROM account_access_grants g
@@ -538,7 +543,7 @@ final class AccountVisibilityService
         // Andras PENSION-konton som användaren har READ_ONLY-fullmakt till
         $grantedToMe = [];
         if ($this->hasGrantsTable()) {
-            $gmStmt = $this->pdo->prepare(
+            $gmStmt = $this->db()->prepare(
                 "SELECT a.id, a.institution, a.display_name, a.account_number_masked, a.currency,
                         a.owner_user_id, u.display_name AS owner_name, u.email AS owner_email,
                         g.access_level, g.created_at AS granted_at
@@ -591,14 +596,14 @@ final class AccountVisibilityService
         }
         $target = $this->assertActiveFamilyMember($familyId, $targetUserId);
 
-        $chk = $this->pdo->prepare(
+        $chk = $this->db()->prepare(
             'SELECT id FROM account_access_grants
              WHERE family_id = :fid AND account_id = :aid AND granted_to_user_id = :tuid
              LIMIT 1'
         );
         $chk->execute([':fid' => $familyId, ':aid' => $accountId, ':tuid' => $targetUserId]);
         if ($chk->fetchColumn() === false) {
-            $this->pdo->prepare(
+            $this->db()->prepare(
                 "INSERT INTO account_access_grants
                     (family_id, account_id, granted_to_user_id, granted_by_user_id, access_level, created_at)
                  VALUES
@@ -642,7 +647,7 @@ final class AccountVisibilityService
             throw new InvalidArgumentException('Ogiltigt mottagar-ID.');
         }
 
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'DELETE FROM account_access_grants
              WHERE family_id = :fid AND account_id = :aid AND granted_to_user_id = :tuid'
         );
@@ -679,7 +684,7 @@ final class AccountVisibilityService
         }
         $this->assertActiveFamilyMember($familyId, $targetUserId);
 
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT id FROM accounts
              WHERE family_id = :fid AND account_category = 'PENSION' AND owner_user_id = :uid AND is_active = 1"
         );
@@ -713,7 +718,7 @@ final class AccountVisibilityService
             throw new RuntimeException('Databasschemat saknar stöd för pensionsfullmakter. Kör Fas 2.2-migreringen.', 500);
         }
 
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'SELECT id, account_category, owner_user_id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1'
         );
         $stmt->execute([':aid' => $accountId, ':fid' => $familyId]);
@@ -735,7 +740,7 @@ final class AccountVisibilityService
      */
     private function safeAuditLog(int $familyId, int $userId, string $role, string $action, int $accountId, array $meta): void
     {
-        if (!CorporateActionEngine::hasTable($this->pdo, 'audit_logs')) {
+        if (!CorporateActionEngine::hasTable($this->db(), 'audit_logs')) {
             return;
         }
         try {

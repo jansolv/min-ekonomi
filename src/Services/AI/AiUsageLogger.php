@@ -24,24 +24,11 @@ final class AiUsageLogger
     }
 
     /**
-     * Hämtar alltid en levande PDO-anslutning (återansluter automatiskt vid MySQL 2006/2013).
+     * Hämtar alltid en levande PDO-anslutning (SQLite-test-PDO behålls; MySQL via Database::ensureAlive()).
      */
     private function db(): PDO
     {
-        if ($this->injectedPdo === null) {
-            return Database::ensureAlive();
-        }
-        try {
-            $driver = strtolower((string) $this->injectedPdo->getAttribute(PDO::ATTR_DRIVER_NAME));
-            if ($driver === 'mysql') {
-                $this->injectedPdo->query('SELECT 1');
-            }
-        } catch (Throwable $e) {
-            if (Database::isConnectionLostException($e)) {
-                $this->injectedPdo = Database::reconnect();
-            }
-        }
-        return $this->injectedPdo;
+        return Database::resolveLive($this->injectedPdo);
     }
 
     /**

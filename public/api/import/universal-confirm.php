@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__, 3) . '/src/bootstrap.php';
 
+use MinEkonomi\Core\Config;
+use MinEkonomi\Core\PiiScrubber;
 use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantGuard;
 use MinEkonomi\Services\Import\UniversalImportGate;
@@ -55,6 +57,30 @@ try {
     }
 
     Response::error('Ogiltig åtgärd. Använd preview, refine_template, commit, reanalyze_ai eller cancel.', 400, 'INVALID_ACTION');
+} catch (PDOException $e) {
+    $errorId = Response::logError($e);
+    $driverCode = isset($e->errorInfo[1]) ? (int) $e->errorInfo[1] : 0;
+    $sqlState = isset($e->errorInfo[0]) ? (string) $e->errorInfo[0] : (string) $e->getCode();
+    $details = [];
+    if (Config::isLoaded() && Config::isDebug()) {
+        $details = [
+            'sqlstate'    => $sqlState,
+            'driver_code' => $driverCode,
+            'file'        => basename($e->getFile()),
+            'line'        => $e->getLine(),
+            'detail'      => PiiScrubber::scrubString($e->getMessage()),
+        ];
+    }
+    $hint = ($driverCode === 1153 || $driverCode === 2006)
+        ? ' Kontrollera MySQL wait_timeout och max_allowed_packet.'
+        : '';
+    Response::error(
+        sprintf('Databasfel efter dokumentanalys (felkod %d).%s Försök igen eller kontakta administratören.', $driverCode, $hint),
+        500,
+        'DATABASE_ERROR',
+        $details,
+        $errorId
+    );
 } catch (RuntimeException|InvalidArgumentException $e) {
     $status = $e->getCode() === 403 ? 403 : 422;
     Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'UNIVERSAL_CONFIRM_ERROR');
