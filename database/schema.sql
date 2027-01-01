@@ -254,7 +254,7 @@ CREATE TABLE IF NOT EXISTS `import_profiles` (
     `family_id` INT UNSIGNED NULL COMMENT 'NULL = global systemmall, INT = familjespecifik profil',
     `source_name` VARCHAR(80) NOT NULL,
     `file_kind` ENUM('CSV', 'XLSX', 'PDF_TEXT', 'PDF_AI', 'OCR_VISION') NOT NULL DEFAULT 'CSV',
-    `target_domain` ENUM('BANK_TRANSACTIONS', 'INVESTMENT_TRANSACTIONS', 'INVESTMENT_POSITIONS', 'ACCOUNT_BALANCES') NOT NULL,
+    `target_domain` ENUM('BANK_TRANSACTIONS', 'INVESTMENT_TRANSACTIONS', 'INVESTMENT_POSITIONS', 'ACCOUNT_BALANCES', 'PENSION_SNAPSHOT') NOT NULL,
     `format_fingerprint` CHAR(64) NOT NULL,
     `profile_json` JSON NOT NULL,
     `default_account_id` INT UNSIGNED NULL,
@@ -566,8 +566,10 @@ CREATE TABLE IF NOT EXISTS `import_staging_sessions` (
     `created_by_user_id` INT UNSIGNED NOT NULL,
     `original_filename_clean` VARCHAR(255) NOT NULL,
     `file_kind` ENUM('CSV', 'XLSX', 'PDF_TEXT', 'PDF_AI', 'OCR_VISION') NOT NULL DEFAULT 'CSV',
+    `matched_profile_id` INT UNSIGNED NULL,
     `proposed_profile_json` JSON NOT NULL,
     `payload_enc` MEDIUMTEXT NOT NULL,
+    `source_document_enc` LONGTEXT NULL COMMENT 'AES-256-GCM-krypterad base64-kopia + MIME under pågående granskning/förfining; sätts till NULL vid commit/cancel/expiry',
     `gate_reasons_json` JSON NOT NULL,
     `status` ENUM('AWAITING_CONFIRMATION', 'COMMITTED', 'CANCELLED', 'EXPIRED') NOT NULL DEFAULT 'AWAITING_CONFIRMATION',
     `expires_at` DATETIME NOT NULL,
@@ -576,8 +578,10 @@ CREATE TABLE IF NOT EXISTS `import_staging_sessions` (
     UNIQUE KEY `uq_import_staging_sessions_token` (`token_hash`),
     KEY `idx_import_staging_sessions_family_status` (`family_id`, `status`, `expires_at`),
     KEY `idx_import_staging_sessions_status_exp` (`status`, `expires_at`),
+    KEY `idx_import_staging_sessions_profile` (`matched_profile_id`),
     CONSTRAINT `fk_import_staging_sessions_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
-    CONSTRAINT `fk_import_staging_sessions_user` FOREIGN KEY (`created_by_user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+    CONSTRAINT `fk_import_staging_sessions_user` FOREIGN KEY (`created_by_user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_import_staging_sessions_profile` FOREIGN KEY (`matched_profile_id`) REFERENCES `import_profiles` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `import_staging_rows` (
@@ -999,7 +1003,7 @@ CREATE TABLE IF NOT EXISTS `ai_usage_logs` (
     `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     `family_id` INT UNSIGNED NOT NULL,
     `user_id` INT UNSIGNED NULL,
-    `workflow_type` ENUM('CATEGORIZE_BATCH', 'ANALYZE_IMPORT_FORMAT', 'IMPORT_TYPE_CLASSIFY', 'EXTRACT_DOCUMENT_ROWS', 'FINANCE_CHAT', 'VISION_OCR', 'CHAT_SIMPLE', 'CHAT_DEEP', 'REPORT_ANALYSIS', 'NEWS_SWEEP', 'QUARTERLY_REPORT', 'REPORT_REWRITE', 'ENTITY_DISCOVERY', 'DAILY_NEWS_SWEEP', 'WEEKLY_NEWSLETTER', 'SINGLE_ASSET_ANALYSIS') NOT NULL,
+    `workflow_type` ENUM('CATEGORIZE_BATCH', 'ANALYZE_IMPORT_FORMAT', 'IMPORT_TYPE_CLASSIFY', 'EXTRACT_DOCUMENT_ROWS', 'ANALYZE_DOCUMENT_TEMPLATE', 'FINANCE_CHAT', 'VISION_OCR', 'CHAT_SIMPLE', 'CHAT_DEEP', 'REPORT_ANALYSIS', 'NEWS_SWEEP', 'QUARTERLY_REPORT', 'REPORT_REWRITE', 'ENTITY_DISCOVERY', 'DAILY_NEWS_SWEEP', 'WEEKLY_NEWSLETTER', 'SINGLE_ASSET_ANALYSIS') NOT NULL,
     `model_name` VARCHAR(80) NULL,
     `model_mode` VARCHAR(20) NULL,
     `tokens_in` INT UNSIGNED NOT NULL DEFAULT 0,

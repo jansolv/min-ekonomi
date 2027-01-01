@@ -91,15 +91,16 @@ return [
         'newsletter_app_id'     => '',
         // Single Source of Truth för samtliga MindStudio-workflows
         'workflows'             => [
-            'categorize_batch'      => 'categorize_batch',            // Verifierat MindStudio-workflow
-            'analyze_import_format' => 'analyze_import_format',       // Självlärande importformatanalys (Fas 1.4.5)
-            'extract_document_rows' => 'extract_document_rows',       // Tvåspårsimport: PDF & skärmdumpar (Spår 2)
-            'finance_chat'          => 'finance_chat',                // Ekonomi- & portföljchatt (Fas 1.5)
+            'categorize_batch'          => 'categorize_batch',            // Verifierat MindStudio-workflow
+            'analyze_import_format'     => 'analyze_import_format',       // Självlärande importformatanalys (Fas 1.4.5)
+            'extract_document_rows'     => 'extract_document_rows',       // Tvåspårsimport: PDF & skärmdumpar med känd mall (Spår 2)
+            'analyze_document_template' => 'analyze_document_template',   // Självlärande dokumentmall-analys & förfining (bakåtkompatibel nyckel: analyze_document_template_workflow)
+            'finance_chat'              => 'finance_chat',                // Ekonomi- & portföljchatt (Fas 1.5)
             // Fas 2.1 — Investerings-AI (Okalen-paritet)
-            'quarterly_report'      => 'Main.flow',
+            'quarterly_report'      => 'quarterly_report.flow',
             'report_rewrite'        => 'rewrite_reports.flow',
             'entity_discovery'      => 'EntityDiscovery.flow',
-            'daily_news_sweep'      => 'Main.flow',
+            'daily_news_sweep'      => 'daily_news_sweep.flow',
             'weekly_newsletter'     => 'WeeklyNewsletter.flow',
             'single_asset_analysis' => 'single_asset_analysis.flow',
         ],

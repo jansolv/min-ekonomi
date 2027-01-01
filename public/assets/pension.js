@@ -358,7 +358,7 @@ window.MinEkonomiPension = (() => {
           <div class="flex flex-wrap items-center gap-2">
             <a href="/import" data-spa-link
               class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-              Importera minPension PDF
+              Importera pensionsdokument
             </a>
             <button type="button" id="pension-ask-ai-btn"
               class="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100">

@@ -17,12 +17,13 @@ use RuntimeException;
  */
 final class ImportProfileMatcher
 {
-    public const VALID_FILE_KINDS = ['CSV', 'XLSX', 'PDF_TEXT', 'OCR_VISION'];
+    public const VALID_FILE_KINDS = ['CSV', 'XLSX', 'PDF_TEXT', 'PDF_AI', 'OCR_VISION'];
     public const VALID_DOMAINS = [
         'BANK_TRANSACTIONS',
         'INVESTMENT_TRANSACTIONS',
         'INVESTMENT_POSITIONS',
         'ACCOUNT_BALANCES',
+        'PENSION_SNAPSHOT',
     ];
 
     private PDO $pdo;
@@ -959,16 +960,24 @@ final class ImportProfileMatcher
     private function hydrateProfileRow(array $row): array
     {
         $decoded = is_string($row['profile_json']) ? json_decode($row['profile_json'], true) : $row['profile_json'];
+        $pJson = is_array($decoded) ? $decoded : [];
+        $fileKind = (string) $row['file_kind'];
+        $isDocBlueprint = DocumentTemplateService::isDocumentBlueprintProfile($pJson, $fileKind);
+        $templateName = $isDocBlueprint && !empty($pJson['template_name'])
+            ? (string) $pJson['template_name']
+            : (string) $row['source_name'];
         return [
             'id'                     => (int) $row['id'],
             'family_id'              => $row['family_id'] !== null ? (int) $row['family_id'] : null,
             'is_global'              => $row['family_id'] === null,
             'has_global_match'       => (int) ($row['has_global_match'] ?? 0) === 1,
             'source_name'            => (string) $row['source_name'],
-            'file_kind'              => (string) $row['file_kind'],
+            'template_name'          => $templateName,
+            'is_document_blueprint'  => $isDocBlueprint,
+            'file_kind'              => $fileKind,
             'target_domain'          => (string) $row['target_domain'],
             'format_fingerprint'     => (string) $row['format_fingerprint'],
-            'profile_json'           => is_array($decoded) ? $decoded : [],
+            'profile_json'           => $pJson,
             'default_account_id'     => $row['default_account_id'] !== null ? (int) $row['default_account_id'] : null,
             'default_account_name'   => $row['default_account_name'] ?? null,
             'default_account_masked' => $row['default_account_masked'] ?? null,

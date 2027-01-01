@@ -13,11 +13,20 @@ use MinEkonomi\Services\AI\MindStudioClient;
 use RuntimeException;
 
 /**
- * Spår 2 i den universella importmotorn:
- * Extraherar strukturerade rader från PDF-dokument och skärmdumpar (PNG, JPG, WebP)
- * via MindStudio-workflowet `extract_document_rows`, sanitiserar svaret defensivt,
- * raderar källfilen omedelbart (`unlink()`) och kör deterministisk bcmath-saldokontroll
- * (`Zero AI Math`).
+ * Generell dokumentextraktor för PDF-dokument (inkl. `Microsoft: Print To PDF` & `Skia/PDF`)
+ * och skärmdumpar (PNG, JPG, WebP) över samtliga 5 kanoniska måldomäner:
+ *   - BANK_TRANSACTIONS
+ *   - INVESTMENT_TRANSACTIONS
+ *   - INVESTMENT_POSITIONS
+ *   - ACCOUNT_BALANCES
+ *   - PENSION_SNAPSHOT
+ *
+ * Stöder två AI-exekveringsvägar:
+ *   1. Känd/matchad mall: `extract_document_rows` (snabb/prisvärd) med `blueprint_json`.
+ *   2. Nytt dokument eller förfining: `analyze_document_template` (stark multimodal modell).
+ *
+ * Zero AI Math: All kontrollräkning (rullande saldo, fondsumma mot kapital, andelar*kurs,
+ * totalsumma mot försäkringar) körs deterministiskt i PHP med `DecimalMath`/`bcmath`.
  */
 final class AiDocumentExtractor
 {
@@ -31,12 +40,13 @@ final class AiDocumentExtractor
         'image/webp'      => 'OCR_VISION',
     ];
 
-    /** @var list<string> */
+    /** @var list<string> Samtliga 5 kanoniska måldomäner */
     public const ALLOWED_DOMAINS = [
         'BANK_TRANSACTIONS',
         'INVESTMENT_TRANSACTIONS',
         'INVESTMENT_POSITIONS',
         'ACCOUNT_BALANCES',
+        'PENSION_SNAPSHOT',
     ];
 
     /** @var list<string> */
@@ -48,6 +58,29 @@ final class AiDocumentExtractor
         'RECEIVABLE',
         'LIABILITY',
         'MANUAL_ASSET',
+    ];
+
+    /** @var list<string> */
+    public const ALLOWED_PENSION_CATEGORIES = [
+        'PUBLIC',
+        'OCCUPATIONAL',
+        'PRIVATE',
+    ];
+
+    /** @var list<string> */
+    public const ALLOWED_PENSION_SUBTYPES = [
+        'INCOME_PENSION',
+        'PREMIUM_PENSION',
+        'DEFINED_BENEFIT',
+        'TRADITIONAL',
+        'FUND',
+        'DEPOT',
+    ];
+
+    /** @var list<string> */
+    public const ALLOWED_PAYOUT_DURATION_TYPES = [
+        'LIFETIME',
+        'FIXED_YEARS',
     ];
 
     /** @var list<string> */
@@ -73,6 +106,25 @@ final class AiDocumentExtractor
         'domains'                  => self::ALLOWED_DOMAINS,
         'account_categories'       => self::ALLOWED_ACCOUNT_CATEGORIES,
         'canonical_behavior_codes' => self::ALLOWED_BEHAVIOR_CODES,
+        'pension_categories'       => self::ALLOWED_PENSION_CATEGORIES,
+        'pension_subtypes'         => self::ALLOWED_PENSION_SUBTYPES,
+        'payout_duration_types'    => self::ALLOWED_PAYOUT_DURATION_TYPES,
+    ];
+
+    /** @var array<string, string> */
+    private const SWEDISH_MONTHS = [
+        'jan' => '01', 'januari' => '01',
+        'feb' => '02', 'februari' => '02',
+        'mar' => '03', 'mars' => '03',
+        'apr' => '04', 'april' => '04',
+        'maj' => '05',
+        'jun' => '06', 'juni' => '06',
+        'jul' => '07', 'juli' => '07',
+        'aug' => '08', 'augusti' => '08',
+        'sep' => '09', 'sept' => '09', 'september' => '09',
+        'okt' => '10', 'oktober' => '10',
+        'nov' => '11', 'november' => '11',
+        'dec' => '12', 'december' => '12',
     ];
 
     private MindStudioClient $mindStudio;
@@ -83,13 +135,20 @@ final class AiDocumentExtractor
     }
 
     /**
-     * Läser och validerar filstorlek + faktisk MIME-typ via finfo, base64-kodar i minnet,
-     * raderar originalfilen OMEDELBART i try...finally innan AI-anropet, anropar
-     * `extract_document_rows` och kör deterministisk bcmath-saldokontroll.
+     * Läser & validerar uppladdad fil (storlek, faktisk MIME-typ via finfo/magic-bytes,
+     * SHA-256, PDF /Title-metadata), base64-kodar i minnet och raderar originalfilen OMEDELBART
+     * i `try ... finally`.
      *
-     * @return array<string, mixed>
+     * @return array{
+     *   file_base64: string,
+     *   mime_type: string,
+     *   file_kind: string,
+     *   filename_clean: string,
+     *   file_hash_sha256: string,
+     *   pdf_title: ?string
+     * }
      */
-    public function extractFromFile(TenantContext $ctx, string $tmpPath, string $originalFilename): array
+    public static function readAndDeleteUploadedFile(string $tmpPath, string $originalFilename): array
     {
         $maxBytes = Config::isLoaded()
             ? max(1024, (int) Config::get('mindstudio.extract_max_file_bytes', self::DEFAULT_MAX_FILE_BYTES))
@@ -99,8 +158,8 @@ final class AiDocumentExtractor
         $fileKind = '';
         $fileHashSha256 = '';
         $fileBase64 = '';
+        $pdfTitle = null;
 
-        // Omedelbar filradering på disk oavsett utfall (även före externt AI-anrop).
         try {
             if (!is_file($tmpPath)) {
                 throw new RuntimeException('Den uppladdade filen kunde inte läsas.');
@@ -131,6 +190,11 @@ final class AiDocumentExtractor
             if ($rawBytes === false || $rawBytes === '') {
                 throw new RuntimeException('Kunde inte läsa innehållet i den uppladdade filen.');
             }
+
+            if ($mimeType === 'application/pdf') {
+                $pdfTitle = PdfMetadataReader::readTitleFromBytes($rawBytes);
+            }
+
             $fileBase64 = base64_encode($rawBytes);
             unset($rawBytes);
         } finally {
@@ -139,19 +203,53 @@ final class AiDocumentExtractor
             }
         }
 
-        $filenameClean = self::cleanFilename($originalFilename);
+        return [
+            'file_base64'      => $fileBase64,
+            'mime_type'        => $mimeType,
+            'file_kind'        => $fileKind,
+            'filename_clean'   => self::cleanFilename($originalFilename),
+            'file_hash_sha256' => $fileHashSha256,
+            'pdf_title'        => $pdfTitle,
+        ];
+    }
+
+    /**
+     * Exekveringsväg 1: Känd/matchad mall via `extract_document_rows` (snabb/prisvärd modell).
+     *
+     * @param array<string, mixed> $blueprint
+     * @return array<string, mixed>
+     */
+    public function extractWithBlueprint(
+        TenantContext $ctx,
+        string $fileBase64,
+        string $mimeType,
+        string $fileKind,
+        string $filenameClean,
+        string $fileHashSha256,
+        array $blueprint
+    ): array {
+        $sanitizedBp = DocumentTemplateService::sanitizeBlueprint($blueprint);
+
         $aiResponse = $this->mindStudio->extractDocumentRows(
             $ctx,
             $fileBase64,
             $mimeType,
             $filenameClean,
-            self::SCHEMA_CONTEXT
+            self::SCHEMA_CONTEXT,
+            $sanitizedBp
         );
-        unset($fileBase64);
 
         $rawDoc = $aiResponse['extracted_document_result'] ?? [];
         if (!is_array($rawDoc)) {
             throw new RuntimeException('MindStudio returnerade ett ogiltigt dokumentobjekt.');
+        }
+
+        // Fyll i källnamn och måldomän från verifierad mall om svaret utelämnar dem
+        if (empty($rawDoc['source_name'])) {
+            $rawDoc['source_name'] = $sanitizedBp['source_name'];
+        }
+        if (empty($rawDoc['target_domain'])) {
+            $rawDoc['target_domain'] = $sanitizedBp['target_domain'];
         }
 
         $sanitized = self::sanitizeExtractedDocument(
@@ -161,7 +259,9 @@ final class AiDocumentExtractor
             $filenameClean,
             $fileHashSha256
         );
-
+        $sanitized['blueprint'] = $sanitizedBp;
+        $sanitized['matched_profile_id'] = null;
+        $sanitized['ai_workflow_used'] = 'extract_document_rows';
         $sanitized['model_name'] = (string) ($aiResponse['model_name'] ?? 'mindstudio:extract_document_rows');
         $sanitized['usage'] = is_array($aiResponse['usage'] ?? null) ? $aiResponse['usage'] : [];
         $sanitized['billing_cost_usd'] = (string) ($sanitized['usage']['cost_usd'] ?? '0.000000');
@@ -170,8 +270,121 @@ final class AiDocumentExtractor
     }
 
     /**
-     * Defensiv sanitisering och deterministisk bcmath-saldokontroll av ett
-     * `extracted_document_result`-objekt från MindStudio.
+     * Exekveringsväg 2: Nytt/okänt dokument eller iterativ mallförfining via
+     * `analyze_document_template` (stark multimodal modell).
+     *
+     * @param list<array<string, mixed>> $existingBlueprints
+     * @param array<string, mixed>|null $previousBlueprint
+     * @return array<string, mixed>
+     */
+    public function analyzeAndExtractDocument(
+        TenantContext $ctx,
+        string $fileBase64,
+        string $mimeType,
+        string $fileKind,
+        string $filenameClean,
+        string $fileHashSha256,
+        array $existingBlueprints = [],
+        ?array $previousBlueprint = null,
+        string $userFeedback = ''
+    ): array {
+        $sanitizedPrev = $previousBlueprint !== null
+            ? DocumentTemplateService::sanitizeBlueprint($previousBlueprint)
+            : null;
+
+        $aiResponse = $this->mindStudio->analyzeDocumentTemplate(
+            $ctx,
+            $fileBase64,
+            $mimeType,
+            $filenameClean,
+            self::SCHEMA_CONTEXT,
+            $existingBlueprints,
+            $sanitizedPrev,
+            $userFeedback
+        );
+
+        $rawDoc = $aiResponse['document_template_result'] ?? [];
+        if (!is_array($rawDoc)) {
+            throw new RuntimeException('MindStudio returnerade ett ogiltigt mallanalyssvar.');
+        }
+
+        // Vissa svar lägger extraherad data under nyckeln 'extracted_document' eller på toppnivå
+        $dataPayload = is_array($rawDoc['extracted_document'] ?? null)
+            ? array_merge($rawDoc, $rawDoc['extracted_document'])
+            : $rawDoc;
+
+        $sanitized = self::sanitizeExtractedDocument(
+            $dataPayload,
+            $fileKind,
+            $mimeType,
+            $filenameClean,
+            $fileHashSha256
+        );
+
+        // Sanitisera föreslagen/förfinad dokumentmall (strikt 0 PII)
+        $rawBlueprint = is_array($rawDoc['blueprint'] ?? null)
+            ? $rawDoc['blueprint']
+            : ($sanitizedPrev ?? []);
+        if (!isset($rawBlueprint['source_name']) || trim((string) $rawBlueprint['source_name']) === '') {
+            $rawBlueprint['source_name'] = $sanitized['source_name'];
+        }
+        if (!isset($rawBlueprint['target_domain']) || trim((string) $rawBlueprint['target_domain']) === '') {
+            $rawBlueprint['target_domain'] = $sanitized['target_domain'];
+        }
+        if (!isset($rawBlueprint['suggested_account_category']) || trim((string) $rawBlueprint['suggested_account_category']) === '') {
+            $rawBlueprint['suggested_account_category'] = $sanitized['suggested_account_category'];
+        }
+        $sanitizedBlueprint = DocumentTemplateService::sanitizeBlueprint(
+            $rawBlueprint,
+            $sanitized['source_name'],
+            $sanitized['target_domain']
+        );
+
+        // Säkerställ att target_domain är konsekvent mellan mall och data
+        if (in_array($sanitizedBlueprint['target_domain'], self::ALLOWED_DOMAINS, true)
+            && empty($dataPayload['target_domain'])
+        ) {
+            $sanitized['target_domain'] = $sanitizedBlueprint['target_domain'];
+        }
+
+        $matchedProfileId = null;
+        if (isset($rawDoc['matched_profile_id']) && is_numeric($rawDoc['matched_profile_id']) && (int) $rawDoc['matched_profile_id'] > 0) {
+            $matchedProfileId = (int) $rawDoc['matched_profile_id'];
+        }
+
+        $sanitized['blueprint'] = $sanitizedBlueprint;
+        $sanitized['matched_profile_id'] = $matchedProfileId;
+        $sanitized['ai_workflow_used'] = 'analyze_document_template';
+        $sanitized['model_name'] = (string) ($aiResponse['model_name'] ?? 'mindstudio:analyze_document_template');
+        $sanitized['usage'] = is_array($aiResponse['usage'] ?? null) ? $aiResponse['usage'] : [];
+        $sanitized['billing_cost_usd'] = (string) ($sanitized['usage']['cost_usd'] ?? '0.000000');
+
+        return $sanitized;
+    }
+
+    /**
+     * Bakåtkompatibel wrapper som läser, raderar filen och kör `analyze_document_template`.
+     *
+     * @return array<string, mixed>
+     */
+    public function extractFromFile(TenantContext $ctx, string $tmpPath, string $originalFilename): array
+    {
+        $fileData = self::readAndDeleteUploadedFile($tmpPath, $originalFilename);
+        $base64 = $fileData['file_base64'];
+        unset($fileData['file_base64']);
+
+        return $this->analyzeAndExtractDocument(
+            $ctx,
+            $base64,
+            $fileData['mime_type'],
+            $fileData['file_kind'],
+            $fileData['filename_clean'],
+            $fileData['file_hash_sha256']
+        );
+    }
+
+    /**
+     * Defensiv sanitisering och deterministisk bcmath-kontroll av ett extraherat dokumentsvar.
      *
      * @param array<string, mixed> $raw
      * @return array<string, mixed>
@@ -193,7 +406,7 @@ final class AiDocumentExtractor
             }
         }
 
-        // Vitlistvalidering av target_domain
+        // Vitlistvalidering av target_domain (alla 5 kanoniska domäner)
         $rawDomain = strtoupper(trim((string) ($raw['target_domain'] ?? '')));
         if (in_array($rawDomain, self::ALLOWED_DOMAINS, true)) {
             $targetDomain = $rawDomain;
@@ -209,9 +422,11 @@ final class AiDocumentExtractor
         if (in_array($rawCategory, self::ALLOWED_ACCOUNT_CATEGORIES, true)) {
             $suggestedCategory = $rawCategory;
         } else {
-            $suggestedCategory = in_array($targetDomain, ['INVESTMENT_TRANSACTIONS', 'INVESTMENT_POSITIONS'], true)
-                ? 'INVESTMENT'
-                : 'LIQUID_BANK';
+            $suggestedCategory = match ($targetDomain) {
+                'PENSION_SNAPSHOT'                                => 'PENSION',
+                'INVESTMENT_TRANSACTIONS', 'INVESTMENT_POSITIONS' => 'INVESTMENT',
+                default                                           => 'LIQUID_BANK',
+            };
         }
 
         $sourceNameRaw = trim((string) ($raw['source_name'] ?? ''));
@@ -233,7 +448,7 @@ final class AiDocumentExtractor
 
         $snapshotDateRaw = isset($raw['snapshot_date']) && is_scalar($raw['snapshot_date'])
             ? trim((string) $raw['snapshot_date'])
-            : '';
+            : (isset($raw['document_date']) && is_scalar($raw['document_date']) ? trim((string) $raw['document_date']) : '');
         $snapshotDate = $snapshotDateRaw !== '' ? BankRowNormalizer::normalizeDate($snapshotDateRaw) : null;
 
         $confidencePct = max(0, min(100, (int) round((float) ($raw['confidence_pct'] ?? 0))));
@@ -245,9 +460,27 @@ final class AiDocumentExtractor
             ? mb_substr(PiiScrubber::scrubString(trim((string) $raw['summary'])), 0, 300)
             : '';
 
-        $rawRows = isset($raw['rows']) && is_array($raw['rows']) ? $raw['rows'] : [];
-        $rows = self::sanitizeRows($rawRows, $targetDomain, $snapshotDate, false);
-        $balanceCheck = self::verifyRunningBalances($rows, $targetDomain);
+        $rawDocTotal = self::firstScalar($raw, ['document_total_sek', 'total_capital_sek', 'total_sek']);
+        $documentTotalSek = $rawDocTotal !== '' ? BankRowNormalizer::normalizeAmount($rawDocTotal) : null;
+
+        $pensionCategoryRaw = strtoupper(trim((string) ($raw['pension_category'] ?? '')));
+        $pensionCategory = in_array($pensionCategoryRaw, self::ALLOWED_PENSION_CATEGORIES, true)
+            ? $pensionCategoryRaw
+            : null;
+
+        $pensionAccounts = [];
+        $rows = [];
+        if ($targetDomain === 'PENSION_SNAPSHOT') {
+            $rawPension = is_array($raw['pension_accounts'] ?? null)
+                ? $raw['pension_accounts']
+                : (is_array($raw['accounts'] ?? null) ? $raw['accounts'] : (is_array($raw['rows'] ?? null) ? $raw['rows'] : []));
+            $pensionAccounts = self::sanitizePensionAccounts($rawPension, $snapshotDate, $pensionCategory);
+            $balanceCheck = self::verifyPensionSnapshot($pensionAccounts, $documentTotalSek);
+        } else {
+            $rawRows = isset($raw['rows']) && is_array($raw['rows']) ? $raw['rows'] : [];
+            $rows = self::sanitizeRows($rawRows, $targetDomain, $snapshotDate, false);
+            $balanceCheck = self::verifyRunningBalances($rows, $targetDomain);
+        }
 
         return [
             'file_kind'                   => $fileKind,
@@ -260,17 +493,373 @@ final class AiDocumentExtractor
             'document_account_identifier' => $docAccountIdentifier,
             'document_account_name'       => $docAccountName,
             'snapshot_date'               => $snapshotDate,
+            'pension_category'            => $pensionCategory,
+            'document_total_sek'          => $documentTotalSek,
             'confidence_pct'              => $confidencePct,
             'uncertainties'               => $uncertainties,
             'summary'                     => $summary,
             'rows'                        => $rows,
+            'pension_accounts'            => $pensionAccounts,
             'balance_check'               => $balanceCheck,
         ];
     }
 
     /**
-     * Saniterar, normaliserar och validerar rader för vald måldomän.
-     * Återanvänds både vid initial AI-extraktion och vid användarens live-redigering (`preview`/`commit`).
+     * Saniterar, normaliserar och validerar pensionskonton för `PENSION_SNAPSHOT`.
+     *
+     * @param array<mixed> $rawAccounts
+     * @return list<array<string, mixed>>
+     */
+    public static function sanitizePensionAccounts(
+        array $rawAccounts,
+        ?string $defaultValueDate = null,
+        ?string $defaultPensionCategory = null
+    ): array {
+        $sanitized = [];
+        $rowNo = 0;
+
+        foreach ($rawAccounts as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $rowNo++;
+            $errors = [];
+
+            $instRaw = self::firstScalar($item, ['institution', 'company', 'provider', 'insurer', 'bolag']);
+            $institution = $instRaw !== '' ? mb_substr(PiiScrubber::scrubString($instRaw), 0, 80) : '';
+
+            $prodRaw = self::firstScalar($item, ['product_name', 'product', 'plan_name', 'description', 'name']);
+            $productName = $prodRaw !== '' ? mb_substr(PiiScrubber::scrubString($prodRaw), 0, 120) : 'Pension';
+
+            $rawCat = strtoupper(self::firstScalar($item, ['pension_category', 'category']));
+            $pensionCategory = in_array($rawCat, self::ALLOWED_PENSION_CATEGORIES, true)
+                ? $rawCat
+                : ($defaultPensionCategory !== null && in_array($defaultPensionCategory, self::ALLOWED_PENSION_CATEGORIES, true)
+                    ? $defaultPensionCategory
+                    : 'OCCUPATIONAL');
+
+            $rawFunds = is_array($item['funds'] ?? null) ? $item['funds'] : [];
+            $rawValDate = self::firstScalar($item, ['value_date', 'snapshot_date', 'date']);
+            $valueDate = $rawValDate !== '' ? BankRowNormalizer::normalizeDate($rawValDate) : $defaultValueDate;
+
+            $funds = self::sanitizePensionFunds($rawFunds, $valueDate);
+
+            $rawSub = strtoupper(self::firstScalar($item, ['pension_subtype', 'subtype', 'type']));
+            $pensionSubtype = in_array($rawSub, self::ALLOWED_PENSION_SUBTYPES, true)
+                ? $rawSub
+                : ($funds !== [] ? 'FUND' : 'TRADITIONAL');
+
+            $rawCap = self::firstScalar($item, ['capital_sek', 'capital', 'earned_capital_sek', 'balance_sek', 'amount_sek', 'value_sek']);
+            $capitalSek = $rawCap !== '' ? BankRowNormalizer::normalizeAmount($rawCap) : null;
+
+            $rawAcctId = self::firstScalar($item, ['account_identifier', 'policy_number', 'insurance_number', 'account_no']);
+            $accountIdentifier = $rawAcctId !== '' ? mb_substr(trim($rawAcctId), 0, 80) : '';
+            if ($accountIdentifier === '') {
+                $slugInst = strtoupper((string) preg_replace('/[^A-Z0-9]+/i', '_', $institution !== '' ? $institution : 'UNKNOWN'));
+                $slugProd = strtoupper((string) preg_replace('/[^A-Z0-9]+/i', '_', $productName));
+                $accountIdentifier = mb_substr(trim(sprintf('PENSION:%s:%s:%s', $pensionCategory, trim($slugInst, '_'), trim($slugProd, '_')), ':'), 0, 80);
+            }
+
+            $rawStart = self::firstScalar($item, ['agreed_payout_start_month', 'payout_start_month', 'payout_start']);
+            $payoutStartMonth = self::normalizeYearMonth($rawStart);
+
+            $rawDurType = strtoupper(self::firstScalar($item, ['agreed_payout_duration_type', 'payout_duration_type']));
+            $rawDurYears = self::firstScalar($item, ['agreed_payout_duration_years', 'payout_duration_years']);
+            $durYears = ($rawDurYears !== '' && is_numeric($rawDurYears) && (int) $rawDurYears > 0) ? (int) $rawDurYears : null;
+            if ($rawDurType === 'FIXED_YEARS' && $durYears !== null) {
+                $durType = 'FIXED_YEARS';
+            } elseif ($durYears !== null && $rawDurType === '') {
+                $durType = 'FIXED_YEARS';
+            } else {
+                $durType = 'LIFETIME';
+                $durYears = null;
+            }
+
+            $rawEarnedMonthly = self::firstScalar($item, ['earned_monthly_pension_sek', 'fixed_monthly_payout_sek', 'monthly_pension_sek']);
+            $earnedMonthlySek = $rawEarnedMonthly !== '' ? BankRowNormalizer::normalizeAmount($rawEarnedMonthly) : null;
+
+            if ($institution === '') {
+                $errors[] = 'Saknar pensionsbolag/institut.';
+            }
+            if ($valueDate === null) {
+                $errors[] = 'Ogiltigt eller saknat värdedatum (förväntat YYYY-MM-DD).';
+            }
+            if ($capitalSek === null || DecimalMath::compare($capitalSek, '0.00', 2) <= 0) {
+                $errors[] = 'Kapital måste vara större än 0 kr.';
+            }
+
+            $sanitized[] = [
+                'row_no'                       => $rowNo,
+                'institution'                  => $institution,
+                'product_name'                 => $productName,
+                'account_identifier'           => $accountIdentifier,
+                'pension_category'             => $pensionCategory,
+                'pension_subtype'              => $pensionSubtype,
+                'capital_sek'                  => $capitalSek,
+                'value_date'                   => $valueDate,
+                'agreed_payout_start_month'    => $payoutStartMonth,
+                'agreed_payout_duration_type'  => $durType,
+                'agreed_payout_duration_years' => $durYears,
+                'earned_monthly_pension_sek'   => $earnedMonthlySek,
+                'funds'                        => $funds,
+                'validation_errors'            => $errors,
+                'is_valid'                     => $errors === [],
+            ];
+        }
+
+        return $sanitized;
+    }
+
+    /**
+     * @param array<mixed> $rawFunds
+     * @return list<array<string, mixed>>
+     */
+    private static function sanitizePensionFunds(array $rawFunds, ?string $defaultDate): array
+    {
+        $out = [];
+        foreach ($rawFunds as $f) {
+            if (!is_array($f)) {
+                continue;
+            }
+            $nameRaw = self::firstScalar($f, ['fund_name', 'name', 'instrument_name']);
+            $fundName = $nameRaw !== '' ? mb_substr(BankRowNormalizer::cleanDescription($nameRaw), 0, 160) : '';
+            if ($fundName === '') {
+                continue;
+            }
+
+            $isinRaw = strtoupper(preg_replace('/\s+/', '', self::firstScalar($f, ['isin'])) ?? '');
+            $isin = preg_match('/^[A-Z]{2}[A-Z0-9]{10}$/', $isinRaw) === 1 ? $isinRaw : null;
+
+            $valSek = BankRowNormalizer::normalizeAmount(self::firstScalar($f, ['value_sek', 'market_value_sek', 'value', 'amount'])) ?? '0.00';
+            $units = self::normalizeDecimalSafe(self::firstScalar($f, ['units', 'quantity', 'shares']), 6) ?? '0.000000';
+            $navPrice = self::normalizeDecimalSafe(self::firstScalar($f, ['nav_price', 'price', 'price_native', 'course']), 6);
+
+            $rawDate = self::firstScalar($f, ['value_date', 'date']);
+            $fundDate = ($rawDate !== '' ? BankRowNormalizer::normalizeDate($rawDate) : null) ?? $defaultDate;
+
+            if ($navPrice === null && DecimalMath::compare($units, '0', 6) > 0 && DecimalMath::compare($valSek, '0', 2) > 0) {
+                $navPrice = DecimalMath::div($valSek, $units, 6);
+            }
+
+            // Ignorera 0-andelsrader som inte har något värde
+            if (DecimalMath::compare($units, '0', 6) <= 0 && DecimalMath::compare($valSek, '0', 2) <= 0) {
+                continue;
+            }
+
+            $out[] = [
+                'fund_name'  => $fundName,
+                'isin'       => $isin,
+                'value_sek'  => $valSek,
+                'units'      => $units,
+                'nav_price'  => $navPrice ?? '0.000000',
+                'value_date' => $fundDate,
+            ];
+        }
+        return $out;
+    }
+
+    /**
+     * Deterministisk `bcmath`-kontroll (`Zero AI Math`) för `PENSION_SNAPSHOT`:
+     *   1. Kontrollerar giltigt kapital > 0, värdedatum och bolagsnamn per försäkring.
+     *   2. För fondkonton med `funds[]`: summerar `fund.value_sek` och jämför mot `capital_sek`
+     *      (tolerans ≤ 5 kr per fondrad p.g.a. helkronorsavrundning).
+     *   3. Verifierar att `units * nav_price` rimligtvis matchar `value_sek` (tolerans max(5 kr, 1 %)).
+     *   4. Om `document_total_sek` finns: summerar alla `capital_sek` och jämför mot dokumentsumman.
+     *
+     * @param list<array<string, mixed>> $pensionAccounts
+     * @return array<string, mixed>
+     */
+    public static function verifyPensionSnapshot(array $pensionAccounts, ?string $documentTotalSek = null): array
+    {
+        if ($pensionAccounts === []) {
+            return [
+                'status'                => 'MISMATCH',
+                'check_type'            => 'PENSION_SNAPSHOT',
+                'order'                 => null,
+                'checked_transitions'   => 0,
+                'checked_fund_accounts' => 0,
+                'checked_total'         => false,
+                'accounts_sum_sek'      => '0.00',
+                'document_total_sek'    => $documentTotalSek,
+                'mismatches'            => [
+                    [
+                        'type'    => 'NO_ACCOUNTS',
+                        'row_no'  => 0,
+                        'message' => 'Inga pensionskonton extraherades ur dokumentet.',
+                    ],
+                ],
+                'message'               => 'Inga pensionskonton kunde läsas ut ur dokumentet — justera mallen och testa igen.',
+            ];
+        }
+
+        $mismatches = [];
+        $accountsSum = '0.00';
+        $checkedFundAccounts = 0;
+
+        foreach ($pensionAccounts as $idx => $acc) {
+            if (!is_array($acc)) {
+                continue;
+            }
+            $rowNo = (int) ($acc['row_no'] ?? ($idx + 1));
+            $label = trim(((string) ($acc['institution'] ?? '')) . ' ' . ((string) ($acc['product_name'] ?? '')));
+            if ($label === '') {
+                $label = 'Konto #' . $rowNo;
+            }
+
+            $capRaw = isset($acc['capital_sek']) && is_scalar($acc['capital_sek']) ? (string) $acc['capital_sek'] : '';
+            $cap = $capRaw !== '' ? BankRowNormalizer::normalizeAmount($capRaw) : null;
+            $valDate = isset($acc['value_date']) && is_string($acc['value_date']) ? trim($acc['value_date']) : '';
+            $inst = isset($acc['institution']) && is_string($acc['institution']) ? trim($acc['institution']) : '';
+
+            if ($inst === '') {
+                $mismatches[] = [
+                    'type'    => 'ACCOUNT_INVALID',
+                    'row_no'  => $rowNo,
+                    'message' => sprintf('%s saknar pensionsbolag/institut.', $label),
+                ];
+            }
+            if ($valDate === '' || BankRowNormalizer::normalizeDate($valDate) === null) {
+                $mismatches[] = [
+                    'type'    => 'ACCOUNT_INVALID',
+                    'row_no'  => $rowNo,
+                    'message' => sprintf('%s saknar giltigt värdedatum.', $label),
+                ];
+            }
+            if ($cap === null || DecimalMath::compare($cap, '0.00', 2) <= 0) {
+                $mismatches[] = [
+                    'type'    => 'ACCOUNT_INVALID',
+                    'row_no'  => $rowNo,
+                    'message' => sprintf('%s saknar giltigt kapital (> 0 kr).', $label),
+                ];
+                continue;
+            }
+
+            $accountsSum = DecimalMath::add($accountsSum, $cap, 2);
+
+            $funds = is_array($acc['funds'] ?? null) ? $acc['funds'] : [];
+            if ($funds !== []) {
+                $checkedFundAccounts++;
+                $fundSum = '0.00';
+                foreach ($funds as $f) {
+                    if (!is_array($f)) {
+                        continue;
+                    }
+                    $fName = (string) ($f['fund_name'] ?? 'Fond');
+                    $fVal = BankRowNormalizer::normalizeAmount((string) ($f['value_sek'] ?? '0')) ?? '0.00';
+                    $fUnits = self::normalizeDecimalSafe((string) ($f['units'] ?? '0'), 6) ?? '0.000000';
+                    $fNav = self::normalizeDecimalSafe((string) ($f['nav_price'] ?? '0'), 6) ?? '0.000000';
+
+                    $fundSum = DecimalMath::add($fundSum, $fVal, 2);
+
+                    if (DecimalMath::compare($fUnits, '0', 6) > 0
+                        && DecimalMath::compare($fNav, '0', 6) > 0
+                        && DecimalMath::compare($fVal, '0', 2) > 0
+                    ) {
+                        $impliedVal = DecimalMath::mul($fUnits, $fNav, 2);
+                        $unitDiff = DecimalMath::abs(DecimalMath::sub($impliedVal, $fVal, 2), 2);
+                        $onePct = DecimalMath::mul($fVal, '0.01', 2);
+                        $unitTol = DecimalMath::compare($onePct, '5.00', 2) > 0 ? $onePct : '5.00';
+
+                        if (DecimalMath::compare($unitDiff, $unitTol, 2) > 0) {
+                            $mismatches[] = [
+                                'type'           => 'FUND_UNIT_NAV_MISMATCH',
+                                'row_no'         => $rowNo,
+                                'fund_name'      => $fName,
+                                'expected_value' => $impliedVal,
+                                'actual_value'   => $fVal,
+                                'diff'           => DecimalMath::sub($fVal, $impliedVal, 2),
+                                'message'        => sprintf(
+                                    '%s — %s: andelar × kurs (%s kr) avviker från fondvärde (%s kr).',
+                                    $label,
+                                    $fName,
+                                    $impliedVal,
+                                    $fVal
+                                ),
+                            ];
+                        }
+                    }
+                }
+
+                $fundTol = DecimalMath::mul('5.00', (string) max(1, count($funds)), 2);
+                $capDiff = DecimalMath::abs(DecimalMath::sub($fundSum, $cap, 2), 2);
+                if (DecimalMath::compare($capDiff, $fundTol, 2) > 0) {
+                    $mismatches[] = [
+                        'type'           => 'FUND_SUM_MISMATCH',
+                        'row_no'         => $rowNo,
+                        'expected_total' => $cap,
+                        'actual_total'   => $fundSum,
+                        'diff'           => DecimalMath::sub($fundSum, $cap, 2),
+                        'message'        => sprintf(
+                            '%s: fondsumma (%s kr) avviker från kontokapital (%s kr) med %s kr.',
+                            $label,
+                            $fundSum,
+                            $cap,
+                            DecimalMath::sub($fundSum, $cap, 2)
+                        ),
+                    ];
+                }
+            }
+        }
+
+        $checkedTotal = false;
+        $normDocTotal = $documentTotalSek !== null ? BankRowNormalizer::normalizeAmount($documentTotalSek) : null;
+        if ($normDocTotal !== null && DecimalMath::compare($normDocTotal, '0.00', 2) > 0) {
+            $checkedTotal = true;
+            $totalTol = DecimalMath::mul('5.00', (string) max(1, count($pensionAccounts)), 2);
+            $totalDiff = DecimalMath::abs(DecimalMath::sub($accountsSum, $normDocTotal, 2), 2);
+            if (DecimalMath::compare($totalDiff, $totalTol, 2) > 0) {
+                $diffSigned = DecimalMath::sub($accountsSum, $normDocTotal, 2);
+                $mismatches[] = [
+                    'type'           => 'DOCUMENT_TOTAL_MISMATCH',
+                    'row_no'         => 0,
+                    'expected_total' => $normDocTotal,
+                    'actual_total'   => $accountsSum,
+                    'diff'           => $diffSigned,
+                    'message'        => sprintf(
+                        'Summan av försäkringarna (%s kr) avviker från dokumentets totalsumma (%s kr) med %s kr. Kontrollera om en försäkring missats eller om fel beloppskolumn (t.ex. Summa inbetald pension) lästs in.',
+                        $accountsSum,
+                        $normDocTotal,
+                        $diffSigned
+                    ),
+                ];
+            }
+        }
+
+        $checkedCount = $checkedFundAccounts + ($checkedTotal ? 1 : 0);
+
+        if ($mismatches !== []) {
+            return [
+                'status'                => 'MISMATCH',
+                'check_type'            => 'PENSION_SNAPSHOT',
+                'order'                 => null,
+                'checked_transitions'   => $checkedCount,
+                'checked_fund_accounts' => $checkedFundAccounts,
+                'checked_total'         => $checkedTotal,
+                'accounts_sum_sek'      => $accountsSum,
+                'document_total_sek'    => $normDocTotal,
+                'mismatches'            => $mismatches,
+                'message'               => (string) $mismatches[0]['message'],
+            ];
+        }
+
+        return [
+            'status'                => 'VERIFIED',
+            'check_type'            => 'PENSION_SNAPSHOT',
+            'order'                 => null,
+            'checked_transitions'   => $checkedCount,
+            'checked_fund_accounts' => $checkedFundAccounts,
+            'checked_total'         => $checkedTotal,
+            'accounts_sum_sek'      => $accountsSum,
+            'document_total_sek'    => $normDocTotal,
+            'mismatches'            => [],
+            'message'               => $checkedTotal
+                ? sprintf('Pensionskontroll verifierad (bcmath): %d försäkringar summerar till %s kr och stämmer mot dokumentsumman.', count($pensionAccounts), $accountsSum)
+                : sprintf('Pensionskontroll verifierad (bcmath): %d försäkringar kontrollerade (%s kr).', count($pensionAccounts), $accountsSum),
+        ];
+    }
+
+    /**
+     * Saniterar, normaliserar och validerar rader för icke-pensionsdomänerna.
      *
      * @param array<mixed> $rawRows
      * @return list<array<string, mixed>>
@@ -294,7 +883,6 @@ final class AiDocumentExtractor
             $rowNo++;
             $errors = [];
 
-            // Datum (accepterar flexibla nyckelalias inkl. svenska textdatum)
             $rawDate = self::firstScalar($item, ['date', 'booking_date', 'transaction_date', 'snapshot_date', 'balance_date']);
             $date = $rawDate !== '' ? BankRowNormalizer::normalizeDate($rawDate) : null;
             if ($date === null && $defaultSnapshotDate !== null && in_array($domain, ['INVESTMENT_POSITIONS', 'ACCOUNT_BALANCES'], true)) {
@@ -304,25 +892,21 @@ final class AiDocumentExtractor
             $rawValueDate = self::firstScalar($item, ['value_date']);
             $valueDate = $rawValueDate !== '' ? BankRowNormalizer::normalizeDate($rawValueDate) : null;
 
-            // Beskrivning / värdepapper / notering
             $rawDesc = self::firstScalar($item, ['description', 'text', 'note', 'memo', 'instrument_name']);
             $description = $rawDesc !== '' ? BankRowNormalizer::cleanDescription($rawDesc) : '';
 
             $rawInstrument = self::firstScalar($item, ['instrument_name', 'description', 'name']);
             $instrumentName = $rawInstrument !== '' ? BankRowNormalizer::cleanDescription($rawInstrument) : '';
 
-            // Kontoidentifierare (sparas rå internt i krypterad staging, maskas alltid i UI-svar)
             $rawAcct = self::firstScalar($item, ['account_identifier', 'account', 'account_no']);
             $accountIdentifier = $rawAcct !== '' ? mb_substr(trim($rawAcct), 0, 80) : null;
 
-            // Valuta & FX
             $rawCurrency = strtoupper(self::firstScalar($item, ['currency']));
             $currency = preg_match('/^[A-Z]{3}$/', $rawCurrency) === 1 ? $rawCurrency : 'SEK';
 
             $rawFx = self::firstScalar($item, ['fx_rate']);
             $fxRate = self::normalizeDecimalSafe($rawFx, 6);
 
-            // Belopp & saldo
             $rawAmount = self::firstScalar($item, ['amount', 'amount_sek', 'market_value_sek', 'balance_sek']);
             if ($domain === 'ACCOUNT_BALANCES') {
                 $rawBalCandidate = self::firstScalar($item, ['balance_sek', 'balance', 'amount', 'amount_sek']);
@@ -338,12 +922,10 @@ final class AiDocumentExtractor
                 $balance = $rawBalance !== '' ? BankRowNormalizer::normalizeAmount($rawBalance) : null;
             }
 
-            // Deterministisk teckenvändning (utan dubbel-invertering när anropet sker från oförändrade råvärden)
             if ($invertAmountSign && $amount !== null && $domain !== 'INVESTMENT_POSITIONS') {
                 $amount = DecimalMath::negate($amount, 2);
             }
 
-            // Värdepappersspecifika fält
             $isinRaw = strtoupper(preg_replace('/\s+/', '', self::firstScalar($item, ['isin'])) ?? '');
             $isin = preg_match('/^[A-Z]{2}[A-Z0-9]{10}$/', $isinRaw) === 1 ? $isinRaw : null;
 
@@ -360,7 +942,6 @@ final class AiDocumentExtractor
                 $assetType = 'OTHER';
             }
 
-            // Domänspecifik validering
             if ($date === null) {
                 $errors[] = 'Ogiltigt eller saknat datum (förväntat YYYY-MM-DD).';
             }
@@ -422,25 +1003,8 @@ final class AiDocumentExtractor
     /**
      * Deterministisk bcmath-saldokontroll (`Zero AI Math`) för BANK_TRANSACTIONS.
      *
-     * Testar både ordningen:
-     *   1. Nyast först:  balance[i] == balance[i+1] + amount[i]
-     *   2. Äldst först:  balance[i] == balance[i-1] + amount[i]
-     * Väljer ordningen med 0 avvikelser (nyast först prioriteras vid lika) eller färst avvikelser.
-     *
      * @param list<array<string, mixed>> $rows
-     * @return array{
-     *   status: string,
-     *   order: string|null,
-     *   checked_transitions: int,
-     *   mismatches: list<array{
-     *     row_no: int,
-     *     date: string|null,
-     *     expected_balance: string,
-     *     actual_balance: string,
-     *     diff: string
-     *   }>,
-     *   message: string
-     * }
+     * @return array<string, mixed>
      */
     public static function verifyRunningBalances(array $rows, string $targetDomain = 'BANK_TRANSACTIONS'): array
     {
@@ -491,7 +1055,6 @@ final class AiDocumentExtractor
 
         $transitions = $count - 1;
 
-        // 1. Nyast först: balance[i] == balance[i+1] + amount[i]
         $newestMismatches = [];
         for ($i = 0; $i < $transitions; $i++) {
             $expected = DecimalMath::add($items[$i + 1]['balance'], $items[$i]['amount'], 2);
@@ -517,7 +1080,6 @@ final class AiDocumentExtractor
             ];
         }
 
-        // 2. Äldst först: balance[i] == balance[i-1] + amount[i]
         $oldestMismatches = [];
         for ($i = 1; $i < $count; $i++) {
             $expected = DecimalMath::add($items[$i - 1]['balance'], $items[$i]['amount'], 2);
@@ -543,7 +1105,6 @@ final class AiDocumentExtractor
             ];
         }
 
-        // Välj den riktning som ger färst avvikelser (nyast först vid lika)
         if (count($oldestMismatches) < count($newestMismatches)) {
             $chosenOrder = 'OLDEST_FIRST';
             $chosenMismatches = $oldestMismatches;
@@ -566,8 +1127,7 @@ final class AiDocumentExtractor
     }
 
     /**
-     * Validerar faktisk MIME-typ via finfo (primärt) eller strikta magic-bytes i ren PHP
-     * om fileinfo-tillägget saknas (litar aldrig enbart på filändelsen).
+     * Validerar faktisk MIME-typ via finfo (primärt) eller strikta magic-bytes i ren PHP.
      */
     public static function detectMimeType(string $filePath): string
     {
@@ -586,7 +1146,6 @@ final class AiDocumentExtractor
             }
         }
 
-        // Fallback: strikt magic-bytes-signaturkontroll (första 16 bytes)
         $fh = @fopen($filePath, 'rb');
         if ($fh === false) {
             return '';
@@ -623,6 +1182,25 @@ final class AiDocumentExtractor
         $clean = preg_replace('/[^\p{L}\p{N}._\-\s()]+/u', '_', $scrubbed) ?? 'dokument';
         $clean = trim($clean);
         return $clean !== '' ? mb_substr($clean, 0, 180) : 'dokument';
+    }
+
+    private static function normalizeYearMonth(string $raw): ?string
+    {
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return null;
+        }
+        if (preg_match('/^(\d{4})-(\d{2})(?:-\d{2})?$/', $trimmed, $m) === 1) {
+            $month = (int) $m[2];
+            return ($month >= 1 && $month <= 12) ? ($m[1] . '-' . $m[2]) : null;
+        }
+        if (preg_match('/(\d{4})\s*[,\/\s]\s*([a-zåäö]+)/iu', $trimmed, $m) === 1) {
+            $mKey = mb_strtolower($m[2], 'UTF-8');
+            if (isset(self::SWEDISH_MONTHS[$mKey])) {
+                return $m[1] . '-' . self::SWEDISH_MONTHS[$mKey];
+            }
+        }
+        return null;
     }
 
     /**

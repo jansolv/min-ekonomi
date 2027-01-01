@@ -64,10 +64,15 @@ if ($forceAiAnalysis && !$ctx->isFamilyAdmin()) {
     Response::error('Endast Familjeadministratör kan tvinga AI-formatanalys.', 403, 'FORBIDDEN');
 }
 
+$requestedProfileId = null;
+if (isset($_POST['profile_id']) && is_numeric($_POST['profile_id']) && (int) $_POST['profile_id'] > 0) {
+    $requestedProfileId = (int) $_POST['profile_id'];
+}
+
 $gate = new UniversalImportGate();
 
 try {
-    $result = $gate->processUpload($ctx, $tmpPath, $originalName, false, $forceAiAnalysis);
+    $result = $gate->processUpload($ctx, $tmpPath, $originalName, false, $forceAiAnalysis, $requestedProfileId);
     if (($result['status'] ?? '') === 'NEEDS_CONFIRMATION') {
         Response::ok($result, [], 202);
     }

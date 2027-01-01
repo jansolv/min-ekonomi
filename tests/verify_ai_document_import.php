@@ -50,9 +50,10 @@ Config::loadArray([
         'extract_max_file_bytes'    => 10 * 1024 * 1024,
         'import_auto_confidence'    => 90,
         'workflows'                 => [
-            'categorize_batch'      => 'categorize_batch',
-            'analyze_import_format' => 'analyze_import_format',
-            'extract_document_rows' => 'extract_document_rows',
+            'categorize_batch'          => 'categorize_batch',
+            'analyze_import_format'     => 'analyze_import_format',
+            'extract_document_rows'     => 'extract_document_rows',
+            'analyze_document_template' => 'analyze_document_template',
         ],
         'timeout_seconds'           => 30,
         'fallback_usd_sek_rate'     => 10.50,
@@ -130,7 +131,7 @@ $gate = new UniversalImportGate($pdo, $crypto, $mockClient);
 $res1 = $gate->processUpload($adminCtx, $tmpPdf, 'SBAB_utdrag_92521234567.pdf');
 $res1Json = json_encode($res1, JSON_UNESCAPED_UNICODE);
 
-$assert(($capturedPayload['workflow'] ?? '') === 'extract_document_rows', 'MindStudio anropades med workflow extract_document_rows');
+$assert(($capturedPayload['workflow'] ?? '') === 'analyze_document_template', 'Nytt dokument anropade MindStudio med workflow analyze_document_template');
 $assert(!is_file($tmpPdf), 'Original-PDF raderades omedelbart från disk i try...finally');
 $assert(($res1['status'] ?? '') === 'NEEDS_CONFIRMATION', 'Spår 2 pausar alltid i Universal Pre-Import Gate trots confidence 98 %');
 $assert(($res1['extraction_mode'] ?? '') === 'AI_DOCUMENT' && ($res1['file_kind'] ?? '') === 'PDF_AI', 'Rätt extraction_mode (AI_DOCUMENT) och file_kind (PDF_AI)');
@@ -145,10 +146,10 @@ $assert(is_string($res1Json) && !str_contains($res1Json, '9252 1234567'), 'Rått
 $usageRow = $pdo->query("SELECT workflow_type, cost_usd, cost_sek FROM ai_usage_logs ORDER BY id DESC LIMIT 1")->fetch();
 $assert(
     is_array($usageRow)
-    && $usageRow['workflow_type'] === 'EXTRACT_DOCUMENT_ROWS'
+    && $usageRow['workflow_type'] === 'ANALYZE_DOCUMENT_TEMPLATE'
     && $usageRow['cost_usd'] === '0.004250'
     && $usageRow['cost_sek'] === '0.04',
-    'ai_usage_logs loggade EXTRACT_DOCUMENT_ROWS med korrekt USD- och SEK-kostnad'
+    'ai_usage_logs loggade ANALYZE_DOCUMENT_TEMPLATE med korrekt USD- och SEK-kostnad'
 );
 
 // Commit med CREATE_NEW och kontrollera att 0 import_profiles sparas
@@ -438,8 +439,10 @@ function createAiDocTestDb(): PDO
         created_by_user_id INTEGER NOT NULL,
         original_filename_clean TEXT NOT NULL,
         file_kind TEXT NOT NULL,
+        matched_profile_id INTEGER NULL,
         proposed_profile_json TEXT NOT NULL,
         payload_enc TEXT NOT NULL,
+        source_document_enc TEXT NULL,
         gate_reasons_json TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'AWAITING_CONFIRMATION',
         expires_at TEXT NOT NULL,

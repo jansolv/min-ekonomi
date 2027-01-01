@@ -109,7 +109,12 @@ final class GlobalImportProfileService
         foreach ($famStmt->fetchAll() as $row) {
             $decoded = is_string($row['profile_json']) ? json_decode($row['profile_json'], true) : $row['profile_json'];
             $rawJson = is_array($decoded) ? $decoded : [];
-            $sanitized = $this->sanitizeProfileForGlobal((string) $row['source_name'], $rawJson);
+            $sanitized = $this->sanitizeProfileForGlobal(
+                (string) $row['source_name'],
+                $rawJson,
+                (string) $row['file_kind'],
+                (string) $row['target_domain']
+            );
             $fk = (string) $row['file_kind'];
             $fp = (string) $row['format_fingerprint'];
             $gKey = $fk . '|' . $fp;
@@ -119,7 +124,9 @@ final class GlobalImportProfileService
             if ($existingGlobal !== null) {
                 $existingClean = $this->sanitizeProfileForGlobal(
                     $existingGlobal['source_name'],
-                    $existingGlobal['profile_json']
+                    $existingGlobal['profile_json'],
+                    $existingGlobal['file_kind'],
+                    $existingGlobal['target_domain']
                 );
                 $differs = (
                     $sanitized['profile_json'] != $existingClean['profile_json']
@@ -205,14 +212,22 @@ final class GlobalImportProfileService
             throw new InvalidArgumentException('Ogiltig filtyp (file_kind).');
         }
 
-        $sanitized = $this->sanitizeProfileForGlobal($overrideSourceName, $overrideJson);
+        $sanitized = $this->sanitizeProfileForGlobal($overrideSourceName, $overrideJson, $fileKind, $overrideDomain);
         $cleanName = $sanitized['source_name'];
         $cleanJson = $sanitized['profile_json'];
 
-        $headers = is_array($cleanJson['expected_headers'] ?? null) ? $cleanJson['expected_headers'] : [];
-        $fingerprint = $headers !== []
-            ? ImportProfileMatcher::computeFingerprint($fileKind, $headers, (string) ($cleanJson['structure_marker'] ?? ''))
-            : (string) $src['format_fingerprint'];
+        if (DocumentTemplateService::isDocumentBlueprintProfile($cleanJson, $fileKind)) {
+            $fingerprint = (string) ($cleanJson['format_fingerprint'] ?? DocumentTemplateService::computeBlueprintFingerprint(
+                $cleanName,
+                $overrideDomain,
+                (string) ($cleanJson['template_name'] ?? $cleanName)
+            ));
+        } else {
+            $headers = is_array($cleanJson['expected_headers'] ?? null) ? $cleanJson['expected_headers'] : [];
+            $fingerprint = $headers !== []
+                ? ImportProfileMatcher::computeFingerprint($fileKind, $headers, (string) ($cleanJson['structure_marker'] ?? ''))
+                : (string) $src['format_fingerprint'];
+        }
 
         $overwrite = !empty($options['overwrite']);
         $mergeOnExists = !empty($options['merge_on_exists']);
@@ -318,7 +333,7 @@ final class GlobalImportProfileService
 
         $fileKind = strtoupper(trim((string) ($templateData['file_kind'] ?? '')));
         if (!in_array($fileKind, ImportProfileMatcher::VALID_FILE_KINDS, true)) {
-            throw new InvalidArgumentException('Ogiltig eller saknad file_kind (använd CSV, XLSX, PDF_TEXT eller OCR_VISION).');
+            throw new InvalidArgumentException('Ogiltig eller saknad file_kind (använd CSV, XLSX, PDF_TEXT, PDF_AI eller OCR_VISION).');
         }
 
         $targetDomain = strtoupper(trim((string) ($templateData['target_domain'] ?? '')));
@@ -331,18 +346,26 @@ final class GlobalImportProfileService
             throw new InvalidArgumentException('profile_json måste vara ett JSON-objekt.');
         }
 
-        $sanitized = $this->sanitizeProfileForGlobal($sourceName, $rawProfileJson);
+        $sanitized = $this->sanitizeProfileForGlobal($sourceName, $rawProfileJson, $fileKind, $targetDomain);
         $cleanName = $sanitized['source_name'];
         $cleanJson = $sanitized['profile_json'];
 
-        $headers = is_array($cleanJson['expected_headers'] ?? null) ? $cleanJson['expected_headers'] : [];
-        if ($headers === [] && isset($templateData['format_fingerprint']) && preg_match('/^[a-f0-9]{64}$/i', (string) $templateData['format_fingerprint']) === 1) {
-            $fingerprint = strtolower((string) $templateData['format_fingerprint']);
+        if (DocumentTemplateService::isDocumentBlueprintProfile($cleanJson, $fileKind)) {
+            $fingerprint = (string) ($cleanJson['format_fingerprint'] ?? DocumentTemplateService::computeBlueprintFingerprint(
+                $cleanName,
+                $targetDomain,
+                (string) ($cleanJson['template_name'] ?? $cleanName)
+            ));
         } else {
-            if ($headers === []) {
-                throw new InvalidArgumentException('Mallen saknar expected_headers för att beräkna format_fingerprint.');
+            $headers = is_array($cleanJson['expected_headers'] ?? null) ? $cleanJson['expected_headers'] : [];
+            if ($headers === [] && isset($templateData['format_fingerprint']) && preg_match('/^[a-f0-9]{64}$/i', (string) $templateData['format_fingerprint']) === 1) {
+                $fingerprint = strtolower((string) $templateData['format_fingerprint']);
+            } else {
+                if ($headers === []) {
+                    throw new InvalidArgumentException('Mallen saknar expected_headers för att beräkna format_fingerprint.');
+                }
+                $fingerprint = ImportProfileMatcher::computeFingerprint($fileKind, $headers, (string) ($cleanJson['structure_marker'] ?? ''));
             }
-            $fingerprint = ImportProfileMatcher::computeFingerprint($fileKind, $headers, (string) ($cleanJson['structure_marker'] ?? ''));
         }
 
         return $this->upsertGlobalProfileTransactional(
@@ -408,15 +431,23 @@ final class GlobalImportProfileService
             ? $updates['profile_json']
             : $existingJson;
 
-        $sanitized = $this->sanitizeProfileForGlobal($newName, $rawJson);
+        $fileKind = (string) $existing['file_kind'];
+        $sanitized = $this->sanitizeProfileForGlobal($newName, $rawJson, $fileKind, $newDomain);
         $cleanName = $sanitized['source_name'];
         $cleanJson = $sanitized['profile_json'];
-        $fileKind = (string) $existing['file_kind'];
 
-        $headers = is_array($cleanJson['expected_headers'] ?? null) ? $cleanJson['expected_headers'] : [];
-        $newFp = $headers !== []
-            ? ImportProfileMatcher::computeFingerprint($fileKind, $headers, (string) ($cleanJson['structure_marker'] ?? ''))
-            : (string) $existing['format_fingerprint'];
+        if (DocumentTemplateService::isDocumentBlueprintProfile($cleanJson, $fileKind)) {
+            $newFp = (string) ($cleanJson['format_fingerprint'] ?? DocumentTemplateService::computeBlueprintFingerprint(
+                $cleanName,
+                $newDomain,
+                (string) ($cleanJson['template_name'] ?? $cleanName)
+            ));
+        } else {
+            $headers = is_array($cleanJson['expected_headers'] ?? null) ? $cleanJson['expected_headers'] : [];
+            $newFp = $headers !== []
+                ? ImportProfileMatcher::computeFingerprint($fileKind, $headers, (string) ($cleanJson['structure_marker'] ?? ''))
+                : (string) $existing['format_fingerprint'];
+        }
 
         $encoded = json_encode($cleanJson, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         if ($encoded === false) {
@@ -530,14 +561,26 @@ final class GlobalImportProfileService
      * @param array<string, mixed> $profileJson
      * @return array{source_name: string, profile_json: array<string, mixed>}
      */
-    public function sanitizeProfileForGlobal(string $sourceName, array $profileJson): array
-    {
+    public function sanitizeProfileForGlobal(
+        string $sourceName,
+        array $profileJson,
+        string $fileKind = 'CSV',
+        ?string $targetDomain = null
+    ): array {
         $cleanName = mb_substr(trim(PiiScrubber::scrubString($sourceName)), 0, 80);
         if ($cleanName === '') {
             $cleanName = 'Global importmall';
         }
 
         $stripped = $this->stripForbiddenKeysRecursive($profileJson);
+        if (DocumentTemplateService::isDocumentBlueprintProfile($stripped, $fileKind)) {
+            $bp = DocumentTemplateService::sanitizeBlueprint($stripped, $cleanName, $targetDomain);
+            return [
+                'source_name'  => (string) $bp['source_name'],
+                'profile_json' => $bp,
+            ];
+        }
+
         $out = [];
 
         if (isset($stripped['adapter']) && is_string($stripped['adapter']) && trim($stripped['adapter']) !== '') {

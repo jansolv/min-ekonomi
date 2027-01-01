@@ -85,15 +85,16 @@ final class MindStudioClient
 
         // 2. Bakåtkompatibel fallback till äldre platta toppnycklar
         $legacyAliases = [
-            'analyze_import_format' => 'analyze_import_workflow',
-            'extract_document_rows' => 'extract_document_workflow',
-            'finance_chat'          => 'chat_workflow',
-            'quarterly_report'      => 'report_workflow',
-            'report_rewrite'        => 'report_rewrite_workflow',
-            'entity_discovery'      => 'entity_workflow',
-            'daily_news_sweep'      => 'news_workflow',
-            'weekly_newsletter'     => 'newsletter_workflow',
-            'single_asset_analysis' => 'single_asset_workflow',
+            'analyze_import_format'     => 'analyze_import_workflow',
+            'extract_document_rows'     => 'extract_document_workflow',
+            'analyze_document_template' => 'analyze_document_template_workflow',
+            'finance_chat'              => 'chat_workflow',
+            'quarterly_report'          => 'report_workflow',
+            'report_rewrite'            => 'report_rewrite_workflow',
+            'entity_discovery'          => 'entity_workflow',
+            'daily_news_sweep'          => 'news_workflow',
+            'weekly_newsletter'         => 'newsletter_workflow',
+            'single_asset_analysis'     => 'single_asset_workflow',
         ];
         if (isset($legacyAliases[$key])) {
             $legacy = trim((string) Config::get('mindstudio.' . $legacyAliases[$key], ''));
@@ -356,6 +357,9 @@ final class MindStudioClient
             }
 
             $varsInput = $scrubPii ? PiiScrubber::scrubArray($variables) : $variables;
+            if (isset($varsInput['file_base64']) && is_string($varsInput['file_base64']) && $varsInput['file_base64'] !== '') {
+                $varsInput['file_base64'] = sprintf('[BASE64_OMITTED:%d bytes]', strlen($varsInput['file_base64']));
+            }
             $scrubbedVars = $this->redactRecursive($varsInput, $apiKey, $scrubPii);
             $scrubbedBody = null;
             if ($rawResponseBody !== null) {
@@ -714,10 +718,11 @@ final class MindStudioClient
     }
 
     /**
-     * Anropar MindStudio-flödet `extract_document_rows` (Spår 2) för att extrahera
-     * normaliserade rader ur PDF-dokument eller skärmdumpar (PNG, JPG, WebP).
+     * Anropar MindStudio-flödet `extract_document_rows` (Spår 2 — känd mall) för att extrahera
+     * normaliserade rader ur PDF-dokument eller skärmdumpar (PNG, JPG, WebP) med `blueprint_json`.
      *
      * @param array<string, mixed> $schemaContext
+     * @param array<string, mixed>|null $blueprint
      * @return array{
      *   extracted_document_result: array<string, mixed>,
      *   model_name: string,
@@ -729,13 +734,23 @@ final class MindStudioClient
         string $fileBase64,
         string $mimeType,
         string $filenameClean,
-        array $schemaContext
+        array $schemaContext,
+        ?array $blueprint = null
     ): array {
         $familyId = $ctx->requireFamilyId();
 
         $schemaJson = json_encode($schemaContext, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         if ($schemaJson === false) {
             throw new RuntimeException('Kunde inte JSON-koda schemakontext till MindStudio extract_document_rows.');
+        }
+
+        $blueprintJson = '';
+        if ($blueprint !== null) {
+            $scrubbedBp = PiiScrubber::scrubArray($blueprint);
+            $encodedBp = json_encode($scrubbedBp, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            if ($encodedBp !== false) {
+                $blueprintJson = $encodedBp;
+            }
         }
 
         $workflow = self::resolveWorkflowName('extract_document_rows', 'extract_document_rows');
@@ -751,6 +766,7 @@ final class MindStudioClient
                 'mime_type'           => $mimeType,
                 'filename_clean'      => $filenameClean,
                 'schema_context_json' => $schemaJson,
+                'blueprint_json'      => $blueprintJson,
             ],
         ];
 
@@ -781,7 +797,7 @@ final class MindStudioClient
                 ?? '0.000000';
             $costUsd = AiUsageLogger::parseBillingCostUsd($rawCost);
 
-            $docResult = $this->extractJsonObjectFromResult($response, 'extracted_document_result');
+            $docResult = $this->extractDocumentResultFlexible($response, ['extracted_document_result', 'document_template_result']);
 
             $logged = $this->usageLogger->log(
                 $familyId,
@@ -807,6 +823,127 @@ final class MindStudioClient
                 $familyId,
                 $ctx->userId,
                 'EXTRACT_DOCUMENT_ROWS',
+                null,
+                0,
+                0,
+                '0.000000',
+                $latencyMs,
+                'ERROR',
+                mb_substr($e->getMessage(), 0, 64)
+            );
+            throw $e;
+        }
+    }
+
+    /**
+     * Anropar MindStudio-flödet `analyze_document_template` (stark multimodal modell)
+     * för okända/nya dokument eller vid iterativ mallförfining (`user_feedback`).
+     *
+     * @param array<string, mixed> $schemaContext
+     * @param list<array<string, mixed>> $existingBlueprints
+     * @param array<string, mixed>|null $previousBlueprint
+     * @return array{
+     *   document_template_result: array<string, mixed>,
+     *   model_name: string,
+     *   usage: array<string, mixed>
+     * }
+     */
+    public function analyzeDocumentTemplate(
+        TenantContext $ctx,
+        string $fileBase64,
+        string $mimeType,
+        string $filenameClean,
+        array $schemaContext,
+        array $existingBlueprints = [],
+        ?array $previousBlueprint = null,
+        string $userFeedback = ''
+    ): array {
+        $familyId = $ctx->requireFamilyId();
+
+        $schemaJson = json_encode($schemaContext, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $existingJson = json_encode(PiiScrubber::scrubArray($existingBlueprints), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $prevJson = $previousBlueprint !== null
+            ? json_encode(PiiScrubber::scrubArray($previousBlueprint), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+            : '';
+
+        if ($schemaJson === false || $existingJson === false || $prevJson === false) {
+            throw new RuntimeException('Kunde inte JSON-koda indata till MindStudio analyze_document_template.');
+        }
+
+        $safeFeedback = mb_substr(PiiScrubber::scrubString(trim($userFeedback)), 0, 1500, 'UTF-8');
+        $workflow = self::resolveWorkflowName('analyze_document_template', 'analyze_document_template');
+        $appId = Config::isLoaded() ? (string) Config::get('mindstudio.app_id', '') : '';
+
+        $payload = [
+            'appId'              => $appId,
+            'workflow'           => $workflow,
+            'includeBillingCost' => true,
+            'variables'          => [
+                'file_base64'              => $fileBase64,
+                'file_url'                 => '',
+                'mime_type'                => $mimeType,
+                'filename_clean'           => $filenameClean,
+                'schema_context_json'      => $schemaJson,
+                'existing_blueprints_json' => $existingJson,
+                'previous_blueprint_json'  => $prevJson,
+                'user_feedback'            => $safeFeedback,
+            ],
+        ];
+
+        $timeout = self::resolveTimeoutSeconds(true);
+        $startedAt = microtime(true);
+        try {
+            $response = $this->postJson('/apps/run', $payload, $timeout, true, true);
+            $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
+
+            if (($response['success'] ?? null) !== true) {
+                $errMsg = 'MindStudio returnerade success=false';
+                if (isset($response['error']['message']) && is_string($response['error']['message'])) {
+                    $errMsg = $response['error']['message'];
+                } elseif (isset($response['error']) && is_string($response['error']) && $response['error'] !== '') {
+                    $errMsg = $response['error'];
+                } elseif (isset($response['message']) && is_string($response['message']) && $response['message'] !== '') {
+                    $errMsg = $response['message'];
+                }
+                throw new RuntimeException('MindStudio API-fel: ' . $errMsg);
+            }
+
+            $meta = self::extractUsageMetadata($response, 'mindstudio:' . $workflow);
+            $modelName = $meta['model_name'];
+            $tokensIn = $meta['tokens_in'];
+            $tokensOut = $meta['tokens_out'];
+            $rawCost = $response['billingCost']
+                ?? $response['usage']['costUsd']
+                ?? $response['usage']['cost_usd']
+                ?? '0.000000';
+            $costUsd = AiUsageLogger::parseBillingCostUsd($rawCost);
+
+            $docResult = $this->extractDocumentResultFlexible($response, ['document_template_result', 'extracted_document_result']);
+
+            $logged = $this->usageLogger->log(
+                $familyId,
+                $ctx->userId,
+                'ANALYZE_DOCUMENT_TEMPLATE',
+                $modelName,
+                $tokensIn,
+                $tokensOut,
+                $costUsd,
+                $latencyMs,
+                'SUCCESS',
+                null
+            );
+
+            return [
+                'document_template_result' => $docResult,
+                'model_name'               => $modelName,
+                'usage'                    => $logged,
+            ];
+        } catch (Throwable $e) {
+            $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
+            $this->usageLogger->log(
+                $familyId,
+                $ctx->userId,
+                'ANALYZE_DOCUMENT_TEMPLATE',
                 null,
                 0,
                 0,
@@ -958,6 +1095,52 @@ final class MindStudioClient
             );
             throw $e;
         }
+    }
+
+    /**
+     * Avkodar ett JSON-objekt ur `result.<preferredKey>` eller direkt ur `result`.
+     *
+     * @param array<string, mixed> $response
+     * @param list<string> $preferredKeys
+     * @return array<string, mixed>
+     */
+    private function extractDocumentResultFlexible(array $response, array $preferredKeys): array
+    {
+        if (!isset($response['result'])) {
+            throw new RuntimeException('Saknar result i svar från MindStudio.');
+        }
+
+        $resultNode = $response['result'];
+        if (is_array($resultNode)) {
+            foreach ($preferredKeys as $key) {
+                if (array_key_exists($key, $resultNode)) {
+                    return $this->extractJsonObjectFromResult($response, $key);
+                }
+            }
+            if (isset($resultNode['blueprint']) || isset($resultNode['rows']) || isset($resultNode['pension_accounts']) || isset($resultNode['target_domain'])) {
+                return $resultNode;
+            }
+            // Fallback om MindStudio returnerar ett enda strängfält (t.ex. Output)
+            foreach (['Output', 'output'] as $outKey) {
+                if (array_key_exists($outKey, $resultNode)) {
+                    return $this->extractJsonObjectFromResult($response, $outKey);
+                }
+            }
+        } elseif (is_string($resultNode)) {
+            $clean = trim($resultNode);
+            if (preg_match('/^```(?:json)?\s*(.*?)\s*```$/is', $clean, $m) === 1) {
+                $clean = trim($m[1]);
+            }
+            $decoded = json_decode($clean, true);
+            if (is_array($decoded)) {
+                return $decoded;
+            }
+        }
+
+        throw new RuntimeException(sprintf(
+            'Saknar giltigt dokumentsvar (%s) i svar från MindStudio.',
+            implode('/', $preferredKeys)
+        ));
     }
 
     /**

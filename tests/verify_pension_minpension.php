@@ -16,8 +16,9 @@ use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\Accounts\AccountVisibilityService;
+use MinEkonomi\Services\AI\MindStudioClient;
+use MinEkonomi\Services\Import\AiDocumentExtractor;
 use MinEkonomi\Services\Import\BankImportService;
-use MinEkonomi\Services\Import\MinPensionPdfParser;
 use MinEkonomi\Services\Import\UniversalImportGate;
 use MinEkonomi\Services\Investments\PriceSyncService;
 use MinEkonomi\Services\Pension\PensionOverviewService;
@@ -142,103 +143,101 @@ function buildSyntheticPdf(array $lines, string $path): void
     file_put_contents($path, $pdf);
 }
 
-echo "=== 1. MinPensionPdfParser (Allmän, Tjänstepension & Privat) ===\n";
-$parser = new MinPensionPdfParser();
+echo "=== 1. AiDocumentExtractor PENSION_SNAPSHOT sanitisering & bcmath-verifiering ===\n";
 
-$publicText = <<<'TXT'
-Intjänat - minPension
-https://www.minpension.se/intjanat/allman-pension
-1/2
-Allmän pension
-Inkomstpension
-Intjänat kapital: 1 500 000 kr
-Värdedatum: 2026-12-30
-Premiepension
-Intjänat kapital: 450 000 kr
-Värdedatum: 2026-12-30
-Placering i fonder
-Fond    Värde    Andelar    Kurs    Värdedatum
-AP7 Såfa Testfond    450 000 kr    1 000,00    450,00    2026-12-30
-TXT;
+$publicAccountsRaw = [
+    [
+        'institution'                  => 'Pensionsmyndigheten',
+        'product_name'                 => 'Inkomstpension',
+        'account_identifier'           => 'MINPENSION:INKOMSTPENSION',
+        'pension_category'             => 'PUBLIC',
+        'pension_subtype'              => 'INCOME_PENSION',
+        'capital_sek'                  => '1500000.00',
+        'value_date'                   => '2026-12-30',
+        'agreed_payout_duration_type'  => 'LIFETIME',
+        'funds'                        => [],
+    ],
+    [
+        'institution'                  => 'Pensionsmyndigheten',
+        'product_name'                 => 'Premiepension',
+        'account_identifier'           => 'MINPENSION:PREMIEPENSION',
+        'pension_category'             => 'PUBLIC',
+        'pension_subtype'              => 'PREMIUM_PENSION',
+        'capital_sek'                  => '450000.00',
+        'value_date'                   => '2026-12-30',
+        'agreed_payout_duration_type'  => 'LIFETIME',
+        'funds'                        => [
+            ['fund_name' => 'AP7 Såfa Testfond', 'value_sek' => '450000.00', 'units' => '1000.000000', 'nav_price' => '450.000000', 'value_date' => '2026-12-30'],
+        ],
+    ],
+];
 
-$pubParsed = $parser->parseText($publicText);
-$assert(is_array($pubParsed) && $pubParsed['pension_category'] === 'PUBLIC', 'Detekterar PUBLIC (Allmän pension)');
-$assert(count($pubParsed['accounts'] ?? []) === 2, 'Separerar Inkomstpension och Premiepension (2 konton)');
-$incAcc = $pubParsed['accounts'][0] ?? [];
-$premAcc = $pubParsed['accounts'][1] ?? [];
-$assert(($incAcc['policy_number'] ?? '') === 'MINPENSION:INKOMSTPENSION' && ($incAcc['capital_sek'] ?? '') === '1500000.00', 'Inkomstpension har rätt nyckel & kapital');
-$assert(($premAcc['policy_number'] ?? '') === 'MINPENSION:PREMIEPENSION' && count($premAcc['funds'] ?? []) === 1, 'Premiepension extraherar fondtabell');
-$assert(($premAcc['funds'][0]['units'] ?? '') === '1000.000000' && ($premAcc['funds'][0]['nav_price'] ?? '') === '450.000000', 'Premiepension fond har exakta andelar & kurs');
+$pubSanitized = AiDocumentExtractor::sanitizePensionAccounts($publicAccountsRaw, '2026-12-30', 'PUBLIC');
+$pubCheck = AiDocumentExtractor::verifyPensionSnapshot($pubSanitized, '1950000.00');
+$assert(($pubCheck['status'] ?? '') === 'VERIFIED', 'Allmän pension: bcmath verifierar fondsumma och dokumentsumma');
+$assert(count($pubSanitized) === 2, 'Separerar Inkomstpension och Premiepension (2 konton)');
+$assert(($pubSanitized[0]['account_identifier'] ?? '') === 'MINPENSION:INKOMSTPENSION' && ($pubSanitized[0]['capital_sek'] ?? '') === '1500000.00', 'Inkomstpension har rätt nyckel & kapital');
+$assert(($pubSanitized[1]['account_identifier'] ?? '') === 'MINPENSION:PREMIEPENSION' && count($pubSanitized[1]['funds'] ?? []) === 1, 'Premiepension extraherar fondtabell');
+$assert(($pubSanitized[1]['funds'][0]['units'] ?? '') === '1000.000000' && ($pubSanitized[1]['funds'][0]['nav_price'] ?? '') === '450.000000', 'Premiepension fond har exakta andelar & kurs');
 
-$occText = <<<'TXT'
-Intjänat - minPension
-https://www.minpension.se/intjanat/tjanstepension
-Tjänstepension
-Alecta
-ITP2 Ålderspension
-Försäkringsnummer: ALECTA-TEST-001
-Förmånsbestämd
-Intjänat kapital: 800 000 kr
-Intjänad pension: 4 974 kr/mån
-Värdedatum: 2026-12-30
-Avtalad uttagsålder: 65 år (2028, juni)
-Utbetalningstid: Livet ut
-2/3
-Handelsbanken Liv
-ITP Hållbar Pension
-Försäkringsnummer: SHB-TEST-002
-Traditionell
-Intjänat kapital: ca. 960 000 kr
-Värdedatum: 2026-12-30
-Övriga innehav
-Traditionell förvaltning 100 %
-Avtalad uttagsålder: 65 år, 1 mån (2028, juli)
-Utbetalningstid: 5 år
-SEB
-Avtalspension ITPK
-Försäkringsnummer: SEB-TEST-003
-Fondförsäkring
-Intjänat kapital: 300 000 kr
-Värdedatum: 2026-12-30
-Placering i fonder
-Fond    Värde    Andelar    Kurs    Värdedatum
-SEB Global Index Test    300 000 kr    2 000,00    150,00    2026-12-30
-3/3
-Avanza
-Tjänstepension Avanza
-Försäkringsnummer: 999888777
-Depåförsäkring
-Intjänat kapital: 120 000 kr
-Värdedatum: 2026-12-30
-TXT;
+$occAccountsRaw = [
+    [
+        'institution'                  => 'Alecta',
+        'product_name'                 => 'ITP2 Ålderspension',
+        'account_identifier'           => 'ALECTA-TEST-001',
+        'pension_category'             => 'OCCUPATIONAL',
+        'pension_subtype'              => 'DEFINED_BENEFIT',
+        'capital_sek'                  => '800000.00',
+        'value_date'                   => '2026-12-30',
+        'agreed_payout_start_month'    => '2028, juni',
+        'agreed_payout_duration_type'  => 'LIFETIME',
+        'earned_monthly_pension_sek'   => '4974.00',
+        'funds'                        => [],
+    ],
+    [
+        'institution'                  => 'Handelsbanken Liv',
+        'product_name'                 => 'ITP Hållbar Pension',
+        'account_identifier'           => 'SHB-TEST-002',
+        'pension_category'             => 'OCCUPATIONAL',
+        'pension_subtype'              => 'TRADITIONAL',
+        'capital_sek'                  => '960000.00',
+        'value_date'                   => '2026-12-30',
+        'agreed_payout_start_month'    => '2028-07',
+        'agreed_payout_duration_type'  => 'FIXED_YEARS',
+        'agreed_payout_duration_years' => 5,
+        'funds'                        => [],
+    ],
+    [
+        'institution'                  => 'SEB',
+        'product_name'                 => 'Avtalspension ITPK',
+        'account_identifier'           => 'SEB-TEST-003',
+        'pension_category'             => 'OCCUPATIONAL',
+        'pension_subtype'              => 'FUND',
+        'capital_sek'                  => '300000.00',
+        'value_date'                   => '2026-12-30',
+        'funds'                        => [
+            ['fund_name' => 'SEB Global Index Test', 'value_sek' => '300000.00', 'units' => '2000.000000', 'nav_price' => '150.000000', 'value_date' => '2026-12-30'],
+        ],
+    ],
+    [
+        'institution'                  => 'Avanza',
+        'product_name'                 => 'Tjänstepension Avanza',
+        'account_identifier'           => '999888777',
+        'pension_category'             => 'OCCUPATIONAL',
+        'pension_subtype'              => 'DEPOT',
+        'capital_sek'                  => '120000.00',
+        'value_date'                   => '2026-12-30',
+        'funds'                        => [],
+    ],
+];
 
-$occParsed = $parser->parseText($occText);
-$assert(is_array($occParsed) && $occParsed['pension_category'] === 'OCCUPATIONAL', 'Detekterar OCCUPATIONAL (Tjänstepension)');
-$assert(count($occParsed['accounts'] ?? []) === 4, 'Extraherar 4 tjänstepensionsförsäkringar över sidbrytningar');
-$alecta = $occParsed['accounts'][0] ?? [];
-$shb = $occParsed['accounts'][1] ?? [];
-$seb = $occParsed['accounts'][2] ?? [];
-$assert(($alecta['pension_subtype'] ?? '') === 'DEFINED_BENEFIT' && ($alecta['earned_monthly_pension_sek'] ?? '') === '4974.00', 'Alecta ITP2 förmånsbestämd & 4 974 kr/mån');
-$assert(($alecta['agreed_payout_start_month'] ?? '') === '2028-06' && ($alecta['agreed_payout_duration_type'] ?? '') === 'LIFETIME', 'Alecta uttagsstart 2028-06 & Livet ut');
-$assert(($shb['capital_sek'] ?? '') === '960000.00' && empty($shb['funds']), 'Handelsbanken Liv "ca. 960 000 kr" & inga 0-andelspositioner');
-$assert(($shb['agreed_payout_start_month'] ?? '') === '2028-07' && ($shb['agreed_payout_duration_type'] ?? '') === 'FIXED_YEARS' && ($shb['agreed_payout_duration_years'] ?? 0) === 5, 'Handelsbanken uttagsstart 2028-07 & 5 år');
-$assert(($seb['pension_subtype'] ?? '') === 'FUND' && count($seb['funds'] ?? []) === 1, 'SEB fondförsäkring extraherar 1 fond');
-
-$privText = <<<'TXT'
-Intjänat - minPension
-https://www.minpension.se/intjanat/privat-pension
-Privat pension
-Skandia
-Reflex Pensionsförsäkring
-Försäkringsnummer: SKANDIA-TEST-009
-Traditionell
-Intjänat kapital: 240 000 kr
-Värdedatum: 2026-12-30
-Avtalad uttagsålder: 65 år (2028, juni)
-Utbetalningstid: 10 år
-TXT;
-$privParsed = $parser->parseText($privText);
-$assert(is_array($privParsed) && $privParsed['pension_category'] === 'PRIVATE' && count($privParsed['accounts'] ?? []) === 1, 'Detekterar PRIVATE (Privat pension)');
+$occSanitized = AiDocumentExtractor::sanitizePensionAccounts($occAccountsRaw, '2026-12-30', 'OCCUPATIONAL');
+$occCheck = AiDocumentExtractor::verifyPensionSnapshot($occSanitized, '2180000.00');
+$assert(($occCheck['status'] ?? '') === 'VERIFIED', 'Tjänstepension: bcmath verifierar samtliga 4 försäkringar och fondsumma');
+$assert(($occSanitized[0]['agreed_payout_start_month'] ?? '') === '2028-06' && ($occSanitized[0]['earned_monthly_pension_sek'] ?? '') === '4974.00', 'Alecta ITP2 uttagsstart 2028-06 & 4 974 kr/mån');
+$assert(($occSanitized[1]['agreed_payout_duration_type'] ?? '') === 'FIXED_YEARS' && ($occSanitized[1]['agreed_payout_duration_years'] ?? 0) === 5, 'Handelsbanken Liv 5 år fast uttag');
+$occText = "Intjänat - minPension\nTjänstepension";
+$publicText = "Intjänat - minPension\nAllmän pension";
 
 // Setup SQLite in-memory database
 $pdo = new PDO('sqlite::memory:', null, null, [
@@ -305,10 +304,18 @@ CREATE TABLE import_batches (
 CREATE TABLE import_staging_sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash TEXT NOT NULL UNIQUE, family_id INTEGER NOT NULL,
     created_by_user_id INTEGER NOT NULL, original_filename_clean TEXT NOT NULL,
-    file_kind TEXT NOT NULL DEFAULT 'CSV', proposed_profile_json TEXT NOT NULL,
-    payload_enc TEXT NOT NULL, gate_reasons_json TEXT NOT NULL,
+    file_kind TEXT NOT NULL DEFAULT 'CSV', matched_profile_id INTEGER NULL, proposed_profile_json TEXT NOT NULL,
+    payload_enc TEXT NOT NULL, source_document_enc TEXT NULL, gate_reasons_json TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'AWAITING_CONFIRMATION', expires_at TEXT NOT NULL,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE ai_usage_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NULL,
+    workflow_type TEXT NOT NULL, model_name TEXT NULL, model_mode TEXT NULL,
+    tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0,
+    cost_usd TEXT NOT NULL, cost_sek TEXT NOT NULL, fx_usd_sek TEXT NOT NULL,
+    latency_ms INTEGER NULL, status TEXT NOT NULL DEFAULT 'SUCCESS',
+    error_code TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE import_staging_rows (
     id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, import_batch_id INTEGER NOT NULL,
@@ -341,15 +348,46 @@ $pdo->exec("INSERT INTO family_memberships (family_id, user_id, role, is_active)
 $ctxOwner = new TenantContext(1, 'owner@test.se', 'Ägare Admin', false, 1, 'Familj Test', 'FAMILY_ADMIN', 120, 'csrf-1');
 $ctxViewer = new TenantContext(2, 'viewer@test.se', 'Fullmakt Medlem', false, 1, 'Familj Test', 'FAMILY_MEMBER', 120, 'csrf-2');
 
-echo "\n=== 2. UniversalImportGate PDF -> Staging -> Commit -> Idempotens -> Rollback ===\n";
+echo "\n=== 2. UniversalImportGate Dokumentmall-pipeline -> Staging -> Commit -> Idempotens -> Rollback ===\n";
 $pdfPath = $tmpStorage . '/tmp_uploads/minpension_occ_test.pdf';
 buildSyntheticPdf(explode("\n", $occText), $pdfPath);
 
-$gate = new UniversalImportGate($pdo);
+$mockAiPension = new MindStudioClient($pdo, static function (string $path, array $payload) use ($occAccountsRaw, $publicAccountsRaw): array {
+    $fname = (string) ($payload['variables']['filename_clean'] ?? '');
+    $isPub = str_contains(strtolower($fname), 'pub');
+    $accts = $isPub ? $publicAccountsRaw : $occAccountsRaw;
+    $cat = $isPub ? 'PUBLIC' : 'OCCUPATIONAL';
+    $total = $isPub ? '1950000.00' : '2180000.00';
+    return [
+        'success'     => true,
+        'model'       => 'test-model',
+        'billingCost' => '$0.002000',
+        'usage'       => ['tokensIn' => 1000, 'tokensOut' => 400],
+        'result'      => [
+            'document_template_result' => [
+                'source_name'        => 'minPension',
+                'target_domain'      => 'PENSION_SNAPSHOT',
+                'pension_category'   => $cat,
+                'document_total_sek' => $total,
+                'confidence_pct'     => 96,
+                'blueprint'          => [
+                    'template_name'    => 'minPension — ' . $cat,
+                    'source_name'      => 'minPension',
+                    'target_domain'    => 'PENSION_SNAPSHOT',
+                    'extraction_rules' => ["Använd Intjänat kapital."],
+                    'ignore_rules'     => ['Ignorera sidfötter.'],
+                ],
+                'pension_accounts'   => $accts,
+            ],
+        ],
+    ];
+});
+
+$gate = new UniversalImportGate($pdo, null, $mockAiPension);
 $uploadRes = $gate->processUpload($ctxOwner, $pdfPath, 'minpension_tjanstepension.pdf');
 $assert(!is_file($pdfPath), 'Uppladdad PDF raderades omedelbart efter extraktion');
-$assert(($uploadRes['extraction_mode'] ?? '') === 'MINPENSION_PDF', 'UniversalImportGate routade till MINPENSION_PDF (0 AI-tokens)');
-$assert(($uploadRes['ai_used'] ?? true) === false, 'Ingen AI användes för minPension PDF');
+$assert(($uploadRes['extraction_mode'] ?? '') === 'AI_DOCUMENT' && ($uploadRes['target_domain'] ?? '') === 'PENSION_SNAPSHOT', 'UniversalImportGate routade till generell AI_DOCUMENT PENSION_SNAPSHOT-pipeline');
+$assert(($uploadRes['balance_check']['status'] ?? '') === 'VERIFIED', 'bcmath-kontroll verifierade pensionsöversikten');
 $assert(count($uploadRes['unknown_accounts'] ?? []) === 4, '4 nya okända pensionskonton listades i Steg B');
 
 $decisions = [];

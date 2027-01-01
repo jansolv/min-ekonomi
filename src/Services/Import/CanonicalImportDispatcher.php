@@ -1403,6 +1403,9 @@ final class CanonicalImportDispatcher
         $sourceName = (string) ($meta['source_name'] ?? 'minPension');
         $skippedIgnored = (int) ($meta['skipped_ignored_accounts'] ?? 0);
 
+        $profileId = isset($meta['import_profile_id']) && (int) $meta['import_profile_id'] > 0
+            ? (int) $meta['import_profile_id']
+            : null;
         $singleAccountId = count($resolvedAccounts) === 1
             ? (int) ($resolvedAccounts[0]['target_account_id'] ?? 0)
             : 0;
@@ -1412,12 +1415,13 @@ final class CanonicalImportDispatcher
                 family_id, account_id, import_profile_id, source_type, original_filename, file_hash_sha256,
                 status, uploaded_by_user_id
              ) VALUES (
-                :fid, :aid, NULL, 'PENSION_SNAPSHOT', :fname, :hash,
+                :fid, :aid, :pid, 'PENSION_SNAPSHOT', :fname, :hash,
                 'STAGING', :uid
              )"
         )->execute([
             ':fid'   => $familyId,
             ':aid'   => $singleAccountId > 0 ? $singleAccountId : null,
+            ':pid'   => $profileId,
             ':fname' => $safeFilename,
             ':hash'  => $fileHash,
             ':uid'   => $ctx->userId,
@@ -1540,8 +1544,11 @@ final class CanonicalImportDispatcher
                     if (DecimalMath::compare($nav, '0', 6) <= 0) {
                         $nav = DecimalMath::div($val, $qty, 6);
                     }
+                    $isinRaw = strtoupper(preg_replace('/\s+/', '', (string) ($f['isin'] ?? '')) ?? '');
+                    $fundIsin = preg_match('/^[A-Z]{2}[A-Z0-9]{10}$/', $isinRaw) === 1 ? $isinRaw : null;
                     $validFunds[] = [
                         'fund_name'  => trim((string) ($f['fund_name'] ?? 'Fond')),
+                        'isin'       => $fundIsin,
                         'value_sek'  => $val,
                         'units'      => $qty,
                         'nav_price'  => $nav,
@@ -1555,8 +1562,8 @@ final class CanonicalImportDispatcher
                     $resolvedFunds = [];
                     $newSignatureParts = [];
                     foreach ($validFunds as $vf) {
-                        $globalId = $hasGlobalAssets ? $this->upsertGlobalFundByName($vf['fund_name']) : null;
-                        $familyAssetId = $this->upsertFamilyFundByName($familyId, $globalId, $vf['fund_name']);
+                        $globalId = $hasGlobalAssets ? $this->upsertGlobalFundByName($vf['fund_name'], $vf['isin'] ?? null) : null;
+                        $familyAssetId = $this->upsertFamilyFundByName($familyId, $globalId, $vf['fund_name'], $vf['isin'] ?? null);
                         $vf['global_asset_id'] = $globalId;
                         $vf['family_asset_id'] = $familyAssetId;
                         $resolvedFunds[] = $vf;
@@ -1715,36 +1722,51 @@ final class CanonicalImportDispatcher
         ], $summary);
     }
 
-    private function upsertGlobalFundByName(string $fundName): ?int
+    private function upsertGlobalFundByName(string $fundName, ?string $isin = null): ?int
     {
         $clean = mb_substr(trim($fundName), 0, 160);
         if ($clean === '') {
             return null;
         }
+        $cleanIsin = ($isin !== null && preg_match('/^[A-Z]{2}[A-Z0-9]{10}$/', $isin) === 1) ? $isin : null;
         try {
+            if ($cleanIsin !== null) {
+                $byIsin = $this->pdo->prepare('SELECT id FROM global_assets WHERE isin = :isin LIMIT 1');
+                $byIsin->execute([':isin' => $cleanIsin]);
+                $isinId = $byIsin->fetchColumn();
+                if ($isinId !== false) {
+                    return (int) $isinId;
+                }
+            }
             $stmt = $this->pdo->prepare(
-                "SELECT id FROM global_assets WHERE asset_type = 'FUND' AND LOWER(TRIM(name)) = LOWER(:name) LIMIT 1"
+                "SELECT id, isin FROM global_assets WHERE asset_type = 'FUND' AND LOWER(TRIM(name)) = LOWER(:name) LIMIT 1"
             );
             $stmt->execute([':name' => $clean]);
-            $id = $stmt->fetchColumn();
-            if ($id !== false) {
-                return (int) $id;
+            $row = $stmt->fetch();
+            if (is_array($row)) {
+                $gid = (int) $row['id'];
+                if ($cleanIsin !== null && empty($row['isin'])) {
+                    $this->pdo->prepare('UPDATE global_assets SET isin = :isin WHERE id = :id')
+                        ->execute([':isin' => $cleanIsin, ':id' => $gid]);
+                }
+                return $gid;
             }
             $this->pdo->prepare(
                 "INSERT INTO global_assets (isin, ticker, name, asset_type, currency, is_active)
-                 VALUES (NULL, NULL, :name, 'FUND', 'SEK', 1)"
-            )->execute([':name' => $clean]);
+                 VALUES (:isin, NULL, :name, 'FUND', 'SEK', 1)"
+            )->execute([':isin' => $cleanIsin, ':name' => $clean]);
             return (int) $this->pdo->lastInsertId();
         } catch (\Throwable) {
             return null;
         }
     }
 
-    private function upsertFamilyFundByName(int $familyId, ?int $globalAssetId, string $fundName): int
+    private function upsertFamilyFundByName(int $familyId, ?int $globalAssetId, string $fundName, ?string $isin = null): int
     {
         $clean = mb_substr(trim($fundName), 0, 160);
+        $cleanIsin = ($isin !== null && preg_match('/^[A-Z]{2}[A-Z0-9]{10}$/', $isin) === 1) ? $isin : null;
         $stmt = $this->pdo->prepare(
-            "SELECT id, global_asset_id FROM family_assets
+            "SELECT id, global_asset_id, isin FROM family_assets
              WHERE family_id = :fid AND LOWER(TRIM(name)) = LOWER(:name)
              LIMIT 1"
         );
@@ -1756,6 +1778,10 @@ final class CanonicalImportDispatcher
                 $this->pdo->prepare('UPDATE family_assets SET global_asset_id = :gid WHERE id = :id AND family_id = :fid')
                     ->execute([':gid' => $globalAssetId, ':id' => $fidAsset, ':fid' => $familyId]);
             }
+            if ($cleanIsin !== null && empty($row['isin'])) {
+                $this->pdo->prepare('UPDATE family_assets SET isin = :isin WHERE id = :id AND family_id = :fid')
+                    ->execute([':isin' => $cleanIsin, ':id' => $fidAsset, ':fid' => $familyId]);
+            }
             return $fidAsset;
         }
 
@@ -1763,13 +1789,13 @@ final class CanonicalImportDispatcher
         if ($hasStatus) {
             $this->pdo->prepare(
                 "INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active, status)
-                 VALUES (:fid, :gid, NULL, NULL, :name, 'FUND', 'SEK', 1, 'ACTIVE')"
-            )->execute([':fid' => $familyId, ':gid' => $globalAssetId, ':name' => $clean]);
+                 VALUES (:fid, :gid, :isin, NULL, :name, 'FUND', 'SEK', 1, 'ACTIVE')"
+            )->execute([':fid' => $familyId, ':gid' => $globalAssetId, ':isin' => $cleanIsin, ':name' => $clean]);
         } else {
             $this->pdo->prepare(
                 "INSERT INTO family_assets (family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active)
-                 VALUES (:fid, :gid, NULL, NULL, :name, 'FUND', 'SEK', 1)"
-            )->execute([':fid' => $familyId, ':gid' => $globalAssetId, ':name' => $clean]);
+                 VALUES (:fid, :gid, :isin, NULL, :name, 'FUND', 'SEK', 1)"
+            )->execute([':fid' => $familyId, ':gid' => $globalAssetId, ':isin' => $cleanIsin, ':name' => $clean]);
         }
         return (int) $this->pdo->lastInsertId();
     }

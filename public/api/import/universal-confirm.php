@@ -25,12 +25,17 @@ $gate = new UniversalImportGate();
 try {
     if ($action === 'preview') {
         $adjustedProfile = is_array($body['profile'] ?? null) ? $body['profile'] : [];
-        foreach (['snapshot_date', 'rows', 'source_name', 'target_domain', 'invert_amount_sign', 'transaction_type_mappings', 'deduplicate_paired_issue_qty'] as $passKey) {
+        foreach (['snapshot_date', 'rows', 'pension_accounts', 'document_total_sek', 'blueprint', 'source_name', 'target_domain', 'invert_amount_sign', 'transaction_type_mappings', 'deduplicate_paired_issue_qty'] as $passKey) {
             if (array_key_exists($passKey, $body)) {
                 $adjustedProfile[$passKey] = $body[$passKey];
             }
         }
         $res = $gate->previewStagingSession($ctx, $stagingToken, $adjustedProfile);
+        Response::ok($res);
+    }
+
+    if ($action === 'refine_template') {
+        $res = $gate->refineDocumentTemplate($ctx, $stagingToken, $body);
         Response::ok($res);
     }
 
@@ -49,7 +54,7 @@ try {
         Response::ok($res);
     }
 
-    Response::error('Ogiltig åtgärd. Använd preview, commit, reanalyze_ai eller cancel.', 400, 'INVALID_ACTION');
+    Response::error('Ogiltig åtgärd. Använd preview, refine_template, commit, reanalyze_ai eller cancel.', 400, 'INVALID_ACTION');
 } catch (RuntimeException|InvalidArgumentException $e) {
     $status = $e->getCode() === 403 ? 403 : 422;
     Response::error($e->getMessage(), $status, $status === 403 ? 'FORBIDDEN' : 'UNIVERSAL_CONFIRM_ERROR');

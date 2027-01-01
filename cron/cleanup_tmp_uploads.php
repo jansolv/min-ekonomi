@@ -90,16 +90,37 @@ $writeOut(sprintf(
     $kept
 ));
 
-// Utökning Fas 1.4.5: markera/rensa utgångna krypterade import_staging_sessions
+// Utökning Fas 1.4.5 / v2.20.0: markera/rensa utgångna krypterade import_staging_sessions och nollställ source_document_enc
 try {
     $pdo = \MinEkonomi\Core\Database::connection();
-    $expStmt = $pdo->prepare(
-        "UPDATE import_staging_sessions
-         SET status = 'EXPIRED', payload_enc = ''
-         WHERE status = 'AWAITING_CONFIRMATION' AND expires_at < CURRENT_TIMESTAMP"
-    );
-    $expStmt->execute();
-    $expiredCount = $expStmt->rowCount();
+    $clearedSourceDocs = 0;
+    try {
+        $expStmt = $pdo->prepare(
+            "UPDATE import_staging_sessions
+             SET status = 'EXPIRED', payload_enc = '', source_document_enc = NULL
+             WHERE status = 'AWAITING_CONFIRMATION' AND expires_at < CURRENT_TIMESTAMP"
+        );
+        $expStmt->execute();
+        $expiredCount = $expStmt->rowCount();
+
+        $clearStmt = $pdo->prepare(
+            "UPDATE import_staging_sessions
+             SET source_document_enc = NULL
+             WHERE status IN ('EXPIRED', 'CANCELLED', 'COMMITTED')
+               AND source_document_enc IS NOT NULL"
+        );
+        $clearStmt->execute();
+        $clearedSourceDocs = $clearStmt->rowCount();
+    } catch (\Throwable) {
+        // Bakåtkompatibel fallback om kolumnen source_document_enc ännu inte migrerats
+        $expStmt = $pdo->prepare(
+            "UPDATE import_staging_sessions
+             SET status = 'EXPIRED', payload_enc = ''
+             WHERE status = 'AWAITING_CONFIRMATION' AND expires_at < CURRENT_TIMESTAMP"
+        );
+        $expStmt->execute();
+        $expiredCount = $expStmt->rowCount();
+    }
 
     $delStmt = $pdo->prepare(
         "DELETE FROM import_staging_sessions
@@ -110,8 +131,9 @@ try {
     $purgedCount = $delStmt->rowCount();
 
     $writeOut(sprintf(
-        'Städning av import_staging_sessions klar: %d utgångna markerade, %d äldre raderade.',
+        'Städning av import_staging_sessions klar: %d utgångna markerade, %d krypterade källdokument rensade, %d äldre raderade.',
         $expiredCount,
+        $clearedSourceDocs,
         $purgedCount
     ));
 } catch (\Throwable $e) {

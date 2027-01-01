@@ -12,8 +12,10 @@ window.MinEkonomiImport = (() => {
     uploading: false,
     universalUploading: false,
     universalFile: null,
+    selectedDocumentProfileId: '',
     lastUniversalReceipt: null,
     universalGateModal: null, // { step: 'A'|'B', data, profileDraft, defaultAccountId, saveProfile, saveDefaultAccount, snapshotDate, accountDecisions, txTypeMappings, previewLoading }
+    templateRulesModal: null, // null | profile object
     profiles: [],
     importAliases: [],
     pendingSessions: [],
@@ -168,6 +170,7 @@ window.MinEkonomiImport = (() => {
       ${renderAvanzaGateModal()}
       ${renderUniversalGateModal()}
       ${renderPromoteProfileModal()}
+      ${renderTemplateRulesModal()}
     `;
 
     bindEvents();
@@ -179,20 +182,37 @@ window.MinEkonomiImport = (() => {
 
     return `
       <div class="space-y-5">
-        <!-- Enhetlig självlärande import (Fas 1.4.5) -->
+        <!-- Enhetlig självlärande import (Tvåspårsmodell + Dokumentmallar v2.20.0) -->
         <div class="grid grid-cols-12 gap-5">
           <div class="col-span-7 space-y-4 rounded-xl border border-teal-200 bg-white p-6">
             <div class="flex items-start justify-between gap-3">
               <div>
                 <h2 class="text-base font-semibold text-slate-900">Enhetlig tvåspårsimport (Bank, Avanza, Pension, PDF &amp; Skärmdump)</h2>
                 <p class="mt-1 text-xs text-slate-500">
-                  <strong>Spår 1 (CSV / Excel / minPension PDF):</strong> Självlärande formatprofil inkl. Avanza transaktioner/positioner samt deterministisk parser för <strong>minPension.se PDF-utskrifter</strong> (<strong>0 AI-tokens</strong>).<br>
-                  <strong>Spår 2 (PDF / PNG / JPG / WebP):</strong> AI-dokumentextraktion (<code>extract_document_rows</code>) med deterministisk <code>bcmath</code>-saldokontroll och obligatorisk granskning.<br>
+                  <strong>Spår 1 (CSV / Excel):</strong> Självlärande formatprofil inkl. Skandiabanken och Avanza transaktioner/positioner (<strong>0 AI-tokens</strong>).<br>
+                  <strong>Spår 2 (PDF / PNG / JPG / WebP):</strong> Självlärande dokumentmallar för alla PDF-typer (inkl. <em>Microsoft: Print To PDF</em> &amp; <em>Skia/PDF</em>) och skärmdumpar — med deterministisk <code>bcmath</code>-kontroll, interaktiv mallförfining och manuell granskning.<br>
                   <strong>Pensionskonton:</strong> Välj kontoklass <em>Pensionssparande</em> i Steg B (eller ignorera externt konto) — privata pensionskonton synliggörs enbart för vald ägare tills läsfullmakt ges under <a href="/pension" data-spa-link class="font-semibold text-teal-700 underline">/pension</a>.
                 </p>
               </div>
-              <span class="shrink-0 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-800">Tvåspårsmodell</span>
+              <span class="shrink-0 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-800">Självlärande</span>
             </div>
+
+            ${(() => {
+              const docBlueprints = (state.profiles || []).filter((p) => (p.is_document_blueprint || p.file_kind === 'PDF_AI' || p.file_kind === 'OCR_VISION') && p.is_verified);
+              if (docBlueprints.length === 0) return '';
+              return `
+                <div class="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2">
+                  <label for="universal-doc-profile-select" class="text-xs font-medium text-slate-700 whitespace-nowrap">Dokumentmall (PDF/bild):</label>
+                  <select id="universal-doc-profile-select" class="w-full max-w-sm rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-800 focus:border-teal-600 focus:outline-none">
+                    <option value="">Automatisk igenkänning</option>
+                    ${docBlueprints.map((bp) => {
+                      const lbl = `${bp.template_name || bp.source_name}${bp.is_global ? ' (Global)' : ''}`;
+                      return `<option value="${bp.id}" ${String(state.selectedDocumentProfileId || '') === String(bp.id) ? 'selected' : ''}>${esc(lbl)}</option>`;
+                    }).join('')}
+                  </select>
+                </div>
+              `;
+            })()}
 
             <div id="universal-dropzone"
               class="flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-teal-300 bg-teal-50/30 px-6 py-9 text-center transition-colors hover:border-teal-600 hover:bg-teal-50/60 cursor-pointer">
@@ -243,15 +263,16 @@ window.MinEkonomiImport = (() => {
               </div>
             ` : `
               <div class="rounded-xl border border-slate-200 bg-white p-6 space-y-2.5">
-                <h3 class="text-sm font-semibold text-slate-900">4 kanoniska måldomäner</h3>
+                <h3 class="text-sm font-semibold text-slate-900">5 kanoniska måldomäner</h3>
                 <ul class="space-y-1.5 text-xs text-slate-600 list-disc pl-4">
                   <li><strong>Banktransaktioner:</strong> löne-, spar- och kreditkortskonton (inkl. överföringsmatchning &amp; kategorisering).</li>
                   <li><strong>Investeringstransaktioner:</strong> köp, sälj, utdelningar och corporate actions (GAV i <code>bcmath</code>).</li>
                   <li><strong>Investeringspositioner:</strong> innehavssnapshots inkl. implicerad NAV för fonder.</li>
                   <li><strong>Kontosaldon:</strong> balanssnapshots för sparkonton, bolån, CSN och fordringar (med full rollback).</li>
+                  <li><strong>Pensionsöversikt:</strong> allmän-, tjänste- och privatpension inkl. fonder, andelar, kurs &amp; uttagsstart (via återanvändbara dokumentmallar).</li>
                 </ul>
                 <p class="pt-1 text-[11px] text-slate-500">
-                  Känsliga nummer tvättas alltid till typade platshållare (<code>&lt;ACCOUNT_NO_1&gt;</code>, <code>&lt;SSN_1&gt;</code>) före ev. AI-formatanalys.
+                  Känsliga nummer tvättas alltid bort innan formatanalys eller mallar sparas (0 PII i mallar).
                 </p>
               </div>
             `}
@@ -356,6 +377,7 @@ window.MinEkonomiImport = (() => {
       INVESTMENT_TRANSACTIONS: 'Investeringstransaktioner',
       INVESTMENT_POSITIONS: 'Investeringspositioner',
       ACCOUNT_BALANCES: 'Kontosaldon',
+      PENSION_SNAPSHOT: 'Pensionsöversikt',
     };
 
     return `
@@ -380,14 +402,14 @@ window.MinEkonomiImport = (() => {
 
         <div class="overflow-hidden rounded-xl border border-slate-200 bg-white">
           <div class="border-b border-slate-200 px-5 py-3.5">
-            <h2 class="text-sm font-semibold text-slate-900">Sparade formatprofiler</h2>
-            <p class="text-xs text-slate-500">Verifierade profiler känns igen via SHA-256-fingeravtryck och körs helt deterministiskt (0 AI-tokens).</p>
+            <h2 class="text-sm font-semibold text-slate-900">Sparade formatprofiler &amp; dokumentmallar</h2>
+            <p class="text-xs text-slate-500">Tabellmallar (CSV/XLSX) körs helt deterministiskt (0 AI-tokens). Dokumentmallar (PDF/Skärmdump) styr AI-extraktion och sparas alltid utan personuppgifter eller kontonummer.</p>
           </div>
           <table class="min-w-full divide-y divide-slate-200 text-xs">
             <thead class="bg-slate-50 font-medium uppercase tracking-wider text-slate-500">
               <tr>
-                <th class="px-4 py-2.5 text-left">Källa</th>
-                <th class="px-4 py-2.5 text-left">Filtyp</th>
+                <th class="px-4 py-2.5 text-left">Mall / Källa</th>
+                <th class="px-4 py-2.5 text-left">Typ</th>
                 <th class="px-4 py-2.5 text-left">Måldomän</th>
                 <th class="px-4 py-2.5 text-left">Status</th>
                 <th class="px-4 py-2.5 text-right">Kontoalias</th>
@@ -396,13 +418,26 @@ window.MinEkonomiImport = (() => {
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
-              ${state.profiles.map((p) => `
+              ${state.profiles.map((p) => {
+                const isDoc = Boolean(p.is_document_blueprint || p.file_kind === 'PDF_AI' || p.file_kind === 'OCR_VISION');
+                const titleText = isDoc && p.template_name && p.template_name !== p.source_name
+                  ? p.template_name
+                  : p.source_name;
+                return `
                 <tr class="hover:bg-slate-50/60">
-                  <td class="px-4 py-2.5 font-semibold text-slate-900">
-                    ${esc(p.source_name)}
-                    ${p.is_global ? '<span class="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">Systemmall</span>' : (p.has_global_match ? '<span class="ml-1.5 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">Global mall</span>' : '')}
+                  <td class="px-4 py-2.5">
+                    <div class="font-semibold text-slate-900">
+                      ${esc(titleText)}
+                      ${p.is_global ? '<span class="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">Systemmall</span>' : (p.has_global_match ? '<span class="ml-1.5 rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">Global mall</span>' : '')}
+                    </div>
+                    ${isDoc && p.template_name && p.template_name !== p.source_name ? `<div class="text-[11px] text-slate-500">${esc(p.source_name)}</div>` : ''}
                   </td>
-                  <td class="px-4 py-2.5 text-slate-600">${esc(p.file_kind)}</td>
+                  <td class="px-4 py-2.5 whitespace-nowrap">
+                    ${isDoc
+                      ? `<span class="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">Dokumentmall · AI</span>`
+                      : `<span class="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-700">Tabell · 0 AI</span>`}
+                    <span class="ml-1 text-[10px] text-slate-400">${esc(p.file_kind)}</span>
+                  </td>
                   <td class="px-4 py-2.5 text-slate-700">${esc(domains[p.target_domain] || p.target_domain)}</td>
                   <td class="px-4 py-2.5">
                     ${p.is_verified
@@ -412,6 +447,11 @@ window.MinEkonomiImport = (() => {
                   <td class="px-4 py-2.5 text-right tabular-nums text-slate-600">${p.alias_count || 0}</td>
                   <td class="px-4 py-2.5 tabular-nums text-slate-500">${esc(p.last_used_at || '—')}</td>
                   <td class="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                    ${isDoc ? `
+                      <button type="button" data-view-template="${p.id}" class="rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50">
+                        Visa regler
+                      </button>
+                    ` : ''}
                     ${!p.is_global && p.is_verified && state.isSystemAdmin ? `
                       <button type="button" data-promote-profile="${p.id}" class="rounded border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-800 hover:bg-amber-100">
                         Publicera globalt
@@ -421,10 +461,11 @@ window.MinEkonomiImport = (() => {
                       <button type="button" data-delete-profile="${p.id}" class="rounded border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100">
                         Radera
                       </button>
-                    ` : '<span class="text-slate-400">—</span>'}
+                    ` : (!isDoc ? '<span class="text-slate-400">—</span>' : '')}
                   </td>
                 </tr>
-              `).join('')}
+              `;
+              }).join('')}
             </tbody>
           </table>
         </div>
@@ -525,9 +566,63 @@ window.MinEkonomiImport = (() => {
     `;
   }
 
+  function renderTemplateRulesModal() {
+    const p = state.templateRulesModal;
+    if (!p) return '';
+    const bp = p.profile_json || {};
+    const sig = bp.document_signature || {};
+    const extRules = Array.isArray(bp.extraction_rules) ? bp.extraction_rules : [];
+    const ignRules = Array.isArray(bp.ignore_rules) ? bp.ignore_rules : [];
+    const titles = Array.isArray(sig.title_contains) ? sig.title_contains : [];
+    const fnames = Array.isArray(sig.filename_contains) ? sig.filename_contains : [];
+    const markers = Array.isArray(sig.visual_markers) ? sig.visual_markers : [];
+    return `
+      <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
+        <div class="w-full max-w-2xl rounded-xl border border-slate-200 bg-white p-6 shadow-2xl space-y-4">
+          <div class="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
+            <div>
+              <div class="flex flex-wrap items-center gap-2">
+                <h3 class="text-base font-semibold text-slate-900">${esc(bp.template_name || p.template_name || p.source_name)}</h3>
+                <span class="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">Dokumentmall · AI</span>
+                ${p.is_global ? '<span class="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">Systemmall</span>' : ''}
+              </div>
+              <p class="mt-0.5 text-xs text-slate-500">Källa: <strong>${esc(p.source_name)}</strong> · Domän: <strong>${esc(p.target_domain)}</strong> · 0 PII sparad</p>
+            </div>
+            <button type="button" id="tpl-rules-close" class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
+          </div>
+          <div class="space-y-3 text-xs">
+            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1.5">
+              <div class="font-semibold text-slate-800">Dokumentsignatur (lokal igenkänning)</div>
+              <div><span class="text-slate-500">PDF-titel innehåller:</span> ${titles.length ? titles.map((t) => `<span class="mr-1 rounded bg-white border border-slate-200 px-1.5 py-0.5">${esc(t)}</span>`).join('') : '<span class="text-slate-400">—</span>'}</div>
+              <div><span class="text-slate-500">Filnamn innehåller:</span> ${fnames.length ? fnames.map((t) => `<span class="mr-1 rounded bg-white border border-slate-200 px-1.5 py-0.5">${esc(t)}</span>`).join('') : '<span class="text-slate-400">—</span>'}</div>
+              <div><span class="text-slate-500">Visuella markörer:</span> ${markers.length ? markers.map((t) => `<span class="mr-1 rounded bg-white border border-slate-200 px-1.5 py-0.5">${esc(t)}</span>`).join('') : '<span class="text-slate-400">—</span>'}</div>
+            </div>
+            <div>
+              <div class="font-semibold text-slate-800 mb-1">Extraktionsregler (${extRules.length})</div>
+              ${extRules.length ? `<ul class="list-disc pl-5 space-y-1 text-slate-700">${extRules.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : '<p class="text-slate-400">Inga specifika regler angivna.</p>'}
+            </div>
+            <div>
+              <div class="font-semibold text-slate-800 mb-1">Ignorera-regler (${ignRules.length})</div>
+              ${ignRules.length ? `<ul class="list-disc pl-5 space-y-1 text-slate-700">${ignRules.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : '<p class="text-slate-400">Inga ignorera-regler angivna.</p>'}
+            </div>
+          </div>
+          <div class="flex justify-end border-t border-slate-100 pt-3">
+            <button type="button" id="tpl-rules-close-btn" class="rounded-lg bg-slate-800 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-900">Stäng</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
   function renderBalanceCheckBadge(bc) {
     if (!bc || bc.status === 'NOT_APPLICABLE') {
-      return '<span class="rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">Saldokontroll ej tillämplig</span>';
+      return '<span class="rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">Kontrollsumma ej tillämplig</span>';
+    }
+    if (bc.check_type === 'PENSION_SNAPSHOT') {
+      if (bc.status === 'VERIFIED') {
+        return `<span class="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800" title="${esc(bc.message || '')}">✓ Kontrollsumma verifierad (bcmath)</span>`;
+      }
+      return `<span class="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900" title="${esc(bc.message || '')}">⚠ Kontrollsummeavvikelse (${(bc.mismatches || []).length})</span>`;
     }
     if (bc.status === 'VERIFIED') {
       return `<span class="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800" title="${esc(bc.message || '')}">✓ Saldokontroll verifierad (bcmath)</span>`;
@@ -540,33 +635,75 @@ window.MinEkonomiImport = (() => {
     const gm = state.universalGateModal;
     const d = gm.data || {};
     const domain = gm.aiDomain || d.target_domain || 'BANK_TRANSACTIONS';
+    const isPension = domain === 'PENSION_SNAPSHOT';
     const isStepA = gm.step === 'A';
-    const isStepT = gm.step === 'T';
-    const unknownTypes = gm.unknownTypes || [];
-    const hasTypeStep = unknownTypes.length > 0;
-    const pairedInfo = gm.pairedIssueDuplicates || { count: 0, samples: [] };
-    const primitiveOpts = gm.primitiveOptions || [];
-    const typeDecisions = gm.typeDecisions || {};
-
-    const renderTypeConfidenceBadge = (conf) => {
-      const n = Number(conf || 0);
-      if (n >= 90) return `<span class="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 tabular-nums">${n} % säkerhet</span>`;
-      if (n >= 70) return `<span class="rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-800 tabular-nums">${n} % säkerhet</span>`;
-      return `<span class="rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums">${n} % säkerhet</span>`;
-    };
     const readOnly = !d.can_confirm;
     const rows = gm.aiRows || [];
+    const pensionAccounts = gm.aiPensionAccounts || [];
     const bc = gm.balanceCheck || d.balance_check || { status: 'NOT_APPLICABLE', mismatches: [] };
     const mismatchByRow = {};
     for (const mm of bc.mismatches || []) {
-      mismatchByRow[Number(mm.row_no)] = mm;
+      const rn = Number(mm.row_no || 0);
+      if (rn > 0) {
+        mismatchByRow[rn] = mismatchByRow[rn] || [];
+        mismatchByRow[rn].push(mm);
+      }
     }
     const knownAccounts = gm.knownAccounts || d.known_accounts || [];
     const unknownAccounts = gm.unknownAccounts || [];
+    const ignoredAccounts = gm.ignoredAccounts || d.ignored_accounts || [];
     const familyAccounts = d.family_accounts || state.accounts || [];
     const familyMembers = d.family_members || [];
     const memberPensionOnly = Boolean(d.member_pension_only_mode);
     const selfId = Number(d.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
+
+    const bpDraft = gm.blueprintDraft || {
+      template_name: gm.aiSourceName || '',
+      source_name: gm.aiSourceName || '',
+      target_domain: domain,
+      extraction_rules_text: '',
+      ignore_rules_text: '',
+    };
+    const bpSource = d.blueprint_source || 'NEW_PROPOSED';
+    const isMatchedTpl = bpSource === 'MATCHED_PROFILE' || bpSource === 'AI_MATCHED_PROFILE';
+    const isRefinedTpl = bpSource === 'REFINED';
+    const tplName = d.matched_profile_name || bpDraft.template_name || gm.aiSourceName || 'Dokumentmall';
+    const canRefine = Boolean(d.can_refine !== false && (!readOnly));
+    const canSaveBp = Boolean(d.can_save_blueprint);
+    const panelOpen = gm.templatePanelOpen !== undefined
+      ? Boolean(gm.templatePanelOpen)
+      : (!isMatchedTpl || bc.status === 'MISMATCH' || (gm.parseStats?.invalid_count || 0) > 0);
+
+    const catLabels = { PUBLIC: 'Allmän', OCCUPATIONAL: 'Tjänstepension', PRIVATE: 'Privat' };
+    const catClasses = {
+      PUBLIC: 'border-blue-200 bg-blue-50 text-blue-800',
+      OCCUPATIONAL: 'border-teal-200 bg-teal-50 text-teal-800',
+      PRIVATE: 'border-amber-200 bg-amber-50 text-amber-800',
+    };
+    const subLabels = {
+      INCOME_PENSION: 'Inkomstpension',
+      PREMIUM_PENSION: 'Premiepension',
+      DEFINED_BENEFIT: 'Förmånsbestämd',
+      TRADITIONAL: 'Traditionell',
+      FUND: 'Fond',
+      DEPOT: 'Depå',
+    };
+
+    const bannerCls = isMatchedTpl
+      ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+      : isRefinedTpl
+        ? 'border-teal-200 bg-teal-50 text-teal-900'
+        : 'border-indigo-200 bg-indigo-50 text-indigo-950';
+    const bannerBadge = isMatchedTpl
+      ? `✓ Verifierad mall: ${esc(tplName)}${d.matched_profile_is_global ? ' (Global)' : ''}`
+      : isRefinedTpl
+        ? `✦ Förfinad mall: ${esc(tplName)}`
+        : '✦ Nytt dokumentformat — mall föreslagen';
+    const bannerSub = isMatchedTpl
+      ? `Använde snabb extraktion (${esc(d.ai_workflow_used || 'extract_document_rows')}) · Kontrollera resultatet innan import.`
+      : isRefinedTpl
+        ? 'Mallen uppdaterades enligt din återkoppling och testades på nytt med deterministisk bcmath-kontroll.'
+        : 'Granska eller justera mallens regler nedan. När resultatet stämmer sparas mallen helt utan personuppgifter eller kontonummer.';
 
     return `
       <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
@@ -575,30 +712,35 @@ window.MinEkonomiImport = (() => {
             <div>
               <div class="flex flex-wrap items-center gap-2">
                 <h3 class="text-base font-semibold text-slate-900">Granska AI-extraherat dokument</h3>
-                <span class="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 tabular-nums">
-                  AI-konfidens ${d.confidence_pct ?? 0} %
-                </span>
+                ${d.confidence_pct ? `<span class="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 tabular-nums">AI-konfidens ${d.confidence_pct} %</span>` : ''}
                 ${renderBalanceCheckBadge(bc)}
               </div>
               <p class="mt-1 text-xs text-slate-500">
-                Fil: <strong>${esc(d.filename)}</strong> (${esc(d.file_kind)} · Spår 2) · Originalfilen har redan raderats från servern och staging-sessionen lagras krypterat i max 24 h.
+                Fil: <strong>${esc(d.filename)}</strong> (${esc(d.file_kind)} · Spår 2) · Originalfilen har redan raderats från servern; krypterad staging rensas automatiskt vid import/avbryt (max 24 h).
               </p>
             </div>
             <button type="button" id="ugate-close-x" class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
           </div>
 
-          ${bc.status === 'MISMATCH' ? `
-            <div class="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
-              <strong>Saldoavvikelse (bcmath):</strong> ${esc(bc.message || 'Kontrollera belopp och saldo i tabellen nedan.')}
+          <!-- Mallbanner -->
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs ${bannerCls}">
+            <div>
+              <div class="font-semibold">${bannerBadge}</div>
+              <div class="mt-0.5 text-[11px] opacity-90">${bannerSub}</div>
             </div>
-          ` : ''}
+            <button type="button" id="ai-tpl-toggle-btn" class="shrink-0 rounded-md border border-current/20 bg-white/80 px-2.5 py-1 text-[11px] font-semibold hover:bg-white">
+              ${panelOpen ? 'Dölj mallregler' : 'Visa / justera mall'}
+            </button>
+          </div>
 
-          ${(d.gate_reasons || []).length > 0 ? `
-            <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700 space-y-1">
-              <div class="font-semibold text-slate-800">Granskningspunkter före import:</div>
-              <ul class="list-disc pl-4 space-y-0.5">
-                ${(d.gate_reasons || []).map((r) => `<li>${esc(r)}</li>`).join('')}
-              </ul>
+          ${bc.status === 'MISMATCH' ? `
+            <div class="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 space-y-1">
+              <div><strong>${isPension ? 'Kontrollsummeavvikelse (bcmath):' : 'Saldoavvikelse (bcmath):'}</strong> ${esc(bc.message || 'Kontrollera värdena nedan eller justera mallen.')}</div>
+              ${(bc.mismatches || []).length > 1 ? `
+                <ul class="list-disc pl-4 space-y-0.5 text-[11px]">
+                  ${bc.mismatches.map((mm) => `<li>${esc(mm.message || `Rad ${mm.row_no}: diff ${mm.diff}`)}</li>`).join('')}
+                </ul>
+              ` : ''}
             </div>
           ` : ''}
 
@@ -608,9 +750,10 @@ window.MinEkonomiImport = (() => {
             </div>
           ` : ''}
 
+          <!-- Stegindikator -->
           <div class="flex items-center gap-2">
             <button type="button" data-ugate-step="A" class="rounded-lg px-3 py-1.5 text-xs font-semibold ${isStepA ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700'}">
-              Steg A: Granska &amp; redigera rader (${rows.length})
+              ${isPension ? `Steg A: Granska pensionskonton (${pensionAccounts.length})` : `Steg A: Granska &amp; redigera rader (${rows.length})`}
             </button>
             <button type="button" data-ugate-step="B" class="rounded-lg px-3 py-1.5 text-xs font-semibold ${!isStepA ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700'}">
               Steg B: Konton &amp; källa ${unknownAccounts.length > 0 ? `(${unknownAccounts.length} nya)` : (knownAccounts.length > 0 ? '(matchat)' : '')}
@@ -618,136 +761,330 @@ window.MinEkonomiImport = (() => {
           </div>
 
           ${isStepA ? `
-            <div class="space-y-3">
-              <div class="grid grid-cols-12 gap-3 items-end">
-                <div class="col-span-5">
-                  <label class="block text-[11px] font-medium text-slate-600">Källa / Institut</label>
-                  <input type="text" id="ai-doc-source-name" value="${esc(gm.aiSourceName || '')}" ${readOnly ? 'disabled' : ''}
-                    class="mt-1 w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm">
-                </div>
-                <div class="col-span-4">
-                  <label class="block text-[11px] font-medium text-slate-600">Måldomän</label>
-                  <select id="ai-doc-target-domain" ${readOnly ? 'disabled' : ''} class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
-                    <option value="BANK_TRANSACTIONS" ${domain === 'BANK_TRANSACTIONS' ? 'selected' : ''}>Banktransaktioner</option>
-                    <option value="INVESTMENT_TRANSACTIONS" ${domain === 'INVESTMENT_TRANSACTIONS' ? 'selected' : ''}>Investeringstransaktioner</option>
-                    <option value="INVESTMENT_POSITIONS" ${domain === 'INVESTMENT_POSITIONS' ? 'selected' : ''}>Investeringspositioner</option>
-                    <option value="ACCOUNT_BALANCES" ${domain === 'ACCOUNT_BALANCES' ? 'selected' : ''}>Kontosaldon</option>
-                  </select>
-                </div>
-                <div class="col-span-3 flex items-center justify-end gap-2">
-                  ${domain === 'ACCOUNT_BALANCES' || domain === 'INVESTMENT_POSITIONS' ? `
-                    <div class="w-full">
-                      <label class="block text-[11px] font-medium text-slate-600">Snapshot-datum</label>
-                      <input type="date" id="ai-doc-snapshot-date" value="${esc(gm.snapshotDate || '')}" ${readOnly ? 'disabled' : ''}
-                        class="mt-1 w-full rounded-lg border border-slate-300 px-2 py-1.5 text-xs tabular-nums">
+            <div class="space-y-4">
+              <!-- Importmall & mappningsregler (kollapsbar) -->
+              ${panelOpen ? `
+                <div class="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-3">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-700">Importmall &amp; mappningsregler (0 PII)</h4>
+                    <span class="text-[11px] text-slate-500">Kontonummer, personnummer och kundbelopp tvättas alltid bort automatiskt.</span>
+                  </div>
+                  <div class="grid grid-cols-12 gap-3">
+                    <div class="col-span-5">
+                      <label class="block text-[11px] font-medium text-slate-600">Mallnamn</label>
+                      <input type="text" id="ai-tpl-name" value="${esc(bpDraft.template_name || '')}" ${readOnly ? 'disabled' : ''}
+                        placeholder="T.ex. minPension — Tjänstepension"
+                        class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                    </div>
+                    <div class="col-span-3">
+                      <label class="block text-[11px] font-medium text-slate-600">Källa</label>
+                      <input type="text" id="ai-doc-source-name" value="${esc(gm.aiSourceName || '')}" ${readOnly ? 'disabled' : ''}
+                        placeholder="T.ex. minPension, SBAB"
+                        class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                    </div>
+                    <div class="col-span-4">
+                      <label class="block text-[11px] font-medium text-slate-600">Måldomän</label>
+                      <select id="ai-doc-target-domain" ${readOnly ? 'disabled' : ''} class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                        <option value="BANK_TRANSACTIONS" ${domain === 'BANK_TRANSACTIONS' ? 'selected' : ''}>Banktransaktioner</option>
+                        <option value="INVESTMENT_TRANSACTIONS" ${domain === 'INVESTMENT_TRANSACTIONS' ? 'selected' : ''}>Investeringstransaktioner</option>
+                        <option value="INVESTMENT_POSITIONS" ${domain === 'INVESTMENT_POSITIONS' ? 'selected' : ''}>Investeringspositioner</option>
+                        <option value="ACCOUNT_BALANCES" ${domain === 'ACCOUNT_BALANCES' ? 'selected' : ''}>Kontosaldon</option>
+                        <option value="PENSION_SNAPSHOT" ${domain === 'PENSION_SNAPSHOT' ? 'selected' : ''}>Pensionsöversikt (PENSION_SNAPSHOT)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="grid grid-cols-2 gap-3">
+                    <div>
+                      <label class="block text-[11px] font-medium text-slate-600">Extraktionsregler (1 regel per rad)</label>
+                      <textarea id="ai-tpl-extraction-rules" rows="3" ${readOnly ? 'disabled' : ''}
+                        placeholder="T.ex. Använd 'Intjänat kapital' som belopp..."
+                        class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs leading-relaxed">${esc(bpDraft.extraction_rules_text || '')}</textarea>
+                    </div>
+                    <div>
+                      <label class="block text-[11px] font-medium text-slate-600">Ignorera-regler (1 regel per rad)</label>
+                      <textarea id="ai-tpl-ignore-rules" rows="3" ${readOnly ? 'disabled' : ''}
+                        placeholder="T.ex. Ignorera sidfötter och 'Övriga innehav'..."
+                        class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs leading-relaxed">${esc(bpDraft.ignore_rules_text || '')}</textarea>
+                    </div>
+                  </div>
+                  ${canRefine ? `
+                    <div class="rounded-lg border border-teal-200 bg-teal-50/50 p-3 space-y-2">
+                      <label class="block text-[11px] font-semibold text-teal-900">Justera mallen (beskriv på svenska vad som blev fel)</label>
+                      <div class="flex gap-2">
+                        <input type="text" id="ai-tpl-feedback" value="${esc(gm.userFeedback || '')}" ${gm.refiningTemplate ? 'disabled' : ''}
+                          placeholder="T.ex. Använd 'Intjänat kapital' som belopp, inte 'Summa inbetald pension'. Hämta bolagsnamnet från rubriken ovanför försäkringen."
+                          class="flex-1 rounded-lg border border-teal-300 bg-white px-3 py-1.5 text-xs focus:border-teal-600 focus:outline-none">
+                        <button type="button" id="ai-tpl-refine-btn" ${gm.refiningTemplate ? 'disabled' : ''}
+                          class="shrink-0 inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+                          ${gm.refiningTemplate ? 'Förfinar mall…' : '↻ Uppdatera mall &amp; testa igen'}
+                        </button>
+                      </div>
                     </div>
                   ` : ''}
+                  ${canSaveBp ? `
+                    <label class="flex items-start gap-2 text-xs text-slate-800 cursor-pointer pt-0.5">
+                      <input type="checkbox" id="ai-tpl-save-cb" ${gm.saveBlueprint ? 'checked' : ''} class="mt-0.5 rounded border-slate-300 text-teal-700">
+                      <span>
+                        <strong>Spara/uppdatera som verifierad dokumentmall för framtida importer</strong>
+                        <span class="block text-[11px] text-slate-500">Inga kontonummer, personnummer eller faktiska kundbelopp lagras i mallen.</span>
+                      </span>
+                    </label>
+                  ` : ''}
                 </div>
-              </div>
-
-              <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
-                <label class="flex items-center gap-2 font-medium text-slate-700">
-                  <input type="checkbox" id="ai-doc-invert-sign" ${gm.aiInvertSign ? 'checked' : ''} ${readOnly ? 'disabled' : ''} class="rounded border-slate-300 text-teal-700">
-                  Invertera belopp (+/−) vid saldokontroll &amp; import
-                </label>
-                <div class="flex items-center gap-2">
-                  <span class="text-[11px] tabular-nums text-slate-500">
-                    ${gm.previewLoading ? 'Kontrollerar…' : `${gm.parseStats?.valid_count ?? 0}/${gm.parseStats?.total_data_rows ?? rows.length} giltiga`}
-                  </span>
-                  <button type="button" id="ai-doc-recheck-btn" ${readOnly || gm.previewLoading ? 'disabled' : ''}
-                    class="rounded-lg border border-teal-700 bg-white px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-50 disabled:opacity-40">
-                    Räkna om &amp; kontrollera saldo
-                  </button>
+              ` : `
+                <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div class="text-slate-600">
+                    Källa: <strong>${esc(gm.aiSourceName || '')}</strong> · Domän: <strong>${esc(domain)}</strong>
+                  </div>
+                  ${canSaveBp ? `
+                    <label class="flex items-center gap-1.5 text-[11px] text-slate-600 cursor-pointer">
+                      <input type="checkbox" id="ai-tpl-save-cb" ${gm.saveBlueprint ? 'checked' : ''} class="rounded border-slate-300 text-teal-700">
+                      Spara/uppdatera verifierad mall
+                    </label>
+                  ` : ''}
                 </div>
-              </div>
+              `}
 
-              <div class="overflow-x-auto max-h-[45vh] overflow-y-auto rounded-lg border border-slate-200">
-                <table class="min-w-full divide-y divide-slate-200 text-xs">
-                  <thead class="bg-slate-50 text-slate-500 sticky top-0 z-10">
-                    <tr>
-                      <th class="px-2 py-2 text-left w-10">#</th>
-                      <th class="px-2 py-2 text-left w-32">Datum</th>
-                      ${domain === 'INVESTMENT_TRANSACTIONS' ? '<th class="px-2 py-2 text-left w-28">Typ</th>' : ''}
-                      <th class="px-2 py-2 text-left">${domain === 'ACCOUNT_BALANCES' ? 'Konto / Notering' : (domain === 'BANK_TRANSACTIONS' ? 'Beskrivning' : 'Värdepapper')}</th>
-                      ${domain === 'INVESTMENT_TRANSACTIONS' || domain === 'INVESTMENT_POSITIONS' ? '<th class="px-2 py-2 text-right w-24">Antal</th>' : ''}
-                      <th class="px-2 py-2 text-right w-28">${domain === 'ACCOUNT_BALANCES' ? 'Saldo (SEK)' : (domain === 'INVESTMENT_POSITIONS' ? 'Markn.värde' : 'Belopp')}</th>
-                      ${domain === 'BANK_TRANSACTIONS' ? '<th class="px-2 py-2 text-right w-28">Saldo</th>' : ''}
-                      ${domain === 'INVESTMENT_POSITIONS' ? '<th class="px-2 py-2 text-right w-24">GAV</th>' : ''}
-                      ${!readOnly ? '<th class="px-2 py-2 w-10"></th>' : ''}
-                    </tr>
-                  </thead>
-                  <tbody class="divide-y divide-slate-100">
-                    ${rows.length === 0 ? '<tr><td colspan="7" class="px-3 py-6 text-center text-slate-400">Inga rader extraherade. Klicka "+ Lägg till rad" för att lägga in manuellt.</td></tr>' : rows.map((r, idx) => {
-                      const rowNo = Number(r.row_no || (idx + 1));
-                      const mm = mismatchByRow[rowNo] || null;
-                      const errs = Array.isArray(r.validation_errors) ? r.validation_errors : [];
-                      const hasIssue = Boolean(mm) || errs.length > 0;
-                      const rowCls = mm ? 'bg-amber-50/90' : (errs.length > 0 ? 'bg-rose-50/80' : 'bg-white');
-                      const amtValue = domain === 'ACCOUNT_BALANCES' ? (r.balance ?? r.amount ?? '') : (r.amount ?? '');
-                      return `
-                        <tr class="${rowCls}">
-                          <td class="px-2 py-1.5 tabular-nums text-slate-500">${rowNo}</td>
-                          <td class="px-1.5 py-1">
-                            <input type="text" data-ai-row="${idx}" data-ai-field="date" value="${esc(r.date || '')}" placeholder="YYYY-MM-DD" ${readOnly ? 'disabled' : ''}
-                              class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-xs tabular-nums focus:border-teal-600 focus:outline-none">
-                          </td>
-                          ${domain === 'INVESTMENT_TRANSACTIONS' ? `
+              ${isPension ? `
+                <!-- PENSION_SNAPSHOT: Redigerbar pensionsöversikt med expanderbara fondrader -->
+                <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div class="flex items-center gap-3">
+                    <label class="flex items-center gap-1.5 text-slate-600">
+                      <span>Dokumentsumma (SEK):</span>
+                      <input type="text" id="ai-pension-doc-total" value="${esc(gm.documentTotalSek ?? '')}" placeholder="Valfri kontrollsumma" ${readOnly ? 'disabled' : ''}
+                        class="w-32 rounded border border-slate-300 px-2 py-1 text-right text-xs tabular-nums">
+                    </label>
+                    <span class="text-slate-500 tabular-nums">
+                      Summerat: <strong class="text-slate-900">${formatKr(bc.accounts_sum_sek || 0, 2)}</strong>
+                    </span>
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <button type="button" id="ai-doc-recheck-btn" ${readOnly || gm.previewLoading ? 'disabled' : ''}
+                      class="rounded-lg border border-teal-700 bg-white px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-50 disabled:opacity-40">
+                      ${gm.previewLoading ? 'Kontrollerar…' : 'Räkna om kontrollsummor'}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="space-y-2.5 max-h-[45vh] overflow-y-auto pr-1">
+                  ${pensionAccounts.length === 0 ? `
+                    <div class="rounded-lg border border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500">
+                      Inga pensionskonton hittades i dokumentet. Beskriv ovan vad AI ska leta efter och klicka <strong>Uppdatera mall &amp; testa igen</strong>.
+                    </div>
+                  ` : pensionAccounts.map((a, idx) => {
+                    const rowNo = Number(a.row_no || (idx + 1));
+                    const issues = mismatchByRow[rowNo] || [];
+                    const errs = Array.isArray(a.validation_errors) ? a.validation_errors : [];
+                    const hasIssue = issues.length > 0 || errs.length > 0;
+                    const funds = Array.isArray(a.funds) ? a.funds : [];
+                    const fundSum = funds.reduce((s, f) => s + (Number.parseFloat(String(f.value_sek || '0')) || 0), 0);
+                    return `
+                      <div class="rounded-lg border ${hasIssue ? 'border-amber-300 bg-amber-50/40' : 'border-slate-200 bg-white'} p-3.5 space-y-2 text-xs">
+                        <div class="grid grid-cols-12 gap-2 items-end">
+                          <div class="col-span-3">
+                            <label class="block text-[10px] font-medium text-slate-500">Pensionsbolag</label>
+                            <input type="text" data-ai-pacc="${idx}" data-ai-pfield="institution" value="${esc(a.institution || '')}" ${readOnly ? 'disabled' : ''}
+                              class="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs font-semibold">
+                          </div>
+                          <div class="col-span-3">
+                            <label class="block text-[10px] font-medium text-slate-500">Produktnamn</label>
+                            <input type="text" data-ai-pacc="${idx}" data-ai-pfield="product_name" value="${esc(a.product_name || '')}" ${readOnly ? 'disabled' : ''}
+                              class="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs">
+                          </div>
+                          <div class="col-span-2">
+                            <label class="block text-[10px] font-medium text-slate-500">Kategori</label>
+                            <select data-ai-pacc="${idx}" data-ai-pfield="pension_category" ${readOnly ? 'disabled' : ''} class="mt-0.5 w-full rounded border border-slate-300 bg-white px-1.5 py-1 text-xs">
+                              <option value="PUBLIC" ${a.pension_category === 'PUBLIC' ? 'selected' : ''}>Allmän</option>
+                              <option value="OCCUPATIONAL" ${a.pension_category === 'OCCUPATIONAL' ? 'selected' : ''}>Tjänstepension</option>
+                              <option value="PRIVATE" ${a.pension_category === 'PRIVATE' ? 'selected' : ''}>Privat</option>
+                            </select>
+                          </div>
+                          <div class="col-span-2">
+                            <label class="block text-[10px] font-medium text-slate-500">Värdedatum</label>
+                            <input type="text" data-ai-pacc="${idx}" data-ai-pfield="value_date" value="${esc(a.value_date || '')}" placeholder="YYYY-MM-DD" ${readOnly ? 'disabled' : ''}
+                              class="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums">
+                          </div>
+                          <div class="col-span-2 flex items-end gap-1">
+                            <div class="flex-1">
+                              <label class="block text-[10px] font-medium text-slate-500 text-right">Kapital (kr)</label>
+                              <input type="text" data-ai-pacc="${idx}" data-ai-pfield="capital_sek" value="${esc(a.capital_sek ?? '')}" ${readOnly ? 'disabled' : ''}
+                                class="mt-0.5 w-full rounded border border-slate-300 bg-white px-2 py-1 text-right text-xs font-semibold tabular-nums">
+                            </div>
+                            ${!readOnly ? `<button type="button" data-ai-del-pacc="${idx}" title="Ta bort konto" class="rounded px-1.5 py-1 text-rose-600 hover:bg-rose-100">✕</button>` : ''}
+                          </div>
+                        </div>
+
+                        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 pt-0.5">
+                          <div class="flex flex-wrap items-center gap-2">
+                            <span class="inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${catClasses[a.pension_category] || catClasses.OCCUPATIONAL}">${esc(catLabels[a.pension_category] || a.pension_category)}</span>
+                            <span class="text-slate-500">${esc(subLabels[a.pension_subtype] || a.pension_subtype)}</span>
+                            <span class="tabular-nums text-slate-500">Nr: ${esc(a.policy_masked || a.account_identifier_masked || '—')}</span>
+                          </div>
+                          <div class="flex flex-wrap items-center gap-3 tabular-nums">
+                            <span>Uttagsstart: <strong>${esc(a.agreed_payout_start_month || '—')}</strong></span>
+                            <span>Längd: <strong>${a.agreed_payout_duration_type === 'FIXED_YEARS' && a.agreed_payout_duration_years ? `${a.agreed_payout_duration_years} år` : 'Livet ut'}</strong></span>
+                            ${a.earned_monthly_pension_sek ? `<span class="font-semibold text-teal-700">${formatKr(a.earned_monthly_pension_sek, 0)}/mån</span>` : ''}
+                          </div>
+                        </div>
+
+                        ${hasIssue ? `
+                          <div class="rounded border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950">
+                            ${[...errs, ...issues.map((im) => im.message || '')].filter(Boolean).map((m) => `<div>⚠ ${esc(m)}</div>`).join('')}
+                          </div>
+                        ` : ''}
+
+                        ${funds.length > 0 ? `
+                          <details class="rounded border border-slate-200 bg-slate-50/70">
+                            <summary class="cursor-pointer select-none px-2.5 py-1.5 text-[11px] font-medium text-slate-700 flex items-center justify-between">
+                              <span>Fonder (${funds.length} st)</span>
+                              <span class="tabular-nums text-slate-600">Summa: ${formatKr(fundSum, 2)}</span>
+                            </summary>
+                            <div class="border-t border-slate-200 overflow-x-auto">
+                              <table class="min-w-full divide-y divide-slate-200 text-[11px]">
+                                <thead class="bg-slate-100/70 text-slate-500">
+                                  <tr>
+                                    <th class="px-2.5 py-1 text-left">Fond</th>
+                                    <th class="px-2 py-1 text-left">ISIN</th>
+                                    <th class="px-2 py-1 text-right">Andelar</th>
+                                    <th class="px-2 py-1 text-right">Kurs</th>
+                                    <th class="px-2.5 py-1 text-right">Värde (kr)</th>
+                                    <th class="px-2 py-1 text-left">Datum</th>
+                                  </tr>
+                                </thead>
+                                <tbody class="divide-y divide-slate-100 bg-white">
+                                  ${funds.map((f) => `
+                                    <tr>
+                                      <td class="px-2.5 py-1 text-slate-800">${esc(f.fund_name)}</td>
+                                      <td class="px-2 py-1 tabular-nums text-slate-500">${esc(f.isin || '—')}</td>
+                                      <td class="px-2 py-1 text-right tabular-nums text-slate-700">${esc(f.units ?? '—')}</td>
+                                      <td class="px-2 py-1 text-right tabular-nums text-slate-700">${esc(f.nav_price ?? '—')}</td>
+                                      <td class="px-2.5 py-1 text-right font-medium tabular-nums text-slate-900">${formatKr(f.value_sek || 0, 2)}</td>
+                                      <td class="px-2 py-1 tabular-nums text-slate-500">${esc(f.value_date || '—')}</td>
+                                    </tr>
+                                  `).join('')}
+                                </tbody>
+                              </table>
+                            </div>
+                          </details>
+                        ` : ''}
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              ` : `
+                <!-- Övriga 4 domäner: Redigerbar radtabell + rullande bcmath-saldokontroll -->
+                <div class="flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div class="flex flex-wrap items-center gap-4">
+                    <label class="flex items-center gap-2 font-medium text-slate-700">
+                      <input type="checkbox" id="ai-doc-invert-sign" ${gm.aiInvertSign ? 'checked' : ''} ${readOnly ? 'disabled' : ''} class="rounded border-slate-300 text-teal-700">
+                      Invertera belopp (+/−) vid saldokontroll &amp; import
+                    </label>
+                    ${domain === 'ACCOUNT_BALANCES' || domain === 'INVESTMENT_POSITIONS' ? `
+                      <label class="flex items-center gap-1.5 text-slate-600">
+                        <span>Snapshot-datum:</span>
+                        <input type="date" id="ai-doc-snapshot-date" value="${esc(gm.snapshotDate || '')}" ${readOnly ? 'disabled' : ''}
+                          class="rounded border border-slate-300 px-2 py-1 text-xs tabular-nums">
+                      </label>
+                    ` : ''}
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <span class="text-[11px] tabular-nums text-slate-500">
+                      ${gm.previewLoading ? 'Kontrollerar…' : `${gm.parseStats?.valid_count ?? 0}/${gm.parseStats?.total_data_rows ?? rows.length} giltiga`}
+                    </span>
+                    <button type="button" id="ai-doc-recheck-btn" ${readOnly || gm.previewLoading ? 'disabled' : ''}
+                      class="rounded-lg border border-teal-700 bg-white px-3 py-1.5 text-xs font-semibold text-teal-800 hover:bg-teal-50 disabled:opacity-40">
+                      Räkna om &amp; kontrollera saldo
+                    </button>
+                  </div>
+                </div>
+
+                <div class="overflow-x-auto max-h-[42vh] overflow-y-auto rounded-lg border border-slate-200">
+                  <table class="min-w-full divide-y divide-slate-200 text-xs">
+                    <thead class="bg-slate-50 text-slate-500 sticky top-0 z-10">
+                      <tr>
+                        <th class="px-2 py-2 text-left w-10">#</th>
+                        <th class="px-2 py-2 text-left w-32">Datum</th>
+                        ${domain === 'INVESTMENT_TRANSACTIONS' ? '<th class="px-2 py-2 text-left w-28">Typ</th>' : ''}
+                        <th class="px-2 py-2 text-left">${domain === 'ACCOUNT_BALANCES' ? 'Konto / Notering' : (domain === 'BANK_TRANSACTIONS' ? 'Beskrivning' : 'Värdepapper')}</th>
+                        ${domain === 'INVESTMENT_TRANSACTIONS' || domain === 'INVESTMENT_POSITIONS' ? '<th class="px-2 py-2 text-right w-24">Antal</th>' : ''}
+                        <th class="px-2 py-2 text-right w-28">${domain === 'ACCOUNT_BALANCES' ? 'Saldo (SEK)' : (domain === 'INVESTMENT_POSITIONS' ? 'Markn.värde' : 'Belopp')}</th>
+                        ${domain === 'BANK_TRANSACTIONS' ? '<th class="px-2 py-2 text-right w-28">Saldo</th>' : ''}
+                        ${domain === 'INVESTMENT_POSITIONS' ? '<th class="px-2 py-2 text-right w-24">GAV</th>' : ''}
+                        ${!readOnly ? '<th class="px-2 py-2 w-10"></th>' : ''}
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                      ${rows.length === 0 ? '<tr><td colspan="7" class="px-3 py-6 text-center text-slate-400">Inga rader extraherade. Klicka "+ Lägg till rad" eller förfina mallen ovan.</td></tr>' : rows.map((r, idx) => {
+                        const rowNo = Number(r.row_no || (idx + 1));
+                        const mm = (mismatchByRow[rowNo] || [])[0] || null;
+                        const errs = Array.isArray(r.validation_errors) ? r.validation_errors : [];
+                        const hasIssue = Boolean(mm) || errs.length > 0;
+                        const rowCls = mm ? 'bg-amber-50/90' : (errs.length > 0 ? 'bg-rose-50/80' : 'bg-white');
+                        const amtValue = domain === 'ACCOUNT_BALANCES' ? (r.balance ?? r.amount ?? '') : (r.amount ?? '');
+                        return `
+                          <tr class="${rowCls}">
+                            <td class="px-2 py-1.5 tabular-nums text-slate-500">${rowNo}</td>
                             <td class="px-1.5 py-1">
-                              <input type="text" data-ai-row="${idx}" data-ai-field="broker_type_raw" value="${esc(r.broker_type_raw || r.canonical_behavior_code || '')}" ${readOnly ? 'disabled' : ''}
-                                class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-xs focus:border-teal-600 focus:outline-none">
+                              <input type="text" data-ai-row="${idx}" data-ai-field="date" value="${esc(r.date || '')}" placeholder="YYYY-MM-DD" ${readOnly ? 'disabled' : ''}
+                                class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-xs tabular-nums focus:border-teal-600 focus:outline-none">
                             </td>
-                          ` : ''}
-                          <td class="px-1.5 py-1">
-                            <input type="text" data-ai-row="${idx}" data-ai-field="${domain === 'INVESTMENT_TRANSACTIONS' || domain === 'INVESTMENT_POSITIONS' ? 'instrument_name' : 'description'}" value="${esc(domain === 'INVESTMENT_TRANSACTIONS' || domain === 'INVESTMENT_POSITIONS' ? (r.instrument_name || r.description || '') : (r.description || ''))}" ${readOnly ? 'disabled' : ''}
-                              class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-xs focus:border-teal-600 focus:outline-none">
-                            ${hasIssue ? `
-                              <div class="mt-0.5 text-[10px] font-medium ${mm ? 'text-amber-800' : 'text-rose-700'}">
-                                ${mm ? `Förväntat saldo: ${esc(formatKr(mm.expected_balance, 2))} (avläst: ${esc(formatKr(mm.actual_balance, 2))}, diff ${esc(formatKr(mm.diff, 2))})` : esc(errs.join(' '))}
-                              </div>
+                            ${domain === 'INVESTMENT_TRANSACTIONS' ? `
+                              <td class="px-1.5 py-1">
+                                <input type="text" data-ai-row="${idx}" data-ai-field="broker_type_raw" value="${esc(r.broker_type_raw || r.canonical_behavior_code || '')}" ${readOnly ? 'disabled' : ''}
+                                  class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-xs focus:border-teal-600 focus:outline-none">
+                              </td>
                             ` : ''}
-                          </td>
-                          ${domain === 'INVESTMENT_TRANSACTIONS' || domain === 'INVESTMENT_POSITIONS' ? `
                             <td class="px-1.5 py-1">
-                              <input type="text" data-ai-row="${idx}" data-ai-field="quantity" value="${esc(r.quantity ?? '')}" ${readOnly ? 'disabled' : ''}
+                              <input type="text" data-ai-row="${idx}" data-ai-field="${domain === 'INVESTMENT_TRANSACTIONS' || domain === 'INVESTMENT_POSITIONS' ? 'instrument_name' : 'description'}" value="${esc(domain === 'INVESTMENT_TRANSACTIONS' || domain === 'INVESTMENT_POSITIONS' ? (r.instrument_name || r.description || '') : (r.description || ''))}" ${readOnly ? 'disabled' : ''}
+                                class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-xs focus:border-teal-600 focus:outline-none">
+                              ${hasIssue ? `
+                                <div class="mt-0.5 text-[10px] font-medium ${mm ? 'text-amber-800' : 'text-rose-700'}">
+                                  ${mm ? `Förväntat saldo: ${esc(formatKr(mm.expected_balance, 2))} (avläst: ${esc(formatKr(mm.actual_balance, 2))}, diff ${esc(formatKr(mm.diff, 2))})` : esc(errs.join(' '))}
+                                </div>
+                              ` : ''}
+                            </td>
+                            ${domain === 'INVESTMENT_TRANSACTIONS' || domain === 'INVESTMENT_POSITIONS' ? `
+                              <td class="px-1.5 py-1">
+                                <input type="text" data-ai-row="${idx}" data-ai-field="quantity" value="${esc(r.quantity ?? '')}" ${readOnly ? 'disabled' : ''}
+                                  class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-right text-xs tabular-nums focus:border-teal-600 focus:outline-none">
+                              </td>
+                            ` : ''}
+                            <td class="px-1.5 py-1">
+                              <input type="text" data-ai-row="${idx}" data-ai-field="${domain === 'ACCOUNT_BALANCES' ? 'balance' : 'amount'}" value="${esc(amtValue)}" ${readOnly ? 'disabled' : ''}
                                 class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-right text-xs tabular-nums focus:border-teal-600 focus:outline-none">
                             </td>
-                          ` : ''}
-                          <td class="px-1.5 py-1">
-                            <input type="text" data-ai-row="${idx}" data-ai-field="${domain === 'ACCOUNT_BALANCES' ? 'balance' : 'amount'}" value="${esc(amtValue)}" ${readOnly ? 'disabled' : ''}
-                              class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-right text-xs tabular-nums focus:border-teal-600 focus:outline-none">
-                          </td>
-                          ${domain === 'BANK_TRANSACTIONS' ? `
-                            <td class="px-1.5 py-1">
-                              <input type="text" data-ai-row="${idx}" data-ai-field="balance" value="${esc(r.balance ?? '')}" ${readOnly ? 'disabled' : ''}
-                                class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-right text-xs tabular-nums focus:border-teal-600 focus:outline-none">
-                            </td>
-                          ` : ''}
-                          ${domain === 'INVESTMENT_POSITIONS' ? `
-                            <td class="px-1.5 py-1">
-                              <input type="text" data-ai-row="${idx}" data-ai-field="avg_cost_sek" value="${esc(r.avg_cost_sek ?? '')}" ${readOnly ? 'disabled' : ''}
-                                class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-right text-xs tabular-nums focus:border-teal-600 focus:outline-none">
-                            </td>
-                          ` : ''}
-                          ${!readOnly ? `
-                            <td class="px-1.5 py-1 text-center">
-                              <button type="button" data-ai-del-row="${idx}" title="Ta bort rad" class="rounded px-1.5 py-0.5 text-rose-600 hover:bg-rose-100">✕</button>
-                            </td>
-                          ` : ''}
-                        </tr>
-                      `;
-                    }).join('')}
-                  </tbody>
-                </table>
-              </div>
-
-              ${!readOnly ? `
-                <div class="flex items-center justify-between">
-                  <button type="button" id="ai-doc-add-row-btn" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-                    + Lägg till rad
-                  </button>
-                  <span class="text-[11px] text-slate-400">Ingen formatprofil sparas för PDF/skärmdumpar (Spår 2).</span>
+                            ${domain === 'BANK_TRANSACTIONS' ? `
+                              <td class="px-1.5 py-1">
+                                <input type="text" data-ai-row="${idx}" data-ai-field="balance" value="${esc(r.balance ?? '')}" ${readOnly ? 'disabled' : ''}
+                                  class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-right text-xs tabular-nums focus:border-teal-600 focus:outline-none">
+                              </td>
+                            ` : ''}
+                            ${domain === 'INVESTMENT_POSITIONS' ? `
+                              <td class="px-1.5 py-1">
+                                <input type="text" data-ai-row="${idx}" data-ai-field="avg_cost_sek" value="${esc(r.avg_cost_sek ?? '')}" ${readOnly ? 'disabled' : ''}
+                                  class="w-full rounded border border-slate-200 bg-white px-2 py-1 text-right text-xs tabular-nums focus:border-teal-600 focus:outline-none">
+                              </td>
+                            ` : ''}
+                            ${!readOnly ? `
+                              <td class="px-1.5 py-1 text-center">
+                                <button type="button" data-ai-del-row="${idx}" title="Ta bort rad" class="rounded px-1.5 py-0.5 text-rose-600 hover:bg-rose-100">✕</button>
+                              </td>
+                            ` : ''}
+                          </tr>
+                        `;
+                      }).join('')}
+                    </tbody>
+                  </table>
                 </div>
-              ` : ''}
+
+                ${!readOnly ? `
+                  <div class="flex items-center justify-between">
+                    <button type="button" id="ai-doc-add-row-btn" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                      + Lägg till rad
+                    </button>
+                  </div>
+                ` : ''}
+              `}
             </div>
           ` : `
             <div class="space-y-3 max-h-[55vh] overflow-y-auto pr-1">
@@ -757,9 +1094,15 @@ window.MinEkonomiImport = (() => {
                   ${knownAccounts.map((ka) => `
                     <div class="flex items-center justify-between text-xs text-emerald-800">
                       <span><strong>${esc(ka.display_name)}</strong></span>
-                      <span class="tabular-nums">${ka.row_count} rad(er)</span>
+                      <span class="tabular-nums">${ka.row_count} post(er)</span>
                     </div>
                   `).join('')}
+                </div>
+              ` : ''}
+
+              ${ignoredAccounts.length > 0 ? `
+                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
+                  <strong>Ignorerade konton (${ignoredAccounts.length}):</strong> ${ignoredAccounts.map((ig) => esc(`${ig.institution || ''} ${ig.product_name || ig.label_masked}`.trim())).join(', ')}
                 </div>
               ` : ''}
 
@@ -771,40 +1114,56 @@ window.MinEkonomiImport = (() => {
                     ${familyAccounts.map((a) => `<option value="${a.id}" ${String(gm.defaultAccountId || '') === String(a.id) ? 'selected' : ''}>${esc(a.display_name)}${a.account_number_masked ? ` (${esc(a.account_number_masked)})` : ''} — ${esc(a.institution)}</option>`).join('')}
                   </select>
                 </div>
+              ` : unknownAccounts.length === 0 ? `
+                <div class="rounded-lg border border-slate-200 bg-white p-4 text-xs text-slate-600">
+                  Alla konton i dokumentet är redan kopplade eller ignorerade. Klicka på <strong>Bekräfta &amp; importera</strong> för att slutföra importen.
+                </div>
               ` : unknownAccounts.map((u) => {
-                const dec = gm.accountDecisions[u.bidx] || { action: 'CREATE_NEW', target_account_id: '', display_name: u.suggested_display_name || u.label_masked, account_category: u.suggested_account_category || d.suggested_account_category || 'LIQUID_BANK', institution: u.suggested_institution || gm.aiSourceName || '' };
+                const acctKey = u.account_key || u.bidx;
+                const dec = gm.accountDecisions[acctKey] || gm.accountDecisions[u.bidx] || { action: 'CREATE_NEW', target_account_id: '', account_key: u.account_key || '', bidx: u.bidx || '', label_masked: u.label_masked || '', display_name: u.suggested_display_name || u.label_masked, account_category: u.suggested_account_category || d.suggested_account_category || (isPension ? 'PENSION' : 'LIQUID_BANK'), institution: u.suggested_institution || gm.aiSourceName || '', owner_user_id: selfId };
+                const pm = u.pension_meta || null;
                 return `
                   <div class="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2.5">
-                    <div class="flex items-center justify-between text-xs">
-                      <span class="font-semibold text-slate-900">Nytt konto: <span class="tabular-nums">${esc(u.label_masked)}</span></span>
-                      <span class="text-slate-500 tabular-nums">${u.row_count} rad(er)</span>
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span class="font-semibold text-slate-900">
+                        ${isPension ? esc(u.suggested_display_name || u.label_masked) : `Nytt konto: <span class="tabular-nums">${esc(u.label_masked)}</span>`}
+                        ${isPension ? `<span class="ml-1 font-normal tabular-nums text-slate-500">(${esc(u.label_masked)})</span>` : ''}
+                      </span>
+                      <div class="flex items-center gap-2">
+                        ${u.suggested_action === 'LINK_EXISTING' && u.suggested_target_account_id ? `
+                          <span class="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800" title="${esc(u.suggested_match_reason || '')}">
+                            ${esc(u.suggested_match_reason || `Förslag: ${u.suggested_match_label || ''}`)}
+                          </span>
+                        ` : ''}
+                        <span class="text-slate-500 tabular-nums">${pm && pm.capital_sek ? `${formatKr(pm.capital_sek, 0)}${pm.funds_count > 0 ? ` · ${pm.funds_count} fonder` : ''}` : `${u.row_count} rad(er)`}</span>
+                      </div>
                     </div>
                     <div class="grid grid-cols-3 gap-2 text-xs">
                       <label class="flex items-center gap-1.5 rounded border p-2 cursor-pointer ${dec.action === 'LINK_EXISTING' ? 'border-teal-600 bg-teal-50/50' : 'border-slate-200 bg-white'}">
-                        <input type="radio" name="ug_act_${esc(u.bidx)}" data-ug-act="${esc(u.bidx)}" value="LINK_EXISTING" ${dec.action === 'LINK_EXISTING' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
+                        <input type="radio" name="ug_act_${esc(acctKey)}" data-ug-act="${esc(acctKey)}" value="LINK_EXISTING" ${dec.action === 'LINK_EXISTING' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
                         Koppla till befintligt
                       </label>
                       <label class="flex items-center gap-1.5 rounded border p-2 cursor-pointer ${dec.action === 'CREATE_NEW' ? 'border-teal-600 bg-teal-50/50' : 'border-slate-200 bg-white'}">
-                        <input type="radio" name="ug_act_${esc(u.bidx)}" data-ug-act="${esc(u.bidx)}" value="CREATE_NEW" ${dec.action === 'CREATE_NEW' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
+                        <input type="radio" name="ug_act_${esc(acctKey)}" data-ug-act="${esc(acctKey)}" value="CREATE_NEW" ${dec.action === 'CREATE_NEW' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
                         Skapa nytt konto
                       </label>
                       <label class="flex items-center gap-1.5 rounded border p-2 cursor-pointer ${dec.action === 'IGNORE_PERMANENT' ? 'border-rose-500 bg-rose-50/50' : 'border-slate-200 bg-white'}">
-                        <input type="radio" name="ug_act_${esc(u.bidx)}" data-ug-act="${esc(u.bidx)}" value="IGNORE_PERMANENT" ${dec.action === 'IGNORE_PERMANENT' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
+                        <input type="radio" name="ug_act_${esc(acctKey)}" data-ug-act="${esc(acctKey)}" value="IGNORE_PERMANENT" ${dec.action === 'IGNORE_PERMANENT' ? 'checked' : ''} ${readOnly ? 'disabled' : ''}>
                         Ignorera permanent
                       </label>
                     </div>
                     ${dec.action === 'LINK_EXISTING' ? `
-                      <select data-ug-target="${esc(u.bidx)}" ${readOnly ? 'disabled' : ''} class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                      <select data-ug-target="${esc(acctKey)}" ${readOnly ? 'disabled' : ''} class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
                         <option value="">Välj befintligt konto…</option>
-                        ${familyAccounts.map((a) => `<option value="${a.id}" ${String(dec.target_account_id) === String(a.id) ? 'selected' : ''}>${esc(a.display_name)}${a.account_number_masked ? ` (${esc(a.account_number_masked)})` : ''}</option>`).join('')}
+                        ${familyAccounts.filter((a) => !isPension || a.account_category === 'PENSION').map((a) => `<option value="${a.id}" ${String(dec.target_account_id) === String(a.id) ? 'selected' : ''}>${esc(a.display_name)}${a.account_number_masked ? ` (${esc(a.account_number_masked)})` : ''}</option>`).join('')}
                       </select>
                     ` : dec.action === 'CREATE_NEW' ? `
                       <div class="space-y-2">
                         <div class="grid grid-cols-3 gap-2">
-                          <input type="text" data-ug-name="${esc(u.bidx)}" value="${esc(dec.display_name || '')}" placeholder="Visningsnamn" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                          <input type="text" data-ug-inst="${esc(u.bidx)}" value="${esc(dec.institution || gm.aiSourceName || '')}" placeholder="Institut" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                          <select data-ug-cat="${esc(u.bidx)}" ${readOnly || memberPensionOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs">
-                            ${memberPensionOnly ? '<option value="PENSION" selected>Pensionssparande</option>' : `
+                          <input type="text" data-ug-name="${esc(acctKey)}" value="${esc(dec.display_name || '')}" placeholder="Visningsnamn" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                          <input type="text" data-ug-inst="${esc(acctKey)}" value="${esc(dec.institution || gm.aiSourceName || '')}" placeholder="Institut" ${readOnly ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                          <select data-ug-cat="${esc(acctKey)}" ${readOnly || memberPensionOnly || isPension ? 'disabled' : ''} class="rounded border border-slate-300 bg-white px-2 py-1.5 text-xs">
+                            ${memberPensionOnly || isPension ? '<option value="PENSION" selected>Pensionssparande</option>' : `
                               <option value="LIQUID_BANK" ${dec.account_category === 'LIQUID_BANK' ? 'selected' : ''}>Bankkonto</option>
                               <option value="CREDIT_CARD" ${dec.account_category === 'CREDIT_CARD' ? 'selected' : ''}>Kreditkort</option>
                               <option value="INVESTMENT" ${dec.account_category === 'INVESTMENT' ? 'selected' : ''}>Investering</option>
@@ -815,12 +1174,12 @@ window.MinEkonomiImport = (() => {
                             `}
                           </select>
                         </div>
-                        <div data-ug-dup-host="${esc(u.bidx)}">${renderDuplicateAccountWarning(u.bidx, dec.display_name || '', familyAccounts, readOnly)}</div>
+                        <div data-ug-dup-host="${esc(acctKey)}">${renderDuplicateAccountWarning(acctKey, dec.display_name || '', familyAccounts, readOnly)}</div>
                         ${dec.account_category === 'PENSION' ? `
                           <div class="rounded border border-amber-200 bg-amber-50/70 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                             <span class="font-medium text-amber-950">Ägare (familjemedlem) * <span class="font-normal text-amber-800">— kontot blir privat tills fullmakt ges</span></span>
                             ${!memberPensionOnly && familyMembers.length > 0 ? `
-                              <select data-ug-owner="${esc(u.bidx)}" ${readOnly ? 'disabled' : ''} class="rounded border border-amber-300 bg-white px-2 py-1 text-xs">
+                              <select data-ug-owner="${esc(acctKey)}" ${readOnly ? 'disabled' : ''} class="rounded border border-amber-300 bg-white px-2 py-1 text-xs">
                                 ${familyMembers.map((m) => {
                                   const uid = Number(m.user_id || m.id);
                                   const sel = Number(dec.owner_user_id || selfId) === uid;
@@ -832,7 +1191,7 @@ window.MinEkonomiImport = (() => {
                         ` : ''}
                       </div>
                     ` : `
-                      <input type="text" data-ug-reason="${esc(u.bidx)}" value="${esc(dec.reason || 'Privat pension')}" placeholder="Orsak (valfri)" ${readOnly ? 'disabled' : ''} class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
+                      <input type="text" data-ug-reason="${esc(acctKey)}" value="${esc(dec.reason || 'Importeras via annan källa')}" placeholder="Orsak (valfri)" ${readOnly ? 'disabled' : ''} class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
                     `}
                   </div>
                 `;
@@ -846,10 +1205,6 @@ window.MinEkonomiImport = (() => {
             </button>
             <div class="flex gap-2">
               ${isStepA ? `
-                <button type="button" id="ugate-next-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
-                  ${hasTypeStep ? `Nästa: Transaktionstyper (${unknownTypes.length}) →` : 'Nästa: Konton &amp; källa →'}
-                </button>
-              ` : isStepT ? `
                 <button type="button" id="ugate-next-to-b-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
                   Nästa: Konton &amp; källa →
                 </button>
@@ -865,214 +1220,9 @@ window.MinEkonomiImport = (() => {
     `;
   }
 
-  function renderMinPensionGateModal() {
-    const gm = state.universalGateModal;
-    const d = gm.data || {};
-    const isStepA = gm.step === 'A';
-    const pensionAccounts = d.pension_accounts || [];
-    const knownAccounts = d.known_accounts || [];
-    const unknownAccounts = gm.unknownAccounts || [];
-    const ignoredAccounts = d.ignored_accounts || [];
-    const familyAccounts = d.family_accounts || state.accounts || [];
-    const familyMembers = d.family_members || [];
-    const memberPensionOnly = Boolean(d.member_pension_only_mode);
-    const selfId = Number(d.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
-    const catLabels = { PUBLIC: 'Allmän', OCCUPATIONAL: 'Tjänstepension', PRIVATE: 'Privat' };
-    const catClasses = {
-      PUBLIC: 'border-blue-200 bg-blue-50 text-blue-800',
-      OCCUPATIONAL: 'border-teal-200 bg-teal-50 text-teal-800',
-      PRIVATE: 'border-amber-200 bg-amber-50 text-amber-800',
-    };
-    const subLabels = {
-      INCOME_PENSION: 'Inkomstpension',
-      PREMIUM_PENSION: 'Premiepension',
-      DEFINED_BENEFIT: 'Förmånsbestämd',
-      TRADITIONAL: 'Traditionell',
-      FUND: 'Fond',
-      DEPOT: 'Depå',
-    };
-    const fmtDur = (a) => {
-      if (a.agreed_payout_duration_type === 'FIXED_YEARS' && a.agreed_payout_duration_years) {
-        return `${a.agreed_payout_duration_years} år`;
-      }
-      return 'Livet ut';
-    };
-
-    return `
-      <div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
-        <div class="w-full max-w-5xl rounded-xl border border-slate-200 bg-white p-6 shadow-2xl space-y-4 my-6">
-          <div class="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
-            <div>
-              <div class="flex flex-wrap items-center gap-2">
-                <h3 class="text-base font-semibold text-slate-900">Importera från minPension.se</h3>
-                <span class="rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
-                  Deterministisk PDF · 0 AI-tokens
-                </span>
-                <span class="rounded-full border ${catClasses[d.pension_category] || catClasses.OCCUPATIONAL} px-2.5 py-0.5 text-[11px] font-semibold">
-                  ${esc(catLabels[d.pension_category] || d.pension_category || 'Pension')}
-                </span>
-              </div>
-              <p class="mt-1 text-xs text-slate-500">
-                Fil: <strong>${esc(d.filename)}</strong> (${d.page_count || 1} sidor) · Originalfilen har redan raderats från servern och lagras krypterat i max 24 h.
-              </p>
-            </div>
-            <button type="button" id="ugate-close-x" class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
-          </div>
-
-          <div class="flex items-center gap-2">
-            <button type="button" data-ugate-step="A" class="rounded-lg px-3 py-1.5 text-xs font-semibold ${isStepA ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700'}">
-              Steg A: Granska pensionskonton (${pensionAccounts.length})
-            </button>
-            <button type="button" data-ugate-step="B" class="rounded-lg px-3 py-1.5 text-xs font-semibold ${!isStepA ? 'bg-teal-700 text-white' : 'bg-slate-100 text-slate-700'}">
-              Steg B: Kontomappning ${unknownAccounts.length > 0 ? `(${unknownAccounts.length} nya)` : '(matchat)'}
-            </button>
-          </div>
-
-          ${isStepA ? `
-            <div class="overflow-x-auto max-h-[55vh] overflow-y-auto rounded-lg border border-slate-200">
-              <table class="min-w-full divide-y divide-slate-200 text-xs">
-                <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500 sticky top-0">
-                  <tr>
-                    <th class="px-3 py-2.5 text-left">Institut / Produkt</th>
-                    <th class="px-3 py-2.5 text-left">Försäkringsnr</th>
-                    <th class="px-3 py-2.5 text-left">Kategori / Typ</th>
-                    <th class="px-3 py-2.5 text-left">Värdedatum</th>
-                    <th class="px-3 py-2.5 text-right">Kapital</th>
-                    <th class="px-3 py-2.5 text-right">Fonder</th>
-                    <th class="px-3 py-2.5 text-left">Avtalat uttag</th>
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-slate-100 bg-white">
-                  ${pensionAccounts.map((a) => `
-                    <tr>
-                      <td class="px-3 py-2.5">
-                        <div class="font-semibold text-slate-900">${esc(a.institution)}</div>
-                        <div class="text-[11px] text-slate-500">${esc(a.product_name)}</div>
-                      </td>
-                      <td class="px-3 py-2.5 tabular-nums text-slate-600">${esc(a.policy_masked || '—')}</td>
-                      <td class="px-3 py-2.5">
-                        <span class="inline-flex rounded-full border px-2 py-0.5 text-[10px] font-semibold ${catClasses[a.pension_category] || catClasses.OCCUPATIONAL}">${esc(catLabels[a.pension_category] || a.pension_category)}</span>
-                        <div class="mt-0.5 text-[10px] text-slate-500">${esc(subLabels[a.pension_subtype] || a.pension_subtype)}</div>
-                      </td>
-                      <td class="px-3 py-2.5 tabular-nums text-slate-600">${esc(a.value_date || '—')}</td>
-                      <td class="px-3 py-2.5 text-right font-semibold tabular-nums text-slate-900">${formatKr(a.capital_sek || 0, 0)}</td>
-                      <td class="px-3 py-2.5 text-right tabular-nums text-slate-600">${a.funds_count > 0 ? `${a.funds_count} st` : 'Saldo'}</td>
-                      <td class="px-3 py-2.5 text-slate-700">
-                        <div>${a.agreed_payout_start_month ? esc(a.agreed_payout_start_month) : '<span class="text-slate-400">Ej angivet</span>'} · ${esc(fmtDur(a))}</div>
-                        ${a.earned_monthly_pension_sek ? `<div class="text-[10px] font-semibold text-teal-700 tabular-nums">${formatKr(a.earned_monthly_pension_sek, 0)}/mån</div>` : ''}
-                      </td>
-                    </tr>
-                  `).join('')}
-                </tbody>
-              </table>
-            </div>
-            <p class="text-[11px] text-slate-500">
-              Tips: Avtalad uttagsstart, uttagslängd och förmånsbestämt månadsbelopp förifylls endast för nya konton — manuellt ändrade uttagsplaner skrivs aldrig över vid framtida importer.
-            </p>
-          ` : `
-            <div class="space-y-3 max-h-[55vh] overflow-y-auto pr-1">
-              ${knownAccounts.length > 0 ? `
-                <div class="rounded-lg border border-emerald-200 bg-emerald-50 p-3.5 space-y-1.5">
-                  <div class="text-xs font-semibold text-emerald-900">✓ Matchade pensionskonton (uppdateras automatiskt)</div>
-                  ${knownAccounts.map((ka) => `
-                    <div class="flex items-center justify-between text-xs text-emerald-800">
-                      <span><strong>${esc(ka.display_name)}</strong></span>
-                      <span class="tabular-nums">${ka.row_count} post(er)</span>
-                    </div>
-                  `).join('')}
-                </div>
-              ` : ''}
-              ${ignoredAccounts.length > 0 ? `
-                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600">
-                  <strong>Ignorerade konton (${ignoredAccounts.length}):</strong> ${ignoredAccounts.map((ig) => esc(`${ig.institution || ''} ${ig.product_name || ig.label_masked}`.trim())).join(', ')}
-                </div>
-              ` : ''}
-              ${unknownAccounts.length === 0 ? `
-                <div class="rounded-lg border border-slate-200 bg-white p-4 text-xs text-slate-600">
-                  Alla konton i PDF-filen är redan kopplade eller ignorerade. Klicka på <strong>Bekräfta &amp; importera</strong> för att spara den nya snapshoten.
-                </div>
-              ` : unknownAccounts.map((u) => {
-                const acctKey = u.account_key || u.bidx;
-                const dec = gm.accountDecisions[acctKey] || gm.accountDecisions[u.bidx] || { action: 'CREATE_NEW', target_account_id: '', account_key: u.account_key || '', bidx: u.bidx || '', label_masked: u.label_masked || '', display_name: u.suggested_display_name || u.label_masked, account_category: 'PENSION', institution: u.suggested_institution || '', owner_user_id: selfId };
-                const pm = u.pension_meta || {};
-                return `
-                  <div class="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-2.5">
-                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span class="font-semibold text-slate-900">
-                        ${esc(u.suggested_display_name || u.label_masked)}
-                        <span class="ml-1 font-normal tabular-nums text-slate-500">(${esc(u.label_masked)})</span>
-                      </span>
-                      <span class="tabular-nums font-semibold text-slate-700">${pm.capital_sek ? formatKr(pm.capital_sek, 0) : ''}${pm.funds_count > 0 ? ` · ${pm.funds_count} fonder` : ''}</span>
-                    </div>
-                    <div class="grid grid-cols-3 gap-2 text-xs">
-                      <label class="flex items-center gap-1.5 rounded border p-2 cursor-pointer ${dec.action === 'LINK_EXISTING' ? 'border-teal-600 bg-teal-50/50' : 'border-slate-200 bg-white'}">
-                        <input type="radio" name="ug_act_${esc(acctKey)}" data-ug-act="${esc(acctKey)}" value="LINK_EXISTING" ${dec.action === 'LINK_EXISTING' ? 'checked' : ''}>
-                        Koppla till befintligt
-                      </label>
-                      <label class="flex items-center gap-1.5 rounded border p-2 cursor-pointer ${dec.action === 'CREATE_NEW' ? 'border-teal-600 bg-teal-50/50' : 'border-slate-200 bg-white'}">
-                        <input type="radio" name="ug_act_${esc(acctKey)}" data-ug-act="${esc(acctKey)}" value="CREATE_NEW" ${dec.action === 'CREATE_NEW' ? 'checked' : ''}>
-                        Skapa nytt konto
-                      </label>
-                      <label class="flex items-center gap-1.5 rounded border p-2 cursor-pointer ${dec.action === 'IGNORE_PERMANENT' ? 'border-rose-500 bg-rose-50/50' : 'border-slate-200 bg-white'}">
-                        <input type="radio" name="ug_act_${esc(acctKey)}" data-ug-act="${esc(acctKey)}" value="IGNORE_PERMANENT" ${dec.action === 'IGNORE_PERMANENT' ? 'checked' : ''}>
-                        Ignorera permanent
-                      </label>
-                    </div>
-                    ${dec.action === 'LINK_EXISTING' ? `
-                      <select data-ug-target="${esc(acctKey)}" class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                        <option value="">Välj befintligt pensionskonto…</option>
-                        ${familyAccounts.filter((a) => a.account_category === 'PENSION').map((a) => `<option value="${a.id}" ${String(dec.target_account_id) === String(a.id) ? 'selected' : ''}>${esc(a.display_name)}${a.account_number_masked ? ` (${esc(a.account_number_masked)})` : ''}</option>`).join('')}
-                      </select>
-                    ` : dec.action === 'CREATE_NEW' ? `
-                      <div class="grid grid-cols-3 gap-2">
-                        <input type="text" data-ug-name="${esc(acctKey)}" value="${esc(dec.display_name || '')}" placeholder="Visningsnamn" class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                        <input type="text" data-ug-inst="${esc(acctKey)}" value="${esc(dec.institution || '')}" placeholder="Institut" class="rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                        <select data-ug-cat="${esc(acctKey)}" disabled class="rounded border border-slate-300 bg-slate-100 px-2 py-1.5 text-xs">
-                          <option value="PENSION" selected>Pensionssparande</option>
-                        </select>
-                      </div>
-                      <div class="rounded border border-amber-200 bg-amber-50/70 p-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                        <span class="font-medium text-amber-950">Ägare: privat pensionskonto tills fullmakt ges</span>
-                        ${!memberPensionOnly && familyMembers.length > 0 ? `
-                          <span class="font-semibold text-amber-900">${esc(window.MinEkonomiApp.getUser()?.display_name || 'Jag')} (jag)</span>
-                        ` : `<span class="font-semibold text-amber-900">${esc(window.MinEkonomiApp.getUser()?.display_name || 'Jag')}</span>`}
-                      </div>
-                    ` : `
-                      <input type="text" data-ug-reason="${esc(acctKey)}" value="${esc(dec.reason || 'Importeras via annan källa')}" placeholder="Orsak (t.ex. Avanza CSV)" class="w-full rounded border border-slate-300 bg-white px-2.5 py-1.5 text-xs">
-                    `}
-                  </div>
-                `;
-              }).join('')}
-            </div>
-          `}
-
-          <div class="flex items-center justify-between border-t border-slate-100 pt-3">
-            <button type="button" id="ugate-cancel-btn" class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-              Avbryt &amp; radera staging
-            </button>
-            <div class="flex gap-2">
-              ${isStepA ? `
-                <button type="button" id="ugate-next-to-b-btn" class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800">
-                  Nästa: Kontomappning →
-                </button>
-              ` : `
-                <button type="button" id="ugate-confirm-btn" class="rounded-lg bg-teal-700 px-5 py-2 text-xs font-semibold text-white hover:bg-teal-800">
-                  Bekräfta &amp; importera
-                </button>
-              `}
-            </div>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
   function renderUniversalGateModal() {
     const gm = state.universalGateModal;
     if (!gm) return '';
-    if ((gm.data?.extraction_mode || '') === 'MINPENSION_PDF') {
-      return renderMinPensionGateModal();
-    }
     if ((gm.data?.extraction_mode || '') === 'AI_DOCUMENT') {
       return renderAiDocumentGateModal();
     }
@@ -2288,12 +2438,19 @@ window.MinEkonomiImport = (() => {
       }
     });
 
+    document.getElementById('universal-doc-profile-select')?.addEventListener('change', (e) => {
+      state.selectedDocumentProfileId = e.target.value || '';
+    });
+
     document.getElementById('start-universal-import-btn')?.addEventListener('click', async () => {
       if (!state.universalFile) return;
       state.universalUploading = true;
       render();
       const fd = new FormData();
       fd.append('file', state.universalFile);
+      if (state.selectedDocumentProfileId) {
+        fd.append('profile_id', state.selectedDocumentProfileId);
+      }
       try {
         const res = await window.MinEkonomiApp.apiUpload('/api/import/universal.php', fd);
         const d = res.data || {};
@@ -2316,6 +2473,25 @@ window.MinEkonomiImport = (() => {
     });
 
     // Formatprofiler & kontoalias
+    c.querySelectorAll('[data-view-template]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = Number(btn.getAttribute('data-view-template'));
+        const prof = state.profiles.find((x) => Number(x.id) === id);
+        if (prof) {
+          state.templateRulesModal = prof;
+          render();
+        }
+      });
+    });
+    document.getElementById('tpl-rules-close')?.addEventListener('click', () => {
+      state.templateRulesModal = null;
+      render();
+    });
+    document.getElementById('tpl-rules-close-btn')?.addEventListener('click', () => {
+      state.templateRulesModal = null;
+      render();
+    });
+
     c.querySelectorAll('[data-delete-profile]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const id = Number(btn.getAttribute('data-delete-profile'));
@@ -2398,6 +2574,51 @@ window.MinEkonomiImport = (() => {
     });
 
     // Universal Pre-Import Gate events
+    const buildBlueprintDraftPayload = (gm) => {
+      const b = gm.blueprintDraft || {};
+      const splitLines = (txt) => String(txt || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      return {
+        template_name: (b.template_name || '').trim(),
+        source_name: (gm.aiSourceName || b.source_name || '').trim(),
+        target_domain: gm.aiDomain || b.target_domain || 'BANK_TRANSACTIONS',
+        extraction_rules: splitLines(b.extraction_rules_text),
+        ignore_rules: splitLines(b.ignore_rules_text),
+      };
+    };
+
+    const applyAiGateResponseToModal = (gm, rd, keepStep) => {
+      gm.data = Object.assign({}, gm.data, rd);
+      gm.aiSourceName = rd.source_name ?? gm.aiSourceName;
+      gm.aiDomain = rd.target_domain ?? gm.aiDomain;
+      gm.snapshotDate = rd.snapshot_date ?? gm.snapshotDate;
+      gm.documentTotalSek = rd.document_total_sek ?? gm.documentTotalSek ?? '';
+      gm.aiRows = JSON.parse(JSON.stringify(rd.rows || []));
+      gm.aiPensionAccounts = JSON.parse(JSON.stringify(rd.pension_accounts || []));
+      gm.balanceCheck = rd.balance_check || { status: 'NOT_APPLICABLE', mismatches: [] };
+      gm.parseStats = rd.parse_stats || gm.parseStats;
+      gm.knownAccounts = rd.known_accounts || [];
+      gm.unknownAccounts = rd.unknown_accounts || [];
+      gm.ignoredAccounts = rd.ignored_accounts || [];
+      gm.needsDefaultAccount = Boolean(rd.needs_default_account);
+      const bp = rd.blueprint || {};
+      gm.blueprintDraft = {
+        template_name: bp.template_name || rd.matched_profile_name || rd.source_name || '',
+        source_name: bp.source_name || rd.source_name || '',
+        target_domain: bp.target_domain || rd.target_domain || 'BANK_TRANSACTIONS',
+        extraction_rules_text: Array.isArray(bp.extraction_rules) ? bp.extraction_rules.join('\n') : '',
+        ignore_rules_text: Array.isArray(bp.ignore_rules) ? bp.ignore_rules.join('\n') : '',
+      };
+      if (typeof rd.default_save_blueprint === 'boolean') {
+        gm.saveBlueprint = rd.default_save_blueprint;
+      }
+      const isMatched = rd.blueprint_source === 'MATCHED_PROFILE' || rd.blueprint_source === 'AI_MATCHED_PROFILE';
+      gm.templatePanelOpen = !isMatched || gm.balanceCheck.status === 'MISMATCH' || (gm.parseStats?.invalid_count || 0) > 0;
+      syncAccountDecisionsForModal(gm, gm.unknownAccounts);
+      if (!keepStep) {
+        gm.step = 'A';
+      }
+    };
+
     const triggerAiDocumentPreview = async () => {
       const gm = state.universalGateModal;
       if (!gm) return;
@@ -2413,20 +2634,25 @@ window.MinEkonomiImport = (() => {
             target_domain: gm.aiDomain,
             snapshot_date: gm.snapshotDate || null,
             invert_amount_sign: Boolean(gm.aiInvertSign),
+            document_total_sek: gm.documentTotalSek || null,
             rows: gm.aiRows,
+            pension_accounts: gm.aiPensionAccounts,
           },
         });
         const pd = res.data || {};
-        gm.aiRows = pd.rows || gm.aiRows;
+        if (Array.isArray(pd.rows)) gm.aiRows = pd.rows;
+        if (Array.isArray(pd.pension_accounts)) gm.aiPensionAccounts = pd.pension_accounts;
         gm.balanceCheck = pd.balance_check || gm.balanceCheck;
         gm.parseStats = pd.parse_stats || gm.parseStats;
         gm.knownAccounts = pd.known_accounts || gm.knownAccounts;
         gm.unknownAccounts = pd.unknown_accounts || gm.unknownAccounts;
+        gm.ignoredAccounts = pd.ignored_accounts || gm.ignoredAccounts;
         gm.needsDefaultAccount = Boolean(pd.needs_default_account);
+        if (pd.document_total_sek !== undefined) gm.documentTotalSek = pd.document_total_sek || '';
         syncAccountDecisionsForModal(gm, gm.unknownAccounts);
         if (pd.gate_reasons) gm.data.gate_reasons = pd.gate_reasons;
       } catch (err) {
-        window.MinEkonomiApp.toast(err.message || 'Kunde inte kontrollera saldon.', 'error');
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte räkna om kontrollsummor.', 'error');
       } finally {
         gm.previewLoading = false;
         render();
@@ -2754,14 +2980,7 @@ window.MinEkonomiImport = (() => {
       }
       try {
         const isAiDoc = (gm.data?.extraction_mode || '') === 'AI_DOCUMENT';
-        const isMinPension = (gm.data?.extraction_mode || '') === 'MINPENSION_PDF';
-        const body = isMinPension
-          ? {
-              action: 'commit',
-              staging_token: gm.data.staging_token,
-              account_decisions: gm.accountDecisions,
-            }
-          : isAiDoc
+        const body = isAiDoc
           ? {
               action: 'commit',
               staging_token: gm.data.staging_token,
@@ -2769,9 +2988,13 @@ window.MinEkonomiImport = (() => {
               target_domain: gm.aiDomain,
               snapshot_date: gm.snapshotDate || null,
               invert_amount_sign: Boolean(gm.aiInvertSign),
+              document_total_sek: gm.documentTotalSek || null,
               default_account_id: gm.defaultAccountId ? Number(gm.defaultAccountId) : null,
               account_decisions: gm.accountDecisions,
               rows: gm.aiRows,
+              pension_accounts: gm.aiPensionAccounts,
+              save_blueprint: Boolean(gm.saveBlueprint && gm.data?.can_save_blueprint),
+              blueprint: buildBlueprintDraftPayload(gm),
             }
           : {
               action: 'commit',
@@ -2805,13 +3028,107 @@ window.MinEkonomiImport = (() => {
       }
     });
 
-    // Spår 2 (AI_DOCUMENT) inline-redigering & bcmath-saldokontroll
+    // Spår 2 (AI_DOCUMENT) mallpanel, iterativ förfining & inline-redigering
+    document.getElementById('ai-tpl-toggle-btn')?.addEventListener('click', () => {
+      const gm = state.universalGateModal;
+      if (!gm) return;
+      gm.templatePanelOpen = !gm.templatePanelOpen;
+      render();
+    });
+    document.getElementById('ai-tpl-name')?.addEventListener('input', (e) => {
+      if (state.universalGateModal?.blueprintDraft) state.universalGateModal.blueprintDraft.template_name = e.target.value;
+    });
+    document.getElementById('ai-tpl-extraction-rules')?.addEventListener('input', (e) => {
+      if (state.universalGateModal?.blueprintDraft) state.universalGateModal.blueprintDraft.extraction_rules_text = e.target.value;
+    });
+    document.getElementById('ai-tpl-ignore-rules')?.addEventListener('input', (e) => {
+      if (state.universalGateModal?.blueprintDraft) state.universalGateModal.blueprintDraft.ignore_rules_text = e.target.value;
+    });
+    document.getElementById('ai-tpl-feedback')?.addEventListener('input', (e) => {
+      if (state.universalGateModal) state.universalGateModal.userFeedback = e.target.value;
+    });
+    document.getElementById('ai-tpl-save-cb')?.addEventListener('change', (e) => {
+      if (state.universalGateModal) state.universalGateModal.saveBlueprint = e.target.checked;
+    });
+    document.getElementById('ai-tpl-refine-btn')?.addEventListener('click', async () => {
+      const gm = state.universalGateModal;
+      if (!gm || gm.refiningTemplate) return;
+      gm.refiningTemplate = true;
+      render();
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/import/universal-confirm.php', {
+          method: 'POST',
+          body: {
+            action: 'refine_template',
+            staging_token: gm.data.staging_token,
+            blueprint: buildBlueprintDraftPayload(gm),
+            user_feedback: (gm.userFeedback || '').trim(),
+          },
+        });
+        const rd = res.data || {};
+        applyAiGateResponseToModal(gm, rd, true);
+        gm.userFeedback = '';
+        window.MinEkonomiApp.toast(
+          rd.balance_check?.status === 'VERIFIED'
+            ? 'Mallen uppdaterades och kontrollsummorna verifierades!'
+            : 'Mallen uppdaterades — granska resultatet nedan.',
+          rd.balance_check?.status === 'VERIFIED' ? 'success' : 'info'
+        );
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte förfina dokumentmallen.', 'error');
+      } finally {
+        gm.refiningTemplate = false;
+        render();
+      }
+    });
+    document.getElementById('ai-pension-doc-total')?.addEventListener('input', (e) => {
+      if (state.universalGateModal) state.universalGateModal.documentTotalSek = e.target.value;
+    });
+    c.querySelectorAll('[data-ai-pacc]').forEach((el) => {
+      el.addEventListener('input', () => {
+        const idx = Number(el.getAttribute('data-ai-pacc'));
+        const field = el.getAttribute('data-ai-pfield');
+        const gm = state.universalGateModal;
+        if (gm && Array.isArray(gm.aiPensionAccounts) && gm.aiPensionAccounts[idx] && field) {
+          gm.aiPensionAccounts[idx][field] = el.value;
+        }
+      });
+      el.addEventListener('change', () => {
+        if (el.tagName === 'SELECT') {
+          const idx = Number(el.getAttribute('data-ai-pacc'));
+          const field = el.getAttribute('data-ai-pfield');
+          const gm = state.universalGateModal;
+          if (gm && Array.isArray(gm.aiPensionAccounts) && gm.aiPensionAccounts[idx] && field) {
+            gm.aiPensionAccounts[idx][field] = el.value;
+          }
+        }
+      });
+    });
+    c.querySelectorAll('[data-ai-del-pacc]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-ai-del-pacc'));
+        const gm = state.universalGateModal;
+        if (gm && Array.isArray(gm.aiPensionAccounts)) {
+          gm.aiPensionAccounts.splice(idx, 1);
+          triggerAiDocumentPreview();
+        }
+      });
+    });
+
     document.getElementById('ai-doc-source-name')?.addEventListener('input', (e) => {
-      if (state.universalGateModal) state.universalGateModal.aiSourceName = e.target.value;
+      if (state.universalGateModal) {
+        state.universalGateModal.aiSourceName = e.target.value;
+        if (state.universalGateModal.blueprintDraft) {
+          state.universalGateModal.blueprintDraft.source_name = e.target.value;
+        }
+      }
     });
     document.getElementById('ai-doc-target-domain')?.addEventListener('change', (e) => {
       if (state.universalGateModal) {
         state.universalGateModal.aiDomain = e.target.value;
+        if (state.universalGateModal.blueprintDraft) {
+          state.universalGateModal.blueprintDraft.target_domain = e.target.value;
+        }
         triggerAiDocumentPreview();
       }
     });
@@ -3132,76 +3449,47 @@ window.MinEkonomiImport = (() => {
   }
 
   function openUniversalGateModal(data) {
-    if ((data.extraction_mode || '') === 'MINPENSION_PDF') {
-      const selfId = Number(data.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
-      const decisions = {};
-      for (const u of data.unknown_accounts || []) {
-        const acctKey = u.account_key || u.bidx;
-        const suggestedLinkId = (u.suggested_action === 'LINK_EXISTING' && u.suggested_target_account_id)
-          ? String(u.suggested_target_account_id)
-          : '';
-        decisions[acctKey] = {
-          action: suggestedLinkId ? 'LINK_EXISTING' : 'CREATE_NEW',
-          target_account_id: suggestedLinkId,
-          account_key: u.account_key || '',
-          bidx: u.bidx || '',
-          label_masked: u.label_masked || '',
-          display_name: u.suggested_display_name || u.label_masked || '',
-          institution: u.suggested_institution || 'minPension',
-          account_category: 'PENSION',
-          owner_user_id: selfId,
-          reason: 'Importeras via annan källa',
-        };
-      }
-      state.universalGateModal = {
-        step: 'A',
-        data,
-        unknownAccounts: data.unknown_accounts || [],
-        accountDecisions: decisions,
-        saveProfile: false,
-        saveDefaultAccount: false,
-        previewLoading: false,
-      };
-      return;
-    }
-
     if ((data.extraction_mode || '') === 'AI_DOCUMENT') {
-      const selfId = Number(data.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
-      const memberPensionOnly = Boolean(data.member_pension_only_mode);
-      const decisions = {};
-      for (const u of data.unknown_accounts || []) {
-        const cat = memberPensionOnly
-          ? 'PENSION'
-          : (u.suggested_account_category || data.suggested_account_category || 'LIQUID_BANK');
-        decisions[u.bidx] = {
-          action: 'CREATE_NEW',
-          target_account_id: '',
-          display_name: u.suggested_display_name || `${data.source_name || 'Konto'} ${u.label_masked || ''}`.trim(),
-          institution: u.suggested_institution || data.source_name || '',
-          account_category: cat,
-          owner_user_id: cat === 'PENSION' ? selfId : '',
-          reason: 'Privat pension',
-        };
-      }
-      state.universalGateModal = {
+      const bp = data.blueprint || {};
+      const bpSource = data.blueprint_source || 'NEW_PROPOSED';
+      const isMatched = bpSource === 'MATCHED_PROFILE' || bpSource === 'AI_MATCHED_PROFILE';
+      const bc = data.balance_check || { status: 'NOT_APPLICABLE', mismatches: [] };
+      const parseStats = data.parse_stats || { valid_count: 0, total_data_rows: 0 };
+      const gm = {
         step: 'A',
         data,
         aiSourceName: data.source_name || '',
         aiDomain: data.target_domain || 'BANK_TRANSACTIONS',
         aiInvertSign: Boolean(data.invert_amount_sign),
         aiRows: JSON.parse(JSON.stringify(data.rows || [])),
-        balanceCheck: data.balance_check || { status: 'NOT_APPLICABLE', mismatches: [] },
+        aiPensionAccounts: JSON.parse(JSON.stringify(data.pension_accounts || [])),
+        documentTotalSek: data.document_total_sek || '',
+        balanceCheck: bc,
         knownAccounts: data.known_accounts || [],
         unknownAccounts: data.unknown_accounts || [],
+        ignoredAccounts: data.ignored_accounts || [],
         needsDefaultAccount: Boolean(data.needs_default_account),
-        parseStats: data.parse_stats || { valid_count: 0, total_data_rows: 0 },
+        parseStats,
         defaultAccountId: '',
         saveProfile: false,
+        saveBlueprint: Boolean(data.default_save_blueprint && data.can_save_blueprint),
         saveDefaultAccount: false,
         snapshotDate: data.snapshot_date || new Date().toISOString().slice(0, 10),
-        accountDecisions: decisions,
+        blueprintDraft: {
+          template_name: bp.template_name || data.matched_profile_name || data.source_name || '',
+          source_name: bp.source_name || data.source_name || '',
+          target_domain: bp.target_domain || data.target_domain || 'BANK_TRANSACTIONS',
+          extraction_rules_text: Array.isArray(bp.extraction_rules) ? bp.extraction_rules.join('\n') : '',
+          ignore_rules_text: Array.isArray(bp.ignore_rules) ? bp.ignore_rules.join('\n') : '',
+        },
+        templatePanelOpen: !isMatched || bc.status === 'MISMATCH' || (parseStats.invalid_count || 0) > 0,
+        userFeedback: '',
+        refiningTemplate: false,
+        accountDecisions: {},
         previewLoading: false,
       };
+      syncAccountDecisionsForModal(gm, gm.unknownAccounts);
+      state.universalGateModal = gm;
       return;
     }
 

@@ -14,6 +14,7 @@ use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\Accounts\AccountVisibilityService;
 use MinEkonomi\Services\AI\MindStudioClient;
+use MinEkonomi\Services\Investments\CorporateActionEngine;
 use PDO;
 use RuntimeException;
 
@@ -41,6 +42,7 @@ final class UniversalImportGate
     private ImportFormatAnalyzer $analyzer;
     private CanonicalImportDispatcher $dispatcher;
     private AccountVisibilityService $visibility;
+    private DocumentTemplateService $templateService;
 
     public function __construct(
         ?PDO $pdo = null,
@@ -55,6 +57,7 @@ final class UniversalImportGate
         $this->analyzer = new ImportFormatAnalyzer($this->pdo, $aiClient);
         $this->dispatcher = new CanonicalImportDispatcher($this->pdo, $this->crypto);
         $this->visibility = new AccountVisibilityService($this->pdo);
+        $this->templateService = new DocumentTemplateService($this->pdo);
     }
 
     public static function looksLikePensionAccountName(?string $name): bool
@@ -107,7 +110,9 @@ final class UniversalImportGate
      * Tar emot en uppladdad temporär fil, raderar alltid originalfilen i try ... finally,
      * och routar enligt tvåspårsmodellen:
      *   - Spår 1 (.csv, .xlsx, .xlsm, .txt): formatprofiler + auto-commit eller gate
-     *   - Spår 2 (.pdf, .png, .jpg, .jpeg, .webp): MindStudio `extract_document_rows` + bcmath-saldokontroll (alltid paus i gate)
+     *   - Spår 2 (.pdf, .png, .jpg, .jpeg, .webp): generell självlärande dokumentmall-pipeline
+     *     (lokal signaturmatchning -> `extract_document_rows`, annars `analyze_document_template`)
+     *     + deterministisk bcmath-kontroll (alltid paus i gate).
      *
      * @return array<string, mixed>
      */
@@ -116,26 +121,12 @@ final class UniversalImportGate
         string $tmpFilePath,
         string $originalFilename,
         bool $forceTabular = false,
-        bool $forceAiAnalysis = false
+        bool $forceAiAnalysis = false,
+        ?int $requestedProfileId = null
     ): array {
         $ext = strtolower(pathinfo($originalFilename, PATHINFO_EXTENSION));
         if (!$forceTabular && in_array($ext, self::AI_DOCUMENT_EXTENSIONS, true)) {
-            if ($ext === 'pdf' && !$forceAiAnalysis) {
-                $minPensionParsed = (new MinPensionPdfParser())->parseFile($tmpFilePath);
-                if (is_array($minPensionParsed) && !empty($minPensionParsed['accounts'])) {
-                    $fileHash = '';
-                    try {
-                        $hash = @hash_file('sha256', $tmpFilePath);
-                        $fileHash = is_string($hash) ? $hash : '';
-                    } finally {
-                        if (is_file($tmpFilePath)) {
-                            @unlink($tmpFilePath);
-                        }
-                    }
-                    return $this->processMinPensionPdfUpload($ctx, $minPensionParsed, $originalFilename, $fileHash);
-                }
-            }
-            return $this->processAiDocumentUpload($ctx, $tmpFilePath, $originalFilename);
+            return $this->processAiDocumentUpload($ctx, $tmpFilePath, $originalFilename, $requestedProfileId, $forceAiAnalysis);
         }
 
         if ($forceAiAnalysis && !$ctx->isFamilyAdmin()) {
@@ -539,10 +530,7 @@ final class UniversalImportGate
         $proposedMeta = is_array($session['proposed_profile_json']) ? $session['proposed_profile_json'] : [];
 
         if (($proposedMeta['extraction_mode'] ?? '') === 'AI_DOCUMENT') {
-            return $this->previewAiDocumentSession($familyId, $proposedMeta, $payload, $adjustedProfile, $ctx->userId);
-        }
-        if (($proposedMeta['extraction_mode'] ?? '') === 'MINPENSION_PDF') {
-            return $this->previewMinPensionSession($ctx, $proposedMeta, $payload);
+            return $this->previewAiDocumentSession($familyId, $proposedMeta, $payload, $adjustedProfile, $ctx->userId, $ctx->isFamilyAdmin());
         }
 
         $extracted = $payload['extracted'];
@@ -628,9 +616,6 @@ final class UniversalImportGate
 
         if (($proposedMeta['extraction_mode'] ?? '') === 'AI_DOCUMENT') {
             return $this->confirmAiDocumentSession($ctx, $session, $proposedMeta, $payload, $confirmPayload);
-        }
-        if (($proposedMeta['extraction_mode'] ?? '') === 'MINPENSION_PDF') {
-            return $this->confirmMinPensionSession($ctx, $session, $proposedMeta, $payload, $confirmPayload);
         }
 
         $isAdmin = $ctx->isFamilyAdmin();
@@ -859,16 +844,8 @@ final class UniversalImportGate
             }
         }
 
-        // Markera staging-session som COMMITTED och töm krypterad payload
-        try {
-            $this->pdo->prepare(
-                "UPDATE import_staging_sessions
-                 SET status = 'COMMITTED', payload_enc = ''
-                 WHERE id = :id AND family_id = :fid"
-            )->execute([':id' => (int) $session['id'], ':fid' => $familyId]);
-        } catch (\Throwable $e) {
-            Response::logError($e);
-        }
+        // Markera staging-session som COMMITTED och töm krypterad payload + ev. källdokument
+        $this->finalizeStagingSession((int) $session['id'], $familyId, 'COMMITTED');
 
         $receipt['status'] = (string) ($receipt['status'] ?? 'COMMITTED');
         $receipt['source_name'] = (string) $sourceName;
@@ -1009,11 +986,7 @@ final class UniversalImportGate
         $familyId = $ctx->requireFamilyId();
         $session = $this->loadActiveSession($familyId, $stagingToken);
 
-        $this->pdo->prepare(
-            "UPDATE import_staging_sessions
-             SET status = 'CANCELLED', payload_enc = ''
-             WHERE id = :id AND family_id = :fid"
-        )->execute([':id' => (int) $session['id'], ':fid' => $familyId]);
+        $this->finalizeStagingSession((int) $session['id'], $familyId, 'CANCELLED');
 
         return [
             'status'             => 'CANCELLED',
@@ -1263,12 +1236,16 @@ final class UniversalImportGate
         }
 
         $tokenHash = hash('sha256', trim($rawToken));
+        $hasSourceDocCol = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'source_document_enc');
+        $hasMatchedProfCol = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'matched_profile_id');
+        $extraCols = ($hasMatchedProfCol ? ', matched_profile_id' : ', NULL AS matched_profile_id')
+            . ($hasSourceDocCol ? ', source_document_enc' : ', NULL AS source_document_enc');
         $stmt = $this->pdo->prepare(
-            'SELECT id, family_id, original_filename_clean, file_kind, proposed_profile_json,
-                    payload_enc, gate_reasons_json, status, expires_at
+            "SELECT id, family_id, original_filename_clean, file_kind, proposed_profile_json,
+                    payload_enc, gate_reasons_json, status, expires_at{$extraCols}
              FROM import_staging_sessions
              WHERE token_hash = :th AND family_id = :fid
-             LIMIT 1'
+             LIMIT 1"
         );
         $stmt->execute([':th' => $tokenHash, ':fid' => $familyId]);
         $row = $stmt->fetch();
@@ -1864,72 +1841,158 @@ final class UniversalImportGate
     }
 
     // =========================================================================
-    // SPÅR 2: AI-dokumentextraktion (PDF & skärmdumpar via extract_document_rows)
+    // SPÅR 2: Generell, självlärande dokumentmall-pipeline (5 kanoniska domäner)
     // =========================================================================
 
     /**
-     * Bearbetar PDF-dokument eller skärmdump (PNG, JPG, WebP) via MindStudio `extract_document_rows`.
-     * Raderar originalfilen omedelbart, kör deterministisk bcmath-saldokontroll och pausar ALLTID
-     * i Universal Pre-Import Gate (FR-4.4) utan att spara någon formatprofil.
+     * Bearbetar PDF-dokument (inkl. `Microsoft: Print To PDF` & `Skia/PDF`) eller skärmdump
+     * (PNG, JPG, WebP) genom den generella dokumentmall-pipelinen:
+     *   1. Läser validerad MIME-typ + PDF /Title-metadata i minnet och raderar originalfilen OMEDELBART (`unlink()`).
+     *   2. Försöker lokal signaturmatchning mot verifierade mallar i `import_profiles`:
+     *        - Träff -> `extract_document_rows` (snabb/prisvärd modell) med `blueprint_json`.
+     *        - Nytt/tvetydigt -> `analyze_document_template` (stark multimodal modell).
+     *   3. Lagrar källdokumentets bytes ENBART krypterat per tenant i `import_staging_sessions.source_document_enc`
+     *      medan sessionen är `AWAITING_CONFIRMATION` (nollställs till `NULL` vid commit/cancel/expiry).
+     *   4. Kör deterministiska `bcmath`-kontroller (`verifyRunningBalances` / `verifyPensionSnapshot`).
+     *   5. Pausar ALLTID i Universal Pre-Import Gate (`status = 'NEEDS_CONFIRMATION'`).
      *
      * @return array<string, mixed>
      */
     public function processAiDocumentUpload(
         TenantContext $ctx,
         string $tmpFilePath,
-        string $originalFilename
+        string $originalFilename,
+        ?int $requestedProfileId = null,
+        bool $forceNewTemplateAnalysis = false
     ): array {
         $familyId = $ctx->requireFamilyId();
+        $fileData = AiDocumentExtractor::readAndDeleteUploadedFile($tmpFilePath, $originalFilename);
+        $fileBase64 = $fileData['file_base64'];
+        $mimeType = $fileData['mime_type'];
+        $fileKind = $fileData['file_kind'];
+        $filenameClean = $fileData['filename_clean'];
+        $fileHashSha256 = $fileData['file_hash_sha256'];
+        $pdfTitle = $fileData['pdf_title'];
+
         $client = $this->aiClient ?? new MindStudioClient($this->pdo);
         $docExtractor = new AiDocumentExtractor($client);
 
-        $extracted = $docExtractor->extractFromFile($ctx, $tmpFilePath, $originalFilename);
+        $candidates = $this->templateService->findCandidateBlueprints($familyId);
+        $matchedProfile = null;
+        $matchReason = null;
+
+        if (!$forceNewTemplateAnalysis || ($requestedProfileId !== null && $requestedProfileId > 0)) {
+            $matchedProfile = $this->templateService->tryLocalSignatureMatch(
+                $candidates,
+                $pdfTitle,
+                $filenameClean,
+                $requestedProfileId
+            );
+            if ($matchedProfile !== null) {
+                $matchReason = (string) ($matchedProfile['match_reason'] ?? 'LOCAL_SIGNATURE');
+            }
+        }
+
+        if ($matchedProfile !== null) {
+            $extracted = $docExtractor->extractWithBlueprint(
+                $ctx,
+                $fileBase64,
+                $mimeType,
+                $fileKind,
+                $filenameClean,
+                $fileHashSha256,
+                $matchedProfile['blueprint']
+            );
+            $blueprint = $matchedProfile['blueprint'];
+            $blueprintSource = 'MATCHED_PROFILE';
+            $matchedProfileId = (int) ($matchedProfile['id'] ?? 0) ?: null;
+            $matchedProfileName = (string) ($matchedProfile['template_name'] ?? $blueprint['template_name']);
+            $matchedProfileIsGlobal = !empty($matchedProfile['is_global']);
+        } else {
+            $catalog = $this->templateService->buildCompactCatalogForAi($candidates);
+            $extracted = $docExtractor->analyzeAndExtractDocument(
+                $ctx,
+                $fileBase64,
+                $mimeType,
+                $fileKind,
+                $filenameClean,
+                $fileHashSha256,
+                $catalog,
+                null,
+                ''
+            );
+            $blueprint = is_array($extracted['blueprint'] ?? null)
+                ? $extracted['blueprint']
+                : DocumentTemplateService::sanitizeBlueprint([], (string) $extracted['source_name'], (string) $extracted['target_domain']);
+            $blueprintSource = 'NEW_PROPOSED';
+            $matchedProfileId = null;
+            $matchedProfileName = null;
+            $matchedProfileIsGlobal = false;
+
+            // Om AI kände igen en befintlig verifierad mall (via matched_profile_id), verifiera tenant-/global-tillgång
+            $aiMatchedId = isset($extracted['matched_profile_id']) && is_numeric($extracted['matched_profile_id'])
+                ? (int) $extracted['matched_profile_id']
+                : 0;
+            if ($aiMatchedId > 0) {
+                foreach ($candidates as $cand) {
+                    if ((int) ($cand['id'] ?? 0) === $aiMatchedId) {
+                        $matchedProfileId = $aiMatchedId;
+                        $matchedProfileName = (string) ($cand['template_name'] ?? $cand['source_name']);
+                        $matchedProfileIsGlobal = !empty($cand['is_global']);
+                        $blueprint = $cand['blueprint'];
+                        $blueprintSource = 'AI_MATCHED_PROFILE';
+                        $matchReason = 'AI_CATALOG_MATCH';
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Kryptera källdokumentets bytes per tenant för ev. iterativ mallförfining (nollställs vid commit/cancel/expiry)
+        $sourceDocumentEnc = $this->crypto->encryptJsonPayload($familyId, [
+            'file_base64'    => $fileBase64,
+            'mime_type'      => $mimeType,
+            'file_kind'      => $fileKind,
+            'filename_clean' => $filenameClean,
+            'pdf_title'      => $pdfTitle,
+        ], 'import_staging_source_doc');
+        unset($fileBase64);
+
         $sourceName = (string) $extracted['source_name'];
         $targetDomain = (string) $extracted['target_domain'];
         $suggestedCategory = (string) $extracted['suggested_account_category'];
         $docAcctId = $extracted['document_account_identifier'] !== null ? (string) $extracted['document_account_identifier'] : null;
         $docAcctName = $extracted['document_account_name'] !== null ? (string) $extracted['document_account_name'] : null;
         $rows = is_array($extracted['rows'] ?? null) ? $extracted['rows'] : [];
-        $balanceCheck = is_array($extracted['balance_check'] ?? null) ? $extracted['balance_check'] : AiDocumentExtractor::verifyRunningBalances($rows, $targetDomain);
+        $pensionAccounts = is_array($extracted['pension_accounts'] ?? null) ? $extracted['pension_accounts'] : [];
+        $documentTotalSek = $extracted['document_total_sek'] ?? null;
+        $balanceCheck = is_array($extracted['balance_check'] ?? null)
+            ? $extracted['balance_check']
+            : ($targetDomain === 'PENSION_SNAPSHOT'
+                ? AiDocumentExtractor::verifyPensionSnapshot($pensionAccounts, $documentTotalSek)
+                : AiDocumentExtractor::verifyRunningBalances($rows, $targetDomain));
         $confidencePct = (int) ($extracted['confidence_pct'] ?? 0);
         $uncertainties = is_array($extracted['uncertainties'] ?? null) ? $extracted['uncertainties'] : [];
 
-        $autoConfThreshold = Config::isLoaded()
-            ? max(50, min(100, (int) Config::get('mindstudio.import_auto_confidence', 90)))
-            : 90;
-
-        $gateReasons = [
-            'AI-extraherat dokument kräver alltid mänsklig granskning och bekräftelse innan import (FR-4.4).',
-        ];
-        if (($balanceCheck['status'] ?? '') === 'MISMATCH') {
-            $gateReasons[] = (string) ($balanceCheck['message'] ?? 'Saldoavvikelse upptäckt — kontrollera raderna.');
-        }
-        if ($confidencePct < $autoConfThreshold) {
-            $gateReasons[] = sprintf(
-                'AI-konfidens %d %% ligger under gränsen (%d %%) — granska samtliga rader noga.',
-                $confidencePct,
-                $autoConfThreshold
-            );
-        }
-        foreach ($uncertainties as $u) {
-            $gateReasons[] = 'AI-osäkerhet: ' . $u;
+        if ($targetDomain === 'PENSION_SNAPSHOT') {
+            $acctEval = $this->evaluatePensionDocumentAccounts($familyId, $sourceName, $pensionAccounts, $ctx->userId, $ctx->isFamilyAdmin());
+            $parseStats = self::computePensionAccountStats($pensionAccounts);
+        } else {
+            $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $rows, $docAcctId, $docAcctName, $suggestedCategory, $ctx->userId);
+            $parseStats = self::computeAiRowStats($rows);
         }
 
-        $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $rows, $docAcctId, $docAcctName, $suggestedCategory, $ctx->userId);
-        if ($acctEval['unknown_accounts'] !== []) {
-            $gateReasons[] = sprintf(
-                '%d nya eller okända konton hittades i dokumentet och kräver beslut.',
-                count($acctEval['unknown_accounts'])
-            );
-        }
-        if ($acctEval['needs_default_account']) {
-            $gateReasons[] = 'Dokumentet saknar kontonummer — välj vilket målkonto det tillhör.';
-        }
-
-        $parseStats = self::computeAiRowStats($rows);
-        if ($parseStats['invalid_count'] > 0) {
-            $gateReasons[] = sprintf('%d rad(er) saknar giltigt datum eller belopp — rätta eller ta bort dem.', $parseStats['invalid_count']);
-        }
+        $gateReasons = $this->buildDocumentGateReasons(
+            $blueprintSource,
+            $matchedProfileName,
+            $targetDomain,
+            $balanceCheck,
+            $confidencePct,
+            $uncertainties,
+            $acctEval['unknown_accounts'],
+            $acctEval['needs_default_account'],
+            $parseStats['invalid_count']
+        );
 
         $rawToken = bin2hex(random_bytes(32));
         $tokenHash = hash('sha256', $rawToken);
@@ -1937,11 +2000,20 @@ final class UniversalImportGate
 
         $proposedMeta = [
             'extraction_mode'            => 'AI_DOCUMENT',
+            'blueprint_source'           => $blueprintSource,
+            'blueprint'                  => $blueprint,
+            'matched_profile_id'         => $matchedProfileId,
+            'matched_profile_name'       => $matchedProfileName,
+            'matched_profile_is_global'  => $matchedProfileIsGlobal,
+            'match_reason'               => $matchReason,
+            'ai_workflow_used'           => (string) ($extracted['ai_workflow_used'] ?? 'analyze_document_template'),
             'source_name'                => $sourceName,
             'target_domain'              => $targetDomain,
             'suggested_account_category' => $suggestedCategory,
             'document_account_name'      => $docAcctName,
             'snapshot_date'              => $extracted['snapshot_date'],
+            'pension_category'           => $extracted['pension_category'] ?? null,
+            'document_total_sek'         => $documentTotalSek,
             'invert_amount_sign'         => false,
             'confidence_pct'             => $confidencePct,
             'uncertainties'              => $uncertainties,
@@ -1953,85 +2025,245 @@ final class UniversalImportGate
 
         $encryptedPayload = $this->crypto->encryptJsonPayload($familyId, [
             'extraction_mode'             => 'AI_DOCUMENT',
-            'file_kind'                   => (string) $extracted['file_kind'],
-            'mime_type'                   => (string) $extracted['mime_type'],
-            'file_hash_sha256'            => (string) $extracted['file_hash_sha256'],
-            'original_filename_clean'     => (string) $extracted['filename_clean'],
+            'file_kind'                   => $fileKind,
+            'mime_type'                   => $mimeType,
+            'file_hash_sha256'            => $fileHashSha256,
+            'original_filename_clean'     => $filenameClean,
+            'pdf_title'                   => $pdfTitle,
             'document_account_identifier' => $docAcctId,
             'document_account_name'       => $docAcctName,
+            'document_total_sek'          => $documentTotalSek,
             'rows'                        => $rows,
+            'pension_accounts'            => $pensionAccounts,
             'bidx_to_raw'                 => $acctEval['bidx_to_raw'],
         ], 'import_staging');
 
-        $this->pdo->prepare(
-            "INSERT INTO import_staging_sessions (
-                token_hash, family_id, created_by_user_id, original_filename_clean,
-                file_kind, proposed_profile_json, payload_enc, gate_reasons_json,
-                status, expires_at
-             ) VALUES (
-                :th, :fid, :uid, :fname,
-                :fk, :pjson, :penc, :reasons,
-                'AWAITING_CONFIRMATION', :exp
-             )"
-        )->execute([
-            ':th'      => $tokenHash,
-            ':fid'     => $familyId,
-            ':uid'     => $ctx->userId,
-            ':fname'   => (string) $extracted['filename_clean'],
-            ':fk'      => (string) $extracted['file_kind'],
-            ':pjson'   => json_encode($proposedMeta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}',
-            ':penc'    => $encryptedPayload,
-            ':reasons' => json_encode(array_values(array_unique($gateReasons)), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]',
-            ':exp'     => $expiresAt,
-        ]);
+        $sessionId = $this->insertDocumentStagingSession(
+            $tokenHash,
+            $familyId,
+            $ctx->userId,
+            $filenameClean,
+            $fileKind,
+            $matchedProfileId,
+            $proposedMeta,
+            $encryptedPayload,
+            $sourceDocumentEnc,
+            $gateReasons,
+            $expiresAt
+        );
+        unset($sourceDocumentEnc);
 
-        $sessionId = (int) $this->pdo->lastInsertId();
-
-        return [
-            'status'                     => 'NEEDS_CONFIRMATION',
-            'extraction_mode'            => 'AI_DOCUMENT',
-            'staging_session_id'         => $sessionId,
-            'staging_token'              => $rawToken,
-            'can_confirm'                => true,
-            'member_pension_only_mode'   => !$ctx->isFamilyAdmin(),
-            'current_user_id'            => $ctx->userId,
-            'family_members'             => $this->visibility->listActiveFamilyMembers($familyId),
-            'rb_message'                 => $ctx->isFamilyAdmin()
-                ? null
-                : 'Som familjemedlem kan du importera och skapa dina egna privata pensionskonton (PENSION). Delade familjekonton kräver Familjeadministratör.',
-            'filename'                   => (string) $extracted['filename_clean'],
-            'file_kind'                  => (string) $extracted['file_kind'],
-            'mime_type'                  => (string) $extracted['mime_type'],
-            'source_deleted'             => !is_file($tmpFilePath),
-            'ai_used'                    => true,
-            'billing_cost_usd'           => (string) ($extracted['billing_cost_usd'] ?? '0.000000'),
-            'source_name'                => $sourceName,
-            'target_domain'              => $targetDomain,
-            'suggested_account_category' => $suggestedCategory,
-            'document_account_name'      => $docAcctName,
-            'snapshot_date'              => $extracted['snapshot_date'],
-            'invert_amount_sign'         => false,
-            'confidence_pct'             => $confidencePct,
-            'uncertainties'              => $uncertainties,
-            'summary'                    => (string) ($extracted['summary'] ?? ''),
-            'gate_reasons'               => array_values(array_unique($gateReasons)),
-            'requires_format_step'       => true,
-            'requires_account_step'      => ($acctEval['unknown_accounts'] !== [] || $acctEval['needs_default_account']),
-            'needs_default_account'      => $acctEval['needs_default_account'],
-            'rows'                       => $this->maskAiRowsForClient($rows),
-            'balance_check'              => $balanceCheck,
-            'parse_stats'                => $parseStats,
-            'known_accounts'             => $acctEval['known_accounts'],
-            'known_accounts_count'       => count($acctEval['known_accounts']),
-            'unknown_accounts'           => $this->stripAiAccountRawIdentifiers($acctEval['unknown_accounts'], $ctx->userId),
-            'ignored_accounts'           => $acctEval['ignored_accounts'],
-            'family_accounts'            => $this->loadFamilyAccountsForUi($familyId, $ctx->userId, $ctx->isFamilyAdmin()),
-            'expires_at'                 => $expiresAt,
-        ];
+        return $this->buildAiDocumentGateResponse(
+            $ctx,
+            $sessionId,
+            $rawToken,
+            $filenameClean,
+            $fileKind,
+            $mimeType,
+            $proposedMeta,
+            $rows,
+            $pensionAccounts,
+            $balanceCheck,
+            $parseStats,
+            $acctEval,
+            $gateReasons,
+            $expiresAt,
+            !is_file($tmpFilePath),
+            (string) ($extracted['billing_cost_usd'] ?? '0.000000')
+        );
     }
 
     /**
-     * Live-omräkning & bcmath-saldokontroll för redigerade rader i Spår 2 (ingen DB-skrivning).
+     * Interaktiv mallförfining (`action = 'refine_template'`):
+     * Dekrypterar `source_document_enc` i minnet, anropar `analyze_document_template`
+     * med användarens redigerade mall + svensk `user_feedback`, kör om alla deterministiska
+     * `bcmath`-kontroller och uppdaterar staging-sessionen.
+     *
+     * @param array<string, mixed> $input
+     * @return array<string, mixed>
+     */
+    public function refineDocumentTemplate(
+        TenantContext $ctx,
+        string $stagingToken,
+        array $input
+    ): array {
+        $familyId = $ctx->requireFamilyId();
+        $session = $this->loadActiveSession($familyId, $stagingToken);
+        $proposedMeta = is_array($session['proposed_profile_json']) ? $session['proposed_profile_json'] : [];
+
+        if (($proposedMeta['extraction_mode'] ?? '') !== 'AI_DOCUMENT') {
+            throw new RuntimeException('Mallförfining är endast tillgänglig för dokumentimporter (PDF/skärmdump).', 422);
+        }
+
+        $existingDomain = strtoupper((string) ($proposedMeta['target_domain'] ?? 'BANK_TRANSACTIONS'));
+        if (!$ctx->isFamilyAdmin() && $existingDomain !== 'PENSION_SNAPSHOT') {
+            throw new RuntimeException('Endast Familjeadministratör kan förfina dokumentmallar utanför pensionsöversikt.', 403);
+        }
+
+        $sourceDocEnc = isset($session['source_document_enc']) && is_string($session['source_document_enc'])
+            ? $session['source_document_enc']
+            : '';
+        if ($sourceDocEnc === '') {
+            throw new RuntimeException('Källdokumentet finns inte längre i staging-sessionen — ladda upp filen på nytt för att förfina mallen.', 422);
+        }
+
+        $sourceDoc = $this->crypto->decryptJsonPayload($familyId, $sourceDocEnc, 'import_staging_source_doc');
+        $fileBase64 = (string) ($sourceDoc['file_base64'] ?? '');
+        $mimeType = (string) ($sourceDoc['mime_type'] ?? 'application/pdf');
+        $fileKind = (string) ($sourceDoc['file_kind'] ?? $session['file_kind'] ?? 'PDF_AI');
+        $filenameClean = (string) ($sourceDoc['filename_clean'] ?? $session['original_filename_clean'] ?? 'dokument');
+        $pdfTitle = isset($sourceDoc['pdf_title']) && is_string($sourceDoc['pdf_title']) ? $sourceDoc['pdf_title'] : null;
+
+        if ($fileBase64 === '') {
+            throw new RuntimeException('Källdokumentets innehåll saknas i staging-sessionen.', 422);
+        }
+
+        $oldPayload = $this->crypto->decryptJsonPayload($familyId, (string) $session['payload_enc'], 'import_staging');
+        $fileHashSha256 = (string) ($oldPayload['file_hash_sha256'] ?? '');
+
+        $baseBlueprint = is_array($proposedMeta['blueprint'] ?? null)
+            ? $proposedMeta['blueprint']
+            : DocumentTemplateService::sanitizeBlueprint(
+                [],
+                (string) ($proposedMeta['source_name'] ?? 'Okänd källa'),
+                $existingDomain
+            );
+        $userBlueprintEdits = is_array($input['blueprint'] ?? null) ? $input['blueprint'] : [];
+        $previousBlueprint = DocumentTemplateService::mergeAndSanitizeBlueprint($baseBlueprint, $userBlueprintEdits);
+
+        $userFeedback = mb_substr(PiiScrubber::scrubString(trim((string) ($input['user_feedback'] ?? ''))), 0, 1500, 'UTF-8');
+
+        $candidates = $this->templateService->findCandidateBlueprints($familyId);
+        $catalog = $this->templateService->buildCompactCatalogForAi($candidates);
+
+        $client = $this->aiClient ?? new MindStudioClient($this->pdo);
+        $docExtractor = new AiDocumentExtractor($client);
+
+        $extracted = $docExtractor->analyzeAndExtractDocument(
+            $ctx,
+            $fileBase64,
+            $mimeType,
+            $fileKind,
+            $filenameClean,
+            $fileHashSha256,
+            $catalog,
+            $previousBlueprint,
+            $userFeedback
+        );
+        unset($fileBase64, $sourceDoc);
+
+        $refinedBlueprint = is_array($extracted['blueprint'] ?? null)
+            ? DocumentTemplateService::sanitizeBlueprint($extracted['blueprint'], $previousBlueprint['source_name'], $previousBlueprint['target_domain'])
+            : $previousBlueprint;
+
+        // Bevara användarens explicita måldomän/källa/mallnamn om AI utelämnade dem
+        $sourceName = (string) ($extracted['source_name'] ?: $refinedBlueprint['source_name']);
+        $targetDomain = (string) ($extracted['target_domain'] ?: $refinedBlueprint['target_domain']);
+        $suggestedCategory = (string) ($extracted['suggested_account_category'] ?? $refinedBlueprint['suggested_account_category'] ?? 'LIQUID_BANK');
+        $docAcctId = $extracted['document_account_identifier'] !== null ? (string) $extracted['document_account_identifier'] : null;
+        $docAcctName = $extracted['document_account_name'] !== null ? (string) $extracted['document_account_name'] : null;
+        $rows = is_array($extracted['rows'] ?? null) ? $extracted['rows'] : [];
+        $pensionAccounts = is_array($extracted['pension_accounts'] ?? null) ? $extracted['pension_accounts'] : [];
+        $documentTotalSek = $extracted['document_total_sek'] ?? null;
+        $balanceCheck = is_array($extracted['balance_check'] ?? null)
+            ? $extracted['balance_check']
+            : ($targetDomain === 'PENSION_SNAPSHOT'
+                ? AiDocumentExtractor::verifyPensionSnapshot($pensionAccounts, $documentTotalSek)
+                : AiDocumentExtractor::verifyRunningBalances($rows, $targetDomain));
+        $confidencePct = (int) ($extracted['confidence_pct'] ?? 0);
+        $uncertainties = is_array($extracted['uncertainties'] ?? null) ? $extracted['uncertainties'] : [];
+
+        if ($targetDomain === 'PENSION_SNAPSHOT') {
+            $acctEval = $this->evaluatePensionDocumentAccounts($familyId, $sourceName, $pensionAccounts, $ctx->userId, $ctx->isFamilyAdmin());
+            $parseStats = self::computePensionAccountStats($pensionAccounts);
+        } else {
+            $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $rows, $docAcctId, $docAcctName, $suggestedCategory, $ctx->userId);
+            $parseStats = self::computeAiRowStats($rows);
+        }
+
+        $matchedProfileId = isset($proposedMeta['matched_profile_id']) && (int) $proposedMeta['matched_profile_id'] > 0
+            ? (int) $proposedMeta['matched_profile_id']
+            : null;
+        $matchedProfileName = $proposedMeta['matched_profile_name'] ?? null;
+        $matchedProfileIsGlobal = !empty($proposedMeta['matched_profile_is_global']);
+        $blueprintSource = 'REFINED';
+
+        $gateReasons = $this->buildDocumentGateReasons(
+            $blueprintSource,
+            is_string($matchedProfileName) ? $matchedProfileName : null,
+            $targetDomain,
+            $balanceCheck,
+            $confidencePct,
+            $uncertainties,
+            $acctEval['unknown_accounts'],
+            $acctEval['needs_default_account'],
+            $parseStats['invalid_count']
+        );
+
+        $proposedMeta['blueprint_source'] = $blueprintSource;
+        $proposedMeta['blueprint'] = $refinedBlueprint;
+        $proposedMeta['ai_workflow_used'] = 'analyze_document_template';
+        $proposedMeta['source_name'] = $sourceName;
+        $proposedMeta['target_domain'] = $targetDomain;
+        $proposedMeta['suggested_account_category'] = $suggestedCategory;
+        $proposedMeta['document_account_name'] = $docAcctName;
+        $proposedMeta['snapshot_date'] = $extracted['snapshot_date'];
+        $proposedMeta['pension_category'] = $extracted['pension_category'] ?? null;
+        $proposedMeta['document_total_sek'] = $documentTotalSek;
+        $proposedMeta['invert_amount_sign'] = false;
+        $proposedMeta['confidence_pct'] = $confidencePct;
+        $proposedMeta['uncertainties'] = $uncertainties;
+        $proposedMeta['summary'] = (string) ($extracted['summary'] ?? '');
+        $proposedMeta['requires_account_step'] = ($acctEval['unknown_accounts'] !== [] || $acctEval['needs_default_account']);
+        $proposedMeta['ai_usage'] = $extracted['usage'] ?? null;
+        $proposedMeta['last_user_feedback'] = $userFeedback;
+
+        $encryptedPayload = $this->crypto->encryptJsonPayload($familyId, [
+            'extraction_mode'             => 'AI_DOCUMENT',
+            'file_kind'                   => $fileKind,
+            'mime_type'                   => $mimeType,
+            'file_hash_sha256'            => $fileHashSha256,
+            'original_filename_clean'     => $filenameClean,
+            'pdf_title'                   => $pdfTitle,
+            'document_account_identifier' => $docAcctId,
+            'document_account_name'       => $docAcctName,
+            'document_total_sek'          => $documentTotalSek,
+            'rows'                        => $rows,
+            'pension_accounts'            => $pensionAccounts,
+            'bidx_to_raw'                 => $acctEval['bidx_to_raw'],
+        ], 'import_staging');
+
+        $this->updateDocumentStagingSession(
+            (int) $session['id'],
+            $familyId,
+            $matchedProfileId,
+            $proposedMeta,
+            $encryptedPayload,
+            $gateReasons
+        );
+
+        return $this->buildAiDocumentGateResponse(
+            $ctx,
+            (int) $session['id'],
+            $stagingToken,
+            $filenameClean,
+            $fileKind,
+            $mimeType,
+            $proposedMeta,
+            $rows,
+            $pensionAccounts,
+            $balanceCheck,
+            $parseStats,
+            $acctEval,
+            $gateReasons,
+            (string) $session['expires_at'],
+            true,
+            (string) ($extracted['billing_cost_usd'] ?? '0.000000')
+        );
+    }
+
+    /**
+     * Live-omräkning & deterministisk `bcmath`-kontroll för redigerade rader eller pensionskonton.
      *
      * @param array<string, mixed> $proposedMeta
      * @param array<string, mixed> $payload
@@ -2043,7 +2275,8 @@ final class UniversalImportGate
         array $proposedMeta,
         array $payload,
         array $input,
-        ?int $currentUserId = null
+        ?int $currentUserId = null,
+        bool $isAdmin = true
     ): array {
         $sourceName = isset($input['source_name']) && trim((string) $input['source_name']) !== ''
             ? mb_substr(PiiScrubber::scrubString(trim((string) $input['source_name'])), 0, 80)
@@ -2056,6 +2289,63 @@ final class UniversalImportGate
             ? trim((string) $input['snapshot_date'])
             : (string) ($proposedMeta['snapshot_date'] ?? '');
         $snapshotDate = $snapshotDateRaw !== '' ? BankRowNormalizer::normalizeDate($snapshotDateRaw) : null;
+
+        $blueprintSource = (string) ($proposedMeta['blueprint_source'] ?? 'NEW_PROPOSED');
+        $matchedProfileName = isset($proposedMeta['matched_profile_name']) && is_string($proposedMeta['matched_profile_name'])
+            ? $proposedMeta['matched_profile_name']
+            : null;
+        $confidencePct = (int) ($proposedMeta['confidence_pct'] ?? 0);
+
+        if ($targetDomain === 'PENSION_SNAPSHOT') {
+            $rawDocTotal = array_key_exists('document_total_sek', $input)
+                ? (is_scalar($input['document_total_sek']) ? trim((string) $input['document_total_sek']) : '')
+                : (string) ($payload['document_total_sek'] ?? $proposedMeta['document_total_sek'] ?? '');
+            $documentTotalSek = $rawDocTotal !== '' ? BankRowNormalizer::normalizeAmount($rawDocTotal) : null;
+
+            $origAccounts = is_array($payload['pension_accounts'] ?? null) ? $payload['pension_accounts'] : [];
+            $inputAccounts = isset($input['pension_accounts']) && is_array($input['pension_accounts'])
+                ? $input['pension_accounts']
+                : $origAccounts;
+            $restoredAccounts = $this->restorePensionAccountIdentifiers($inputAccounts, $origAccounts);
+            $pensionAccounts = AiDocumentExtractor::sanitizePensionAccounts(
+                $restoredAccounts,
+                $snapshotDate,
+                isset($proposedMeta['pension_category']) && is_string($proposedMeta['pension_category']) ? $proposedMeta['pension_category'] : null
+            );
+            $balanceCheck = AiDocumentExtractor::verifyPensionSnapshot($pensionAccounts, $documentTotalSek);
+            $parseStats = self::computePensionAccountStats($pensionAccounts);
+            $acctEval = $this->evaluatePensionDocumentAccounts($familyId, $sourceName, $pensionAccounts, $currentUserId, $isAdmin);
+
+            $gateReasons = $this->buildDocumentGateReasons(
+                $blueprintSource,
+                $matchedProfileName,
+                $targetDomain,
+                $balanceCheck,
+                $confidencePct,
+                [],
+                $acctEval['unknown_accounts'],
+                $acctEval['needs_default_account'],
+                $parseStats['invalid_count']
+            );
+
+            return [
+                'extraction_mode'       => 'AI_DOCUMENT',
+                'source_name'           => $sourceName,
+                'target_domain'         => $targetDomain,
+                'snapshot_date'         => $snapshotDate,
+                'document_total_sek'    => $documentTotalSek,
+                'pension_accounts'      => $this->buildPensionAccountsForClient($pensionAccounts, $acctEval['known_accounts'], $acctEval['resolution_map'], $acctEval['bidx_by_row_no']),
+                'rows'                  => [],
+                'balance_check'         => $balanceCheck,
+                'parse_stats'           => $parseStats,
+                'gate_reasons'          => $gateReasons,
+                'known_accounts'        => $acctEval['known_accounts'],
+                'known_accounts_count'  => count($acctEval['known_accounts']),
+                'unknown_accounts'      => $this->stripPensionUnknownIdentifiers($acctEval['unknown_accounts'], $currentUserId),
+                'ignored_accounts'      => $acctEval['ignored_accounts'],
+                'needs_default_account' => $acctEval['needs_default_account'],
+            ];
+        }
 
         $invertSign = !empty($input['invert_amount_sign']);
         $suggestedCategory = (string) ($proposedMeta['suggested_account_category'] ?? 'LIQUID_BANK');
@@ -2076,24 +2366,18 @@ final class UniversalImportGate
         $parseStats = self::computeAiRowStats($effectiveRows);
         $acctEval = $this->evaluateAiDocumentAccounts($familyId, $sourceName, $effectiveRows, $docAcctId, $docAcctName, $suggestedCategory, $currentUserId);
 
-        $gateReasons = [
-            'AI-extraherat dokument kräver alltid mänsklig granskning och bekräftelse innan import (FR-4.4).',
-        ];
-        if (($balanceCheck['status'] ?? '') === 'MISMATCH') {
-            $gateReasons[] = (string) ($balanceCheck['message'] ?? 'Saldoavvikelse upptäckt — kontrollera raderna.');
-        }
-        if ($acctEval['unknown_accounts'] !== []) {
-            $gateReasons[] = sprintf('%d nya eller okända konton hittades i dokumentet och kräver beslut.', count($acctEval['unknown_accounts']));
-        }
-        if ($acctEval['needs_default_account']) {
-            $gateReasons[] = 'Dokumentet saknar kontonummer — välj vilket målkonto det tillhör.';
-        }
-        if ($parseStats['invalid_count'] > 0) {
-            $gateReasons[] = sprintf('%d rad(er) saknar giltigt datum eller belopp — rätta eller ta bort dem.', $parseStats['invalid_count']);
-        }
+        $gateReasons = $this->buildDocumentGateReasons(
+            $blueprintSource,
+            $matchedProfileName,
+            $targetDomain,
+            $balanceCheck,
+            $confidencePct,
+            [],
+            $acctEval['unknown_accounts'],
+            $acctEval['needs_default_account'],
+            $parseStats['invalid_count']
+        );
 
-        // Returnera radernas inmatade belopp oförändrade i `rows` (så upprepade preview-anrop aldrig dubbel-inverterar)
-        // och skicka med `effective_amount` om invert_amount_sign är aktivt.
         $baseRowsForUi = $invertSign
             ? AiDocumentExtractor::sanitizeRows($mergedInputRows, $targetDomain, $snapshotDate, false)
             : $effectiveRows;
@@ -2109,9 +2393,10 @@ final class UniversalImportGate
             'snapshot_date'         => $snapshotDate,
             'invert_amount_sign'    => $invertSign,
             'rows'                  => $this->maskAiRowsForClient($baseRowsForUi),
+            'pension_accounts'      => [],
             'balance_check'         => $balanceCheck,
             'parse_stats'           => $parseStats,
-            'gate_reasons'          => array_values(array_unique($gateReasons)),
+            'gate_reasons'          => $gateReasons,
             'known_accounts'        => $acctEval['known_accounts'],
             'known_accounts_count'  => count($acctEval['known_accounts']),
             'unknown_accounts'      => $this->stripAiAccountRawIdentifiers($acctEval['unknown_accounts'], $currentUserId),
@@ -2121,10 +2406,13 @@ final class UniversalImportGate
     }
 
     /**
-     * Bekräftar en Spår 2 staging-session (kräver FAMILY_ADMIN):
-     *   - Sparar ALDRIG någon rad i `import_profiles`
-     *   - Verkställer kontobeslut (LINK_EXISTING / CREATE_NEW / IGNORE_PERMANENT)
-     *   - Skriver redigerade rader deterministiskt via CanonicalImportDispatcher
+     * Bekräftar en Spår 2 dokument-staging-session:
+     *   - Om `save_blueprint = true`: sanitiserar (0 PII!) och sparar verifierad mall i `import_profiles`
+     *     och länkar `import_batches.import_profile_id`.
+     *   - För `PENSION_SNAPSHOT`: committar via `dispatchMinPensionSnapshot()` (saldon, fondpositioner,
+     *     `daily_prices`, `pension_account_plans` utan att skriva över manuella uttagsplaner).
+     *   - För övriga 4 domäner: committar via `CanonicalImportDispatcher::dispatch()`.
+     *   - Nollställer alltid `payload_enc = ''` och `source_document_enc = NULL`.
      *
      * @param array<string, mixed> $session
      * @param array<string, mixed> $proposedMeta
@@ -2153,9 +2441,176 @@ final class UniversalImportGate
             : (string) ($proposedMeta['snapshot_date'] ?? '');
         $snapshotDate = $snapshotDateRaw !== '' ? BankRowNormalizer::normalizeDate($snapshotDateRaw) : null;
 
+        $fileKind = (string) ($payload['file_kind'] ?? $session['file_kind'] ?? 'PDF_AI');
+        $matchedProfileId = isset($proposedMeta['matched_profile_id']) && (int) $proposedMeta['matched_profile_id'] > 0
+            ? (int) $proposedMeta['matched_profile_id']
+            : (isset($session['matched_profile_id']) && (int) $session['matched_profile_id'] > 0 ? (int) $session['matched_profile_id'] : null);
+
+        // Förbered & (valfritt) spara verifierad PII-fri dokumentmall i import_profiles
+        $canSaveBlueprint = $ctx->isFamilyAdmin() || $targetDomain === 'PENSION_SNAPSHOT';
+        $saveBlueprint = !empty($confirmPayload['save_blueprint']) && $canSaveBlueprint;
+        $linkedProfileId = $matchedProfileId;
+        $profileSaved = false;
+
+        $saveBlueprintNow = function () use ($ctx, $proposedMeta, $confirmPayload, $sourceName, $targetDomain, $fileKind, $matchedProfileId, &$linkedProfileId, &$profileSaved, $saveBlueprint): void {
+            if (!$saveBlueprint) {
+                return;
+            }
+            $baseBp = is_array($proposedMeta['blueprint'] ?? null) ? $proposedMeta['blueprint'] : [];
+            $bpEdits = is_array($confirmPayload['blueprint'] ?? null) ? $confirmPayload['blueprint'] : [];
+            $bpEdits['source_name'] = $bpEdits['source_name'] ?? $sourceName;
+            $bpEdits['target_domain'] = $bpEdits['target_domain'] ?? $targetDomain;
+            $finalBp = DocumentTemplateService::mergeAndSanitizeBlueprint($baseBp, $bpEdits);
+
+            $saved = $this->templateService->saveVerifiedBlueprint(
+                $ctx,
+                $finalBp,
+                in_array($fileKind, DocumentTemplateService::DOCUMENT_FILE_KINDS, true) ? $fileKind : 'PDF_AI',
+                false,
+                $matchedProfileId
+            );
+            if (!empty($saved['id'])) {
+                $linkedProfileId = (int) $saved['id'];
+                $profileSaved = true;
+            }
+        };
+
+        if ($targetDomain === 'PENSION_SNAPSHOT') {
+            $origAccounts = is_array($payload['pension_accounts'] ?? null) ? $payload['pension_accounts'] : [];
+            $inputAccounts = isset($confirmPayload['pension_accounts']) && is_array($confirmPayload['pension_accounts'])
+                ? $confirmPayload['pension_accounts']
+                : $origAccounts;
+            $restoredAccounts = $this->restorePensionAccountIdentifiers($inputAccounts, $origAccounts);
+            $pensionAccounts = AiDocumentExtractor::sanitizePensionAccounts(
+                $restoredAccounts,
+                $snapshotDate,
+                isset($proposedMeta['pension_category']) && is_string($proposedMeta['pension_category']) ? $proposedMeta['pension_category'] : null
+            );
+            $validAccounts = array_values(array_filter($pensionAccounts, static fn (array $a): bool => !empty($a['is_valid'])));
+            if ($validAccounts === []) {
+                throw new RuntimeException('Inga giltiga pensionskonton att importera. Kontrollera bolagsnamn, värdedatum och kapital.');
+            }
+
+            $rawDocTotal = array_key_exists('document_total_sek', $confirmPayload)
+                ? (is_scalar($confirmPayload['document_total_sek']) ? trim((string) $confirmPayload['document_total_sek']) : '')
+                : (string) ($payload['document_total_sek'] ?? $proposedMeta['document_total_sek'] ?? '');
+            $documentTotalSek = $rawDocTotal !== '' ? BankRowNormalizer::normalizeAmount($rawDocTotal) : null;
+            $balanceCheck = AiDocumentExtractor::verifyPensionSnapshot($pensionAccounts, $documentTotalSek);
+
+            $acctEval = $this->evaluatePensionDocumentAccounts($familyId, $sourceName, $pensionAccounts, $ctx->userId, $ctx->isFamilyAdmin());
+            $rawAcctByBidx = $acctEval['detected_by_bidx'];
+            $accountDecisions = is_array($confirmPayload['account_decisions'] ?? null) ? $confirmPayload['account_decisions'] : [];
+            $explicitResMap = [];
+
+            // Verkställ kontobeslut per konto (använd respektive försäkrings riktiga bolagsnamn som sourceName!)
+            foreach ($accountDecisions as $mapKey => $decision) {
+                if (!is_array($decision)) {
+                    continue;
+                }
+                $matchedEntry = null;
+                $matchedBidx = null;
+                $candKey = trim((string) ($decision['account_key'] ?? ''));
+                $candBidx = trim((string) ($decision['bidx'] ?? ''));
+                foreach ($rawAcctByBidx as $b => $entry) {
+                    if (($candBidx !== '' && $b === $candBidx)
+                        || ($candKey !== '' && ($entry['account_key'] ?? '') === $candKey)
+                        || (string) $mapKey === $b
+                        || (string) $mapKey === (string) ($entry['account_key'] ?? '')
+                    ) {
+                        $matchedBidx = (string) $b;
+                        $matchedEntry = $entry;
+                        break;
+                    }
+                }
+                if ($matchedEntry === null || $matchedBidx === null) {
+                    continue;
+                }
+                $entryInst = trim((string) ($matchedEntry['institution'] ?? $sourceName));
+                if ($entryInst === '') {
+                    $entryInst = $sourceName;
+                }
+                $singleRes = $this->applyAccountDecisions($ctx, $familyId, $entryInst, [$matchedBidx => $decision], [$matchedBidx => $matchedEntry]);
+                foreach ($singleRes as $rk => $aid) {
+                    $explicitResMap[$rk] = $aid;
+                }
+            }
+
+            $finalResMap = array_merge($acctEval['resolution_map'], $explicitResMap);
+            $resolvedEntries = [];
+            $skippedIgnored = 0;
+            $unresolved = [];
+
+            foreach ($pensionAccounts as $acc) {
+                if (empty($acc['is_valid'])) {
+                    continue;
+                }
+                $rowNo = (int) ($acc['row_no'] ?? 0);
+                $bidx = (string) ($acctEval['bidx_by_row_no'][$rowNo] ?? '');
+                $acctKey = CanonicalImportDispatcher::computeStableAccountKey($familyId, (string) ($acc['account_identifier'] ?? ''));
+                $mappedId = null;
+                if ($bidx !== '' && array_key_exists($bidx, $finalResMap)) {
+                    $mappedId = (int) $finalResMap[$bidx];
+                } elseif (array_key_exists($acctKey, $finalResMap)) {
+                    $mappedId = (int) $finalResMap[$acctKey];
+                }
+
+                if ($mappedId === 0) {
+                    $skippedIgnored++;
+                    continue;
+                }
+                if ($mappedId === null || $mappedId < 0) {
+                    $unresolved[] = trim(((string) ($acc['institution'] ?? '')) . ' ' . ((string) ($acc['product_name'] ?? '')));
+                    continue;
+                }
+                if (!$this->visibility->canManageAccount($familyId, $ctx->userId, $ctx->actorRole(), $mappedId)) {
+                    throw new RuntimeException('Endast kontots ägare får importera data till detta pensionskonto.', 403);
+                }
+
+                $acc['target_account_id'] = $mappedId;
+                $acc['policy_number'] = (string) ($acc['account_identifier'] ?? '');
+                $resolvedEntries[] = $acc;
+            }
+
+            if ($unresolved !== []) {
+                throw new RuntimeException(
+                    'Följande pensionskonton saknar beslut i Steg B: ' . implode(', ', array_slice($unresolved, 0, 5)) . '.',
+                    422
+                );
+            }
+
+            $saveBlueprintNow();
+
+            $receipt = $this->dispatcher->dispatchMinPensionSnapshot($ctx, $resolvedEntries, [
+                'filename'                 => (string) $session['original_filename_clean'],
+                'file_hash_sha256'         => $payload['file_hash_sha256'] ?? null,
+                'source_name'              => $sourceName,
+                'import_profile_id'        => $linkedProfileId,
+                'pension_category'         => (string) ($proposedMeta['pension_category'] ?? 'OCCUPATIONAL'),
+                'skipped_ignored_accounts' => $skippedIgnored,
+            ]);
+
+            if ($linkedProfileId !== null && $linkedProfileId > 0) {
+                try {
+                    $this->matcher->touchLastUsed($linkedProfileId);
+                } catch (\Throwable $e) {
+                    Response::logError($e);
+                }
+            }
+
+            $this->finalizeStagingSession((int) $session['id'], $familyId, 'COMMITTED');
+
+            $receipt['status'] = (string) ($receipt['status'] ?? 'COMMITTED');
+            $receipt['extraction_mode'] = 'AI_DOCUMENT';
+            $receipt['source_name'] = $sourceName;
+            $receipt['profile_saved'] = $profileSaved;
+            $receipt['import_profile_id'] = $linkedProfileId;
+            $receipt['balance_check'] = $balanceCheck;
+            return $receipt;
+        }
+
+        // Övriga 4 kanoniska måldomäner
         $invertSign = !empty($confirmPayload['invert_amount_sign']);
         $suggestedCategory = (string) ($proposedMeta['suggested_account_category'] ?? 'LIQUID_BANK');
-        $fileKind = (string) ($payload['file_kind'] ?? $session['file_kind'] ?? 'PDF_AI');
         $docAcctId = isset($payload['document_account_identifier']) && is_string($payload['document_account_identifier'])
             ? $payload['document_account_identifier']
             : null;
@@ -2221,7 +2676,6 @@ final class UniversalImportGate
             }
         }
 
-        // Validera att åtminstone en icke-ignorerad rad har ett upplöst konto
         $hasRoutedRow = false;
         foreach ($finalParse['rows'] as $fr) {
             if (empty($fr['ignored']) && !empty($fr['valid']) && !empty($fr['account_id']) && (int) $fr['account_id'] > 0) {
@@ -2233,8 +2687,10 @@ final class UniversalImportGate
             throw new RuntimeException('Kunde inte koppla raderna till något konto. Välj ett målkonto i Steg B.');
         }
 
+        $saveBlueprintNow();
+
         $effectiveProfile = [
-            'id'                 => null,
+            'id'                 => $linkedProfileId,
             'source_name'        => $sourceName,
             'target_domain'      => $targetDomain,
             'default_account_id' => $fallbackAcctId,
@@ -2248,29 +2704,527 @@ final class UniversalImportGate
             'filename'          => (string) $session['original_filename_clean'],
             'file_hash_sha256'  => $payload['file_hash_sha256'] ?? null,
             'account_id'        => $fallbackAcctId,
-            'import_profile_id' => null,
+            'import_profile_id' => $linkedProfileId,
             'source_type'       => $batchSourceType,
         ]);
 
-        // Markera staging-session som COMMITTED och töm krypterad payload
-        try {
-            $this->pdo->prepare(
-                "UPDATE import_staging_sessions
-                 SET status = 'COMMITTED', payload_enc = ''
-                 WHERE id = :id AND family_id = :fid"
-            )->execute([':id' => (int) $session['id'], ':fid' => $familyId]);
-        } catch (\Throwable $e) {
-            Response::logError($e);
+        if ($linkedProfileId !== null && $linkedProfileId > 0) {
+            try {
+                $this->matcher->touchLastUsed($linkedProfileId);
+            } catch (\Throwable $e) {
+                Response::logError($e);
+            }
         }
+
+        $this->finalizeStagingSession((int) $session['id'], $familyId, 'COMMITTED');
 
         $receipt['status'] = (string) ($receipt['status'] ?? 'COMMITTED');
         $receipt['extraction_mode'] = 'AI_DOCUMENT';
         $receipt['source_name'] = $sourceName;
-        $receipt['profile_saved'] = false; // Spår 2 sparar ALDRIG formatprofiler
-        $receipt['import_profile_id'] = null;
+        $receipt['profile_saved'] = $profileSaved;
+        $receipt['import_profile_id'] = $linkedProfileId;
         $receipt['balance_check'] = $balanceCheck;
 
         return $receipt;
+    }
+
+    /**
+     * Utvärderar pensionskonton för Steg B med Blind Index per riktigt pensionsbolag
+     * (`institution` + `account_identifier`) och fallback till källnamn (t.ex. `minPension`).
+     *
+     * @param list<array<string, mixed>> $pensionAccounts
+     * @return array{
+     *   resolution_map: array<string, int>,
+     *   bidx_by_row_no: array<int, string>,
+     *   known_accounts: list<array<string, mixed>>,
+     *   unknown_accounts: list<array<string, mixed>>,
+     *   ignored_accounts: list<array<string, mixed>>,
+     *   needs_default_account: bool,
+     *   detected_by_bidx: array<string, array<string, mixed>>,
+     *   bidx_to_raw: array<string, string>
+     * }
+     */
+    private function evaluatePensionDocumentAccounts(
+        int $familyId,
+        string $sourceName,
+        array $pensionAccounts,
+        ?int $currentUserId,
+        bool $isAdmin
+    ): array {
+        $detected = [];
+        $bidxByRowNo = [];
+        $bidxToRaw = [];
+        $resolutionMap = [];
+        $known = [];
+        $unknown = [];
+        $ignored = [];
+
+        $hasOwnerCol = $this->visibility->hasOwnerColumn();
+        $ownerSel = $hasOwnerCol ? ', owner_user_id' : ', NULL AS owner_user_id';
+
+        $ignoredStmt = $this->pdo->prepare(
+            'SELECT id FROM ignored_external_accounts WHERE family_id = :fid AND account_number_bidx = :bidx LIMIT 1'
+        );
+        $aliasStmt = $this->pdo->prepare(
+            'SELECT account_id FROM account_import_aliases WHERE family_id = :fid AND alias_bidx = :bidx LIMIT 1'
+        );
+        $acctByBidxStmt = $this->pdo->prepare(
+            "SELECT id, display_name, account_number_masked, account_category{$ownerSel}
+             FROM accounts
+             WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1
+             LIMIT 1"
+        );
+        $acctByIdStmt = $this->pdo->prepare(
+            "SELECT id, display_name, account_number_masked, account_category{$ownerSel}
+             FROM accounts
+             WHERE id = :id AND family_id = :fid AND is_active = 1
+             LIMIT 1"
+        );
+
+        foreach ($pensionAccounts as $idx => $acc) {
+            if (!is_array($acc)) {
+                continue;
+            }
+            $rowNo = (int) ($acc['row_no'] ?? ($idx + 1));
+            $inst = trim((string) ($acc['institution'] ?? ''));
+            if ($inst === '') {
+                $inst = $sourceName !== '' ? $sourceName : 'Pensionsbolag';
+            }
+            $prod = trim((string) ($acc['product_name'] ?? 'Pension'));
+            $rawId = trim((string) ($acc['account_identifier'] ?? ''));
+            if ($rawId === '') {
+                $rawId = sprintf('PENSION:%d', $rowNo);
+            }
+
+            $primaryBidx = $this->crypto->buildSourceAccountBlindIndex($familyId, $inst, $rawId);
+            $sourceFallbackBidx = strcasecmp($inst, $sourceName) !== 0 && $sourceName !== ''
+                ? $this->crypto->buildSourceAccountBlindIndex($familyId, $sourceName, $rawId)
+                : $primaryBidx;
+            $minPensionFallbackBidx = strcasecmp($inst, 'minPension') !== 0 && strcasecmp($sourceName, 'minPension') !== 0
+                ? $this->crypto->buildSourceAccountBlindIndex($familyId, 'minPension', $rawId)
+                : null;
+
+            $acctKey = CanonicalImportDispatcher::computeStableAccountKey($familyId, $rawId);
+            $masked = $this->crypto->formatAccountIdentifierLabel($rawId);
+            $fundsCount = is_array($acc['funds'] ?? null) ? count($acc['funds']) : 0;
+            $rowCount = max(1, $fundsCount);
+
+            $bidxByRowNo[$rowNo] = $primaryBidx;
+            $bidxToRaw[$primaryBidx] = $rawId;
+
+            if (isset($detected[$primaryBidx])) {
+                $detected[$primaryBidx]['row_count'] += $rowCount;
+                continue;
+            }
+
+            $entry = [
+                'bidx'           => $primaryBidx,
+                'account_key'    => $acctKey,
+                'label_masked'   => $masked,
+                'raw_identifier' => $rawId,
+                'row_count'      => $rowCount,
+                'institution'    => $inst,
+                'product_name'   => $prod,
+                'pension_meta'   => [
+                    'pension_category'             => (string) ($acc['pension_category'] ?? 'OCCUPATIONAL'),
+                    'pension_subtype'              => (string) ($acc['pension_subtype'] ?? 'TRADITIONAL'),
+                    'capital_sek'                  => (string) ($acc['capital_sek'] ?? '0.00'),
+                    'value_date'                   => (string) ($acc['value_date'] ?? ''),
+                    'funds_count'                  => $fundsCount,
+                    'agreed_payout_start_month'    => $acc['agreed_payout_start_month'] ?? null,
+                    'agreed_payout_duration_type'  => (string) ($acc['agreed_payout_duration_type'] ?? 'LIFETIME'),
+                    'agreed_payout_duration_years' => $acc['agreed_payout_duration_years'] ?? null,
+                    'earned_monthly_pension_sek'   => $acc['earned_monthly_pension_sek'] ?? null,
+                ],
+            ];
+            $detected[$primaryBidx] = $entry;
+
+            $candidateBidxs = array_values(array_unique(array_filter([
+                $primaryBidx,
+                $sourceFallbackBidx,
+                $minPensionFallbackBidx,
+            ])));
+
+            $isIgnored = false;
+            foreach ($candidateBidxs as $tryBidx) {
+                $ignoredStmt->execute([':fid' => $familyId, ':bidx' => $tryBidx]);
+                if ($ignoredStmt->fetch() !== false) {
+                    $isIgnored = true;
+                    break;
+                }
+            }
+            if ($isIgnored) {
+                $resolutionMap[$primaryBidx] = 0;
+                $resolutionMap[$acctKey] = 0;
+                $ignored[] = [
+                    'bidx'         => $primaryBidx,
+                    'label_masked' => $masked,
+                    'institution'  => $inst,
+                    'product_name' => $prod,
+                    'row_count'    => $rowCount,
+                ];
+                continue;
+            }
+
+            $matchedRow = false;
+            foreach ($candidateBidxs as $tryBidx) {
+                $aliasStmt->execute([':fid' => $familyId, ':bidx' => $tryBidx]);
+                $aliasAid = $aliasStmt->fetchColumn();
+                if ($aliasAid !== false) {
+                    $acctByIdStmt->execute([':id' => (int) $aliasAid, ':fid' => $familyId]);
+                    $matchedRow = $acctByIdStmt->fetch();
+                    if (is_array($matchedRow)) {
+                        break;
+                    }
+                }
+                $acctByBidxStmt->execute([':fid' => $familyId, ':bidx' => $tryBidx]);
+                $matchedRow = $acctByBidxStmt->fetch();
+                if (is_array($matchedRow)) {
+                    break;
+                }
+            }
+
+            if (is_array($matchedRow)) {
+                $matchedCat = strtoupper((string) ($matchedRow['account_category'] ?? ''));
+                $matchedOwnerId = $matchedRow['owner_user_id'] !== null ? (int) $matchedRow['owner_user_id'] : 0;
+                if ($matchedCat === 'PENSION' && $currentUserId !== null && $matchedOwnerId !== $currentUserId) {
+                    throw new RuntimeException('Dokumentet innehåller ett privat pensionskonto som tillhör en annan familjemedlem och kan inte importeras av dig.', 403);
+                }
+                $resolutionMap[$primaryBidx] = (int) $matchedRow['id'];
+                $resolutionMap[$acctKey] = (int) $matchedRow['id'];
+                $known[] = [
+                    'bidx'             => $primaryBidx,
+                    'account_key'      => $acctKey,
+                    'account_id'       => (int) $matchedRow['id'],
+                    'account_category' => $matchedCat,
+                    'display_name'     => (string) $matchedRow['display_name'],
+                    'row_count'        => $rowCount,
+                ];
+                continue;
+            }
+
+            $smartMatch = $this->findSuggestedExistingAccount(
+                $familyId,
+                $inst,
+                $rawId,
+                'ACCOUNT_BALANCES',
+                $currentUserId,
+                $isAdmin
+            );
+            $suggestedName = ($inst !== '' && stripos($prod, $inst) === false)
+                ? trim($inst . ' ' . $prod)
+                : $prod;
+
+            $entry['display_label'] = $masked;
+            $entry['suggested_account_category'] = 'PENSION';
+            $entry['suggested_institution'] = $inst;
+            $entry['suggested_display_name'] = mb_substr($suggestedName, 0, 120);
+            $entry['suggested_action'] = $smartMatch !== null ? 'LINK_EXISTING' : 'CREATE_NEW';
+            $entry['suggested_target_account_id'] = $smartMatch !== null ? (int) $smartMatch['id'] : null;
+            $entry['suggested_match_label'] = $smartMatch !== null ? (string) $smartMatch['label'] : null;
+            $entry['suggested_match_reason'] = $smartMatch !== null ? (string) $smartMatch['reason'] : null;
+            $unknown[] = $entry;
+        }
+
+        return [
+            'resolution_map'        => $resolutionMap,
+            'bidx_by_row_no'        => $bidxByRowNo,
+            'known_accounts'        => $known,
+            'unknown_accounts'      => $unknown,
+            'ignored_accounts'      => $ignored,
+            'needs_default_account' => false,
+            'detected_by_bidx'      => $detected,
+            'bidx_to_raw'           => $bidxToRaw,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $proposedMeta
+     * @param list<array<string, mixed>> $rows
+     * @param list<array<string, mixed>> $pensionAccounts
+     * @param array<string, mixed> $balanceCheck
+     * @param array<string, int> $parseStats
+     * @param array<string, mixed> $acctEval
+     * @param list<string> $gateReasons
+     * @return array<string, mixed>
+     */
+    private function buildAiDocumentGateResponse(
+        TenantContext $ctx,
+        int $sessionId,
+        string $stagingToken,
+        string $filenameClean,
+        string $fileKind,
+        string $mimeType,
+        array $proposedMeta,
+        array $rows,
+        array $pensionAccounts,
+        array $balanceCheck,
+        array $parseStats,
+        array $acctEval,
+        array $gateReasons,
+        string $expiresAt,
+        bool $sourceDeleted,
+        string $billingCostUsd
+    ): array {
+        $familyId = $ctx->requireFamilyId();
+        $targetDomain = (string) ($proposedMeta['target_domain'] ?? 'BANK_TRANSACTIONS');
+        $blueprintSource = (string) ($proposedMeta['blueprint_source'] ?? 'NEW_PROPOSED');
+        $canSaveBlueprint = $ctx->isFamilyAdmin() || $targetDomain === 'PENSION_SNAPSHOT';
+        $defaultSaveBlueprint = $canSaveBlueprint && in_array($blueprintSource, ['NEW_PROPOSED', 'REFINED'], true);
+
+        $unknownForUi = $targetDomain === 'PENSION_SNAPSHOT'
+            ? $this->stripPensionUnknownIdentifiers($acctEval['unknown_accounts'], $ctx->userId)
+            : $this->stripAiAccountRawIdentifiers($acctEval['unknown_accounts'], $ctx->userId);
+
+        $clientPensionAccounts = $targetDomain === 'PENSION_SNAPSHOT'
+            ? $this->buildPensionAccountsForClient(
+                $pensionAccounts,
+                $acctEval['known_accounts'],
+                $acctEval['resolution_map'],
+                $acctEval['bidx_by_row_no'] ?? []
+            )
+            : [];
+
+        return [
+            'status'                     => 'NEEDS_CONFIRMATION',
+            'extraction_mode'            => 'AI_DOCUMENT',
+            'staging_session_id'         => $sessionId,
+            'staging_token'              => $stagingToken,
+            'can_confirm'                => true,
+            'can_refine'                 => $canSaveBlueprint,
+            'can_save_blueprint'         => $canSaveBlueprint,
+            'default_save_blueprint'     => $defaultSaveBlueprint,
+            'member_pension_only_mode'   => !$ctx->isFamilyAdmin(),
+            'current_user_id'            => $ctx->userId,
+            'family_members'             => $this->visibility->listActiveFamilyMembers($familyId),
+            'rb_message'                 => $ctx->isFamilyAdmin()
+                ? null
+                : 'Som familjemedlem kan du importera, förfina mallar för och skapa dina egna privata pensionskonton (PENSION). Delade familjekonton kräver Familjeadministratör.',
+            'filename'                   => $filenameClean,
+            'file_kind'                  => $fileKind,
+            'mime_type'                  => $mimeType,
+            'source_deleted'             => $sourceDeleted,
+            'ai_used'                    => true,
+            'ai_workflow_used'           => (string) ($proposedMeta['ai_workflow_used'] ?? 'analyze_document_template'),
+            'billing_cost_usd'           => $billingCostUsd,
+            'blueprint_source'           => $blueprintSource,
+            'blueprint'                  => $proposedMeta['blueprint'] ?? null,
+            'matched_profile_id'         => $proposedMeta['matched_profile_id'] ?? null,
+            'matched_profile_name'       => $proposedMeta['matched_profile_name'] ?? null,
+            'matched_profile_is_global'  => !empty($proposedMeta['matched_profile_is_global']),
+            'match_reason'               => $proposedMeta['match_reason'] ?? null,
+            'source_name'                => (string) ($proposedMeta['source_name'] ?? 'Okänd källa'),
+            'target_domain'              => $targetDomain,
+            'suggested_account_category' => (string) ($proposedMeta['suggested_account_category'] ?? 'LIQUID_BANK'),
+            'document_account_name'      => $proposedMeta['document_account_name'] ?? null,
+            'snapshot_date'              => $proposedMeta['snapshot_date'] ?? null,
+            'pension_category'           => $proposedMeta['pension_category'] ?? null,
+            'document_total_sek'         => $proposedMeta['document_total_sek'] ?? null,
+            'invert_amount_sign'         => false,
+            'confidence_pct'             => (int) ($proposedMeta['confidence_pct'] ?? 0),
+            'uncertainties'              => is_array($proposedMeta['uncertainties'] ?? null) ? $proposedMeta['uncertainties'] : [],
+            'summary'                    => (string) ($proposedMeta['summary'] ?? ''),
+            'gate_reasons'               => $gateReasons,
+            'requires_format_step'       => true,
+            'requires_account_step'      => ($acctEval['unknown_accounts'] !== [] || $acctEval['needs_default_account']),
+            'needs_default_account'      => $acctEval['needs_default_account'],
+            'rows'                       => $this->maskAiRowsForClient($rows),
+            'pension_accounts'           => $clientPensionAccounts,
+            'balance_check'              => $balanceCheck,
+            'parse_stats'                => $parseStats,
+            'known_accounts'             => $acctEval['known_accounts'],
+            'known_accounts_count'       => count($acctEval['known_accounts']),
+            'unknown_accounts'           => $unknownForUi,
+            'ignored_accounts'           => $acctEval['ignored_accounts'],
+            'family_accounts'            => $this->loadFamilyAccountsForUi($familyId, $ctx->userId, $ctx->isFamilyAdmin()),
+            'expires_at'                 => $expiresAt,
+        ];
+    }
+
+    /**
+     * @param list<string> $uncertainties
+     * @param list<array<string, mixed>> $unknownAccounts
+     * @param array<string, mixed> $balanceCheck
+     * @return list<string>
+     */
+    private function buildDocumentGateReasons(
+        string $blueprintSource,
+        ?string $matchedProfileName,
+        string $targetDomain,
+        array $balanceCheck,
+        int $confidencePct,
+        array $uncertainties,
+        array $unknownAccounts,
+        bool $needsDefaultAccount,
+        int $invalidCount
+    ): array {
+        $autoConfThreshold = Config::isLoaded()
+            ? max(50, min(100, (int) Config::get('mindstudio.import_auto_confidence', 90)))
+            : 90;
+
+        $reasons = [];
+        if (in_array($blueprintSource, ['MATCHED_PROFILE', 'AI_MATCHED_PROFILE'], true) && $matchedProfileName) {
+            $reasons[] = sprintf('Matchade verifierad mall "%s" — AI-extraherat dokument kräver ändå snabb granskning före import.', $matchedProfileName);
+        } elseif ($blueprintSource === 'REFINED') {
+            $reasons[] = 'Mallen uppdaterades enligt din återkoppling — granska resultatet och spara mallen vid bekräftelse.';
+        } else {
+            $reasons[] = 'Nytt dokumentformat — en PII-fri dokumentmall föreslås. Granska regler och resultat innan import.';
+        }
+
+        if (($balanceCheck['status'] ?? '') === 'MISMATCH') {
+            $label = $targetDomain === 'PENSION_SNAPSHOT' ? 'Kontrollsummeavvikelse' : 'Saldoavvikelse';
+            $reasons[] = (string) ($balanceCheck['message'] ?? $label . ' upptäckt — kontrollera raderna eller förfina mallen.');
+        }
+        if ($confidencePct > 0 && $confidencePct < $autoConfThreshold) {
+            $reasons[] = sprintf(
+                'AI-konfidens %d %% ligger under gränsen (%d %%) — granska resultatet noga.',
+                $confidencePct,
+                $autoConfThreshold
+            );
+        }
+        foreach ($uncertainties as $u) {
+            $reasons[] = 'AI-osäkerhet: ' . $u;
+        }
+        if ($unknownAccounts !== []) {
+            $reasons[] = sprintf(
+                '%d nya eller okända konton hittades i dokumentet och kräver beslut i Steg B.',
+                count($unknownAccounts)
+            );
+        }
+        if ($needsDefaultAccount) {
+            $reasons[] = 'Dokumentet saknar kontonummer — välj vilket målkonto det tillhör i Steg B.';
+        }
+        if ($invalidCount > 0) {
+            $reasons[] = sprintf('%d post(er) saknar giltiga fält — rätta, ta bort eller förfina mallen.', $invalidCount);
+        }
+
+        return array_values(array_unique($reasons));
+    }
+
+    /**
+     * @param array<string, mixed> $proposedMeta
+     * @param list<string> $gateReasons
+     */
+    private function insertDocumentStagingSession(
+        string $tokenHash,
+        int $familyId,
+        int $userId,
+        string $filenameClean,
+        string $fileKind,
+        ?int $matchedProfileId,
+        array $proposedMeta,
+        string $encryptedPayload,
+        string $sourceDocumentEnc,
+        array $gateReasons,
+        string $expiresAt
+    ): int {
+        $hasMatched = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'matched_profile_id');
+        $hasSourceDoc = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'source_document_enc');
+
+        $cols = ['token_hash', 'family_id', 'created_by_user_id', 'original_filename_clean', 'file_kind'];
+        $vals = [':th', ':fid', ':uid', ':fname', ':fk'];
+        $params = [
+            ':th'      => $tokenHash,
+            ':fid'     => $familyId,
+            ':uid'     => $userId,
+            ':fname'   => $filenameClean,
+            ':fk'      => $fileKind,
+        ];
+
+        if ($hasMatched) {
+            $cols[] = 'matched_profile_id';
+            $vals[] = ':mpid';
+            $params[':mpid'] = $matchedProfileId;
+        }
+        $cols[] = 'proposed_profile_json';
+        $vals[] = ':pjson';
+        $params[':pjson'] = json_encode($proposedMeta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}';
+
+        $cols[] = 'payload_enc';
+        $vals[] = ':penc';
+        $params[':penc'] = $encryptedPayload;
+
+        if ($hasSourceDoc) {
+            $cols[] = 'source_document_enc';
+            $vals[] = ':sdoc';
+            $params[':sdoc'] = $sourceDocumentEnc;
+        }
+
+        $cols[] = 'gate_reasons_json';
+        $vals[] = ':reasons';
+        $params[':reasons'] = json_encode($gateReasons, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]';
+
+        $cols[] = 'status';
+        $vals[] = "'AWAITING_CONFIRMATION'";
+
+        $cols[] = 'expires_at';
+        $vals[] = ':exp';
+        $params[':exp'] = $expiresAt;
+
+        $sql = sprintf(
+            'INSERT INTO import_staging_sessions (%s) VALUES (%s)',
+            implode(', ', $cols),
+            implode(', ', $vals)
+        );
+        $this->pdo->prepare($sql)->execute($params);
+        return (int) $this->pdo->lastInsertId();
+    }
+
+    /**
+     * @param array<string, mixed> $proposedMeta
+     * @param list<string> $gateReasons
+     */
+    private function updateDocumentStagingSession(
+        int $sessionId,
+        int $familyId,
+        ?int $matchedProfileId,
+        array $proposedMeta,
+        string $encryptedPayload,
+        array $gateReasons
+    ): void {
+        $hasMatched = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'matched_profile_id');
+        $sets = [
+            'proposed_profile_json = :pjson',
+            'payload_enc = :penc',
+            'gate_reasons_json = :reasons',
+        ];
+        $params = [
+            ':pjson'   => json_encode($proposedMeta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}',
+            ':penc'    => $encryptedPayload,
+            ':reasons' => json_encode($gateReasons, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]',
+            ':id'      => $sessionId,
+            ':fid'     => $familyId,
+        ];
+        if ($hasMatched) {
+            $sets[] = 'matched_profile_id = :mpid';
+            $params[':mpid'] = $matchedProfileId;
+        }
+
+        $this->pdo->prepare(
+            'UPDATE import_staging_sessions SET ' . implode(', ', $sets) . ' WHERE id = :id AND family_id = :fid'
+        )->execute($params);
+    }
+
+    /**
+     * Markerar en staging-session som COMMITTED/CANCELLED och nollställer alltid både
+     * `payload_enc` och `source_document_enc = NULL`.
+     */
+    private function finalizeStagingSession(int $sessionId, int $familyId, string $status): void
+    {
+        $safeStatus = in_array($status, ['COMMITTED', 'CANCELLED', 'EXPIRED'], true) ? $status : 'CANCELLED';
+        $hasSourceDoc = CorporateActionEngine::hasColumn($this->pdo, 'import_staging_sessions', 'source_document_enc');
+        try {
+            $sql = $hasSourceDoc
+                ? "UPDATE import_staging_sessions SET status = :st, payload_enc = '', source_document_enc = NULL WHERE id = :id AND family_id = :fid"
+                : "UPDATE import_staging_sessions SET status = :st, payload_enc = '' WHERE id = :id AND family_id = :fid";
+            $this->pdo->prepare($sql)->execute([
+                ':st'  => $safeStatus,
+                ':id'  => $sessionId,
+                ':fid' => $familyId,
+            ]);
+        } catch (\Throwable $e) {
+            Response::logError($e);
+        }
     }
 
     /**
@@ -2317,7 +3271,6 @@ final class UniversalImportGate
             }
         }
 
-        // Om dokumentet saknar rader men har en dokumentnivå-kontoidentifierare
         if ($detected === [] && $docAcctId !== null && trim($docAcctId) !== '') {
             $rawId = trim($docAcctId);
             $bidx = $this->crypto->buildSourceAccountBlindIndex($familyId, $sourceName, $rawId);
@@ -2571,8 +3524,6 @@ final class UniversalImportGate
     }
 
     /**
-     * Konverterar saniterade AI-dokumentrader till CanonicalImportDispatcher-struktur.
-     *
      * @param list<array<string, mixed>> $sanitizedRows
      * @param array<string, int> $resolutionMap
      * @return array<string, mixed>
@@ -2725,9 +3676,6 @@ final class UniversalImportGate
     }
 
     /**
-     * Återställer ursprungliga (krypterat lagrade) kontoidentifierare på redigerade rader via `row_no`
-     * så råa kontonummer aldrig behöver skickas tillbaka från klienten.
-     *
      * @param array<mixed> $editedRows
      * @param array<mixed> $originalRows
      * @return array<mixed>
@@ -2757,8 +3705,35 @@ final class UniversalImportGate
     }
 
     /**
-     * Maskerar kontoidentifierare på samtliga AI-extraherade rader innan JSON skickas till klienten.
-     *
+     * @param array<mixed> $editedAccounts
+     * @param array<mixed> $originalAccounts
+     * @return array<mixed>
+     */
+    private function restorePensionAccountIdentifiers(array $editedAccounts, array $originalAccounts): array
+    {
+        $origByRowNo = [];
+        foreach ($originalAccounts as $oa) {
+            if (is_array($oa) && isset($oa['row_no'])) {
+                $origByRowNo[(int) $oa['row_no']] = $oa['account_identifier'] ?? null;
+            }
+        }
+
+        $restored = [];
+        foreach ($editedAccounts as $ea) {
+            if (!is_array($ea)) {
+                continue;
+            }
+            $rowNo = isset($ea['row_no']) ? (int) $ea['row_no'] : 0;
+            $hasRaw = isset($ea['account_identifier']) && is_string($ea['account_identifier']) && trim($ea['account_identifier']) !== '';
+            if (!$hasRaw && $rowNo > 0 && array_key_exists($rowNo, $origByRowNo)) {
+                $ea['account_identifier'] = $origByRowNo[$rowNo];
+            }
+            $restored[] = $ea;
+        }
+        return $restored;
+    }
+
+    /**
      * @param list<array<string, mixed>> $rows
      * @return list<array<string, mixed>>
      */
@@ -2770,6 +3745,61 @@ final class UniversalImportGate
             $r['account_identifier_masked'] = $rawId !== '' ? $this->crypto->formatAccountIdentifierLabel($rawId) : null;
             unset($r['account_identifier']);
             $out[] = $r;
+        }
+        return $out;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $pensionAccounts
+     * @param list<array<string, mixed>> $knownAccounts
+     * @param array<string, int> $resolutionMap
+     * @param array<int, string> $bidxByRowNo
+     * @return list<array<string, mixed>>
+     */
+    private function buildPensionAccountsForClient(
+        array $pensionAccounts,
+        array $knownAccounts,
+        array $resolutionMap,
+        array $bidxByRowNo
+    ): array {
+        $knownNameById = [];
+        foreach ($knownAccounts as $ka) {
+            $knownNameById[(int) ($ka['account_id'] ?? 0)] = (string) ($ka['display_name'] ?? '');
+        }
+
+        $out = [];
+        foreach ($pensionAccounts as $idx => $acc) {
+            $rowNo = (int) ($acc['row_no'] ?? ($idx + 1));
+            $rawId = (string) ($acc['account_identifier'] ?? '');
+            $masked = $rawId !== '' ? $this->crypto->formatAccountIdentifierLabel($rawId) : '—';
+            $bidx = (string) ($bidxByRowNo[$rowNo] ?? '');
+            $mappedId = ($bidx !== '' && array_key_exists($bidx, $resolutionMap)) ? (int) $resolutionMap[$bidx] : null;
+            $status = $mappedId === 0 ? 'IGNORED' : ($mappedId !== null && $mappedId > 0 ? 'MATCHED' : 'NEW');
+            $funds = is_array($acc['funds'] ?? null) ? $acc['funds'] : [];
+
+            $out[] = [
+                'row_no'                       => $rowNo,
+                'bidx'                         => $bidx,
+                'institution'                  => (string) ($acc['institution'] ?? ''),
+                'product_name'                 => (string) ($acc['product_name'] ?? ''),
+                'account_identifier_masked'    => $masked,
+                'policy_masked'                => $masked,
+                'pension_category'             => (string) ($acc['pension_category'] ?? 'OCCUPATIONAL'),
+                'pension_subtype'              => (string) ($acc['pension_subtype'] ?? 'TRADITIONAL'),
+                'capital_sek'                  => $acc['capital_sek'] ?? null,
+                'value_date'                   => (string) ($acc['value_date'] ?? ''),
+                'agreed_payout_start_month'    => $acc['agreed_payout_start_month'] ?? null,
+                'agreed_payout_duration_type'  => (string) ($acc['agreed_payout_duration_type'] ?? 'LIFETIME'),
+                'agreed_payout_duration_years' => $acc['agreed_payout_duration_years'] ?? null,
+                'earned_monthly_pension_sek'   => $acc['earned_monthly_pension_sek'] ?? null,
+                'funds'                        => $funds,
+                'funds_count'                  => count($funds),
+                'validation_errors'            => is_array($acc['validation_errors'] ?? null) ? $acc['validation_errors'] : [],
+                'is_valid'                     => !empty($acc['is_valid']),
+                'match_status'                 => $status,
+                'matched_account_id'           => ($mappedId !== null && $mappedId > 0) ? $mappedId : null,
+                'matched_account_name'         => ($mappedId !== null && $mappedId > 0) ? ($knownNameById[$mappedId] ?? null) : null,
+            ];
         }
         return $out;
     }
@@ -2788,6 +3818,32 @@ final class UniversalImportGate
             'suggested_institution'      => (string) ($a['suggested_institution'] ?? ''),
             'suggested_account_category' => (string) ($a['suggested_account_category'] ?? 'LIQUID_BANK'),
             'suggested_owner_user_id'    => $defaultOwnerUserId,
+        ], $accounts);
+    }
+
+    /**
+     * @param list<array<string, mixed>> $accounts
+     * @return list<array<string, mixed>>
+     */
+    private function stripPensionUnknownIdentifiers(array $accounts, ?int $defaultOwnerUserId = null): array
+    {
+        return array_map(static fn (array $a): array => [
+            'bidx'                        => (string) $a['bidx'],
+            'account_key'                 => (string) ($a['account_key'] ?? ''),
+            'display_label'               => (string) ($a['display_label'] ?? $a['label_masked']),
+            'label_masked'                => (string) $a['label_masked'],
+            'row_count'                   => (int) $a['row_count'],
+            'suggested_display_name'      => (string) ($a['suggested_display_name'] ?? ''),
+            'suggested_institution'       => (string) ($a['suggested_institution'] ?? ''),
+            'suggested_account_category'  => 'PENSION',
+            'suggested_owner_user_id'     => $defaultOwnerUserId,
+            'suggested_action'            => (string) ($a['suggested_action'] ?? 'CREATE_NEW'),
+            'suggested_target_account_id' => isset($a['suggested_target_account_id']) && $a['suggested_target_account_id'] !== null
+                ? (int) $a['suggested_target_account_id']
+                : null,
+            'suggested_match_label'       => isset($a['suggested_match_label']) ? (string) $a['suggested_match_label'] : null,
+            'suggested_match_reason'      => isset($a['suggested_match_reason']) ? (string) $a['suggested_match_reason'] : null,
+            'pension_meta'                => $a['pension_meta'] ?? null,
         ], $accounts);
     }
 
@@ -2816,450 +3872,12 @@ final class UniversalImportGate
         ];
     }
 
-    // =========================================================================
-    // SPÅR 1B: Deterministisk minPension.se PDF-import (0 AI-tokens)
-    // =========================================================================
-
     /**
-     * @param array<string, mixed> $parsed
-     * @return array<string, mixed>
+     * @param list<array<string, mixed>> $pensionAccounts
+     * @return array{valid_count: int, invalid_count: int, ignored_count: int, total_data_rows: int, validity_pct: int}
      */
-    public function processMinPensionPdfUpload(
-        TenantContext $ctx,
-        array $parsed,
-        string $originalFilename,
-        string $fileHashSha256 = ''
-    ): array {
-        $familyId = $ctx->requireFamilyId();
-        $sourceName = 'minPension';
-        $filenameClean = AiDocumentExtractor::cleanFilename($originalFilename);
-        $rawAccounts = is_array($parsed['accounts'] ?? null) ? $parsed['accounts'] : [];
-        $documentDate = (string) ($parsed['document_date'] ?? date('Y-m-d'));
-        $docCategory = (string) ($parsed['pension_category'] ?? 'OCCUPATIONAL');
-
-        $detected = [];
-        $bidxToRaw = [];
-        $enrichedAccounts = [];
-        foreach ($rawAccounts as $idx => $acc) {
-            if (!is_array($acc)) {
-                continue;
-            }
-            $policyNo = trim((string) ($acc['policy_number'] ?? ''));
-            if ($policyNo === '') {
-                $policyNo = sprintf('MINPENSION:%s:%d', $docCategory, $idx + 1);
-            }
-            $bidx = $this->crypto->buildSourceAccountBlindIndex($familyId, $sourceName, $policyNo);
-            $acctKey = CanonicalImportDispatcher::computeStableAccountKey($familyId, $policyNo);
-            $masked = $this->crypto->formatAccountIdentifierLabel($policyNo);
-            $inst = trim((string) ($acc['institution'] ?? 'Pensionsbolag'));
-            $prod = trim((string) ($acc['product_name'] ?? 'Pension'));
-            $funds = is_array($acc['funds'] ?? null) ? $acc['funds'] : [];
-            $rowCount = max(1, count($funds));
-
-            $acc['policy_number'] = $policyNo;
-            $acc['bidx'] = $bidx;
-            $acc['account_key'] = $acctKey;
-            $acc['policy_masked'] = $masked;
-            $enrichedAccounts[] = $acc;
-
-            if (!isset($detected[$bidx])) {
-                $detected[$bidx] = [
-                    'bidx'           => $bidx,
-                    'account_key'    => $acctKey,
-                    'label_masked'   => $masked,
-                    'raw_identifier' => $policyNo,
-                    'row_count'      => $rowCount,
-                    'institution'    => $inst,
-                    'product_name'   => $prod,
-                    'pension_meta'   => [
-                        'pension_category'             => (string) ($acc['pension_category'] ?? $docCategory),
-                        'pension_subtype'              => (string) ($acc['pension_subtype'] ?? 'TRADITIONAL'),
-                        'capital_sek'                  => (string) ($acc['capital_sek'] ?? '0.00'),
-                        'value_date'                   => (string) ($acc['value_date'] ?? $documentDate),
-                        'funds_count'                  => count($funds),
-                        'agreed_payout_start_month'    => $acc['agreed_payout_start_month'] ?? null,
-                        'agreed_payout_duration_type'  => (string) ($acc['agreed_payout_duration_type'] ?? 'LIFETIME'),
-                        'agreed_payout_duration_years' => $acc['agreed_payout_duration_years'] ?? null,
-                        'earned_monthly_pension_sek'   => $acc['earned_monthly_pension_sek'] ?? null,
-                    ],
-                ];
-            } else {
-                $detected[$bidx]['row_count'] += $rowCount;
-            }
-            $bidxToRaw[$bidx] = $policyNo;
-        }
-
-        $eval = $this->evaluateAccounts(
-            $familyId,
-            $sourceName,
-            array_values($detected),
-            ['profile_json' => ['account_source' => ['mode' => 'COLUMN']]],
-            null,
-            $ctx->userId,
-            'ACCOUNT_BALANCES',
-            $ctx->isFamilyAdmin()
-        );
-
-        // Kontrollera även befintliga konton matchade via institutets eget namn för numeriska försäkringsnummer
-        $acctByBidxStmt = $this->pdo->prepare(
-            "SELECT id, display_name, account_number_masked, account_category, owner_user_id
-             FROM accounts
-             WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1
-             LIMIT 1"
-        );
-        $remainingUnknown = [];
-        foreach ($eval['unknown_accounts'] as $ua) {
-            $bidx = (string) $ua['bidx'];
-            $det = $detected[$bidx] ?? null;
-            $inst = $det !== null ? (string) $det['institution'] : '';
-            $rawId = $det !== null ? (string) $det['raw_identifier'] : '';
-            $matchedRow = false;
-
-            if ($inst !== '' && $this->crypto->isNumericAccountIdentifier($rawId)) {
-                try {
-                    $instBidx = $this->crypto->computeBlindIndex($familyId, $inst, $rawId);
-                    $acctByBidxStmt->execute([':fid' => $familyId, ':bidx' => $instBidx]);
-                    $matchedRow = $acctByBidxStmt->fetch();
-                } catch (\Throwable) {
-                    $matchedRow = false;
-                }
-            }
-
-            if (is_array($matchedRow)) {
-                $matchedCat = strtoupper((string) ($matchedRow['account_category'] ?? ''));
-                $matchedOwnerId = $matchedRow['owner_user_id'] !== null ? (int) $matchedRow['owner_user_id'] : 0;
-                if ($matchedCat === 'PENSION' && $matchedOwnerId !== $ctx->userId) {
-                    throw new RuntimeException('Filen innehåller ett privat pensionskonto som tillhör en annan familjemedlem och kan inte importeras av dig.', 403);
-                }
-                $eval['resolution_map'][$bidx] = (int) $matchedRow['id'];
-                if (!empty($ua['account_key'])) {
-                    $eval['resolution_map'][(string) $ua['account_key']] = (int) $matchedRow['id'];
-                }
-                $eval['known_accounts'][] = [
-                    'bidx'             => $bidx,
-                    'account_key'      => (string) ($ua['account_key'] ?? ''),
-                    'account_id'       => (int) $matchedRow['id'],
-                    'account_category' => $matchedCat,
-                    'display_name'     => (string) $matchedRow['display_name'],
-                    'row_count'        => (int) $ua['row_count'],
-                ];
-                continue;
-            }
-
-            $prodName = $det !== null ? (string) $det['product_name'] : 'Pension';
-            $suggestedName = ($inst !== '' && stripos($prodName, $inst) === false)
-                ? trim($inst . ' ' . $prodName)
-                : $prodName;
-            $ua['suggested_account_category'] = 'PENSION';
-            $ua['suggested_institution'] = $inst;
-            $ua['suggested_display_name'] = mb_substr($suggestedName, 0, 120);
-            $ua['pension_meta'] = $det['pension_meta'] ?? null;
-            $remainingUnknown[] = $ua;
-        }
-        $eval['unknown_accounts'] = $remainingUnknown;
-
-        $ignoredList = [];
-        foreach ($eval['resolution_map'] as $bidx => $acctId) {
-            if ($acctId === 0 && isset($detected[$bidx])) {
-                $ignoredList[] = [
-                    'bidx'         => (string) $bidx,
-                    'label_masked' => (string) $detected[$bidx]['label_masked'],
-                    'institution'  => (string) $detected[$bidx]['institution'],
-                    'product_name' => (string) $detected[$bidx]['product_name'],
-                    'row_count'    => (int) $detected[$bidx]['row_count'],
-                ];
-            }
-        }
-
-        $gateReasons = [
-            'minPension.se PDF detekterad och tolkad deterministiskt (0 AI-tokens). Granska konton och välj koppling före import.',
-        ];
-        if ($remainingUnknown !== []) {
-            $gateReasons[] = sprintf('%d nya pensionskonton hittades och behöver kopplas, skapas eller ignoreras.', count($remainingUnknown));
-        }
-
-        $rawToken = bin2hex(random_bytes(32));
-        $tokenHash = hash('sha256', $rawToken);
-        $expiresAt = date('Y-m-d H:i:s', time() + (self::STAGING_TTL_HOURS * 3600));
-
-        $proposedMeta = [
-            'extraction_mode'            => 'MINPENSION_PDF',
-            'source_name'                => $sourceName,
-            'target_domain'              => 'PENSION_SNAPSHOT',
-            'pension_category'           => $docCategory,
-            'document_date'              => $documentDate,
-            'page_count'                 => (int) ($parsed['page_count'] ?? 1),
-            'suggested_account_category' => 'PENSION',
-            'requires_format_step'       => false,
-            'requires_account_step'      => ($remainingUnknown !== []),
-        ];
-
-        $encryptedPayload = $this->crypto->encryptJsonPayload($familyId, [
-            'extraction_mode'         => 'MINPENSION_PDF',
-            'file_hash_sha256'        => $fileHashSha256,
-            'original_filename_clean' => $filenameClean,
-            'pension_category'        => $docCategory,
-            'document_date'           => $documentDate,
-            'accounts'                => $enrichedAccounts,
-            'bidx_to_raw'             => $bidxToRaw,
-        ], 'import_staging');
-
-        $this->pdo->prepare(
-            "INSERT INTO import_staging_sessions (
-                token_hash, family_id, created_by_user_id, original_filename_clean,
-                file_kind, proposed_profile_json, payload_enc, gate_reasons_json,
-                status, expires_at
-             ) VALUES (
-                :th, :fid, :uid, :fname,
-                'PDF_TEXT', :pjson, :penc, :reasons,
-                'AWAITING_CONFIRMATION', :exp
-             )"
-        )->execute([
-            ':th'      => $tokenHash,
-            ':fid'     => $familyId,
-            ':uid'     => $ctx->userId,
-            ':fname'   => $filenameClean,
-            ':pjson'   => json_encode($proposedMeta, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}',
-            ':penc'    => $encryptedPayload,
-            ':reasons' => json_encode(array_values(array_unique($gateReasons)), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]',
-            ':exp'     => $expiresAt,
-        ]);
-
-        $sessionId = (int) $this->pdo->lastInsertId();
-        $clientPensionAccounts = $this->buildMinPensionAccountsForClient($enrichedAccounts, $eval['known_accounts'], $eval['resolution_map']);
-
-        return [
-            'status'                     => 'NEEDS_CONFIRMATION',
-            'extraction_mode'            => 'MINPENSION_PDF',
-            'staging_session_id'         => $sessionId,
-            'staging_token'              => $rawToken,
-            'can_confirm'                => true,
-            'member_pension_only_mode'   => !$ctx->isFamilyAdmin(),
-            'current_user_id'            => $ctx->userId,
-            'family_members'             => $this->visibility->listActiveFamilyMembers($familyId),
-            'filename'                   => $filenameClean,
-            'file_kind'                  => 'PDF_TEXT',
-            'source_deleted'             => true,
-            'ai_used'                    => false,
-            'source_name'                => $sourceName,
-            'target_domain'              => 'PENSION_SNAPSHOT',
-            'pension_category'           => $docCategory,
-            'document_date'              => $documentDate,
-            'page_count'                 => (int) ($parsed['page_count'] ?? 1),
-            'confidence_pct'             => 100,
-            'gate_reasons'               => array_values(array_unique($gateReasons)),
-            'requires_format_step'       => false,
-            'requires_account_step'      => ($remainingUnknown !== []),
-            'needs_default_account'      => false,
-            'suggested_account_category' => 'PENSION',
-            'pension_accounts'           => $clientPensionAccounts,
-            'known_accounts'             => $eval['known_accounts'],
-            'known_accounts_count'       => count($eval['known_accounts']),
-            'unknown_accounts'           => $this->stripRawIdentifiers($remainingUnknown, $ctx->userId),
-            'ignored_accounts'           => $ignoredList,
-            'family_accounts'            => $this->loadFamilyAccountsForUi($familyId, $ctx->userId, $ctx->isFamilyAdmin()),
-            'expires_at'                 => $expiresAt,
-        ];
-    }
-
-    /**
-     * @param array<string, mixed> $proposedMeta
-     * @param array<string, mixed> $payload
-     * @return array<string, mixed>
-     */
-    private function previewMinPensionSession(TenantContext $ctx, array $proposedMeta, array $payload): array
+    private static function computePensionAccountStats(array $pensionAccounts): array
     {
-        $accounts = is_array($payload['accounts'] ?? null) ? $payload['accounts'] : [];
-        return [
-            'extraction_mode'  => 'MINPENSION_PDF',
-            'source_name'      => 'minPension',
-            'target_domain'    => 'PENSION_SNAPSHOT',
-            'pension_category' => (string) ($proposedMeta['pension_category'] ?? 'OCCUPATIONAL'),
-            'document_date'    => (string) ($proposedMeta['document_date'] ?? date('Y-m-d')),
-            'pension_accounts' => $this->buildMinPensionAccountsForClient($accounts, [], []),
-        ];
-    }
-
-    /**
-     * @param array<string, mixed> $session
-     * @param array<string, mixed> $proposedMeta
-     * @param array<string, mixed> $payload
-     * @param array<string, mixed> $confirmPayload
-     * @return array<string, mixed>
-     */
-    private function confirmMinPensionSession(
-        TenantContext $ctx,
-        array $session,
-        array $proposedMeta,
-        array $payload,
-        array $confirmPayload
-    ): array {
-        $familyId = $ctx->requireFamilyId();
-        $sourceName = 'minPension';
-        $accounts = is_array($payload['accounts'] ?? null) ? $payload['accounts'] : [];
-
-        $detected = [];
-        $rawAcctByBidx = [];
-        foreach ($accounts as $acc) {
-            if (!is_array($acc)) {
-                continue;
-            }
-            $bidx = (string) ($acc['bidx'] ?? '');
-            $policyNo = (string) ($acc['policy_number'] ?? '');
-            $acctKey = (string) ($acc['account_key'] ?? '');
-            $masked = (string) ($acc['policy_masked'] ?? $this->crypto->formatAccountIdentifierLabel($policyNo));
-            if ($bidx === '' || $policyNo === '') {
-                continue;
-            }
-            $entry = [
-                'bidx'           => $bidx,
-                'account_key'    => $acctKey,
-                'label_masked'   => $masked,
-                'raw_identifier' => $policyNo,
-                'row_count'      => max(1, count(is_array($acc['funds'] ?? null) ? $acc['funds'] : [])),
-            ];
-            $detected[$bidx] = $entry;
-            $rawAcctByBidx[$bidx] = $entry;
-        }
-
-        $eval = $this->evaluateAccounts(
-            $familyId,
-            $sourceName,
-            array_values($detected),
-            ['profile_json' => ['account_source' => ['mode' => 'COLUMN']]],
-            null,
-            $ctx->userId,
-            'ACCOUNT_BALANCES',
-            $ctx->isFamilyAdmin()
-        );
-
-        // Lägg även till befintliga konton matchade på institutnamn
-        $acctByBidxStmt = $this->pdo->prepare(
-            "SELECT id, account_category, owner_user_id FROM accounts WHERE family_id = :fid AND account_number_bidx = :bidx AND is_active = 1 LIMIT 1"
-        );
-        foreach ($accounts as $acc) {
-            $bidx = (string) ($acc['bidx'] ?? '');
-            if ($bidx === '' || isset($eval['resolution_map'][$bidx])) {
-                continue;
-            }
-            $inst = trim((string) ($acc['institution'] ?? ''));
-            $policyNo = trim((string) ($acc['policy_number'] ?? ''));
-            if ($inst !== '' && $this->crypto->isNumericAccountIdentifier($policyNo)) {
-                try {
-                    $instBidx = $this->crypto->computeBlindIndex($familyId, $inst, $policyNo);
-                    $acctByBidxStmt->execute([':fid' => $familyId, ':bidx' => $instBidx]);
-                    $mRow = $acctByBidxStmt->fetch();
-                    if (is_array($mRow)) {
-                        $eval['resolution_map'][$bidx] = (int) $mRow['id'];
-                    }
-                } catch (\Throwable) {
-                }
-            }
-        }
-
-        $accountDecisions = is_array($confirmPayload['account_decisions'] ?? null) ? $confirmPayload['account_decisions'] : [];
-        $explicitResolutionMap = $this->applyAccountDecisions($ctx, $familyId, $sourceName, $accountDecisions, $rawAcctByBidx);
-        $finalResMap = array_merge($eval['resolution_map'], $explicitResolutionMap);
-
-        $resolvedEntries = [];
-        $skippedIgnored = 0;
-        $unresolved = [];
-        foreach ($accounts as $acc) {
-            $bidx = (string) ($acc['bidx'] ?? '');
-            $acctKey = (string) ($acc['account_key'] ?? '');
-            $mappedId = null;
-            if (array_key_exists($bidx, $finalResMap)) {
-                $mappedId = (int) $finalResMap[$bidx];
-            } elseif ($acctKey !== '' && array_key_exists($acctKey, $finalResMap)) {
-                $mappedId = (int) $finalResMap[$acctKey];
-            }
-
-            if ($mappedId === 0) {
-                $skippedIgnored++;
-                continue;
-            }
-            if ($mappedId === null || $mappedId < 0) {
-                $unresolved[] = (string) ($acc['institution'] ?? '') . ' ' . (string) ($acc['product_name'] ?? '');
-                continue;
-            }
-            if (!$this->visibility->canManageAccount($familyId, $ctx->userId, $ctx->actorRole(), $mappedId)) {
-                throw new RuntimeException('Endast kontots ägare får importera data till detta pensionskonto.', 403);
-            }
-
-            $acc['target_account_id'] = $mappedId;
-            $resolvedEntries[] = $acc;
-        }
-
-        if ($unresolved !== []) {
-            throw new RuntimeException(
-                'Följande pensionskonton saknar beslut i Steg B: ' . implode(', ', array_slice($unresolved, 0, 5)) . '.',
-                422
-            );
-        }
-
-        $receipt = $this->dispatcher->dispatchMinPensionSnapshot($ctx, $resolvedEntries, [
-            'filename'                 => (string) ($session['original_filename_clean'] ?? 'minpension.pdf'),
-            'file_hash_sha256'         => $payload['file_hash_sha256'] ?? null,
-            'source_name'              => $sourceName,
-            'pension_category'         => (string) ($proposedMeta['pension_category'] ?? 'OCCUPATIONAL'),
-            'skipped_ignored_accounts' => $skippedIgnored,
-        ]);
-
-        try {
-            $this->pdo->prepare(
-                "UPDATE import_staging_sessions
-                 SET status = 'COMMITTED', payload_enc = ''
-                 WHERE id = :id AND family_id = :fid"
-            )->execute([':id' => (int) $session['id'], ':fid' => $familyId]);
-        } catch (\Throwable $e) {
-            Response::logError($e);
-        }
-
-        $receipt['extraction_mode'] = 'MINPENSION_PDF';
-        $receipt['ai_used'] = false;
-        $receipt['profile_saved'] = false;
-        return $receipt;
-    }
-
-    /**
-     * @param list<array<string, mixed>> $accounts
-     * @param list<array<string, mixed>> $knownAccounts
-     * @param array<string, int> $resolutionMap
-     * @return list<array<string, mixed>>
-     */
-    private function buildMinPensionAccountsForClient(array $accounts, array $knownAccounts, array $resolutionMap): array
-    {
-        $knownNameById = [];
-        foreach ($knownAccounts as $ka) {
-            $knownNameById[(int) ($ka['account_id'] ?? 0)] = (string) ($ka['display_name'] ?? '');
-        }
-
-        $out = [];
-        foreach ($accounts as $acc) {
-            $bidx = (string) ($acc['bidx'] ?? '');
-            $funds = is_array($acc['funds'] ?? null) ? $acc['funds'] : [];
-            $mappedId = array_key_exists($bidx, $resolutionMap) ? (int) $resolutionMap[$bidx] : null;
-            $status = $mappedId === 0 ? 'IGNORED' : ($mappedId !== null && $mappedId > 0 ? 'MATCHED' : 'NEW');
-            $out[] = [
-                'bidx'                         => $bidx,
-                'account_key'                  => (string) ($acc['account_key'] ?? ''),
-                'institution'                  => (string) ($acc['institution'] ?? ''),
-                'product_name'                 => (string) ($acc['product_name'] ?? ''),
-                'policy_masked'                => (string) ($acc['policy_masked'] ?? ''),
-                'pension_category'             => (string) ($acc['pension_category'] ?? 'OCCUPATIONAL'),
-                'pension_subtype'              => (string) ($acc['pension_subtype'] ?? 'TRADITIONAL'),
-                'capital_sek'                  => (string) ($acc['capital_sek'] ?? '0.00'),
-                'value_date'                   => (string) ($acc['value_date'] ?? ''),
-                'funds_count'                  => count($funds),
-                'agreed_payout_start_month'    => $acc['agreed_payout_start_month'] ?? null,
-                'agreed_payout_duration_type'  => (string) ($acc['agreed_payout_duration_type'] ?? 'LIFETIME'),
-                'agreed_payout_duration_years' => $acc['agreed_payout_duration_years'] ?? null,
-                'earned_monthly_pension_sek'   => $acc['earned_monthly_pension_sek'] ?? null,
-                'match_status'                 => $status,
-                'matched_account_id'           => ($mappedId !== null && $mappedId > 0) ? $mappedId : null,
-                'matched_account_name'         => ($mappedId !== null && $mappedId > 0) ? ($knownNameById[$mappedId] ?? null) : null,
-            ];
-        }
-        return $out;
+        return self::computeAiRowStats($pensionAccounts);
     }
 }
