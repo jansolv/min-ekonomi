@@ -875,6 +875,211 @@ $pdoFresh2 = null;
 unset($recGate, $mockReconnectAi);
 @unlink($reconnectDbPath);
 
+echo "\n=== 7. Regressionstest: FK account_import_aliases & strikt SELECT 1 lastInsertId-simulering ===\n";
+
+$fkDbPath = $tmpStorage . '/fk_alias_test.sqlite';
+$fkDsn = 'sqlite:' . $fkDbPath;
+$fkPdo = createBlueprintTestDb($fkDsn, DisconnectableSqlitePdo::class);
+$fkPdo->enableStrictMysqlLastInsertIdSimulation();
+$fkPdo->exec("PRAGMA foreign_keys = ON");
+$fkEnabled = (int) $fkPdo->query('PRAGMA foreign_keys')->fetchColumn();
+$assert($fkEnabled === 1, 'PRAGMA foreign_keys = ON är aktivt för FK-regressionstestet');
+
+$fkPdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'Familj FK', 'fam-fk')");
+$fkPdo->exec("INSERT INTO users (id, email, display_name, is_active, is_system_admin) VALUES (1, 'fk@test.local', 'FK Admin', 1, 0)");
+$fkPdo->exec("INSERT INTO family_memberships (family_id, user_id, role, is_active) VALUES (1, 1, 'FAMILY_ADMIN', 1)");
+$fkPdo->exec("INSERT INTO fx_rates (base_currency, quote_currency, rate_date, rate) VALUES ('USD', 'SEK', '2027-01-01', '10.500000')");
+$fkPdo->exec("INSERT INTO accounts (family_id, account_category, owner_user_id, institution, display_name, currency, opening_balance_sek, include_in_net_worth, is_active) VALUES (1, 'PENSION', 1, 'Skandia', 'Skandia Trad', 'SEK', '0.00', 1, 1)");
+$existingSkandiaId = (int) $fkPdo->lastInsertId();
+Database::setConnection($fkPdo);
+
+$mockFkAi = new MindStudioClient(null, static function (): array {
+    return [
+        'success'     => true,
+        'model'       => 'claude-sonnet-4',
+        'billingCost' => '$0.002000',
+        'usage'       => ['tokensIn' => 800, 'tokensOut' => 300],
+        'result'      => [
+            'template_analysis_result' => [
+                'matched_profile_id' => null,
+                'blueprint'          => [
+                    'template_name'      => 'minPension — FK Mix Test',
+                    'source_name'        => 'minPension',
+                    'target_domain'      => 'PENSION_SNAPSHOT',
+                    'document_signature' => ['title_contains' => ['FK Mix'], 'filename_contains' => ['fk_mix']],
+                    'extraction_rules'   => ['Läs Intjänat kapital.'],
+                    'ignore_rules'       => [],
+                ],
+                'extracted_document' => [
+                    'snapshot_date'      => '2027-01-01',
+                    'warnings'           => [],
+                    'document_total_sek' => '1200000.00',
+                    'pension_accounts'   => [
+                        [
+                            'institution'        => 'Alecta',
+                            'product_name'       => 'ITP2 Ålderspension',
+                            'account_identifier' => 'ALECTA-FK-01',
+                            'pension_category'   => 'OCCUPATIONAL',
+                            'pension_subtype'    => 'DEFINED_BENEFIT',
+                            'capital_sek'        => '600000.00',
+                            'funds'              => [],
+                        ],
+                        [
+                            'institution'        => 'Skandia',
+                            'product_name'       => 'Traditionell Pension',
+                            'account_identifier' => 'SKANDIA-FK-02',
+                            'pension_category'   => 'OCCUPATIONAL',
+                            'pension_subtype'    => 'TRADITIONAL',
+                            'capital_sek'        => '400000.00',
+                            'funds'              => [],
+                        ],
+                        [
+                            'institution'        => 'Avanza',
+                            'product_name'       => 'Externt Pensionskonto',
+                            'account_identifier' => 'AVANZA-FK-03',
+                            'pension_category'   => 'PRIVATE',
+                            'pension_subtype'    => 'DEPOT',
+                            'capital_sek'        => '200000.00',
+                            'funds'              => [],
+                        ],
+                    ],
+                ],
+            ],
+        ],
+    ];
+});
+
+$ctxFk = new TenantContext(1, 'fk@test.local', 'FK Admin', false, 1, 'Familj FK', 'FAMILY_ADMIN', 120, 'csrf-fk');
+$fkGate = new UniversalImportGate(null, $crypto, $mockFkAi);
+
+$pdfFk = $tmpStorage . '/tmp_uploads/fk_mix.pdf';
+buildTextlessPrintPdf(makeUtf16BeHexTitle('FK Mix Pensionsrapport'), $pdfFk);
+$fkUp = $fkGate->processUpload($ctxFk, $pdfFk, 'fk_mix.pdf');
+$assert(($fkUp['status'] ?? '') === 'NEEDS_CONFIRMATION' && count($fkUp['unknown_accounts'] ?? []) === 3, 'FK-test: 3 okända pensionskonton redo i Steg B');
+
+$fkDecisions = [];
+$ignoredBidx = '';
+$linkedBidx = '';
+$createdBidx = '';
+foreach ($fkUp['unknown_accounts'] as $ua) {
+    $inst = (string) ($ua['suggested_institution'] ?? '');
+    if ($inst === 'Alecta') {
+        $createdBidx = (string) $ua['bidx'];
+        $fkDecisions[$ua['account_key']] = [
+            'action'           => 'CREATE_NEW',
+            'account_key'      => $ua['account_key'],
+            'bidx'             => $ua['bidx'],
+            'label_masked'     => $ua['label_masked'],
+            'display_name'     => 'Alecta ITP2 Ny',
+            'institution'      => 'Alecta',
+            'account_category' => 'PENSION',
+            'owner_user_id'    => 1,
+        ];
+    } elseif ($inst === 'Skandia') {
+        $linkedBidx = (string) $ua['bidx'];
+        $fkDecisions[$ua['account_key']] = [
+            'action'            => 'LINK_EXISTING',
+            'account_key'       => $ua['account_key'],
+            'bidx'              => $ua['bidx'],
+            'label_masked'      => $ua['label_masked'],
+            'target_account_id' => $existingSkandiaId,
+        ];
+    } else {
+        $ignoredBidx = (string) $ua['bidx'];
+        $fkDecisions[$ua['account_key']] = [
+            'action'       => 'IGNORE_PERMANENT',
+            'account_key'  => $ua['account_key'],
+            'bidx'         => $ua['bidx'],
+            'label_masked' => $ua['label_masked'],
+            'reason'       => 'Hanteras separat',
+        ];
+    }
+}
+
+$fkCommit = $fkGate->confirmStagingSession($ctxFk, (string) $fkUp['staging_token'], [
+    'source_name'        => 'minPension',
+    'target_domain'      => 'PENSION_SNAPSHOT',
+    'document_total_sek' => '1200000.00',
+    'save_blueprint'     => true,
+    'blueprint'          => $fkUp['blueprint'],
+    'account_decisions'  => $fkDecisions,
+    'pension_accounts'   => $fkUp['pension_accounts'],
+]);
+$assert(
+    ($fkCommit['status'] ?? '') === 'COMMITTED'
+    && (int) ($fkCommit['balance_snapshots_saved'] ?? 0) === 2
+    && (int) ($fkCommit['skipped_ignored_accounts'] ?? 0) === 1
+    && ($fkCommit['profile_saved'] ?? false) === true
+    && (int) ($fkCommit['import_profile_id'] ?? 0) > 0,
+    'FK-test: commit av PENSION_SNAPSHOT (CREATE_NEW + LINK_EXISTING + IGNORE_PERMANENT) lyckades trots strikt lastInsertId-simulering'
+);
+
+$createdAcctId = (int) $fkPdo->query("SELECT id FROM accounts WHERE family_id = 1 AND display_name = 'Alecta ITP2 Ny' LIMIT 1")->fetchColumn();
+$createdAliasAid = (int) $fkPdo->query("SELECT account_id FROM account_import_aliases WHERE family_id = 1 AND alias_bidx = " . $fkPdo->quote($createdBidx))->fetchColumn();
+$linkedAliasAid = (int) $fkPdo->query("SELECT account_id FROM account_import_aliases WHERE family_id = 1 AND alias_bidx = " . $fkPdo->quote($linkedBidx))->fetchColumn();
+$ignoredAliasCnt = (int) $fkPdo->query("SELECT COUNT(*) FROM account_import_aliases WHERE family_id = 1 AND alias_bidx = " . $fkPdo->quote($ignoredBidx))->fetchColumn();
+$ignoredExtCnt = (int) $fkPdo->query("SELECT COUNT(*) FROM ignored_external_accounts WHERE family_id = 1 AND account_number_bidx = " . $fkPdo->quote($ignoredBidx))->fetchColumn();
+
+$assert($createdAcctId > 0 && $createdAliasAid === $createdAcctId, 'FK-test: CREATE_NEW skapade konto och alias med korrekt account_id');
+$assert($linkedAliasAid === $existingSkandiaId, 'FK-test: LINK_EXISTING sparade alias mot befintligt Skandia-konto');
+$assert($ignoredAliasCnt === 0 && $ignoredExtCnt === 1, 'FK-test: IGNORE_PERMANENT skrevs enbart till ignored_external_accounts (0 rader i account_import_aliases)');
+
+// Negativa tester: LINK_EXISTING med saknat / 0 / obefintligt target_account_id
+// Rensa alias så samma PDF ger okända konton igen
+$fkPdo->exec('DELETE FROM account_import_aliases WHERE family_id = 1');
+$fkPdo->exec('DELETE FROM ignored_external_accounts WHERE family_id = 1');
+$pdfFkNeg = $tmpStorage . '/tmp_uploads/fk_neg.pdf';
+buildTextlessPrintPdf(makeUtf16BeHexTitle('FK Neg Pensionsrapport'), $pdfFkNeg);
+$fkUpNeg = $fkGate->processUpload($ctxFk, $pdfFkNeg, 'fk_neg.pdf');
+$assert(!empty($fkUpNeg['unknown_accounts']), 'Negativt test: har okända konton att validera');
+$negUa = $fkUpNeg['unknown_accounts'][0];
+$negMissingMsg = '';
+try {
+    $fkGate->confirmStagingSession($ctxFk, (string) $fkUpNeg['staging_token'], [
+        'source_name'       => 'minPension',
+        'target_domain'     => 'PENSION_SNAPSHOT',
+        'account_decisions' => [
+            $negUa['account_key'] => [
+                'action'            => 'LINK_EXISTING',
+                'account_key'       => $negUa['account_key'],
+                'bidx'              => $negUa['bidx'],
+                'label_masked'      => $negUa['label_masked'],
+                'target_account_id' => 0,
+            ],
+        ],
+        'pension_accounts' => $fkUpNeg['pension_accounts'],
+    ]);
+} catch (InvalidArgumentException $e) {
+    $negMissingMsg = $e->getMessage();
+}
+$assert(str_contains($negMissingMsg, 'Välj ett befintligt målkonto'), 'Negativt test: LINK_EXISTING med target_account_id=0 gav snyggt valideringsfel (ej PDO 1452)');
+
+$negBadIdMsg = '';
+try {
+    $fkGate->confirmStagingSession($ctxFk, (string) $fkUpNeg['staging_token'], [
+        'source_name'       => 'minPension',
+        'target_domain'     => 'PENSION_SNAPSHOT',
+        'account_decisions' => [
+            $negUa['account_key'] => [
+                'action'            => 'LINK_EXISTING',
+                'account_key'       => $negUa['account_key'],
+                'bidx'              => $negUa['bidx'],
+                'label_masked'      => $negUa['label_masked'],
+                'target_account_id' => 999999,
+            ],
+        ],
+        'pension_accounts' => $fkUpNeg['pension_accounts'],
+    ]);
+} catch (InvalidArgumentException $e) {
+    $negBadIdMsg = $e->getMessage();
+}
+$assert(str_contains($negBadIdMsg, 'tillhör inte din familj'), 'Negativt test: LINK_EXISTING med obefintligt konto-ID stoppades före alias-sparning');
+
+Database::setConnection($pdo);
+$fkPdo = null;
+unset($fkGate, $mockFkAi);
+@unlink($fkDbPath);
+
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "====================================\n";
@@ -883,10 +1088,17 @@ exit($failed > 0 ? 1 : 0);
 final class DisconnectableSqlitePdo extends PDO
 {
     private bool $disconnected = false;
+    private bool $strictLastInsertId = false;
+    private bool $lastInsertIdReset = false;
 
     public function simulateDisconnect(): void
     {
         $this->disconnected = true;
+    }
+
+    public function enableStrictMysqlLastInsertIdSimulation(): void
+    {
+        $this->strictLastInsertId = true;
     }
 
     private function throwGoneAway(): never
@@ -901,6 +1113,9 @@ final class DisconnectableSqlitePdo extends PDO
         if ($this->disconnected) {
             $this->throwGoneAway();
         }
+        if ($this->strictLastInsertId && stripos(ltrim($query), 'INSERT') === 0) {
+            $this->lastInsertIdReset = false;
+        }
         return parent::prepare($query, $options);
     }
 
@@ -909,9 +1124,20 @@ final class DisconnectableSqlitePdo extends PDO
         if ($this->disconnected) {
             $this->throwGoneAway();
         }
+        if ($this->strictLastInsertId && strtoupper(trim($query)) === 'SELECT 1') {
+            $this->lastInsertIdReset = true;
+        }
         return $fetchMode === null
             ? parent::query($query)
             : parent::query($query, $fetchMode, ...$fetchModeArgs);
+    }
+
+    public function lastInsertId(?string $name = null): string|false
+    {
+        if ($this->strictLastInsertId && $this->lastInsertIdReset) {
+            return '0';
+        }
+        return parent::lastInsertId($name);
     }
 
     public function exec(string $statement): int|false

@@ -391,7 +391,8 @@ final class ImportProfileMatcher
                 ':id'    => $profileId,
             ]);
         } else {
-            $this->db()->prepare(
+            $pdo = $this->db();
+            $pdo->prepare(
                 'INSERT INTO import_profiles (
                     family_id, source_name, file_kind, target_domain, format_fingerprint,
                     profile_json, default_account_id, is_verified, created_by_user_id, last_used_at
@@ -410,7 +411,10 @@ final class ImportProfileMatcher
                 ':ver'   => $isVerified,
                 ':uid'   => $ctx->userId,
             ]);
-            $profileId = (int) $this->db()->lastInsertId();
+            $profileId = (int) $pdo->lastInsertId();
+            if ($profileId <= 0) {
+                throw new RuntimeException('Kunde inte spara formatprofilen (giltigt profil-ID saknas).', 500);
+            }
         }
 
         return $this->getProfileById($profileId, $familyId) ?? [];

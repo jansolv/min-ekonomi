@@ -440,7 +440,8 @@ final class UniversalImportGate
             'detected_accounts' => $resolvedParse['detected_accounts'],
         ], 'import_staging');
 
-        $this->db()->prepare(
+        $pdo = $this->db();
+        $pdo->prepare(
             "INSERT INTO import_staging_sessions (
                 token_hash, family_id, created_by_user_id, original_filename_clean,
                 file_kind, proposed_profile_json, payload_enc, gate_reasons_json,
@@ -462,7 +463,7 @@ final class UniversalImportGate
             ':exp'     => $expiresAt,
         ]);
 
-        $sessionId = (int) $this->db()->lastInsertId();
+        $sessionId = (int) $pdo->lastInsertId();
 
         $canConfirm = $ctx->isFamilyAdmin() || !$requiresFormatConfirmation;
         $memberPensionOnlyMode = !$ctx->isFamilyAdmin();
@@ -1347,21 +1348,39 @@ final class UniversalImportGate
         return $profile;
     }
 
-    private function upsertAccountAlias(int $familyId, int $accountId, string $sourceName, string $aliasBidx, string $labelMasked): void
-    {
-        $chk = $this->db()->prepare(
+    private function upsertAccountAlias(
+        int $familyId,
+        int $accountId,
+        string $sourceName,
+        string $aliasBidx,
+        string $labelMasked,
+        string $decisionContext = 'UNKNOWN'
+    ): void {
+        if ($accountId <= 0) {
+            Response::logError(new RuntimeException(sprintf(
+                'Avbröt sparning i account_import_aliases: ogiltigt account_id=%d (decision=%s, source=%s, label=%s).',
+                $accountId,
+                $decisionContext,
+                mb_substr($sourceName, 0, 40),
+                mb_substr($labelMasked, 0, 40)
+            )));
+            throw new InvalidArgumentException('Välj eller skapa ett giltigt konto för "' . $labelMasked . '" i Steg B.');
+        }
+
+        $pdo = $this->db();
+        $chk = $pdo->prepare(
             'SELECT id FROM account_import_aliases WHERE family_id = :fid AND source_name = :src AND alias_bidx = :bidx LIMIT 1'
         );
         $chk->execute([':fid' => $familyId, ':src' => $sourceName, ':bidx' => $aliasBidx]);
         $existingId = $chk->fetchColumn();
         if ($existingId !== false) {
-            $this->db()->prepare(
+            $pdo->prepare(
                 'UPDATE account_import_aliases SET account_id = :aid, alias_label_masked = :lbl WHERE id = :id AND family_id = :fid'
             )->execute([':aid' => $accountId, ':lbl' => $labelMasked, ':id' => (int) $existingId, ':fid' => $familyId]);
             return;
         }
 
-        $this->db()->prepare(
+        $pdo->prepare(
             'INSERT INTO account_import_aliases (family_id, account_id, source_name, alias_bidx, alias_label_masked)
              VALUES (:fid, :aid, :src, :bidx, :lbl)'
         )->execute([
@@ -3173,8 +3192,9 @@ final class UniversalImportGate
             implode(', ', $cols),
             implode(', ', $vals)
         );
-        $this->db()->prepare($sql)->execute($params);
-        return (int) $this->db()->lastInsertId();
+        $pdo = $this->db();
+        $pdo->prepare($sql)->execute($params);
+        return (int) $pdo->lastInsertId();
     }
 
     /**
@@ -3405,7 +3425,7 @@ final class UniversalImportGate
                     throw new InvalidArgumentException('Välj ett befintligt målkonto för kontot "' . $maskedLabel . '" i Steg B.');
                 }
                 $this->assertImportTargetAccountAllowed($ctx, $targetId, 'Målkontot för koppling tillhör inte din familj.');
-                $this->upsertAccountAlias($familyId, $targetId, $sourceName, (string) $bidx, $maskedLabel);
+                $this->upsertAccountAlias($familyId, $targetId, $sourceName, (string) $bidx, $maskedLabel, 'LINK_EXISTING');
                 $explicitResolutionMap[(string) $bidx] = $targetId;
                 if ($resolvedAcctKey !== '') {
                     $explicitResolutionMap[$resolvedAcctKey] = $targetId;
@@ -3450,8 +3470,10 @@ final class UniversalImportGate
                 $encNum = $this->crypto->isNumericAccountIdentifier($rawId)
                     ? $this->crypto->encryptAccountNumber($familyId, $rawId)
                     : null;
+                // Håll samma PDO-instans över INSERT + lastInsertId() så MySQL SELECT 1 inte nollställer insert-ID
+                $pdo = $this->db();
                 if ($this->visibility->hasOwnerColumn()) {
-                    $this->db()->prepare(
+                    $pdo->prepare(
                         'INSERT INTO accounts (
                             family_id, account_category, owner_user_id, institution, display_name,
                             account_number_enc, account_number_bidx, account_number_masked,
@@ -3472,7 +3494,7 @@ final class UniversalImportGate
                         ':masked'    => $maskedLabel,
                     ]);
                 } else {
-                    $this->db()->prepare(
+                    $pdo->prepare(
                         'INSERT INTO accounts (
                             family_id, account_category, institution, display_name,
                             account_number_enc, account_number_bidx, account_number_masked,
@@ -3492,8 +3514,17 @@ final class UniversalImportGate
                         ':masked' => $maskedLabel,
                     ]);
                 }
-                $newAcctId = (int) $this->db()->lastInsertId();
-                $this->upsertAccountAlias($familyId, $newAcctId, $sourceName, (string) $bidx, $maskedLabel);
+                $newAcctId = (int) $pdo->lastInsertId();
+                if ($newAcctId <= 0) {
+                    Response::logError(new RuntimeException(sprintf(
+                        'lastInsertId() returnerade %d efter INSERT INTO accounts (decision=CREATE_NEW, category=%s, label=%s).',
+                        $newAcctId,
+                        $cat,
+                        mb_substr($maskedLabel, 0, 40)
+                    )));
+                    throw new RuntimeException('Kunde inte skapa nytt konto "' . $displayName . '" (giltigt konto-ID saknas).', 500);
+                }
+                $this->upsertAccountAlias($familyId, $newAcctId, $sourceName, (string) $bidx, $maskedLabel, 'CREATE_NEW');
                 $explicitResolutionMap[(string) $bidx] = $newAcctId;
                 if ($resolvedAcctKey !== '') {
                     $explicitResolutionMap[$resolvedAcctKey] = $newAcctId;

@@ -2978,6 +2978,26 @@ window.MinEkonomiImport = (() => {
         render();
         return;
       }
+      const isPensionConfirm = gm.aiDomain === 'PENSION_SNAPSHOT';
+      for (const u of (gm.unknownAccounts || [])) {
+        const acctKey = u.account_key || u.bidx;
+        const dec = gm.accountDecisions[acctKey] || gm.accountDecisions[u.bidx] || null;
+        const act = String(dec?.action || '').toUpperCase();
+        if (act === 'LINK_EXISTING') {
+          const targetId = Number(dec?.target_account_id || 0);
+          if (!Number.isInteger(targetId) || targetId <= 0) {
+            gm.step = 'B';
+            window.MinEkonomiApp.toast(`Välj ett befintligt konto för "${u.suggested_display_name || u.label_masked || 'konto'}" i Steg B.`, 'warning');
+            render();
+            return;
+          }
+        } else if (act === 'CREATE_NEW' && (dec?.account_category === 'PENSION' || isPensionConfirm)) {
+          dec.account_category = 'PENSION';
+          if (!Number(dec.owner_user_id || 0)) {
+            dec.owner_user_id = Number(gm.data?.current_user_id || window.MinEkonomiApp.getUser()?.id || 0);
+          }
+        }
+      }
       try {
         const isAiDoc = (gm.data?.extraction_mode || '') === 'AI_DOCUMENT';
         const body = isAiDoc
@@ -3413,18 +3433,22 @@ window.MinEkonomiImport = (() => {
       const lbl = String(u.display_label || u.label_masked || '').trim();
       const lblKey = lbl.toLowerCase();
       const existing = prev[acctKey] || prev[u.bidx] || (u.bidx ? prevByBidx[u.bidx] : null) || (lblKey ? prevByLabel[lblKey] : null);
+      const isPensionDomain = isAiDoc && (gm.aiDomain === 'PENSION_SNAPSHOT' || d.target_domain === 'PENSION_SNAPSHOT');
       if (existing) {
         next[acctKey] = Object.assign({}, existing, {
           account_key: u.account_key || existing.account_key || '',
           bidx: u.bidx || existing.bidx || '',
           label_masked: u.label_masked || existing.label_masked || '',
         });
+        if (isPensionDomain || memberPensionOnly) {
+          next[acctKey].account_category = 'PENSION';
+        }
         if (next[acctKey].account_category === 'PENSION' && !next[acctKey].owner_user_id) {
           next[acctKey].owner_user_id = selfId;
         }
         continue;
       }
-      const cat = memberPensionOnly
+      const cat = (memberPensionOnly || isPensionDomain)
         ? 'PENSION'
         : (u.suggested_account_category || d.suggested_account_category || 'LIQUID_BANK');
       const isMaskedNumeric = lbl.startsWith('****');
