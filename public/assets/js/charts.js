@@ -22,6 +22,13 @@ window.MinEkonomiCharts = (() => {
   }
 
   const instances = new Map();
+  const cashflowHiddenGroups = new Map();
+
+  function formatSignedUnit(val, unit = 'SEK', decimals = null) {
+    const num = Number(val);
+    if (!Number.isFinite(num) || num === 0) return formatUnit(0, unit, decimals);
+    return num > 0 ? `+${formatUnit(num, unit, decimals)}` : formatUnit(num, unit, decimals);
+  }
 
   function formatNumber(val, decimals = 0) {
     const num = Number(val);
@@ -109,8 +116,10 @@ window.MinEkonomiCharts = (() => {
     const animate = opts.animate !== false;
     const finalOptions = normalizeChartOptions(options, animate);
     const type = String(finalOptions.chart?.type || '');
+    const stacked = Boolean(finalOptions.chart?.stacked);
+    const seriesCount = Array.isArray(finalOptions.series) ? finalOptions.series.length : 0;
     const chart = new window.ApexCharts(el, finalOptions);
-    instances.set(key, { chart, el, type });
+    instances.set(key, { chart, el, type, stacked, seriesCount });
     chart.render();
     return chart;
   }
@@ -121,11 +130,15 @@ window.MinEkonomiCharts = (() => {
     }
     const prev = instances.get(key);
     const type = String(options?.chart?.type || '');
+    const stacked = Boolean(options?.chart?.stacked);
+    const seriesCount = Array.isArray(options?.series) ? options.series.length : 0;
     const canReuse = prev
       && prev.chart
       && prev.el === el
       && document.body.contains(el)
       && prev.type === type
+      && prev.stacked === stacked
+      && prev.seriesCount === seriesCount
       && typeof prev.chart.updateOptions === 'function';
 
     if (canReuse) {
@@ -162,33 +175,191 @@ window.MinEkonomiCharts = (() => {
     const forecastCount = isForecastArr.filter(Boolean).length;
     const allForecast = source.length > 0 && forecastCount >= source.length;
 
-    const series = useR12
-      ? [
+    if (useR12) {
+      if (el.querySelector('.cashflow-custom-legend')) {
+        destroyKey(chartKey);
+        el.innerHTML = '';
+      }
+      const r12Options = {
+        chart: {
+          height: 270,
+          type: 'line',
+          stacked: false,
+          toolbar: { show: false },
+          fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+        },
+        colors: ['#059669', '#E11D48', '#0F766E', '#94A3B8'],
+        stroke: allForecast
+          ? { width: [0, 0, 2.5, 2], dashArray: [0, 0, 4, 5], curve: 'smooth' }
+          : { width: [0, 0, 2.5, 2], dashArray: [0, 0, 0, 5], curve: 'smooth' },
+        plotOptions: {
+          bar: { columnWidth: '48%', borderRadius: 3 },
+        },
+        series: [
           { name: 'Inkomster', type: 'column', data: r12Data.map((m) => Number(m.income || 0)) },
           { name: 'Utgifter', type: 'column', data: r12Data.map((m) => Number(m.expense || 0)) },
           { name: 'Snittresultat (R12)', type: 'line', data: r12Data.map((m) => Number(m.net_result || 0)) },
           { name: 'Snittbudget (R12)', type: 'line', data: r12Data.map((m) => Number(m.net_budget || 0)) },
-        ]
-      : [
-          { name: 'Inkomster', type: 'column', data: monthlyCashflow.map((m) => Number(m.is_actual ? m.income_actual : m.income_budget)) },
-          { name: 'Utgifter', type: 'column', data: monthlyCashflow.map((m) => Number(m.is_actual ? m.expense_actual : m.expense_budget)) },
-          { name: 'Ack. resultat / prognos', type: 'line', data: monthlyCashflow.map((m) => Number(m.cum_actual_forecast)) },
-          { name: 'Ack. budget', type: 'line', data: monthlyCashflow.map((m) => Number(m.cum_budget)) },
-        ];
+        ],
+        xaxis: {
+          categories: labels,
+          axisBorder: { show: false },
+          axisTicks: { show: false },
+          labels: { style: { colors: '#64748B', fontSize: '11px' } },
+        },
+        yaxis: {
+          labels: {
+            style: { colors: '#64748B', fontSize: '11px' },
+            formatter: (v) => `${formatNumber(v / 1000, 0)} tkr`,
+          },
+        },
+        grid: { borderColor: '#E2E8F0', strokeDashArray: 4 },
+        legend: { position: 'top', horizontalAlign: 'left', fontSize: '11px' },
+        tooltip: {
+          shared: true,
+          intersect: false,
+          x: {
+            formatter: (_, ctx) => {
+              const idx = ctx && typeof ctx.dataPointIndex === 'number' ? ctx.dataPointIndex : -1;
+              const item = idx >= 0 ? source[idx] : null;
+              const base = item ? formatYmLabelSv(item.ym, item.label) : '';
+              const fcSuffix = (idx >= 0 && isForecastArr[idx]) ? ' (Prognos)' : '';
+              const cnt = item && Number.isFinite(Number(item.r12_months_count)) ? Number(item.r12_months_count) : 12;
+              return `${base}${fcSuffix} · Snitt ${cnt} mån`;
+            },
+          },
+          y: {
+            formatter: (v) => `${formatUnit(v, 'SEK', 0)}/mån`,
+          },
+        },
+      };
+      if (allForecast) {
+        r12Options.fill = { opacity: [0.55, 0.55, 1, 1] };
+      } else if (forecastCount > 0) {
+        r12Options.forecastDataPoints = { count: forecastCount, fillOpacity: 0.5, dashArray: 4 };
+      }
+      return updateOrMount(chartKey, el, r12Options, { animate: opts.animate !== false });
+    }
+
+    // Månadsvis: stackade staplar (utfall inom budget + kvarvarande budget + överskjutande utfall) + ostackade linjer
+    const incWithin = [];
+    const incRemaining = [];
+    const incExcess = [];
+    const expWithin = [];
+    const expRemaining = [];
+    const expExcess = [];
+
+    for (let i = 0; i < monthlyCashflow.length; i++) {
+      const m = monthlyCashflow[i] || {};
+      const isFc = isForecastArr[i];
+      const incBud = Math.max(0, Number(m.income_budget || 0));
+      const incAct = isFc ? 0 : Math.max(0, Number(m.income_actual || 0));
+      const expBud = Math.max(0, Number(m.expense_budget || 0));
+      const expAct = isFc ? 0 : Math.max(0, Number(m.expense_actual || 0));
+
+      incWithin.push(Math.min(incAct, incBud));
+      incRemaining.push(Math.max(0, incBud - incAct));
+      incExcess.push(Math.max(0, incAct - incBud));
+
+      expWithin.push(Math.min(expAct, expBud));
+      expRemaining.push(Math.max(0, expBud - expAct));
+      expExcess.push(Math.max(0, expAct - expBud));
+    }
+
+    const seriesColors = ['#059669', '#059669', '#065F46', '#E11D48', '#E11D48', '#9F1239', '#0F766E', '#94A3B8'];
+    const series = [
+      { name: 'Inkomster', group: 'income', type: 'column', data: incWithin },
+      { name: 'Inkomster (kvarvarande budget)', group: 'income', type: 'column', data: incRemaining },
+      { name: 'Inkomster (över budget)', group: 'income', type: 'column', data: incExcess },
+      { name: 'Utgifter', group: 'expense', type: 'column', data: expWithin },
+      { name: 'Utgifter (kvarvarande budget)', group: 'expense', type: 'column', data: expRemaining },
+      { name: 'Utgifter (över budget)', group: 'expense', type: 'column', data: expExcess },
+      { name: 'Ack. resultat / prognos', type: 'line', data: monthlyCashflow.map((m) => Number(m.cum_actual_forecast || 0)) },
+      { name: 'Ack. budget', type: 'line', data: monthlyCashflow.map((m) => Number(m.cum_budget || 0)) },
+    ];
+
+    const legendGroups = [
+      {
+        key: 'income',
+        label: 'Inkomster',
+        seriesNames: ['Inkomster', 'Inkomster (kvarvarande budget)', 'Inkomster (över budget)'],
+        markerHtml: '<span style="display:inline-block;width:9px;height:9px;border-radius:9999px;background:#059669;"></span>',
+      },
+      {
+        key: 'expense',
+        label: 'Utgifter',
+        seriesNames: ['Utgifter', 'Utgifter (kvarvarande budget)', 'Utgifter (över budget)'],
+        markerHtml: '<span style="display:inline-block;width:9px;height:9px;border-radius:9999px;background:#E11D48;"></span>',
+      },
+      {
+        key: 'cum_actual',
+        label: 'Ack. resultat / prognos',
+        seriesNames: ['Ack. resultat / prognos'],
+        markerHtml: '<span style="display:inline-block;width:12px;height:2.5px;border-radius:2px;background:#0F766E;"></span>',
+      },
+      {
+        key: 'cum_budget',
+        label: 'Ack. budget',
+        seriesNames: ['Ack. budget'],
+        markerHtml: '<span style="display:inline-block;width:12px;height:0;border-top:2px dashed #94A3B8;"></span>',
+      },
+    ];
+
+    let hiddenSet = cashflowHiddenGroups.get(chartKey);
+    if (!hiddenSet) {
+      hiddenSet = new Set();
+      cashflowHiddenGroups.set(chartKey, hiddenSet);
+    }
+
+    let legendEl = el.querySelector('.cashflow-custom-legend');
+    let canvasEl = el.querySelector('.cashflow-chart-canvas');
+    if (!legendEl || !canvasEl) {
+      destroyKey(chartKey);
+      el.innerHTML = '';
+      legendEl = document.createElement('div');
+      legendEl.className = 'cashflow-custom-legend flex flex-wrap items-center gap-x-3 gap-y-1.5 px-1 pb-1 text-[11px] text-slate-600';
+      canvasEl = document.createElement('div');
+      canvasEl.className = 'cashflow-chart-canvas';
+      el.appendChild(legendEl);
+      el.appendChild(canvasEl);
+    }
+
+    const syncLegendButtons = () => {
+      legendEl.querySelectorAll('[data-cf-legend-key]').forEach((btn) => {
+        const gKey = btn.getAttribute('data-cf-legend-key') || '';
+        const isHidden = hiddenSet.has(gKey);
+        btn.setAttribute('aria-pressed', isHidden ? 'false' : 'true');
+        btn.classList.toggle('opacity-40', isHidden);
+        btn.classList.toggle('line-through', isHidden);
+      });
+    };
 
     const chartOptions = {
       chart: {
-        height: 270,
+        height: 248,
         type: 'line',
+        stacked: true,
+        stackOnlyBar: true,
         toolbar: { show: false },
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
       },
-      colors: ['#059669', '#E11D48', '#0F766E', '#94A3B8'],
-      stroke: allForecast
-        ? { width: [0, 0, 2.5, 2], dashArray: [0, 0, 4, 5], curve: 'smooth' }
-        : { width: [0, 0, 2.5, 2], dashArray: [0, 0, 0, 5], curve: 'smooth' },
+      colors: seriesColors,
+      stroke: {
+        width: [0, 1.5, 0, 0, 1.5, 0, 2.5, 2],
+        dashArray: [0, 4, 0, 0, 4, 0, allForecast ? 4 : 0, 5],
+        colors: seriesColors,
+        curve: 'smooth',
+      },
+      fill: {
+        opacity: [1, 0.42, 1, 1, 0.42, 1, 1, 1],
+      },
       plotOptions: {
-        bar: { columnWidth: '48%', borderRadius: 3 },
+        bar: {
+          columnWidth: '54%',
+          borderRadius: 3,
+          borderRadiusApplication: 'end',
+          borderRadiusWhenStacked: 'last',
+        },
       },
       series,
       xaxis: {
@@ -204,35 +375,148 @@ window.MinEkonomiCharts = (() => {
         },
       },
       grid: { borderColor: '#E2E8F0', strokeDashArray: 4 },
-      legend: { position: 'top', horizontalAlign: 'left', fontSize: '11px' },
+      legend: { show: false },
       tooltip: {
         shared: true,
         intersect: false,
-        x: {
-          formatter: (_, ctx) => {
-            const idx = ctx && typeof ctx.dataPointIndex === 'number' ? ctx.dataPointIndex : -1;
-            const item = idx >= 0 ? source[idx] : null;
-            const base = item ? formatYmLabelSv(item.ym, item.label) : '';
-            const fcSuffix = (idx >= 0 && isForecastArr[idx]) ? ' (Prognos)' : '';
-            if (useR12) {
-              const cnt = item && Number.isFinite(Number(item.r12_months_count)) ? Number(item.r12_months_count) : 12;
-              return `${base}${fcSuffix} · Snitt ${cnt} mån`;
+        custom: ({ dataPointIndex }) => {
+          const idx = typeof dataPointIndex === 'number' ? dataPointIndex : -1;
+          const item = idx >= 0 ? monthlyCashflow[idx] : null;
+          if (!item) return '';
+          const isFc = Boolean(isForecastArr[idx]);
+          const title = `${formatYmLabelSv(item.ym, item.label)}${isFc ? ' (Prognos)' : ''}`;
+          const incActVal = Number(item.income_actual || 0);
+          const incBudVal = Number(item.income_budget || 0);
+          const expActVal = Number(item.expense_actual || 0);
+          const expBudVal = Number(item.expense_budget || 0);
+          const cumActVal = Number(item.cum_actual_forecast || 0);
+          const cumBudVal = Number(item.cum_budget || 0);
+
+          const rows = [];
+          if (!hiddenSet.has('income')) {
+            if (isFc) {
+              rows.push(
+                '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:14px;margin:3px 0;">'
+                + '<span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:9999px;background:#059669;opacity:0.55;margin-right:6px;"></span>Inkomster (budget)</span>'
+                + `<span style="font-variant-numeric:tabular-nums;font-weight:600;color:#0F172A;">${formatUnit(incBudVal, 'SEK', 0)}</span>`
+                + '</div>'
+              );
+            } else {
+              const incDiff = incActVal - incBudVal;
+              const incDiffColor = incDiff >= 0 ? '#059669' : '#E11D48';
+              rows.push(
+                '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:14px;margin:3px 0;">'
+                + '<span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:9999px;background:#059669;margin-right:6px;"></span>Inkomster</span>'
+                + `<span style="font-variant-numeric:tabular-nums;font-weight:600;color:#0F172A;">${formatUnit(incActVal, 'SEK', 0)}</span>`
+                + '</div>'
+                + `<div style="font-size:10.5px;color:#64748B;text-align:right;margin:-1px 0 4px 14px;font-variant-numeric:tabular-nums;">Budget ${formatUnit(incBudVal, 'SEK', 0)} · <span style="color:${incDiffColor};font-weight:600;">${formatSignedUnit(incDiff, 'SEK', 0)}</span></div>`
+              );
             }
-            return `${base}${fcSuffix}`;
-          },
-        },
-        y: {
-          formatter: (v) => (useR12 ? `${formatUnit(v, 'SEK', 0)}/mån` : formatUnit(v, 'SEK', 0)),
+          }
+          if (!hiddenSet.has('expense')) {
+            if (isFc) {
+              rows.push(
+                '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:14px;margin:3px 0;">'
+                + '<span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:9999px;background:#E11D48;opacity:0.55;margin-right:6px;"></span>Utgifter (budget)</span>'
+                + `<span style="font-variant-numeric:tabular-nums;font-weight:600;color:#0F172A;">${formatUnit(expBudVal, 'SEK', 0)}</span>`
+                + '</div>'
+              );
+            } else {
+              const expDiff = expActVal - expBudVal;
+              const expDiffColor = expDiff > 0 ? '#E11D48' : '#059669';
+              rows.push(
+                '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:14px;margin:3px 0;">'
+                + '<span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:9999px;background:#E11D48;margin-right:6px;"></span>Utgifter</span>'
+                + `<span style="font-variant-numeric:tabular-nums;font-weight:600;color:#0F172A;">${formatUnit(expActVal, 'SEK', 0)}</span>`
+                + '</div>'
+                + `<div style="font-size:10.5px;color:#64748B;text-align:right;margin:-1px 0 4px 14px;font-variant-numeric:tabular-nums;">Budget ${formatUnit(expBudVal, 'SEK', 0)} · <span style="color:${expDiffColor};font-weight:600;">${formatSignedUnit(expDiff, 'SEK', 0)}</span></div>`
+              );
+            }
+          }
+
+          const lineRows = [];
+          if (!hiddenSet.has('cum_actual')) {
+            lineRows.push(
+              '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:14px;margin:3px 0;">'
+              + '<span style="color:#475569;"><span style="display:inline-block;width:10px;height:2px;background:#0F766E;vertical-align:middle;margin-right:6px;"></span>Ack. resultat / prognos</span>'
+              + `<span style="font-variant-numeric:tabular-nums;font-weight:600;color:#0F766E;">${formatUnit(cumActVal, 'SEK', 0)}</span>`
+              + '</div>'
+            );
+          }
+          if (!hiddenSet.has('cum_budget')) {
+            lineRows.push(
+              '<div style="display:flex;justify-content:space-between;align-items:baseline;gap:14px;margin:3px 0;">'
+              + '<span style="color:#475569;"><span style="display:inline-block;width:10px;height:0;border-top:2px dashed #94A3B8;vertical-align:middle;margin-right:6px;"></span>Ack. budget</span>'
+              + `<span style="font-variant-numeric:tabular-nums;font-weight:600;color:#475569;">${formatUnit(cumBudVal, 'SEK', 0)}</span>`
+              + '</div>'
+            );
+          }
+
+          const divider = (rows.length > 0 && lineRows.length > 0)
+            ? '<div style="margin:5px 0;border-top:1px solid #E2E8F0;"></div>'
+            : '';
+
+          return (
+            '<div style="padding:10px 12px;font-family:Inter,ui-sans-serif,system-ui,sans-serif;font-size:12px;min-width:230px;">'
+            + `<div style="font-weight:600;color:#0F172A;margin-bottom:6px;border-bottom:1px solid #E2E8F0;padding-bottom:4px;">${title}</div>`
+            + rows.join('')
+            + divider
+            + lineRows.join('')
+            + '</div>'
+          );
         },
       },
     };
-    if (allForecast) {
-      chartOptions.fill = { opacity: [0.55, 0.55, 1, 1] };
-    } else if (forecastCount > 0) {
-      chartOptions.forecastDataPoints = { count: forecastCount, fillOpacity: 0.5, dashArray: 4 };
+    if (!allForecast && forecastCount > 0) {
+      chartOptions.forecastDataPoints = { count: forecastCount, fillOpacity: 0.42, dashArray: 4 };
     }
 
-    return updateOrMount(chartKey, el, chartOptions, { animate: opts.animate !== false });
+    const chart = updateOrMount(chartKey, canvasEl, chartOptions, { animate: opts.animate !== false });
+
+    // Rendera/återbind ren 4-punkts klickbar custom-legend
+    legendEl.innerHTML = legendGroups.map((g) => (
+      `<button type="button" data-cf-legend-key="${g.key}" aria-pressed="${hiddenSet.has(g.key) ? 'false' : 'true'}"`
+      + ' class="inline-flex items-center gap-1.5 rounded px-1 py-0.5 font-medium hover:bg-slate-100 transition-opacity cursor-pointer">'
+      + g.markerHtml
+      + `<span>${g.label}</span>`
+      + '</button>'
+    )).join('');
+    syncLegendButtons();
+
+    if (chart) {
+      legendGroups.forEach((g) => {
+        if (hiddenSet.has(g.key)) {
+          g.seriesNames.forEach((sn) => {
+            try { chart.hideSeries(sn); } catch { /* Ignorera */ }
+          });
+        }
+      });
+    }
+
+    legendEl.querySelectorAll('[data-cf-legend-key]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const gKey = btn.getAttribute('data-cf-legend-key') || '';
+        const grp = legendGroups.find((g) => g.key === gKey);
+        const entry = instances.get(chartKey);
+        const activeChart = entry && entry.chart ? entry.chart : chart;
+        if (!grp || !activeChart) return;
+        const willHide = !hiddenSet.has(gKey);
+        if (willHide) {
+          hiddenSet.add(gKey);
+          grp.seriesNames.forEach((sn) => {
+            try { activeChart.hideSeries(sn); } catch { /* Ignorera */ }
+          });
+        } else {
+          hiddenSet.delete(gKey);
+          grp.seriesNames.forEach((sn) => {
+            try { activeChart.showSeries(sn); } catch { /* Ignorera */ }
+          });
+        }
+        syncLegendButtons();
+      });
+    });
+
+    return chart;
   }
 
   function renderNetWorthChart(el, netWorthSeries, includeRealEstate = true, includePension = false, opts = {}) {

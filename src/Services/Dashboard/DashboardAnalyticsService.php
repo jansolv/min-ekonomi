@@ -114,7 +114,7 @@ final class DashboardAnalyticsService
             $months12[11]['year']
         );
         $availableMonths = $this->resolveAvailableMonthsRange($familyId, $endMonth, $currentYm);
-        $liveYm = (isset($params['as_of_month']) && is_numeric($params['as_of_month']) && $year >= $currentYear && $ytdMonth > 0)
+        $liveYm = (isset($params['as_of_month']) && is_numeric($params['as_of_month']) && $ytdMonth > 0)
             ? sprintf('%04d-%02d', $year, $ytdMonth)
             : $currentYm;
 
@@ -828,7 +828,7 @@ final class DashboardAnalyticsService
             foreach ($groups as $g) {
                 $flowType = (string) ($g['flow_type'] ?? 'EXPENSE');
                 foreach ($g['categories'] ?? [] as $c) {
-                    $mBudArr = ($budgetVersion === 'initial') ? ($c['months_v1'] ?? []) : ($c['months'] ?? []);
+                    $mBudArr = ($calYear === $primaryYear && $budgetVersion === 'initial') ? ($c['months_v1'] ?? []) : ($c['months'] ?? []);
                     $mActArr = $c['months_actual'] ?? [];
                     for ($m = 1; $m <= 12; $m++) {
                         $mb = DecimalMath::normalize((string) ($mBudArr[$m] ?? '0.00'), 2);
@@ -952,11 +952,12 @@ final class DashboardAnalyticsService
                 'ym'                  => $row['ym'],
                 'label'               => $row['label'],
                 'is_actual'           => $row['is_actual'],
+                'is_current_month'    => ($row['ym'] === $liveYm),
                 'is_forecast'         => $isForecast,
-                'income_actual'       => $row['income_actual'],
-                'expense_actual'      => $row['expense_actual'],
-                'income_budget'       => $row['income_budget'],
-                'expense_budget'      => $row['expense_budget'],
+                'income_actual'       => DecimalMath::normalize($row['income_actual'], 2),
+                'expense_actual'      => DecimalMath::normalize($row['expense_actual'], 2),
+                'income_budget'       => DecimalMath::normalize($row['income_budget'], 2),
+                'expense_budget'      => DecimalMath::normalize($row['expense_budget'], 2),
                 'net_actual'          => $row['net_actual'],
                 'net_budget'          => $row['net_budget'],
                 'cum_actual_forecast' => $cumActFc,

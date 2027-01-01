@@ -675,7 +675,7 @@ window.MinEkonomiDashboard = (() => {
     const cfTitle = isR12 ? 'Kassaflöde (Rullande 12-mån snitt)' : 'Kassaflöde &amp; Ackumulerad prognos';
     const cfSub = isR12
       ? `Genomsnitt per månad över rullande 12 månader · ${esc(periodLabel)}`
-      : `Månadsvis utfall &amp; ackumulerad prognos · ${esc(periodLabel)}`;
+      : `Månadsvis utfall mot budget &amp; ackumulerad prognos · ${esc(periodLabel)}`;
     const nwTitle = isR12 ? 'Likviditet &amp; Nettoförmögenhet (Rullande 12-mån snitt)' : 'Likviditet &amp; Nettoförmögenhet';
     const nwSub = isR12
       ? `Genomsnitt per månad över rullande 12 månader · ${esc(periodLabel)}`
@@ -778,7 +778,7 @@ window.MinEkonomiDashboard = (() => {
         if (cfTitleEl) cfTitleEl.textContent = isR12 ? 'Kassaflöde (Rullande 12-mån snitt)' : 'Kassaflöde & Ackumulerad prognos';
         if (cfSubEl) cfSubEl.textContent = isR12
           ? `Genomsnitt per månad över rullande 12 månader · ${periodLabel}`
-          : `Månadsvis utfall & ackumulerad prognos · ${periodLabel}`;
+          : `Månadsvis utfall mot budget & ackumulerad prognos · ${periodLabel}`;
         if (nwTitleEl) nwTitleEl.textContent = isR12 ? 'Likviditet & Nettoförmögenhet (Rullande 12-mån snitt)' : 'Likviditet & Nettoförmögenhet';
         if (nwSubEl) nwSubEl.textContent = isR12
           ? `Genomsnitt per månad över rullande 12 månader · ${periodLabel}`

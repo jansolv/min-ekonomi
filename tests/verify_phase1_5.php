@@ -985,6 +985,99 @@ $assert(
     'År med revideringar (2026: v1/v2/v3) returnerar exakt årsspecifik versionslista och rätt belopp för initial, mellanversion v2 och current'
 );
 
+// -----------------------------------------------------------------------------
+// v2.20.11: Stackade utfall/budget-staplar — budgetbelopp för historik, innevarande & framtid
+// -----------------------------------------------------------------------------
+$cfStackPdo = createPhase15TestDb();
+Database::setConnection($cfStackPdo);
+$cfStackPdo->exec("INSERT INTO families (id, name, slug) VALUES (1, 'StackFam', 'stackfam')");
+$cfStackPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, opening_balance_sek, include_in_net_worth, is_active) VALUES
+    (1, 1, 'LIQUID_BANK', 'SHB', 'Allkonto', '50000.00', 1, 1)");
+$cfStackPdo->exec("INSERT INTO category_groups (id, family_id, name, flow_type, sort_order) VALUES
+    (1, 1, 'Inkomster', 'INCOME', 1),
+    (2, 1, 'Utgifter', 'EXPENSE', 2)");
+$cfStackPdo->exec("INSERT INTO categories (id, family_id, category_group_id, name, sort_order) VALUES
+    (1, 1, 1, 'Lön', 1),
+    (2, 1, 2, 'Boende & Mat', 1)");
+$cfStackPdo->exec("INSERT INTO budget_versions (id, family_id, budget_year, version_no, effective_from_month, label) VALUES
+    (1, 1, 2026, 1, 1, 'Budget 2026 v1'),
+    (2, 1, 2026, 2, 7, 'Revidering 2026 jul'),
+    (3, 1, 2027, 1, 1, 'Budget 2027 v1')");
+$insStackBud = $cfStackPdo->prepare('INSERT INTO budget_lines (family_id, budget_version_id, category_id, month_no, amount_sek) VALUES (1, ?, ?, ?, ?)');
+for ($m = 1; $m <= 12; $m++) {
+    // 2026 v1: Ink 80k, Utg 60k
+    $insStackBud->execute([1, 1, $m, '80000.00']);
+    $insStackBud->execute([1, 2, $m, '60000.00']);
+    // 2026 v2 fr.o.m. juli: Ink 85.5k, Utg 65k
+    if ($m >= 7) {
+        $insStackBud->execute([2, 1, $m, '85500.00']);
+        $insStackBud->execute([2, 2, $m, '65000.00']);
+    }
+    // 2027 v1: Ink 90k, Utg 70k
+    $insStackBud->execute([3, 1, $m, '90000.00']);
+    $insStackBud->execute([3, 2, $m, '70000.00']);
+}
+// Bokförda transaktioner i historiska månader (2026-11 och 2026-12), men 0 kr i innevarande 2027-01
+$cfStackPdo->exec("INSERT INTO bank_transactions (id, family_id, account_id, booking_date, description_clean, amount_sek, category_id, is_extraordinary, is_internal_transfer, review_status, categorization_source, row_hash) VALUES
+    (1, 1, 1, '2026-11-25', 'Lön nov', '97200.00', 1, 0, 0, 'APPROVED', 'MANUAL', 'st1'),
+    (2, 1, 1, '2026-11-12', 'Utgifter nov', '-58000.00', 2, 0, 0, 'APPROVED', 'MANUAL', 'st2'),
+    (3, 1, 1, '2026-12-23', 'Lön dec', '75000.00', 1, 0, 0, 'APPROVED', 'MANUAL', 'st3'),
+    (4, 1, 1, '2026-12-15', 'Utgifter dec', '-73400.00', 2, 0, 0, 'APPROVED', 'MANUAL', 'st4')");
+
+$cfStackSvc = new DashboardAnalyticsService($cfStackPdo);
+$cfStackRes = $cfStackSvc->getOverview(1, [
+    'year'           => 2027,
+    'end_month'      => '2027-07',
+    'as_of_month'    => 1,
+    'budget_version' => 'initial', // Ska endast gälla 2027; 2026 i fönstret ska använda sin effektiva v2!
+]);
+$cfStackMonthly = $cfStackRes['charts']['monthly_cashflow'];
+$cfStackByYm = [];
+foreach ($cfStackMonthly as $cmRow) {
+    $cfStackByYm[$cmRow['ym']] = $cmRow;
+}
+
+$nov26 = $cfStackByYm['2026-11'] ?? null;
+$dec26 = $cfStackByYm['2026-12'] ?? null;
+$jan27 = $cfStackByYm['2027-01'] ?? null;
+$feb27 = $cfStackByYm['2027-02'] ?? null;
+$jul27 = $cfStackByYm['2027-07'] ?? null;
+
+$assert(
+    count($cfStackMonthly) === 12
+    && $cfStackMonthly[0]['ym'] === '2026-08'
+    && $cfStackMonthly[11]['ym'] === '2027-07'
+    && ($cfStackByYm['2026-08']['income_budget'] ?? null) === '85500.00'
+    && ($cfStackByYm['2026-08']['expense_budget'] ?? null) === '65000.00',
+    'Kassaflödesfönster över årsskifte (2026-08 – 2027-07) använder 2026:s reviderade v2-budget även när year=2027 och budget_version=initial'
+);
+$assert(
+    $nov26 !== null && $dec26 !== null
+    && $nov26['is_actual'] === true && $nov26['is_forecast'] === false && $nov26['is_current_month'] === false
+    && $nov26['income_actual'] === '97200.00' && $nov26['income_budget'] === '85500.00'
+    && $nov26['expense_actual'] === '58000.00' && $nov26['expense_budget'] === '65000.00'
+    && $dec26['is_actual'] === true && $dec26['is_forecast'] === false && $dec26['is_current_month'] === false
+    && $dec26['income_actual'] === '75000.00' && $dec26['income_budget'] === '85500.00'
+    && $dec26['expense_actual'] === '73400.00' && $dec26['expense_budget'] === '65000.00',
+    'Historiska månader (2026-11 & 2026-12) returnerar både exakt utfall och budget för stackade jämförelsestaplar'
+);
+$assert(
+    $jan27 !== null
+    && $jan27['is_actual'] === true && $jan27['is_forecast'] === false && $jan27['is_current_month'] === true
+    && $jan27['income_actual'] === '0.00' && $jan27['expense_actual'] === '0.00'
+    && $jan27['income_budget'] === '90000.00' && $jan27['expense_budget'] === '70000.00',
+    'Innevarande månad (2027-01 med 0 kr utfall) har fulla budgetbelopp (90 000 / 70 000 kr) och is_current_month=true'
+);
+$assert(
+    $feb27 !== null && $jul27 !== null
+    && $feb27['is_forecast'] === true && $feb27['is_actual'] === false
+    && $feb27['income_budget'] === '90000.00' && $feb27['expense_budget'] === '70000.00'
+    && $jul27['is_forecast'] === true && $jul27['is_actual'] === false
+    && $jul27['income_budget'] === '90000.00' && $jul27['expense_budget'] === '70000.00'
+    && count($cfStackRes['charts']['cashflow_r12']) === 12,
+    'Framtida prognosmånader (2027-02 – 2027-07) har budgetbelopp + is_forecast=true och cashflow_r12 är intakt (12 poster)'
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.5 (v1.0.0): {$passed} godkända, {$failed} misslyckade.\n";
