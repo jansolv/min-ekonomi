@@ -36,6 +36,8 @@ try {
             [
                 'assets_synced'   => $syncRes['assets_synced'],
                 'assets_fallback' => $syncRes['assets_fallback'],
+                'assets_failed'   => $syncRes['assets_failed'],
+                'assets_unmapped' => (int) ($syncRes['assets_unmapped'] ?? 0),
                 'fx_updated'      => $syncRes['fx_updated'],
             ]
         );

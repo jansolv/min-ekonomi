@@ -42,14 +42,15 @@ try {
     $service = new PriceSyncService();
     $res = $service->syncAll(false);
     $writeOut(sprintf(
-        'Kurssynk klar (%s): FX +%d (fallback %d, fel %d) | Tillgångar +%d (fallback %d, saknade %d).',
+        'Kurssynk klar (%s): FX +%d (fallback %d, fel %d) | Tillgångar +%d (fallback %d, saknade %d, utan symbol/ISIN %d).',
         $res['date'],
         $res['fx_updated'],
         $res['fx_fallback'],
         $res['fx_failed'],
         $res['assets_synced'],
         $res['assets_fallback'],
-        $res['assets_failed']
+        $res['assets_failed'],
+        (int) ($res['assets_unmapped'] ?? 0)
     ));
     exit(0);
 } catch (\Throwable $e) {

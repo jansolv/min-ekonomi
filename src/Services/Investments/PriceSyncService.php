@@ -51,10 +51,12 @@ final class PriceSyncService
 
     /**
      * Synkar valutakurser mot SEK och senaste stängningskurs/NAV för aktiva global_assets (inkl. OMXSPI).
+     * Vid normal daglig synk (`$activeOnly = true`) inkluderas enbart jämförelseindex (`OMXSPI`/`BENCHMARK`/`INDEX`)
+     * samt globala tillgångar kopplade till `ACTIVE`, `WATCHLIST` eller `INDIRECT_HOLDING` hos aktiva familjer.
      *
      * @return array<string, mixed>
      */
-    public function syncAll(bool $force = false, ?string $targetDate = null, string $historyRange = '1y'): array
+    public function syncAll(bool $force = false, ?string $targetDate = null, string $historyRange = '1y', bool $activeOnly = true): array
     {
         $normalizedRange = self::normalizeHistoryRange($historyRange);
         $date = ($targetDate !== null && preg_match('/^\d{4}-\d{2}-\d{2}$/', trim($targetDate)) === 1)
@@ -90,16 +92,12 @@ final class PriceSyncService
         $sheetMap = $this->loadGoogleSheetPriceMap();
         $priceSymbolsByGlobal = $this->loadFamilyPriceSymbolsByGlobalId();
 
-        $assets = $this->pdo->query(
-            'SELECT id, isin, ticker, yahoo_symbol, ft_symbol, name, asset_type, currency
-             FROM global_assets
-             WHERE is_active = 1
-             ORDER BY id ASC'
-        )->fetchAll();
+        $assets = $this->loadSyncTargetAssets($activeOnly);
 
         $assetsSynced = 0;
         $assetsFallback = 0;
         $assetsFailed = 0;
+        $assetsUnmapped = 0;
         $details = [];
 
         foreach ($assets as $asset) {
@@ -114,6 +112,19 @@ final class PriceSyncService
             $ftSym = $asset['ft_symbol'] !== null ? trim((string) $asset['ft_symbol']) : '';
             $familySym = $priceSymbolsByGlobal[$gid] ?? '';
             $defaultCcy = strtoupper(trim((string) ($asset['currency'] ?? 'SEK'))) ?: 'SEK';
+
+            // Tillgångar som helt saknar externa identifierare (t.ex. pensionsfonder från minPension utan ISIN):
+            // gör inga externa HTTP-anrop, rör inte befintlig snapshot-kurs och räkna separat som ej mappade.
+            if ($isin === '' && $ticker === '' && $yahooSym === '' && $ftSym === '' && $familySym === '') {
+                $assetsUnmapped++;
+                $details[] = [
+                    'global_asset_id' => $gid,
+                    'name'            => (string) $asset['name'],
+                    'status'          => 'UNMAPPED',
+                    'reason'          => 'NO_SYMBOL_OR_ISIN',
+                ];
+                continue;
+            }
 
             $quote = null;
 
@@ -200,23 +211,6 @@ final class PriceSyncService
             }
 
             // 4. Fallback till senaste kända giltiga daily_prices (> 0) eller Avanza/minPension position_snapshots
-            // För fonder utan några externa identifierare behålls befintlig MINPENSION_SNAPSHOT-kurs orörd (skriv aldrig 0.00).
-            if ($assetType === 'FUND' && $isin === '' && $ticker === '' && $yahooSym === '' && $ftSym === '' && $familySym === '') {
-                $existingSnap = $this->findFallbackAssetPrice($gid);
-                if ($existingSnap !== null && DecimalMath::compare((string) $existingSnap['price'], '0', 6) > 0) {
-                    $assetsFallback++;
-                    $details[] = [
-                        'global_asset_id' => $gid,
-                        'name'            => (string) $asset['name'],
-                        'status'          => 'FALLBACK',
-                        'source'          => 'KEPT_SNAPSHOT',
-                        'price'           => $existingSnap['price'],
-                        'currency'        => $existingSnap['currency'],
-                    ];
-                    continue;
-                }
-            }
-
             $fallbackQuote = $this->findFallbackAssetPrice($gid);
             if ($fallbackQuote !== null && DecimalMath::compare((string) $fallbackQuote['price'], '0', 6) > 0) {
                 $this->upsertDailyPrice($gid, $date, $fallbackQuote['price'], $fallbackQuote['currency'], 'FALLBACK_LAST_KNOWN');
@@ -249,8 +243,59 @@ final class PriceSyncService
             'assets_synced'     => $assetsSynced,
             'assets_fallback'   => $assetsFallback,
             'assets_failed'     => $assetsFailed,
+            'assets_unmapped'   => $assetsUnmapped,
             'details'           => $details,
         ];
+    }
+
+    /**
+     * Hämtar vilka global_assets som ska ingå i kurssynken.
+     * När `$activeOnly = true` inkluderas enbart jämförelseindex (`OMXSPI`/`BENCHMARK`/`INDEX`)
+     * samt tillgångar med minst en koppling i `family_assets` med status
+     * `ACTIVE`, `WATCHLIST` eller `INDIRECT_HOLDING` hos en aktiv familj.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function loadSyncTargetAssets(bool $activeOnly = true): array
+    {
+        if (!$activeOnly || !CorporateActionEngine::hasTable($this->pdo, 'family_assets')) {
+            return $this->pdo->query(
+                'SELECT id, isin, ticker, yahoo_symbol, ft_symbol, name, asset_type, currency
+                 FROM global_assets
+                 WHERE is_active = 1
+                 ORDER BY id ASC'
+            )->fetchAll() ?: [];
+        }
+
+        $hasStatus = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'status');
+        $hasFamilies = CorporateActionEngine::hasTable($this->pdo, 'families');
+        $hasFamilyActive = $hasFamilies && CorporateActionEngine::hasColumn($this->pdo, 'families', 'is_active');
+
+        $joinFamily = $hasFamilyActive ? 'INNER JOIN families f ON f.id = fa.family_id' : '';
+        $familyCond = $hasFamilyActive ? 'AND f.is_active = 1' : '';
+        $statusCond = $hasStatus
+            ? "fa.status IN ('ACTIVE', 'WATCHLIST', 'INDIRECT_HOLDING')"
+            : 'fa.is_active = 1';
+
+        $sql = "SELECT ga.id, ga.isin, ga.ticker, ga.yahoo_symbol, ga.ft_symbol, ga.name, ga.asset_type, ga.currency
+                FROM global_assets ga
+                WHERE ga.is_active = 1
+                  AND (
+                    UPPER(COALESCE(ga.asset_type, '')) IN ('BENCHMARK', 'INDEX', 'BENCHMARK_INDEX')
+                    OR UPPER(COALESCE(ga.ticker, '')) = 'OMXSPI'
+                    OR UPPER(COALESCE(ga.isin, '')) = 'SE0000744195'
+                    OR EXISTS (
+                        SELECT 1
+                        FROM family_assets fa
+                        {$joinFamily}
+                        WHERE fa.global_asset_id = ga.id
+                          {$familyCond}
+                          AND {$statusCond}
+                    )
+                  )
+                ORDER BY ga.id ASC";
+
+        return $this->pdo->query($sql)->fetchAll() ?: [];
     }
 
     /**
@@ -1054,11 +1099,15 @@ final class PriceSyncService
         }
         $map = [];
         try {
+            $hasStatus = CorporateActionEngine::hasColumn($this->pdo, 'family_assets', 'status');
+            $orderSql = $hasStatus
+                ? "ORDER BY CASE WHEN status IN ('ACTIVE', 'WATCHLIST', 'INDIRECT_HOLDING') THEN 0 ELSE 1 END ASC, id DESC"
+                : 'ORDER BY is_active DESC, id DESC';
             $rows = $this->pdo->query(
                 "SELECT global_asset_id, price_symbol
                  FROM family_assets
                  WHERE global_asset_id IS NOT NULL AND price_symbol IS NOT NULL AND TRIM(price_symbol) <> ''
-                 ORDER BY id DESC"
+                 {$orderSql}"
             )->fetchAll();
             foreach ($rows as $r) {
                 $gid = (int) $r['global_asset_id'];

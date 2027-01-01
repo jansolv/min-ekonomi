@@ -521,6 +521,115 @@ $assert(
     'AssetDetailService returnerar indicators, switcher_assets, trade_markers (3 köp/sälj) & MA50/MA200-serier'
 );
 
+echo "\n=== 4b. PriceSyncService: Dagligt urval (aktiva/bevakade/indirekta/OMXSPI) & unmapped fonder ===\n";
+$pdo->exec('ALTER TABLE families ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+$pdo->exec("INSERT INTO families (id, name, is_active) VALUES (99, 'Inaktiv Familj', 0)");
+
+// Skapa isolerade testtillgångar i global_assets + family_assets
+$pdo->exec("INSERT INTO global_assets (isin, ticker, yahoo_symbol, name, asset_type, currency, is_active) VALUES
+    ('SE0000744195', 'OMXSPI', '^OMXSPI', 'OMX Stockholm PI', 'BENCHMARK', 'SEK', 1),
+    ('SE0009000001', 'ACTS', 'ACTS.ST', 'Aktiv Aktie Test', 'STOCK', 'SEK', 1),
+    ('SE0009000002', 'WTCH', 'WTCH.ST', 'Bevakad Aktie Test', 'STOCK', 'SEK', 1),
+    ('SE0009000003', 'INDR', 'INDR.ST', 'Indirekt Aktie Test', 'STOCK', 'SEK', 1),
+    ('SE0009000004', 'EXIT', 'EXIT.ST', 'Avslutad Aktie Test', 'STOCK', 'SEK', 1),
+    ('SE0009000005', 'DLST', 'DLST.ST', 'Avnoterad Aktie Test', 'STOCK', 'SEK', 1),
+    ('SE0009000006', 'INAF', 'INAF.ST', 'Inaktiv Familj Aktie', 'STOCK', 'SEK', 1),
+    (NULL, NULL, NULL, 'minPension Fond Utan ISIN', 'FUND', 'SEK', 1)
+");
+$gaByName = [];
+foreach ($pdo->query('SELECT id, name FROM global_assets')->fetchAll() as $gr) {
+    $gaByName[(string) $gr['name']] = (int) $gr['id'];
+}
+$pdo->exec(sprintf(
+    "INSERT INTO family_assets (family_id, global_asset_id, name, asset_type, currency, status, is_active) VALUES
+        (1, %d, 'Aktiv Aktie Test', 'STOCK', 'SEK', 'ACTIVE', 1),
+        (1, %d, 'Bevakad Aktie Test', 'STOCK', 'SEK', 'WATCHLIST', 1),
+        (1, %d, 'Indirekt Aktie Test', 'STOCK', 'SEK', 'INDIRECT_HOLDING', 1),
+        (1, %d, 'Avslutad Aktie Test', 'STOCK', 'SEK', 'EXITED', 1),
+        (1, %d, 'Avnoterad Aktie Test', 'STOCK', 'SEK', 'DELISTED_FROZEN', 1),
+        (99, %d, 'Inaktiv Familj Aktie', 'STOCK', 'SEK', 'ACTIVE', 1),
+        (1, %d, 'minPension Fond Utan ISIN', 'FUND', 'SEK', 'ACTIVE', 1)",
+    $gaByName['Aktiv Aktie Test'],
+    $gaByName['Bevakad Aktie Test'],
+    $gaByName['Indirekt Aktie Test'],
+    $gaByName['Avslutad Aktie Test'],
+    $gaByName['Avnoterad Aktie Test'],
+    $gaByName['Inaktiv Familj Aktie'],
+    $gaByName['minPension Fond Utan ISIN']
+));
+// Sätt en känd snapshot-kurs på fonden utan ISIN — den ska lämnas orörd!
+$unmappedGid = $gaByName['minPension Fond Utan ISIN'];
+$pdo->exec("INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES ({$unmappedGid}, '2026-12-30', '215.500000', 'SEK', 'MINPENSION_SNAPSHOT')");
+
+$requestedUrls = [];
+$filterSync = new PriceSyncService($pdo, static function (string $url) use (&$requestedUrls): ?string {
+    $requestedUrls[] = $url;
+    if (preg_match('/\/chart\/([^?]+)/', $url, $m) === 1) {
+        $sym = rawurldecode($m[1]);
+        $ts = strtotime('2027-01-01 12:00:00 UTC');
+        return json_encode([
+            'chart' => [
+                'result' => [[
+                    'meta'       => ['currency' => 'SEK', 'regularMarketPrice' => 150.0, 'regularMarketTime' => $ts],
+                    'timestamp'  => [$ts],
+                    'indicators' => ['quote' => [['close' => [150.0]]]],
+                ]],
+            ],
+        ]);
+    }
+    return null;
+});
+
+$filterRes = $filterSync->syncAll(true, '2027-01-01');
+$detailsByName = [];
+foreach ($filterRes['details'] as $d) {
+    $detailsByName[(string) $d['name']] = $d;
+}
+$joinedUrls = implode("\n", $requestedUrls);
+
+$assert(
+    !isset($detailsByName['Avslutad Aktie Test']) && !str_contains($joinedUrls, 'EXIT.ST'),
+    'EXITED-tillgång exkluderas ur daglig kurssynk (0 HTTP-anrop)'
+);
+$assert(
+    !isset($detailsByName['Avnoterad Aktie Test']) && !str_contains($joinedUrls, 'DLST.ST'),
+    'DELISTED_FROZEN-tillgång exkluderas ur daglig kurssynk (0 HTTP-anrop)'
+);
+$assert(
+    !isset($detailsByName['Inaktiv Familj Aktie']) && !str_contains($joinedUrls, 'INAF.ST'),
+    'Inaktiv familjs (is_active=0) tillgång exkluderas ur daglig kurssynk (0 HTTP-anrop)'
+);
+$assert(
+    ($detailsByName['OMX Stockholm PI']['status'] ?? '') === 'SYNCED'
+    && ($detailsByName['Aktiv Aktie Test']['status'] ?? '') === 'SYNCED'
+    && ($detailsByName['Bevakad Aktie Test']['status'] ?? '') === 'SYNCED'
+    && ($detailsByName['Indirekt Aktie Test']['status'] ?? '') === 'SYNCED',
+    'OMXSPI, ACTIVE, WATCHLIST och INDIRECT_HOLDING inkluderas och synkas'
+);
+$assert(
+    ($detailsByName['minPension Fond Utan ISIN']['status'] ?? '') === 'UNMAPPED'
+    && (int) ($filterRes['assets_unmapped'] ?? 0) >= 1
+    && !str_contains($joinedUrls, 'minPension'),
+    'ACTIVE-fond utan ISIN/ticker/price_symbol räknas som assets_unmapped (UNMAPPED) utan HTTP-anrop'
+);
+$assert(
+    (string) $pdo->query("SELECT close_price FROM daily_prices WHERE global_asset_id = {$unmappedGid} ORDER BY price_date DESC LIMIT 1")->fetchColumn() === '215.500000',
+    'Befintlig MINPENSION_SNAPSHOT-kurs på omappad fond bevaras orörd'
+);
+
+// Bekräfta att historisk backfill fortfarande inkluderar EXITED-innehav!
+$bfRequestedUrls = [];
+$bfSync = new PriceSyncService($pdo, static function (string $url) use (&$bfRequestedUrls): ?string {
+    $bfRequestedUrls[] = $url;
+    return null;
+});
+$bfRes = $bfSync->backfillMarketHistoryForFamily(1, '1y', true);
+$bfNames = array_map(static fn (array $r): string => (string) $r['name'], $bfRes['details'] ?? []);
+$assert(
+    in_array('Avslutad Aktie Test', $bfNames, true) && !in_array('Avnoterad Aktie Test', $bfNames, true),
+    'Historisk backfill (backfillMarketHistoryForFamily) inkluderar fortfarande EXITED men inte DELISTED_FROZEN'
+);
+
 echo "\n=== 5. MindStudioClient & AiUsageLogger/AiUsageService ===\n";
 $ms = new MindStudioClient($pdo, static function (string $endpoint, array $payload): array {
     return [
