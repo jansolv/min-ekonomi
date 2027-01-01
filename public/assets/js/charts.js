@@ -1060,6 +1060,252 @@ window.MinEkonomiCharts = (() => {
     });
   }
 
+  /**
+   * Kapitalutveckling för Pensionsöversikt (/pension) — bred, hög area-graf
+   * med datetime X-axel (luftiga etiketter), dynamisk Y-skala och svensk tooltip.
+   */
+  function renderPensionHistoryChart(el, historySeries, opts = {}) {
+    if (!el || typeof window.ApexCharts === 'undefined') return null;
+    const chartKey = (opts && opts.chartKey) ? String(opts.chartKey) : 'pension_history';
+    destroyKey(chartKey);
+
+    const labels = Array.isArray(historySeries?.labels) ? historySeries.labels : [];
+    const values = Array.isArray(historySeries?.total_sek) ? historySeries.total_sek : [];
+    if (labels.length === 0 || values.length === 0) {
+      el.innerHTML = '<div class="flex h-full min-h-[300px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen historik i valt tidsspann — välj ett annat intervall eller importera pensionsunderlag.</div>';
+      return null;
+    }
+
+    const svMonths = ['jan', 'feb', 'mar', 'apr', 'maj', 'jun', 'jul', 'aug', 'sep', 'okt', 'nov', 'dec'];
+    const points = [];
+    let minVal = Number.POSITIVE_INFINITY;
+    let maxVal = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < labels.length; i++) {
+      const dtStr = String(labels[i] || '');
+      const ts = Date.parse(`${dtStr}T12:00:00Z`);
+      const v = Number(values[i]);
+      if (!Number.isFinite(ts) || !Number.isFinite(v)) continue;
+      points.push({ x: ts, y: v, dateStr: dtStr });
+      if (v < minVal) minVal = v;
+      if (v > maxVal) maxVal = v;
+    }
+
+    if (points.length === 0) {
+      el.innerHTML = '<div class="flex h-full min-h-[300px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen historik att visa.</div>';
+      return null;
+    }
+
+    const spanDays = points.length > 1
+      ? Math.max(1, Math.round((points[points.length - 1].x - points[0].x) / 86400000))
+      : 0;
+    let yMin;
+    let yMax;
+    if (maxVal > minVal) {
+      const pad = (maxVal - minVal) * 0.08;
+      yMin = minVal >= 0 ? Math.max(0, Math.floor(minVal - pad)) : Math.floor(minVal - pad);
+      yMax = Math.ceil(maxVal + pad);
+    } else {
+      yMin = minVal >= 0 ? Math.max(0, Math.floor(minVal * 0.9)) : Math.floor(minVal * 1.1);
+      yMax = Math.ceil(maxVal > 0 ? maxVal * 1.1 : 1000);
+    }
+
+    const formatTickDate = (val) => {
+      const d = new Date(Number(val));
+      if (!Number.isFinite(d.getTime())) return '';
+      const day = d.getUTCDate();
+      const mon = svMonths[d.getUTCMonth()] || '';
+      const yr = String(d.getUTCFullYear()).slice(-2);
+      return spanDays > 240 ? `${mon} '${yr}` : `${day} ${mon}`;
+    };
+
+    const height = Number(opts?.height || 350);
+
+    return mount(chartKey, el, {
+      chart: {
+        type: 'area',
+        height,
+        width: '100%',
+        toolbar: { show: false },
+        zoom: { enabled: false },
+        fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+        animations: { enabled: true, speed: 260 },
+      },
+      series: [{ name: 'Pensionskapital', data: points }],
+      colors: ['#0F766E'],
+      fill: {
+        type: 'gradient',
+        gradient: { shadeIntensity: 1, opacityFrom: 0.28, opacityTo: 0.03, stops: [0, 95, 100] },
+      },
+      stroke: { width: 2.5, curve: 'smooth' },
+      markers: {
+        size: points.length <= 2 ? 5 : 0,
+        hover: { size: 5 },
+        colors: ['#0F766E'],
+        strokeColors: '#FFFFFF',
+        strokeWidth: 2,
+      },
+      dataLabels: { enabled: false },
+      xaxis: {
+        type: 'datetime',
+        tickAmount: Math.min(6, Math.max(2, points.length)),
+        axisBorder: { show: false },
+        axisTicks: { show: false },
+        labels: {
+          hideOverlappingLabels: true,
+          rotate: 0,
+          datetimeUTC: true,
+          style: { fontSize: '11px', colors: '#64748B' },
+          formatter: (value, timestamp) => formatTickDate(timestamp || value),
+        },
+        tooltip: { enabled: false },
+      },
+      yaxis: {
+        min: yMin,
+        max: yMax,
+        tickAmount: 5,
+        labels: {
+          style: { fontSize: '11px', colors: '#64748B' },
+          formatter: (v) => formatSekChart(v, 0, false),
+        },
+      },
+      grid: {
+        borderColor: '#E2E8F0',
+        strokeDashArray: 4,
+        padding: { left: 8, right: 12, top: 4, bottom: 0 },
+      },
+      tooltip: {
+        theme: 'light',
+        x: {
+          formatter: (val, ctx) => {
+            const pt = ctx?.w?.config?.series?.[0]?.data?.[ctx?.dataPointIndex];
+            if (pt && pt.dateStr) return pt.dateStr;
+            const d = new Date(Number(val));
+            return Number.isFinite(d.getTime()) ? d.toISOString().slice(0, 10) : '';
+          },
+        },
+        y: {
+          formatter: (v) => formatSekChart(v, 0, false),
+        },
+      },
+      responsive: [
+        {
+          breakpoint: 640,
+          options: {
+            chart: { height: 270 },
+            xaxis: { tickAmount: 4, labels: { style: { fontSize: '10px' } } },
+            yaxis: { labels: { style: { fontSize: '10px' }, formatter: (v) => formatCompactKr(v, false) } },
+          },
+        },
+      ],
+    });
+  }
+
+  /**
+   * Fördelnings-donut för Pensionsöversikt (/pension).
+   * Stöder läge 'asset_class' (tillgångsslag) och 'category' (Allmän/Tjänstepension/Privat/Ej kat.).
+   * Använder exakt samma färger för pensionskategorier som Uttagsprognos.
+   */
+  function renderPensionAllocationDonut(el, slices, opts = {}) {
+    if (!el || typeof window.ApexCharts === 'undefined') return null;
+    const chartKey = (opts && opts.chartKey) ? String(opts.chartKey) : 'pension_alloc';
+    const mode = opts?.mode === 'category' ? 'category' : 'asset_class';
+    destroyKey(chartKey);
+
+    const clean = (Array.isArray(slices) ? slices : []).filter((s) => Number(s?.value_sek ?? s?.amount_sek ?? 0) > 0);
+    if (clean.length === 0) {
+      el.innerHTML = '<div class="flex h-full min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen fördelning att visa ännu.</div>';
+      return null;
+    }
+
+    const catColors = {
+      PUBLIC: '#2563EB',
+      OCCUPATIONAL: '#0F766E',
+      PRIVATE: '#D97706',
+      UNCLASSIFIED: '#64748B',
+    };
+    const assetColors = ['#0F766E', '#2563EB', '#7C3AED', '#64748B', '#D97706'];
+
+    const labels = clean.map((s) => String(s.label || ''));
+    const series = clean.map((s) => Number(Number(s.value_sek ?? s.amount_sek ?? 0).toFixed(2)));
+    const colors = clean.map((s, idx) => (
+      mode === 'category'
+        ? (catColors[String(s.key || '').toUpperCase()] || '#64748B')
+        : assetColors[idx % assetColors.length]
+    ));
+    const totalSum = series.reduce((acc, v) => acc + v, 0);
+
+    return mount(chartKey, el, {
+      chart: {
+        type: 'donut',
+        height: Number(opts?.height || 235),
+        width: '100%',
+        fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+        toolbar: { show: false },
+        animations: { enabled: true, speed: 240 },
+      },
+      labels,
+      series,
+      colors,
+      stroke: { width: 2, colors: ['#FFFFFF'] },
+      plotOptions: {
+        pie: {
+          donut: {
+            size: '60%',
+            labels: {
+              show: true,
+              name: {
+                show: true,
+                fontSize: '11px',
+                fontWeight: 500,
+                color: '#64748B',
+                offsetY: -5,
+              },
+              value: {
+                show: true,
+                fontSize: '15px',
+                fontWeight: 700,
+                color: '#0F172A',
+                offsetY: 3,
+                formatter: (val) => formatCompactKr(val, false),
+              },
+              total: {
+                show: true,
+                showAlways: true,
+                label: 'Totalt',
+                fontSize: '11px',
+                fontWeight: 500,
+                color: '#64748B',
+                formatter: () => formatCompactKr(totalSum, false),
+              },
+            },
+          },
+        },
+      },
+      dataLabels: {
+        enabled: true,
+        style: { fontSize: '10.5px', fontWeight: 700, colors: ['#FFFFFF'] },
+        dropShadow: { enabled: true, top: 1, left: 0, blur: 2, color: '#0F172A', opacity: 0.35 },
+        formatter: (val) => (val >= 6 ? `${formatNumber(val, 0)} %` : ''),
+      },
+      legend: { show: false },
+      tooltip: {
+        theme: 'light',
+        y: {
+          formatter: (val) => {
+            const pct = totalSum > 0 ? (Number(val) / totalSum) * 100 : 0;
+            return `${formatSekChart(val, 0, false)} (${formatNumber(pct, 1)} %)`;
+          },
+        },
+      },
+      responsive: [
+        {
+          breakpoint: 640,
+          options: { chart: { height: 220 } },
+        },
+      ],
+    });
+  }
+
   return {
     PALETTE,
     formatNumber,
@@ -1074,5 +1320,7 @@ window.MinEkonomiCharts = (() => {
     renderPortfolioAllocationChart,
     renderValueCreationChart,
     renderPensionPayoutChart,
+    renderPensionHistoryChart,
+    renderPensionAllocationDonut,
   };
 })();

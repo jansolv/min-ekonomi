@@ -542,6 +542,113 @@ $ov = (new PensionOverviewService($pdo))->getOverview(1, 1);
 $sebOv = array_values(array_filter($ov['accounts'], static fn ($a) => str_contains((string) $a['institution'], 'SEB')))[0] ?? null;
 $assert($sebOv !== null && $sebOv['unrealized_pnl_sek'] === null, 'PensionOverviewService sätter unrealized_pnl_sek=null när GAV saknas (cost_basis=0)');
 
+echo "\n=== 5. PensionOverviewService: tidsspannsfiltrering & allocation_by_category ===\n";
+// Lägg till ett PUBLIC-, ett PRIVATE- och ett okategoriserat (utan pension_account_plans) konto för ägare 1
+$pdo->exec("INSERT INTO accounts (family_id, account_category, owner_user_id, institution, display_name, account_number_masked, opening_balance_sek, opening_balance_date, include_in_net_worth, is_active) VALUES (1, 'PENSION', 1, 'Pensionsmyndigheten', 'Inkomstpension Test', '****-1', '100000.00', '2025-06-01', 1, 1)");
+$pubAccId = (int) $pdo->lastInsertId();
+$pdo->exec("INSERT INTO pension_account_plans (account_id, family_id, pension_category, pension_subtype, expected_annual_return_pct, payout_start_month, payout_duration_type) VALUES ({$pubAccId}, 1, 'PUBLIC', 'INCOME_PENSION', '2.10', '2030-01', 'LIFETIME')");
+
+$pdo->exec("INSERT INTO accounts (family_id, account_category, owner_user_id, institution, display_name, account_number_masked, opening_balance_sek, opening_balance_date, include_in_net_worth, is_active) VALUES (1, 'PENSION', 1, 'Nordnet', 'Privat IPS Test', '****-2', '50000.00', '2025-06-01', 1, 1)");
+$prvAccId = (int) $pdo->lastInsertId();
+$pdo->exec("INSERT INTO pension_account_plans (account_id, family_id, pension_category, pension_subtype, expected_annual_return_pct, payout_start_month, payout_duration_type) VALUES ({$prvAccId}, 1, 'PRIVATE', 'DEPOT', '4.00', '2032-01', 'LIFETIME')");
+
+$pdo->exec("INSERT INTO accounts (family_id, account_category, owner_user_id, institution, display_name, account_number_masked, opening_balance_sek, opening_balance_date, include_in_net_worth, is_active) VALUES (1, 'PENSION', 1, 'Manuell Bank', 'Okategoriserat Test', '****-3', '25000.00', '2026-01-15', 1, 1)");
+$unclAccId = (int) $pdo->lastInsertId();
+
+// Historiska snapshots över > 1 år
+$pdo->exec("INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source) VALUES
+    (1, {$pubAccId}, '2025-06-01', '100000.00', 'MANUAL'),
+    (1, {$pubAccId}, '2026-01-15', '120000.00', 'MANUAL'),
+    (1, {$pubAccId}, '2026-12-05', '140000.00', 'MANUAL'),
+    (1, {$pubAccId}, '2026-12-30', '150000.00', 'MANUAL'),
+    (1, {$prvAccId}, '2025-06-01', '50000.00', 'MANUAL'),
+    (1, {$prvAccId}, '2026-12-30', '60000.00', 'MANUAL'),
+    (1, {$unclAccId}, '2026-01-15', '25000.00', 'MANUAL'),
+    (1, {$unclAccId}, '2026-12-30', '25000.00', 'MANUAL')");
+
+$ovSvc = new PensionOverviewService($pdo);
+
+// 5a. ALL + allocation_by_category matchar total_pension_sek exakt
+$ovAll = $ovSvc->getOverview(1, 1, null, null, 'ALL');
+$hsAll = $ovAll['history_series'];
+$assert($hsAll['available_min_date'] === '2025-06-01', 'ALL: available_min_date är 2025-06-01');
+$assert($hsAll['period_change_sek'] !== null && $hsAll['period_change_pct'] !== null, 'ALL: period_change_sek och period_change_pct beräknas i DecimalMath');
+
+$catSum = '0.00';
+$catKeys = [];
+foreach ($ovAll['allocation_by_category'] as $catRow) {
+    $catKeys[] = (string) $catRow['key'];
+    $catSum = DecimalMath::add($catSum, (string) $catRow['amount_sek'], 2);
+}
+$assert(
+    in_array('PUBLIC', $catKeys, true)
+        && in_array('OCCUPATIONAL', $catKeys, true)
+        && in_array('PRIVATE', $catKeys, true)
+        && in_array('UNCLASSIFIED', $catKeys, true),
+    'allocation_by_category innehåller PUBLIC, OCCUPATIONAL, PRIVATE och UNCLASSIFIED'
+);
+$assert(
+    DecimalMath::compare($catSum, (string) $ovAll['kpis']['total_pension_sek'], 2) === 0,
+    'Summan av allocation_by_category matchar total_pension_sek exakt (' . $catSum . ')'
+);
+
+// 5b. 1M och YTD filtrerar korrekt
+$ov1M = $ovSvc->getOverview(1, 1, null, null, '1M');
+$hs1M = $ov1M['history_series'];
+$all1MInRange = $hs1M['labels'] !== [] && min($hs1M['labels']) >= $hs1M['from_date'];
+$assert($all1MInRange && !in_array('2025-06-01', $hs1M['labels'], true), '1M-filter exkluderar punkter äldre än en månad');
+
+$ovYtd = $ovSvc->getOverview(1, 1, null, null, 'YTD');
+$hsYtd = $ovYtd['history_series'];
+$assert($hsYtd['labels'] !== [] && min($hsYtd['labels']) >= $hsYtd['from_date'] && !in_array('2025-06-01', $hsYtd['labels'], true), 'YTD-filter exkluderar föregående år');
+
+// 5c. CUSTOM-intervall
+$ovCustom = $ovSvc->getOverview(1, 1, null, $pubAccId, 'CUSTOM', '2026-01-01', '2026-12-30');
+$hsCustom = $ovCustom['history_series'];
+$assert(
+    $hsCustom['labels'] === ['2026-01-15', '2026-12-05', '2026-12-30']
+        && DecimalMath::compare((string) $hsCustom['period_change_sek'], '30000.00', 2) === 0
+        && DecimalMath::compare((string) $hsCustom['period_change_pct'], '25.00', 2) === 0,
+    'CUSTOM-filter ger exakt periodutveckling (+30 000,00 kr / +25,00 %)'
+);
+
+// 5d. Ogiltigt CUSTOM (from_date > to_date)
+$invalidRangeThrown = false;
+try {
+    $ovSvc->getOverview(1, 1, null, null, 'CUSTOM', '2026-12-31', '2026-01-01');
+} catch (\InvalidArgumentException) {
+    $invalidRangeThrown = true;
+}
+$assert($invalidRangeThrown, 'CUSTOM med from_date > to_date kastar InvalidArgumentException');
+
+// 5e. Enstaka punkt eller startvärde 0.00 ger null (ingen division med noll)
+$ovSingle = $ovSvc->getOverview(1, 1, null, $pubAccId, 'CUSTOM', '2026-12-30', '2026-12-30');
+$assert(
+    $ovSingle['history_series']['period_change_sek'] === null && $ovSingle['history_series']['period_change_pct'] === null,
+    'Period med 1 datapunkt returnerar null för period_change utan division med noll'
+);
+
+$pdo->exec("INSERT INTO accounts (family_id, account_category, owner_user_id, institution, display_name, account_number_masked, opening_balance_sek, opening_balance_date, include_in_net_worth, is_active) VALUES (1, 'PENSION', 1, 'Nollstart Bank', 'Nollstart Test', '****-4', '0.00', '2026-01-01', 1, 1)");
+$zeroAccId = (int) $pdo->lastInsertId();
+$pdo->exec("INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source) VALUES
+    (1, {$zeroAccId}, '2026-01-01', '0.00', 'MANUAL'),
+    (1, {$zeroAccId}, '2026-12-30', '10000.00', 'MANUAL')");
+$ovZero = $ovSvc->getOverview(1, 1, null, $zeroAccId, 'CUSTOM', '2026-01-01', '2026-12-30');
+$assert(
+    DecimalMath::compare((string) $ovZero['history_series']['period_change_sek'], '10000.00', 2) === 0
+        && $ovZero['history_series']['period_change_pct'] === null,
+    'Startvärde 0.00 ger period_change_sek=10000.00 och period_change_pct=null (ingen division med noll)'
+);
+
+// 5f. AccountVisibilityService: fullmaktsinnehavare (user 2) ser endast delat OCCUPATIONAL-konto
+$ovViewer = $ovSvc->getOverview(1, 2);
+$assert(
+    count($ovViewer['allocation_by_category']) === 1
+        && $ovViewer['allocation_by_category'][0]['key'] === 'OCCUPATIONAL'
+        && DecimalMath::compare((string) $ovViewer['allocation_by_category'][0]['share_pct'], '100.00', 2) === 0,
+    'allocation_by_category respekterar AccountVisibilityService för fullmaktsinnehavare (100 % OCCUPATIONAL)'
+);
+
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "====================================\n";

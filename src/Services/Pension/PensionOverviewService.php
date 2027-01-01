@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace MinEkonomi\Services\Pension;
 
+use DateTimeImmutable;
+use InvalidArgumentException;
 use MinEkonomi\Core\Database;
 use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Services\Accounts\AccountService;
@@ -25,6 +27,15 @@ use Throwable;
  */
 final class PensionOverviewService
 {
+    public const VALID_PERIODS = ['1M', '3M', '6M', 'YTD', '1Y', '3Y', 'ALL', 'CUSTOM'];
+
+    private const CATEGORY_LABELS = [
+        'PUBLIC'       => 'Allmän pension',
+        'OCCUPATIONAL' => 'Tjänstepension',
+        'PRIVATE'      => 'Privat pension',
+        'UNCLASSIFIED' => 'Ej kategoriserad',
+    ];
+
     private PDO $pdo;
     private AccountVisibilityService $visibility;
 
@@ -34,6 +45,37 @@ final class PensionOverviewService
         $this->visibility = new AccountVisibilityService($this->pdo);
     }
 
+    public static function normalizePeriod(?string $raw): string
+    {
+        $p = strtoupper(trim((string) ($raw ?? 'ALL')));
+        return match ($p) {
+            '1M', '3M', '6M', 'YTD', '1Y', '3Y', 'ALL', 'CUSTOM' => $p,
+            '1Å', '1AR'                                         => '1Y',
+            '3Å', '3AR'                                         => '3Y',
+            'ALLT'                                              => 'ALL',
+            'EGET'                                              => 'CUSTOM',
+            default                                             => 'ALL',
+        };
+    }
+
+    private static function validateIsoDate(?string $raw, string $fieldLabel): ?string
+    {
+        if ($raw === null) {
+            return null;
+        }
+        $d = trim($raw);
+        if ($d === '') {
+            return null;
+        }
+        if (preg_match('/^(\d{4})-(\d{2})-(\d{2})$/', $d, $m) !== 1) {
+            throw new InvalidArgumentException("Ogiltigt {$fieldLabel}. Ange datum i formatet YYYY-MM-DD.");
+        }
+        if (!checkdate((int) $m[2], (int) $m[3], (int) $m[1])) {
+            throw new InvalidArgumentException("Ogiltigt {$fieldLabel}: {$d}.");
+        }
+        return $d;
+    }
+
     /**
      * @return array<string, mixed>
      */
@@ -41,8 +83,17 @@ final class PensionOverviewService
         int $familyId,
         int $userId,
         ?int $ownerUserId = null,
-        ?int $accountId = null
+        ?int $accountId = null,
+        string $period = 'ALL',
+        ?string $fromDate = null,
+        ?string $toDate = null
     ): array {
+        $normPeriod = self::normalizePeriod($period);
+        $validFrom = self::validateIsoDate($fromDate, 'från-datum');
+        $validTo = self::validateIsoDate($toDate, 'till-datum');
+        if ($validFrom !== null && $validTo !== null && $validFrom > $validTo) {
+            throw new InvalidArgumentException('Från-datum får inte vara efter till-datum.');
+        }
         $accountService = new AccountService($this->pdo);
         $allVisiblePension = $accountService->listAccounts($familyId, false, $userId, 'only');
 
@@ -164,6 +215,12 @@ final class PensionOverviewService
 
         $ownerStatusByAccId = [];
         $accountModeById = [];
+        $categoryTotals = [
+            'PUBLIC'       => '0.00',
+            'OCCUPATIONAL' => '0.00',
+            'PRIVATE'      => '0.00',
+            'UNCLASSIFIED' => '0.00',
+        ];
         foreach ($filteredAccounts as $acc) {
             $aid = (int) $acc['id'];
             $isOwner = !empty($acc['is_owner']);
@@ -206,6 +263,13 @@ final class PensionOverviewService
             }
 
             $totalPension = DecimalMath::add($totalPension, $totalVal, 2);
+
+            $planCatKey = 'UNCLASSIFIED';
+            if (is_array($plan)) {
+                $rawCat = strtoupper(trim((string) ($plan['pension_category'] ?? '')));
+                $planCatKey = in_array($rawCat, ['PUBLIC', 'OCCUPATIONAL', 'PRIVATE'], true) ? $rawCat : 'UNCLASSIFIED';
+            }
+            $categoryTotals[$planCatKey] = DecimalMath::add($categoryTotals[$planCatKey], $totalVal, 2);
 
             $accountsOut[] = [
                 'id'                         => $aid,
@@ -271,9 +335,30 @@ final class PensionOverviewService
         foreach ($assetClassTotals as $label => $valStr) {
             if (DecimalMath::compare($valStr, '0', 2) > 0) {
                 $allocationByAssetClass[] = [
-                    'label'     => $label,
-                    'value_sek' => (float) $valStr,
-                    'value_str' => $valStr,
+                    'label'      => $label,
+                    'amount_sek' => $valStr,
+                    'value_sek'  => (float) $valStr,
+                    'value_str'  => $valStr,
+                    'share_pct'  => DecimalMath::compare($totalPension, '0', 2) > 0
+                        ? (DecimalMath::percent($valStr, $totalPension, 2) ?? '0.00')
+                        : '0.00',
+                ];
+            }
+        }
+
+        // Fördelning per pensionskategori (deterministiskt bcmath, matchar total_pension_sek exakt)
+        $allocationByCategory = [];
+        foreach (['PUBLIC', 'OCCUPATIONAL', 'PRIVATE', 'UNCLASSIFIED'] as $catKey) {
+            $amtStr = $categoryTotals[$catKey] ?? '0.00';
+            if (DecimalMath::compare($amtStr, '0', 2) > 0) {
+                $allocationByCategory[] = [
+                    'key'        => $catKey,
+                    'label'      => self::CATEGORY_LABELS[$catKey],
+                    'amount_sek' => $amtStr,
+                    'value_sek'  => (float) $amtStr,
+                    'share_pct'  => DecimalMath::compare($totalPension, '0', 2) > 0
+                        ? (DecimalMath::percent($amtStr, $totalPension, 2) ?? '0.00')
+                        : '0.00',
                 ];
             }
         }
@@ -293,7 +378,15 @@ final class PensionOverviewService
         unset($hRef);
 
         // Historikserie över pensionskapitalet (account_balance_snapshots + per-konto investment_performance_snapshots + historisk kassa)
-        $historySeries = $this->buildHistorySeries($familyId, $filteredAccounts, $accountModeById, $totalPension);
+        $historySeries = $this->buildHistorySeries(
+            $familyId,
+            $filteredAccounts,
+            $accountModeById,
+            $totalPension,
+            $normPeriod,
+            $validFrom,
+            $validTo
+        );
 
         $secUnreal = DecimalMath::compare($securitiesCost, '0', 2) > 0
             ? DecimalMath::sub($securitiesMarketWithCost, $securitiesCost, 2)
@@ -306,6 +399,9 @@ final class PensionOverviewService
             'filters' => [
                 'owner_user_id' => $ownerUserId,
                 'account_id'    => $accountId,
+                'period'        => $normPeriod,
+                'from_date'     => $historySeries['from_date'],
+                'to_date'       => $historySeries['to_date'],
             ],
             'owners' => $owners,
             'kpis' => [
@@ -325,6 +421,7 @@ final class PensionOverviewService
             'holdings'                  => $holdings,
             'allocation_by_account'     => $allocationByAccount,
             'allocation_by_asset_class' => $allocationByAssetClass,
+            'allocation_by_category'    => $allocationByCategory,
             'history_series'            => $historySeries,
         ];
     }
@@ -332,16 +429,35 @@ final class PensionOverviewService
     /**
      * Bygger en kronologisk utvecklingsserie över de valda pensionskontona
      * inklusive historisk oinvesterad likvid (cash_balance_sek) på värdepappersbaserade pensionskonton.
-     * Respekterar prioritetsregeln mot dubbelräkning mellan importerade värdepapper och manuella snapshots.
+     * Filtreras deterministiskt efter `$period` (`1M|3M|6M|YTD|1Y|3Y|ALL|CUSTOM`) och beräknar
+     * periodutveckling i `DecimalMath`.
      *
      * @param list<array<string, mixed>> $accounts
      * @param array<int, string> $accountModeById
-     * @return array{labels: list<string>, total_sek: list<float>}
+     * @return array<string, mixed>
      */
-    private function buildHistorySeries(int $familyId, array $accounts, array $accountModeById, string $currentTotalSek = '0.00'): array
-    {
+    private function buildHistorySeries(
+        int $familyId,
+        array $accounts,
+        array $accountModeById,
+        string $currentTotalSek = '0.00',
+        string $period = 'ALL',
+        ?string $fromDate = null,
+        ?string $toDate = null
+    ): array {
+        $emptyRes = [
+            'labels'             => [],
+            'total_sek'          => [],
+            'period'             => $period,
+            'from_date'          => $fromDate,
+            'to_date'            => $toDate,
+            'period_change_sek'  => null,
+            'period_change_pct'  => null,
+            'available_min_date' => null,
+            'available_max_date' => null,
+        ];
         if ($accounts === []) {
-            return ['labels' => [], 'total_sek' => []];
+            return $emptyRes;
         }
 
         $accIds = array_map(static fn (array $a): int => (int) $a['id'], $accounts);
@@ -426,61 +542,112 @@ final class PensionOverviewService
         $today = date('Y-m-d');
         $currentTotalNorm = DecimalMath::normalize($currentTotalSek, 2);
 
+        /** @var list<array{date: string, total: string}> $fullSeries */
+        $fullSeries = [];
         if ($allDates === []) {
-            if (DecimalMath::compare($currentTotalNorm, '0.00', 2) > 0) {
-                return [
-                    'labels'    => [$today],
-                    'total_sek' => [(float) $currentTotalNorm],
-                ];
+            if (DecimalMath::compare($currentTotalNorm, '0.00', 2) <= 0) {
+                return $emptyRes;
             }
-            return ['labels' => [], 'total_sek' => []];
+            $fullSeries[] = ['date' => $today, 'total' => $currentTotalNorm];
+        } else {
+            $sortedDates = array_keys($allDates);
+            sort($sortedDates);
+
+            $lastComputedSum = '0.00';
+            foreach ($sortedDates as $dt) {
+                $sum = '0.00';
+                foreach ($accIds as $aid) {
+                    if (($accountModeById[$aid] ?? 'BALANCE') === 'SECURITIES') {
+                        $secVal = $this->resolveTimelineUpToDate($secPerfByAcc[$aid] ?? [], $dt);
+                        $cashVal = $this->resolveTimelineUpToDate($cashTimeline[$aid] ?? [], $dt);
+                        $accVal = DecimalMath::add($secVal, $cashVal, 2);
+                    } else {
+                        $accVal = $this->resolveTimelineUpToDate($balanceByAcc[$aid] ?? [], $dt);
+                    }
+                    $sum = DecimalMath::add($sum, $accVal, 2);
+                }
+                $fullSeries[] = ['date' => $dt, 'total' => $sum];
+                $lastComputedSum = $sum;
+            }
+
+            // Säkerställ att sista datapunkten matchar nuvarande summa (värdepapper + likvid + saldobaserade konton)
+            if ($fullSeries !== [] && DecimalMath::compare($lastComputedSum, $currentTotalNorm, 2) !== 0) {
+                $lastIdx = count($fullSeries) - 1;
+                if ($fullSeries[$lastIdx]['date'] === $today) {
+                    $fullSeries[$lastIdx]['total'] = $currentTotalNorm;
+                } elseif ($fullSeries[$lastIdx]['date'] < $today) {
+                    $fullSeries[] = ['date' => $today, 'total' => $currentTotalNorm];
+                }
+            }
         }
 
-        $sortedDates = array_keys($allDates);
-        sort($sortedDates);
-        // Begränsa till max 60 punkter (nyaste); resolveTimelineUpToDate() bevarar äldre snapshots/kassa via forward-fill
-        if (count($sortedDates) > 60) {
-            $sortedDates = array_slice($sortedDates, -60);
+        $availMin = $fullSeries[0]['date'];
+        $availMax = $fullSeries[count($fullSeries) - 1]['date'];
+
+        try {
+            $anchor = new DateTimeImmutable($availMax);
+        } catch (Throwable) {
+            $anchor = new DateTimeImmutable($today);
+        }
+
+        [$effFrom, $effTo] = match ($period) {
+            '1M'     => [$anchor->modify('-1 month')->format('Y-m-d'), $availMax],
+            '3M'     => [$anchor->modify('-3 months')->format('Y-m-d'), $availMax],
+            '6M'     => [$anchor->modify('-6 months')->format('Y-m-d'), $availMax],
+            'YTD'    => [$anchor->format('Y') . '-01-01', $availMax],
+            '1Y'     => [$anchor->modify('-1 year')->format('Y-m-d'), $availMax],
+            '3Y'     => [$anchor->modify('-3 years')->format('Y-m-d'), $availMax],
+            'CUSTOM' => [$fromDate ?? $availMin, $toDate ?? $availMax],
+            default  => [$availMin, $availMax],
+        };
+
+        $filtered = [];
+        foreach ($fullSeries as $pt) {
+            if ($pt['date'] >= $effFrom && $pt['date'] <= $effTo) {
+                $filtered[] = $pt;
+            }
+        }
+
+        $periodChangeSek = null;
+        $periodChangePct = null;
+        if (count($filtered) >= 2) {
+            $firstVal = $filtered[0]['total'];
+            $lastVal = $filtered[count($filtered) - 1]['total'];
+            $periodChangeSek = DecimalMath::sub($lastVal, $firstVal, 2);
+            if (DecimalMath::compare($firstVal, '0.00', 2) > 0) {
+                $periodChangePct = DecimalMath::percent($periodChangeSek, $firstVal, 2);
+            }
+        }
+
+        // Glesa jämnt om spannet har > 180 datapunkter (bevara alltid första och sista punkten)
+        if (count($filtered) > 180) {
+            $sampled = [];
+            $maxPoints = 180;
+            $lastIndex = count($filtered) - 1;
+            for ($i = 0; $i < $maxPoints; $i++) {
+                $pick = (int) round(($i * $lastIndex) / ($maxPoints - 1));
+                $sampled[] = $filtered[$pick];
+            }
+            $filtered = $sampled;
         }
 
         $labels = [];
         $totals = [];
-        $lastComputedSum = '0.00';
-        foreach ($sortedDates as $dt) {
-            $sum = '0.00';
-            foreach ($accIds as $aid) {
-                if (($accountModeById[$aid] ?? 'BALANCE') === 'SECURITIES') {
-                    $secVal = $this->resolveTimelineUpToDate($secPerfByAcc[$aid] ?? [], $dt);
-                    $cashVal = $this->resolveTimelineUpToDate($cashTimeline[$aid] ?? [], $dt);
-                    $accVal = DecimalMath::add($secVal, $cashVal, 2);
-                } else {
-                    $accVal = $this->resolveTimelineUpToDate($balanceByAcc[$aid] ?? [], $dt);
-                }
-                $sum = DecimalMath::add($sum, $accVal, 2);
-            }
-            $labels[] = $dt;
-            $totals[] = (float) $sum;
-            $lastComputedSum = $sum;
-        }
-
-        // Säkerställ att sista datapunkten matchar nuvarande summa (värdepapper + likvid + saldobaserade konton)
-        if ($labels !== [] && DecimalMath::compare($lastComputedSum, $currentTotalNorm, 2) !== 0) {
-            $lastIdx = count($labels) - 1;
-            if ($labels[$lastIdx] === $today) {
-                $totals[$lastIdx] = (float) $currentTotalNorm;
-            } elseif ($labels[$lastIdx] < $today) {
-                $labels[] = $today;
-                $totals[] = (float) $currentTotalNorm;
-                if (count($labels) > 60) {
-                    $labels = array_slice($labels, -60);
-                    $totals = array_slice($totals, -60);
-                }
-            }
+        foreach ($filtered as $pt) {
+            $labels[] = $pt['date'];
+            $totals[] = (float) $pt['total'];
         }
 
         return [
-            'labels'    => $labels,
-            'total_sek' => $totals,
+            'labels'             => $labels,
+            'total_sek'          => $totals,
+            'period'             => $period,
+            'from_date'          => $effFrom,
+            'to_date'            => $effTo,
+            'period_change_sek'  => $periodChangeSek,
+            'period_change_pct'  => $periodChangePct,
+            'available_min_date' => $availMin,
+            'available_max_date' => $availMax,
         ];
     }
 

@@ -15,7 +15,21 @@ window.MinEkonomiPension = (() => {
     PUBLIC: { label: 'Allmän', full: 'Allmän pension', cls: 'border-blue-200 bg-blue-50 text-blue-800', color: '#2563EB' },
     OCCUPATIONAL: { label: 'Tjänstepension', full: 'Tjänstepension', cls: 'border-teal-200 bg-teal-50 text-teal-800', color: '#0F766E' },
     PRIVATE: { label: 'Privat', full: 'Privat pension', cls: 'border-amber-200 bg-amber-50 text-amber-800', color: '#D97706' },
+    UNCLASSIFIED: { label: 'Ej kat.', full: 'Ej kategoriserad', cls: 'border-slate-200 bg-slate-100 text-slate-700', color: '#64748B' },
   };
+
+  const HISTORY_PERIODS = [
+    ['1M', '1M'],
+    ['3M', '3M'],
+    ['6M', '6M'],
+    ['YTD', 'YTD'],
+    ['1Y', '1Å'],
+    ['3Y', '3Å'],
+    ['ALL', 'Allt'],
+    ['CUSTOM', 'Eget'],
+  ];
+
+  const ASSET_CLASS_COLORS = ['#0F766E', '#2563EB', '#7C3AED', '#64748B', '#D97706'];
 
   const SUBTYPE_LABELS = {
     INCOME_PENSION: 'Inkomstpension',
@@ -42,6 +56,11 @@ window.MinEkonomiPension = (() => {
     projViewMode: 'monthly', // monthly | yearly_avg
     ownerFilter: '', // '' = alla synliga ägare
     accountFilter: '', // '' = alla synliga konton
+    historyPeriod: 'ALL', // 1M | 3M | 6M | YTD | 1Y | 3Y | ALL | CUSTOM
+    historyFromDate: '',
+    historyToDate: '',
+    allocMode: 'asset_class', // asset_class | category
+    overviewReloading: false,
     sortKey: 'market_value_sek',
     sortDir: 'desc',
     charts: {
@@ -133,6 +152,7 @@ window.MinEkonomiPension = (() => {
     if (s === 'FT_NAV') return 'FT NAV';
     if (s === 'YAHOO') return 'Yahoo';
     if (s === 'AVANZA_API') return 'Avanza';
+    if (s === 'AVANZA_FUND') return 'Avanza fond';
     if (s === 'AVANZA_POSITION' || s === 'AVANZA_SNAPSHOT') return 'Avanza snap';
     if (s === 'FALLBACK_LAST_KNOWN') return 'Senast känd';
     return s || '';
@@ -165,6 +185,45 @@ window.MinEkonomiPension = (() => {
     });
     if (window.MinEkonomiCharts?.destroyKey) {
       window.MinEkonomiCharts.destroyKey('pension_payout_projection');
+      window.MinEkonomiCharts.destroyKey('pension_history');
+      window.MinEkonomiCharts.destroyKey('pension_alloc');
+    }
+  }
+
+  function buildOverviewUrl() {
+    const qs = new URLSearchParams();
+    if (state.ownerFilter) qs.set('owner_user_id', String(state.ownerFilter));
+    if (state.accountFilter) qs.set('account_id', String(state.accountFilter));
+    if (state.historyPeriod) qs.set('period', String(state.historyPeriod));
+    if (state.historyPeriod === 'CUSTOM') {
+      if (state.historyFromDate) qs.set('from_date', String(state.historyFromDate));
+      if (state.historyToDate) qs.set('to_date', String(state.historyToDate));
+    }
+    return `/api/pension/overview.php${qs.toString() ? `?${qs.toString()}` : ''}`;
+  }
+
+  async function reloadOverviewOnly() {
+    if (!state.container) return;
+    state.overviewReloading = true;
+    state.overviewError = null;
+    render();
+    try {
+      const res = await window.MinEkonomiApp.apiFetch(buildOverviewUrl());
+      state.overview = res?.data || null;
+      const hs = state.overview?.history_series;
+      if (hs && state.historyPeriod === 'CUSTOM') {
+        if (!state.historyFromDate && hs.from_date) state.historyFromDate = hs.from_date;
+        if (!state.historyToDate && hs.to_date) state.historyToDate = hs.to_date;
+      }
+    } catch (err) {
+      state.overviewError = {
+        message: err.message || 'Kunde inte uppdatera pensionsöversikten.',
+        errorId: err.errorId || null,
+      };
+      window.MinEkonomiApp.toast(err.message || 'Kunde inte uppdatera tidsperiod.', 'error');
+    } finally {
+      state.overviewReloading = false;
+      render();
     }
   }
 
@@ -177,10 +236,7 @@ window.MinEkonomiPension = (() => {
     destroyCharts();
     render();
 
-    const qs = new URLSearchParams();
-    if (state.ownerFilter) qs.set('owner_user_id', String(state.ownerFilter));
-    if (state.accountFilter) qs.set('account_id', String(state.accountFilter));
-    const ovUrl = `/api/pension/overview.php${qs.toString() ? `?${qs.toString()}` : ''}`;
+    const ovUrl = buildOverviewUrl();
 
     const projQs = new URLSearchParams();
     if (state.ownerFilter) projQs.set('owner_user_id', String(state.ownerFilter));
@@ -493,76 +549,201 @@ window.MinEkonomiPension = (() => {
           </div>
         </div>
 
-        <!-- Kontomatris & Grafer -->
-        <div class="grid grid-cols-12 gap-5 items-start">
-          <div class="col-span-12 xl:col-span-5 rounded-xl border border-slate-200 bg-white p-5 space-y-3">
-            <div class="flex items-center justify-between">
-              <h2 class="text-sm font-semibold text-slate-900">Pensionskonton (${accounts.length})</h2>
-              ${state.accountFilter ? '<button type="button" id="pension-clear-acc-btn" class="text-xs font-medium text-teal-700 hover:underline">Visa alla</button>' : ''}
-            </div>
-            <div class="space-y-2.5">
-              ${accounts.map((a) => {
-                const selected = String(state.accountFilter) === String(a.id);
-                const uNum = Number.parseFloat(a.unrealized_pnl_sek || '0');
-                const uCls = uNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
-                return `
-                  <div class="rounded-xl border p-3.5 transition-colors ${selected ? 'border-teal-600 bg-teal-50/50' : 'border-slate-200 bg-white hover:bg-slate-50'}">
-                    <div class="flex items-start justify-between gap-2 cursor-pointer" data-pension-select-acc="${a.id}">
-                      <div class="min-w-0">
-                        <div class="flex flex-wrap items-center gap-1.5">
-                          <span class="text-sm font-semibold text-slate-900 truncate">${esc(a.display_name)}</span>
-                          ${a.account_number_masked ? `<span class="text-xs text-slate-400 tabular-nums">(${esc(a.account_number_masked)})</span>` : ''}
-                        </div>
-                        <div class="mt-1 flex flex-wrap items-center gap-1.5">
-                          <span class="text-[11px] text-slate-500">${esc(a.institution)}</span>
-                          ${categoryBadge(a.pension_category)}
-                          ${ownerBadge(a)}
-                        </div>
-                      </div>
-                      <span class="text-sm font-bold tabular-nums text-slate-900 whitespace-nowrap">${formatKr(a.total_value_sek, 0)}</span>
+        <!-- Fullbredds diagramrad: Kapitalutveckling (~67%) + Fördelning (~33%) -->
+        ${(() => {
+          const hs = d.history_series || {};
+          const selectedAcc = state.accountFilter
+            ? accounts.find((x) => String(x.id) === String(state.accountFilter))
+            : null;
+          const hasPeriodChg = hs.period_change_sek !== null && hs.period_change_sek !== undefined;
+          const pChgNum = hasPeriodChg ? Number.parseFloat(String(hs.period_change_sek)) : 0;
+          const pChgCls = pChgNum > 0
+            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+            : (pChgNum < 0 ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-slate-200 bg-slate-50 text-slate-600');
+          const pChgPctText = (hs.period_change_pct !== null && hs.period_change_pct !== undefined)
+            ? ` (${formatPct(hs.period_change_pct, 2)})`
+            : '';
+
+          const allocItems = state.allocMode === 'category'
+            ? (Array.isArray(d.allocation_by_category) ? d.allocation_by_category : [])
+            : (Array.isArray(d.allocation_by_asset_class) ? d.allocation_by_asset_class : []);
+          const allocTotal = allocItems.reduce((sum, it) => sum + Number(it.value_sek ?? it.amount_sek ?? 0), 0);
+
+          const customFrom = state.historyFromDate || hs.from_date || hs.available_min_date || '';
+          const customTo = state.historyToDate || hs.to_date || hs.available_max_date || '';
+
+          return `
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
+              <div class="lg:col-span-2 flex flex-col rounded-xl border border-slate-200 bg-white p-5">
+                <div class="flex flex-wrap items-start justify-between gap-3 mb-2">
+                  <div class="space-y-1.5 min-w-0">
+                    <div class="flex flex-wrap items-center gap-2">
+                      <h2 class="text-sm font-semibold text-slate-900">Kapitalutveckling (SEK)</h2>
+                      ${hasPeriodChg ? `
+                        <span class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums ${pChgCls}">
+                          ${formatSignedKr(hs.period_change_sek, 0)}${pChgPctText}
+                        </span>
+                      ` : ''}
+                      ${selectedAcc ? `
+                        <button type="button" id="pension-clear-acc-pill"
+                          class="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-800 hover:bg-teal-100"
+                          title="Klicka för att visa alla synliga pensionskonton">
+                          <span>Konto: ${esc(selectedAcc.display_name)}${selectedAcc.account_number_masked ? ` (${esc(selectedAcc.account_number_masked)})` : ''}</span>
+                          <span aria-hidden="true">✕</span>
+                        </button>
+                      ` : ''}
+                      ${state.overviewReloading ? '<span class="text-[11px] text-slate-400">Uppdaterar…</span>' : ''}
                     </div>
-                    <div class="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[11px] text-slate-500 tabular-nums">
-                      <div>
-                        ${a.is_securities_account ? `
-                          <span>${a.holdings_count} innehav</span>
-                          ${Number.parseFloat(a.cash_balance_sek || '0') !== 0 ? `<span> · Likvid ${formatKr(a.cash_balance_sek, 0)}</span>` : ''}
-                          ${a.unrealized_pnl_sek !== null ? `<span class="ml-1.5 font-semibold ${uCls}">${formatSignedKr(a.unrealized_pnl_sek, 0)} (${formatPct(a.unrealized_pnl_pct)})</span>` : ''}
-                        ` : `
-                          <span>${esc(SUBTYPE_LABELS[a.pension_subtype] || 'Saldobaserad')} · Per ${esc(a.last_updated_date || '—')}</span>
-                        `}
-                        <div class="mt-0.5 text-[10px] text-slate-400">
-                          Avkastn. ${formatPlainPct(a.expected_annual_return_pct || 2.1, 2)} · Uttag: ${a.payout_start_month ? `${esc(a.payout_start_month)} (${esc(formatDurationLabel(a))})` : 'Ej planerat'}
-                        </div>
-                      </div>
-                      ${a.is_owner ? `
-                        <div class="flex items-center gap-2.5 shrink-0">
-                          <button type="button" data-pension-edit-plan="${a.id}" class="font-semibold text-indigo-700 hover:underline">
-                            Inställningar
-                          </button>
-                          <button type="button" data-pension-update-bal="${a.id}" class="font-semibold text-teal-700 hover:underline">
-                            Uppdatera saldo
-                          </button>
-                        </div>
-                      ` : '<span class="text-slate-400">Endast läsning</span>'}
-                    </div>
+                    <p class="text-[11px] text-slate-500">Utan dubbelräkning mellan importerade innehav och manuella snapshots.</p>
                   </div>
-                `;
-              }).join('')}
+
+                  <div class="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]" role="group" aria-label="Tidsspann">
+                    ${HISTORY_PERIODS.map(([code, lbl]) => {
+                      const active = state.historyPeriod === code;
+                      return `
+                        <button type="button" data-pension-period="${code}"
+                          class="rounded-md px-2.5 py-1 font-semibold transition-colors ${
+                            active
+                              ? 'bg-teal-700 text-white shadow-sm'
+                              : 'text-slate-600 hover:bg-white hover:text-slate-900'
+                          }">${lbl}</button>
+                      `;
+                    }).join('')}
+                  </div>
+                </div>
+
+                ${state.historyPeriod === 'CUSTOM' ? `
+                  <div class="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs">
+                    <label class="inline-flex items-center gap-1.5 font-medium text-slate-600">
+                      Från
+                      <input type="date" id="pension-custom-from" value="${esc(customFrom)}"
+                        class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums text-slate-900">
+                    </label>
+                    <label class="inline-flex items-center gap-1.5 font-medium text-slate-600">
+                      Till
+                      <input type="date" id="pension-custom-to" value="${esc(customTo)}"
+                        class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums text-slate-900">
+                    </label>
+                    <button type="button" id="pension-custom-apply-btn"
+                      class="rounded-md bg-teal-700 px-3 py-1 text-xs font-semibold text-white hover:bg-teal-800">
+                      Visa
+                    </button>
+                    ${hs.available_min_date && hs.available_max_date ? `
+                      <span class="text-[11px] text-slate-400 tabular-nums">Tillgängligt: ${esc(hs.available_min_date)} – ${esc(hs.available_max_date)}</span>
+                    ` : ''}
+                  </div>
+                ` : ''}
+
+                <div id="pension-history-chart" class="flex-1 min-h-[300px] lg:min-h-[350px]"></div>
+              </div>
+
+              <div class="lg:col-span-1 flex flex-col rounded-xl border border-slate-200 bg-white p-5">
+                <div class="flex flex-wrap items-start justify-between gap-2 mb-2">
+                  <div>
+                    <h2 class="text-sm font-semibold text-slate-900">Fördelning</h2>
+                    <p class="text-[11px] text-slate-500">${state.allocMode === 'category' ? 'Allmän, tjänste- och privat pension.' : 'Tillgångsslag inkl. likvid och saldobaserad pension.'}</p>
+                  </div>
+                  <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]" role="group" aria-label="Fördelningsläge">
+                    <button type="button" data-pension-alloc-mode="asset_class"
+                      class="rounded-md px-2.5 py-1 font-semibold transition-colors ${state.allocMode === 'asset_class' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+                      Tillgångsslag
+                    </button>
+                    <button type="button" data-pension-alloc-mode="category"
+                      class="rounded-md px-2.5 py-1 font-semibold transition-colors ${state.allocMode === 'category' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+                      Pensionskategori
+                    </button>
+                  </div>
+                </div>
+
+                <div id="pension-alloc-chart" class="min-h-[235px]"></div>
+
+                ${allocItems.length > 0 ? `
+                  <div class="mt-3 pt-3 border-t border-slate-100 space-y-1.5 text-xs">
+                    ${allocItems.map((item, idx) => {
+                      const val = Number(item.value_sek ?? item.amount_sek ?? 0);
+                      const pctVal = item.share_pct !== undefined && item.share_pct !== null
+                        ? Number.parseFloat(String(item.share_pct))
+                        : (allocTotal > 0 ? (val / allocTotal) * 100 : 0);
+                      const color = state.allocMode === 'category'
+                        ? (CATEGORY_META[String(item.key || '').toUpperCase()]?.color || '#64748B')
+                        : ASSET_CLASS_COLORS[idx % ASSET_CLASS_COLORS.length];
+                      return `
+                        <div class="flex items-center justify-between gap-2">
+                          <div class="flex items-center gap-2 min-w-0">
+                            <span class="h-2.5 w-2.5 rounded-full shrink-0" style="background:${color};"></span>
+                            <span class="truncate text-slate-700">${esc(item.label)}</span>
+                          </div>
+                          <div class="flex items-center gap-2.5 shrink-0 tabular-nums">
+                            <span class="font-semibold text-slate-900">${formatKr(item.amount_sek ?? val, 0)}</span>
+                            <span class="w-12 text-right text-[11px] text-slate-500">${formatPlainPct(pctVal, 1)}</span>
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>
+                ` : ''}
+              </div>
             </div>
+          `;
+        })()}
+
+        <!-- Pensionskonton i full bredd (kompakt flerkolumns-grid) -->
+        <div class="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 class="text-sm font-semibold text-slate-900">Pensionskonton (${accounts.length})</h2>
+              <p class="text-[11px] text-slate-500">Klicka på ett konto för att filtrera diagram, fördelning och innehavstabell.</p>
+            </div>
+            ${state.accountFilter ? '<button type="button" id="pension-clear-acc-btn" class="rounded-lg border border-teal-200 bg-teal-50 px-3 py-1 text-xs font-semibold text-teal-800 hover:bg-teal-100">Visa alla konton</button>' : ''}
           </div>
-
-          <div class="col-span-12 xl:col-span-7 grid grid-cols-1 lg:grid-cols-2 gap-5">
-            <div class="rounded-xl border border-slate-200 bg-white p-5">
-              <h2 class="text-sm font-semibold text-slate-900 mb-1">Fördelning per tillgångsslag</h2>
-              <p class="text-[11px] text-slate-500 mb-2">Aktier, fonder, ETF/certifikat, likvid och saldobaserad pension.</p>
-              <div id="pension-alloc-chart" class="h-60"></div>
-            </div>
-
-            <div class="rounded-xl border border-slate-200 bg-white p-5">
-              <h2 class="text-sm font-semibold text-slate-900 mb-1">Kapitalutveckling (SEK)</h2>
-              <p class="text-[11px] text-slate-500 mb-2">Utan dubbelräkning mellan importerade innehav och manuella snapshots.</p>
-              <div id="pension-history-chart" class="h-60"></div>
-            </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+            ${accounts.map((a) => {
+              const selected = String(state.accountFilter) === String(a.id);
+              const uNum = Number.parseFloat(a.unrealized_pnl_sek || '0');
+              const uCls = uNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
+              return `
+                <div class="rounded-xl border p-3.5 transition-colors flex flex-col justify-between ${selected ? 'border-teal-600 bg-teal-50/50 ring-1 ring-teal-600/20' : 'border-slate-200 bg-white hover:bg-slate-50'}">
+                  <div class="flex items-start justify-between gap-2 cursor-pointer" data-pension-select-acc="${a.id}">
+                    <div class="min-w-0">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="text-sm font-semibold text-slate-900 truncate">${esc(a.display_name)}</span>
+                        ${a.account_number_masked ? `<span class="text-xs text-slate-400 tabular-nums">(${esc(a.account_number_masked)})</span>` : ''}
+                      </div>
+                      <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                        <span class="text-[11px] text-slate-500">${esc(a.institution)}</span>
+                        ${categoryBadge(a.pension_category)}
+                        ${ownerBadge(a)}
+                      </div>
+                    </div>
+                    <span class="text-sm font-bold tabular-nums text-slate-900 whitespace-nowrap">${formatKr(a.total_value_sek, 0)}</span>
+                  </div>
+                  <div class="mt-2.5 flex flex-wrap items-end justify-between gap-2 border-t border-slate-100 pt-2 text-[11px] text-slate-500 tabular-nums">
+                    <div class="min-w-0">
+                      ${a.is_securities_account ? `
+                        <span>${a.holdings_count} innehav</span>
+                        ${Number.parseFloat(a.cash_balance_sek || '0') !== 0 ? `<span> · Likvid ${formatKr(a.cash_balance_sek, 0)}</span>` : ''}
+                        ${a.unrealized_pnl_sek !== null ? `<span class="ml-1 font-semibold ${uCls}">${formatSignedKr(a.unrealized_pnl_sek, 0)} (${formatPct(a.unrealized_pnl_pct)})</span>` : ''}
+                      ` : `
+                        <span>${esc(SUBTYPE_LABELS[a.pension_subtype] || 'Saldobaserad')} · Per ${esc(a.last_updated_date || '—')}</span>
+                      `}
+                      <div class="mt-0.5 text-[10px] text-slate-400">
+                        Avkastn. ${formatPlainPct(a.expected_annual_return_pct || 2.1, 2)} · Uttag: ${a.payout_start_month ? `${esc(a.payout_start_month)} (${esc(formatDurationLabel(a))})` : 'Ej planerat'}
+                      </div>
+                    </div>
+                    ${a.is_owner ? `
+                      <div class="flex items-center gap-2.5 shrink-0">
+                        <button type="button" data-pension-edit-plan="${a.id}" class="font-semibold text-indigo-700 hover:underline">
+                          Inställningar
+                        </button>
+                        <button type="button" data-pension-update-bal="${a.id}" class="font-semibold text-teal-700 hover:underline">
+                          Uppdatera saldo
+                        </button>
+                      </div>
+                    ` : '<span class="text-slate-400">Endast läsning</span>'}
+                  </div>
+                </div>
+              `;
+            }).join('')}
           </div>
         </div>
 
@@ -1222,44 +1403,25 @@ window.MinEkonomiPension = (() => {
     if (typeof window.ApexCharts === 'undefined') return;
 
     const allocEl = document.getElementById('pension-alloc-chart');
-    const alloc = Array.isArray(d.allocation_by_asset_class) ? d.allocation_by_asset_class : [];
     if (allocEl) {
-      if (alloc.length === 0) {
-        allocEl.innerHTML = '<div class="flex h-full items-center justify-center text-xs text-slate-400">Ingen fördelning att visa ännu.</div>';
-      } else {
-        state.charts.alloc = new window.ApexCharts(allocEl, {
-          chart: { type: 'donut', height: 235, fontFamily: 'Inter, sans-serif' },
-          labels: alloc.map((x) => x.label),
-          series: alloc.map((x) => Number(x.value_sek || 0)),
-          colors: ['#0F766E', '#2563EB', '#7C3AED', '#64748B', '#D97706'],
-          legend: { position: 'bottom', fontSize: '11px' },
-          dataLabels: { enabled: true, formatter: (val) => `${Math.round(val)} %` },
-          tooltip: { y: { formatter: (v) => formatKr(v, 0) } },
+      const slices = state.allocMode === 'category'
+        ? (Array.isArray(d.allocation_by_category) ? d.allocation_by_category : [])
+        : (Array.isArray(d.allocation_by_asset_class) ? d.allocation_by_asset_class : []);
+      if (window.MinEkonomiCharts?.renderPensionAllocationDonut) {
+        window.MinEkonomiCharts.renderPensionAllocationDonut(allocEl, slices, {
+          chartKey: 'pension_alloc',
+          mode: state.allocMode,
+          height: 235,
         });
-        state.charts.alloc.render();
       }
     }
 
     const histEl = document.getElementById('pension-history-chart');
-    const hist = d.history_series || { labels: [], total_sek: [] };
-    if (histEl) {
-      if (!Array.isArray(hist.labels) || hist.labels.length === 0) {
-        histEl.innerHTML = '<div class="flex h-full items-center justify-center text-xs text-slate-400">Ingen historik ännu — uppdatera saldo eller importera transaktioner.</div>';
-      } else {
-        state.charts.history = new window.ApexCharts(histEl, {
-          chart: { type: 'area', height: 235, toolbar: { show: false }, fontFamily: 'Inter, sans-serif' },
-          series: [{ name: 'Pensionskapital', data: hist.total_sek || [] }],
-          colors: ['#0F766E'],
-          fill: { type: 'gradient', gradient: { opacityFrom: 0.35, opacityTo: 0.05 } },
-          stroke: { width: 2.5, curve: 'smooth' },
-          dataLabels: { enabled: false },
-          xaxis: { categories: hist.labels, labels: { style: { fontSize: '10px', colors: '#64748B' } } },
-          yaxis: { labels: { formatter: (v) => formatKr(v, 0), style: { fontSize: '10px', colors: '#64748B' } } },
-          grid: { borderColor: '#E2E8F0', strokeDashArray: 4 },
-          tooltip: { y: { formatter: (v) => formatKr(v, 0) } },
-        });
-        state.charts.history.render();
-      }
+    if (histEl && window.MinEkonomiCharts?.renderPensionHistoryChart) {
+      window.MinEkonomiCharts.renderPensionHistoryChart(histEl, d.history_series || { labels: [], total_sek: [] }, {
+        chartKey: 'pension_history',
+        height: 350,
+      });
     }
   }
 
@@ -1336,16 +1498,53 @@ window.MinEkonomiPension = (() => {
       });
     });
 
-    document.getElementById('pension-clear-acc-btn')?.addEventListener('click', () => {
+    const clearAcc = () => {
       state.accountFilter = '';
-      loadAll();
-    });
+      reloadOverviewOnly();
+    };
+    document.getElementById('pension-clear-acc-btn')?.addEventListener('click', clearAcc);
+    document.getElementById('pension-clear-acc-pill')?.addEventListener('click', clearAcc);
 
     c.querySelectorAll('[data-pension-select-acc]').forEach((el) => {
       el.addEventListener('click', () => {
         const aid = el.getAttribute('data-pension-select-acc') || '';
         state.accountFilter = state.accountFilter === aid ? '' : aid;
-        loadAll();
+        reloadOverviewOnly();
+      });
+    });
+
+    c.querySelectorAll('[data-pension-period]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextPeriod = btn.getAttribute('data-pension-period') || 'ALL';
+        state.historyPeriod = nextPeriod;
+        if (nextPeriod === 'CUSTOM') {
+          const hs = state.overview?.history_series || {};
+          if (!state.historyFromDate) state.historyFromDate = hs.from_date || hs.available_min_date || '';
+          if (!state.historyToDate) state.historyToDate = hs.to_date || hs.available_max_date || '';
+          render();
+          return;
+        }
+        reloadOverviewOnly();
+      });
+    });
+
+    document.getElementById('pension-custom-apply-btn')?.addEventListener('click', () => {
+      const f = String(document.getElementById('pension-custom-from')?.value || '').trim();
+      const t = String(document.getElementById('pension-custom-to')?.value || '').trim();
+      if (f && t && f > t) {
+        window.MinEkonomiApp.toast('Från-datum får inte vara efter till-datum.', 'error');
+        return;
+      }
+      state.historyPeriod = 'CUSTOM';
+      state.historyFromDate = f;
+      state.historyToDate = t;
+      reloadOverviewOnly();
+    });
+
+    c.querySelectorAll('[data-pension-alloc-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.allocMode = btn.getAttribute('data-pension-alloc-mode') === 'category' ? 'category' : 'asset_class';
+        render();
       });
     });
 
