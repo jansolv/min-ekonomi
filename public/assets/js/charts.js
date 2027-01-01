@@ -1411,7 +1411,8 @@ window.MinEkonomiCharts = (() => {
 
   /**
    * Stackat stapeldiagram för pensionsuttagsprognos (minPensions modell).
-   * Färger: Allmän pension (#2563EB), Tjänstepension (#0F766E), Privat pension (#D97706).
+   * Färger: Allmän pension (#2563EB), Tjänstepension (#0F766E),
+   * Privat pension (skattepliktig) (#D97706), Skattefritt uttag (#10B981).
    */
   function renderPensionPayoutChart(el, projection, mode = 'monthly', opts = {}) {
     if (!el || typeof window.ApexCharts === 'undefined') return null;
@@ -1438,9 +1439,36 @@ window.MinEkonomiCharts = (() => {
       ? yearly.map((y) => Math.round(Number(y.avg_monthly_occupational_sek || 0)))
       : monthly.map((m) => Math.round(Number(m.occupational_sek || 0)));
     const prvData = isYearly
-      ? yearly.map((y) => Math.round(Number(y.avg_monthly_private_sek || 0)))
-      : monthly.map((m) => Math.round(Number(m.private_sek || 0)));
-    const totals = categories.map((_, i) => (pubData[i] || 0) + (occData[i] || 0) + (prvData[i] || 0));
+      ? yearly.map((y) => Math.round(Number(y.avg_monthly_private_taxable_sek ?? y.avg_monthly_private_sek ?? 0)))
+      : monthly.map((m) => Math.round(Number(m.private_taxable_sek ?? m.private_sek ?? 0)));
+    const taxFreeData = isYearly
+      ? yearly.map((y) => Math.round(Number(y.avg_monthly_tax_free_payout_sek || 0)))
+      : monthly.map((m) => Math.round(Number(m.tax_free_payout_sek || 0)));
+    const netData = isYearly
+      ? yearly.map((y) => (y.avg_monthly_estimated_net_sek !== null && y.avg_monthly_estimated_net_sek !== undefined ? Math.round(Number(y.avg_monthly_estimated_net_sek)) : null))
+      : monthly.map((m) => (m.estimated_net_payout_sek !== null && m.estimated_net_payout_sek !== undefined ? Math.round(Number(m.estimated_net_payout_sek)) : null));
+
+    const showTaxFree = Boolean(projection?.has_tax_free_accounts) || taxFreeData.some((v) => v > 0);
+    const hasTaxEstimate = netData.some((v) => v !== null);
+    const totals = categories.map((_, i) => (pubData[i] || 0) + (occData[i] || 0) + (prvData[i] || 0) + (showTaxFree ? (taxFreeData[i] || 0) : 0));
+
+    const series = [
+      { name: 'Allmän pension', data: pubData },
+      { name: 'Tjänstepension', data: occData },
+      { name: showTaxFree ? 'Privat pension (skattepliktig)' : 'Privat pension', data: prvData },
+    ];
+    const colors = ['#2563EB', '#0F766E', '#D97706'];
+    if (showTaxFree) {
+      series.push({ name: 'Skattefritt uttag', data: taxFreeData });
+      colors.push('#10B981');
+    }
+
+    // Återskapa instans om antalet serier ändrats (t.ex. 3 <-> 4) så legend & färger uppdateras rent
+    const prevEntry = instances.get(chartKey);
+    const prevSeriesCount = prevEntry?.chart?.w?.config?.series?.length ?? null;
+    if (prevSeriesCount !== null && prevSeriesCount !== series.length) {
+      destroyKey(chartKey);
+    }
 
     const maxTicks = isYearly ? Math.min(30, categories.length) : Math.min(18, categories.length);
     const barWidth = isYearly ? '60%' : (categories.length > 120 ? '92%' : '76%');
@@ -1455,12 +1483,8 @@ window.MinEkonomiCharts = (() => {
         toolbar: { show: false },
         animations: { enabled: opts.animate !== false, speed: 220 },
       },
-      series: [
-        { name: 'Allmän pension', data: pubData },
-        { name: 'Tjänstepension', data: occData },
-        { name: 'Privat pension', data: prvData },
-      ],
-      colors: ['#2563EB', '#0F766E', '#D97706'],
+      series,
+      colors,
       plotOptions: {
         bar: {
           horizontal: false,
@@ -1511,9 +1535,11 @@ window.MinEkonomiCharts = (() => {
           const pub = pubData[idx] || 0;
           const occ = occData[idx] || 0;
           const prv = prvData[idx] || 0;
+          const tf = taxFreeData[idx] || 0;
           const tot = totals[idx] || 0;
+          const netVal = hasTaxEstimate ? netData[idx] : null;
           return `
-            <div style="padding:10px 12px;font-family:Inter,sans-serif;font-size:12px;min-width:210px;">
+            <div style="padding:10px 12px;font-family:Inter,sans-serif;font-size:12px;min-width:230px;">
               <div style="font-weight:600;color:#0F172A;margin-bottom:6px;border-bottom:1px solid #E2E8F0;padding-bottom:4px;">${lbl}</div>
               <div style="display:flex;justify-content:space-between;gap:14px;margin:3px 0;">
                 <span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:#2563EB;margin-right:6px;"></span>Allmän pension</span>
@@ -1524,13 +1550,25 @@ window.MinEkonomiCharts = (() => {
                 <span style="font-variant-numeric:tabular-nums;font-weight:600;color:#0F172A;">${formatSekChart(occ, 0)}</span>
               </div>
               <div style="display:flex;justify-content:space-between;gap:14px;margin:3px 0;">
-                <span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:#D97706;margin-right:6px;"></span>Privat pension</span>
+                <span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:#D97706;margin-right:6px;"></span>${showTaxFree ? 'Privat (skattepl.)' : 'Privat pension'}</span>
                 <span style="font-variant-numeric:tabular-nums;font-weight:600;color:#0F172A;">${formatSekChart(prv, 0)}</span>
               </div>
+              ${showTaxFree ? `
+                <div style="display:flex;justify-content:space-between;gap:14px;margin:3px 0;">
+                  <span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:#10B981;margin-right:6px;"></span>Skattefritt uttag</span>
+                  <span style="font-variant-numeric:tabular-nums;font-weight:600;color:#047857;">${formatSekChart(tf, 0)}</span>
+                </div>
+              ` : ''}
               <div style="display:flex;justify-content:space-between;gap:14px;margin-top:6px;padding-top:5px;border-top:1px solid #E2E8F0;">
                 <span style="font-weight:700;color:#0F172A;">Totalt / mån</span>
                 <span style="font-variant-numeric:tabular-nums;font-weight:700;color:#0F766E;">${formatSekChart(tot, 0)}</span>
               </div>
+              ${netVal !== null && netVal !== undefined ? `
+                <div style="display:flex;justify-content:space-between;gap:14px;margin-top:3px;">
+                  <span style="font-weight:600;color:#334155;">Uppskattat netto / mån</span>
+                  <span style="font-variant-numeric:tabular-nums;font-weight:700;color:#047857;">${formatSekChart(netVal, 0)}</span>
+                </div>
+              ` : ''}
             </div>
           `;
         },

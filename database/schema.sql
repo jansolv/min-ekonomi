@@ -1,5 +1,5 @@
 -- =============================================================================
--- Min Ekonomi — Komplett Multi-Tenant Databasschema (Fas 1 + Fas 2.1 + Fas 2.2, 50 tabeller)
+-- Min Ekonomi — Komplett Multi-Tenant Databasschema (Fas 1 + Fas 2.1 + Fas 2.2, 51 tabeller)
 -- Kompatibel med MySQL 8.0+ och MariaDB 10.6+ (InnoDB, utf8mb4_unicode_ci)
 --
 -- Kör denna fil i phpMyAdmin på Miss Hosting följt av database/seed.sql.
@@ -147,7 +147,7 @@ CREATE TABLE IF NOT EXISTS `audit_logs` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
--- DOMÄN 2: Konton, Skulder, Fullmakter & Pensionsplaner (7 tabeller; inkl. account_import_aliases, account_access_grants & pension_account_plans)
+-- DOMÄN 2: Konton, Skulder, Fullmakter & Pensionsplaner (8 tabeller; inkl. account_import_aliases, account_access_grants, pension_account_plans & pension_user_profiles)
 -- (import_profiles och import_batches skapas före account_balance_snapshots för FK-stöd)
 -- -----------------------------------------------------------------------------
 
@@ -207,11 +207,34 @@ CREATE TABLE IF NOT EXISTS `pension_account_plans` (
     `payout_duration_years` INT UNSIGNED NULL,
     `divisor_override` DECIMAL(6,2) NULL COMMENT 'Valfritt manuellt delningstal för LIFETIME',
     `fixed_monthly_payout_sek` DECIMAL(12,2) NULL COMMENT 'Månatligt belopp för förmånsbestämd pension',
+    `is_tax_free_payout` TINYINT(1) NOT NULL DEFAULT 0 COMMENT '1 = skattefritt uttag (redan skattade medel, t.ex. ISK/KF)',
+    `contribution_mode` VARCHAR(32) NOT NULL DEFAULT 'NONE' COMMENT 'NONE|PUBLIC_INCOME|PUBLIC_PPM|SALARY_PCT|ITP1|FIXED_MONTHLY|DEFINED_BENEFIT_TARGET',
+    `contribution_monthly_sek` DECIMAL(16,2) NULL COMMENT 'Fast månadsinbetalning vid FIXED_MONTHLY',
+    `contribution_salary_pct` DECIMAL(6,3) NULL COMMENT 'Procentsats av bruttolön vid SALARY_PCT (t.ex. 2.000 för ITPK)',
+    `contribution_end_month` CHAR(7) NULL COMMENT 'Valfri egen stoppmånad YYYY-MM för framtida inbetalningar',
+    `target_monthly_pension_sek` DECIMAL(16,2) NULL COMMENT 'Förväntad månadspension vid fullt arbete till 65 för DEFINED_BENEFIT_TARGET',
     `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (`account_id`),
     KEY `idx_pension_plans_family_category` (`family_id`, `pension_category`),
     CONSTRAINT `fk_pension_plans_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_pension_plans_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `pension_user_profiles` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `user_id` INT UNSIGNED NOT NULL,
+    `birth_month` CHAR(7) NULL COMMENT 'Format YYYY-MM, t.ex. 1963-06',
+    `monthly_gross_salary_sek` DECIMAL(16,2) NULL COMMENT 'Bruttolön/mån i dagens penningvärde',
+    `work_end_month` CHAR(7) NULL COMMENT 'Planerad sista arbetsmånad YYYY-MM',
+    `ibb_sek` DECIMAL(16,2) NOT NULL DEFAULT 86600.00 COMMENT 'Inkomstbasbelopp (default 86 600 kr för 2027)',
+    `estimated_tax_rate_pct` DECIMAL(5,2) NULL COMMENT 'Valfri uppskattad skattesats (%) på skattepliktiga uttag',
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_pension_user_profiles_family_user` (`family_id`, `user_id`),
+    KEY `idx_pension_user_profiles_user` (`user_id`),
+    CONSTRAINT `fk_pension_user_profiles_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_pension_user_profiles_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `account_import_aliases` (

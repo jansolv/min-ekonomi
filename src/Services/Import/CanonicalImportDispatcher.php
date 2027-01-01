@@ -1661,7 +1661,10 @@ final class CanonicalImportDispatcher
                     }
                 }
 
-                // Förifyll pension_account_plans ENDAST om rad saknas (skriv aldrig över användarens manuella plan!)
+                // Förifyll pension_account_plans ENDAST om rad saknas — skriv ALDRIG över användarens manuella planinställningar:
+                // is_tax_free_payout, contribution_mode, contribution_monthly_sek, contribution_salary_pct,
+                // contribution_end_month, target_monthly_pension_sek, expected_annual_return_pct,
+                // payout_start_month, payout_duration_type, payout_duration_years, divisor_override, fixed_monthly_payout_sek.
                 if ($chkPlan !== null && $insertPlan !== null) {
                     $chkPlan->execute([':aid' => $aid]);
                     if ($chkPlan->fetchColumn() === false) {
@@ -1673,7 +1676,8 @@ final class CanonicalImportDispatcher
                         if (!in_array($pSub, ['INCOME_PENSION', 'PREMIUM_PENSION', 'DEFINED_BENEFIT', 'TRADITIONAL', 'FUND', 'DEPOT'], true)) {
                             $pSub = $validFunds !== [] ? 'FUND' : 'TRADITIONAL';
                         }
-                        $defaultRet = $pSub === 'INCOME_PENSION' ? '1.60' : '2.10';
+                        // Default real nettoavkastning i dagens penningvärde (Inkomstpension = 0,00 % utöver inkomstindex)
+                        $defaultRet = $pSub === 'INCOME_PENSION' ? '0.00' : '2.10';
                         $startMonth = isset($acc['agreed_payout_start_month']) && preg_match('/^\d{4}-\d{2}$/', (string) $acc['agreed_payout_start_month']) === 1
                             ? (string) $acc['agreed_payout_start_month']
                             : null;

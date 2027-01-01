@@ -277,7 +277,25 @@ CREATE TABLE pension_account_plans (
     payout_duration_years INTEGER NULL,
     divisor_override TEXT NULL,
     fixed_monthly_payout_sek TEXT NULL,
+    is_tax_free_payout INTEGER NOT NULL DEFAULT 0,
+    contribution_mode TEXT NOT NULL DEFAULT 'NONE',
+    contribution_monthly_sek TEXT NULL,
+    contribution_salary_pct TEXT NULL,
+    contribution_end_month TEXT NULL,
+    target_monthly_pension_sek TEXT NULL,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE pension_user_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    birth_month TEXT NULL,
+    monthly_gross_salary_sek TEXT NULL,
+    work_end_month TEXT NULL,
+    ibb_sek TEXT NOT NULL DEFAULT '86600.00',
+    estimated_tax_rate_pct TEXT NULL,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(family_id, user_id)
 );
 CREATE TABLE account_import_aliases (
     id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
@@ -685,6 +703,7 @@ $perfPdo = new class('sqlite::memory:') extends PDO {
 $perfPdo->exec("
     CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
     CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, display_name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE family_memberships (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'FAMILY_MEMBER', is_active INTEGER NOT NULL DEFAULT 1, UNIQUE(family_id, user_id));
     CREATE TABLE accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_category TEXT NOT NULL,
         owner_user_id INTEGER NULL, institution TEXT NOT NULL, display_name TEXT NOT NULL,
@@ -693,7 +712,9 @@ $perfPdo->exec("
     );
     CREATE TABLE account_access_grants (
         id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
-        granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL, access_level TEXT NOT NULL DEFAULT 'READ_ONLY'
+        granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL, access_level TEXT NOT NULL DEFAULT 'READ_ONLY',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(family_id, account_id, granted_to_user_id)
     );
     CREATE TABLE pension_account_plans (
         account_id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL, pension_category TEXT NOT NULL DEFAULT 'OCCUPATIONAL',
@@ -810,9 +831,15 @@ $assert(
     DecimalMath::compare($projTotal, $expectedTotal, 2) === 0,
     'Perf-test getProjection(): matchar exakt totalt saldo (' . $projTotal . ')'
 );
+$projDataQueries = count(array_filter(
+    $perfPdo->queries,
+    static fn (string $q): bool => !str_starts_with(strtoupper(ltrim($q)), 'PRAGMA')
+        && stripos($q, 'sqlite_master') === false
+        && stripos($q, 'INFORMATION_SCHEMA') === false
+));
 $assert(
-    !$touchedPerfHistory && $projQueryCount < 15 && $projMs < 1000.0,
-    sprintf('Perf-test getProjection(): %d SQL-frågor, 0 historikfrågor på %.1f ms', $projQueryCount, $projMs)
+    !$touchedPerfHistory && $projDataQueries < 15 && $projMs < 1000.0,
+    sprintf('Perf-test getProjection(): %d datafrågor (%d totalt), 0 historikfrågor på %.1f ms', $projDataQueries, $projQueryCount, $projMs)
 );
 
 echo "\n=== 7. Matematiska tester för månatlig kapitaluppräkning i Uttagsprognos ===\n";
@@ -823,6 +850,7 @@ $mathPdo = new PDO('sqlite::memory:', null, null, [
 $mathPdo->exec("
     CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
     CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, display_name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE family_memberships (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'FAMILY_MEMBER', is_active INTEGER NOT NULL DEFAULT 1, UNIQUE(family_id, user_id));
     CREATE TABLE accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_category TEXT NOT NULL,
         owner_user_id INTEGER NULL, institution TEXT NOT NULL, display_name TEXT NOT NULL,
@@ -831,7 +859,9 @@ $mathPdo->exec("
     );
     CREATE TABLE account_access_grants (
         id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
-        granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL, access_level TEXT NOT NULL DEFAULT 'READ_ONLY'
+        granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL, access_level TEXT NOT NULL DEFAULT 'READ_ONLY',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(family_id, account_id, granted_to_user_id)
     );
     CREATE TABLE account_balance_snapshots (
         id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
@@ -988,6 +1018,246 @@ $assert(
         $yr7e5[2049]['remaining_capital_year_end_sek']
     )
 );
+
+echo "\n=== 8. Pensionsprofil, framtida inbetalningar, skattefria uttag & RBAC (v2.21.0) ===\n";
+$s8Pdo = new PDO('sqlite::memory:', null, null, [
+    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+]);
+$s8Pdo->exec("
+    CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, display_name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE family_memberships (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'FAMILY_MEMBER', is_active INTEGER NOT NULL DEFAULT 1, UNIQUE(family_id, user_id));
+    CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_category TEXT NOT NULL,
+        owner_user_id INTEGER NULL, institution TEXT NOT NULL, display_name TEXT NOT NULL,
+        account_number_masked TEXT NULL, opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
+        opening_balance_date TEXT NULL, include_in_net_worth INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE account_access_grants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL, access_level TEXT NOT NULL DEFAULT 'READ_ONLY',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(family_id, account_id, granted_to_user_id)
+    );
+    CREATE TABLE account_balance_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        snapshot_date TEXT NOT NULL, balance_sek TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'MANUAL', import_batch_id INTEGER NULL, note TEXT NULL
+    );
+    CREATE TABLE pension_account_plans (
+        account_id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL, pension_category TEXT NOT NULL DEFAULT 'OCCUPATIONAL',
+        pension_subtype TEXT NOT NULL DEFAULT 'FUND', expected_annual_return_pct TEXT NOT NULL DEFAULT '2.10',
+        payout_start_month TEXT NULL, payout_duration_type TEXT NOT NULL DEFAULT 'LIFETIME',
+        payout_duration_years INTEGER NULL, divisor_override TEXT NULL, fixed_monthly_payout_sek TEXT NULL,
+        is_tax_free_payout INTEGER NOT NULL DEFAULT 0, contribution_mode TEXT NOT NULL DEFAULT 'NONE',
+        contribution_monthly_sek TEXT NULL, contribution_salary_pct TEXT NULL,
+        contribution_end_month TEXT NULL, target_monthly_pension_sek TEXT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE pension_user_profiles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+        birth_month TEXT NULL, monthly_gross_salary_sek TEXT NULL, work_end_month TEXT NULL,
+        ibb_sek TEXT NOT NULL DEFAULT '86600.00', estimated_tax_rate_pct TEXT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, user_id)
+    );
+    CREATE TABLE import_batches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NULL,
+        import_profile_id INTEGER NULL, source_type TEXT NOT NULL, original_filename TEXT NOT NULL,
+        file_hash_sha256 TEXT NULL, status TEXT NOT NULL DEFAULT 'STAGING',
+        total_rows INTEGER NOT NULL DEFAULT 0, inserted_new INTEGER NOT NULL DEFAULT 0,
+        skipped_duplicates INTEGER NOT NULL DEFAULT 0, skipped_ignored_accounts INTEGER NOT NULL DEFAULT 0,
+        quarantined_rows INTEGER NOT NULL DEFAULT 0, summary_json TEXT NULL,
+        uploaded_by_user_id INTEGER NOT NULL, committed_at TEXT NULL, rolled_back_at TEXT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE investment_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, is_quarantined INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE position_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, family_asset_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, quantity TEXT NOT NULL DEFAULT '0.000000', avg_cost_sek TEXT NOT NULL DEFAULT '0.000000', market_price_native TEXT NOT NULL DEFAULT '0.000000', fx_rate TEXT NOT NULL DEFAULT '1.000000', market_value_sek TEXT NOT NULL DEFAULT '0.00', unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00', import_batch_id INTEGER NULL);
+    CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+");
+$s8Pdo->exec("INSERT INTO families (id, name) VALUES (1, 'Familj S8')");
+$s8Pdo->exec("INSERT INTO users (id, email, display_name) VALUES (1, 's8owner@test.local', 'Ägare S8'), (2, 's8viewer@test.local', 'Fullmakt S8')");
+$s8Pdo->exec("INSERT INTO family_memberships (family_id, user_id, role, is_active) VALUES (1, 1, 'FAMILY_ADMIN', 1), (1, 2, 'FAMILY_MEMBER', 1)");
+$s8CtxOwner = new TenantContext(1, 's8owner@test.local', 'Ägare S8', false, 1, 'Familj S8', 'FAMILY_ADMIN', 120, 'csrf-s8-1');
+$s8CtxViewer = new TenantContext(2, 's8viewer@test.local', 'Fullmakt S8', false, 1, 'Familj S8', 'FAMILY_MEMBER', 120, 'csrf-s8-2');
+$s8Svc = new PensionPayoutProjectionService($s8Pdo);
+
+// Profil: född 1962-01 (fyller 65 i 2027-01), lön 65 000 kr/mån (över 7,5 IBB-taket), jobbar till 2028-12 (efter 65!), skatt 30 %
+$savedProf = $s8Svc->saveUserProfile($s8CtxOwner, [
+    'birth_month'              => '1962-01',
+    'monthly_gross_salary_sek' => '65000.00',
+    'work_end_month'           => '2028-12',
+    'ibb_sek'                  => '86600.00',
+    'estimated_tax_rate_pct'   => '30.00',
+]);
+$assert($savedProf['ibb_sek'] === '86600.00' && $savedProf['estimated_tax_rate_pct'] === '30.00', 'Pensionsprofil sparades med IBB 86 600 kr och 30 % skatt');
+
+// Skapa 5 pensionskonton:
+// 1. Inkomstpension (PUBLIC_INCOME, 0,00 % realt -> ~17,71 vid 65 år)
+// 2. Premiepension (PUBLIC_PPM, 0,00 % för exakt inbetalningskontroll)
+// 3. ITPK (SALARY_PCT 2 %, 0,00 %, stoppar vid 65 år = 2027-01)
+// 4. ITP1 (ITP1, 6,00 %, stoppar vid 65 år = 2027-01 -> verifiera ränta på ränta på inbetalningar!)
+// 5. Privat ISK skattefritt (is_tax_free_payout = 1, FIXED_YEARS = 5 år)
+// 6. Alecta ITP2 (DEFINED_BENEFIT_TARGET: intjänad 5000 -> slutmål 6200)
+$s8Pdo->exec("INSERT INTO accounts (id, family_id, account_category, owner_user_id, institution, display_name, opening_balance_sek, opening_balance_date) VALUES
+    (1, 1, 'PENSION', 1, 'Pensionsmyndigheten', 'Inkomstpension', '1000000.00', '2026-01-01'),
+    (2, 1, 'PENSION', 1, 'Pensionsmyndigheten', 'Premiepension', '200000.00', '2026-01-01'),
+    (3, 1, 'PENSION', 1, 'SEB', 'ITPK Fond', '100000.00', '2026-01-01'),
+    (4, 1, 'PENSION', 1, 'Alecta', 'ITP1 Fond', '100000.00', '2026-01-01'),
+    (5, 1, 'PENSION', 1, 'Avanza', 'Mitt pensionsspar', '600000.00', '2026-01-01'),
+    (6, 1, 'PENSION', 1, 'Alecta', 'ITP2 Förmånsbestämd', '0.00', '2026-01-01')");
+
+$s8Svc->saveAccountPlan($s8CtxOwner, 1, [
+    'pension_category' => 'PUBLIC', 'pension_subtype' => 'INCOME_PENSION',
+    'expected_annual_return_pct' => '0.00', 'payout_start_month' => '2029-01',
+    'payout_duration_type' => 'LIFETIME', 'contribution_mode' => 'PUBLIC_INCOME',
+]);
+$s8Svc->saveAccountPlan($s8CtxOwner, 2, [
+    'pension_category' => 'PUBLIC', 'pension_subtype' => 'PREMIUM_PENSION',
+    'expected_annual_return_pct' => '0.00', 'payout_start_month' => '2029-01',
+    'payout_duration_type' => 'LIFETIME', 'contribution_mode' => 'PUBLIC_PPM',
+]);
+$s8Svc->saveAccountPlan($s8CtxOwner, 3, [
+    'pension_category' => 'OCCUPATIONAL', 'pension_subtype' => 'FUND',
+    'expected_annual_return_pct' => '0.00', 'payout_start_month' => '2029-01',
+    'payout_duration_type' => 'LIFETIME', 'contribution_mode' => 'SALARY_PCT',
+    'contribution_salary_pct' => '2.000',
+]);
+$s8Svc->saveAccountPlan($s8CtxOwner, 4, [
+    'pension_category' => 'OCCUPATIONAL', 'pension_subtype' => 'FUND',
+    'expected_annual_return_pct' => '6.00', 'payout_start_month' => '2029-01',
+    'payout_duration_type' => 'LIFETIME', 'contribution_mode' => 'ITP1',
+]);
+$s8Svc->saveAccountPlan($s8CtxOwner, 5, [
+    'pension_category' => 'PRIVATE', 'pension_subtype' => 'DEPOT',
+    'expected_annual_return_pct' => '0.00', 'payout_start_month' => '2029-01',
+    'payout_duration_type' => 'FIXED_YEARS', 'payout_duration_years' => 5,
+    'is_tax_free_payout' => 1, 'contribution_mode' => 'NONE',
+]);
+$s8Svc->saveAccountPlan($s8CtxOwner, 6, [
+    'pension_category' => 'OCCUPATIONAL', 'pension_subtype' => 'DEFINED_BENEFIT',
+    'expected_annual_return_pct' => '0.00', 'payout_start_month' => '2029-01',
+    'payout_duration_type' => 'LIFETIME', 'fixed_monthly_payout_sek' => '5000.00',
+    'contribution_mode' => 'DEFINED_BENEFIT_TARGET', 'target_monthly_pension_sek' => '6200.00',
+]);
+
+// 8a. Verifiera PGI-taket: 7,5 * 86 600 = 649 500 -> PUBLIC_INCOME = 8 660,00 kr/mån, PUBLIC_PPM = 1 353,13 kr/mån
+// Och att de fortsätter efter 65 år (2027-01) t.o.m. work_end_month (2028-12 = 36 månader från 2026-01)
+$p8 = $s8Svc->getProjection(1, 1, 2026, 2034, null, '2026-01');
+$p8ById = array_column($p8['accounts_plan'], null, 'account_id');
+$assert(
+    $p8ById[1]['monthly_contribution_sek'] === '8660.00'
+        && $p8ById[1]['effective_contribution_end_month'] === '2028-12'
+        && $p8ById[1]['projected_contributions_total_sek'] === '311760.00'
+        && $p8ById[1]['projected_start_capital_sek'] === '1311760.00',
+    'PUBLIC_INCOME (16 %): exakt 8 660,00 kr/mån mot PGI-taket, fortsätter efter 65 t.o.m. 2028-12 (36 × 8 660 = 311 760 kr)'
+);
+$assert(
+    $p8ById[2]['monthly_contribution_sek'] === '1353.13'
+        && $p8ById[2]['effective_contribution_end_month'] === '2028-12'
+        && $p8ById[2]['projected_contributions_total_sek'] === '48712.68',
+    'PUBLIC_PPM (2,5 %): exakt 1 353,13 kr/mån mot PGI-taket, fortsätter efter 65 t.o.m. 2028-12'
+);
+// Inkomstpension med 0,00 % realt använder Pensionsmyndighetens delningstal inkl. 1,60 % förskottsränta (~17,71 vid 65 år; här 67 år -> lägre)
+$p8M = array_column($p8['monthly_series'], null, 'ym');
+$assert(
+    $p8ById[1]['effective_divisor'] !== null
+        && (float) $p8ById[1]['effective_divisor'] < 18.0
+        && (float) $p8ById[1]['effective_divisor'] > 14.0,
+    'Inkomstpension (0,00 % realt) använder Pensionsmyndighetens delningstal inkl. 1,60 % förskottsränta (got=' . $p8ById[1]['effective_divisor'] . ')'
+);
+
+// Verifiera att Inkomstpension vid exakt 65 år ger ~17,71 och realt jämn utbetalning
+$s8Svc->saveAccountPlan($s8CtxOwner, 1, [
+    'pension_category' => 'PUBLIC', 'pension_subtype' => 'INCOME_PENSION',
+    'expected_annual_return_pct' => '0.00', 'payout_start_month' => '2027-01',
+    'payout_duration_type' => 'LIFETIME', 'contribution_mode' => 'PUBLIC_INCOME',
+]);
+$p8Age65 = $s8Svc->getProjection(1, 1, 2027, 2031, null, '2026-01');
+$inc65 = array_column($p8Age65['accounts_plan'], null, 'account_id')[1];
+$assert(
+    $inc65['effective_divisor'] === '17.72',
+    'Inkomstpension vid exakt 65 års ålder ger delningstal 17,72 (got=' . $inc65['effective_divisor'] . ')'
+);
+
+// 8b. ITPK (SALARY_PCT 2 %) & ITP1 stoppar automatiskt vid 65 år (2027-01 = 13 månader inkl. 2026-01..2027-01)
+$assert(
+    $p8ById[3]['monthly_contribution_sek'] === '1300.00'
+        && $p8ById[3]['effective_contribution_end_month'] === '2027-01'
+        && $p8ById[3]['projected_contributions_total_sek'] === '16900.00'
+        && $p8ById[3]['projected_start_capital_sek'] === '116900.00',
+    'ITPK (2 % av 65 000 kr = 1 300 kr/mån) stoppar automatiskt vid 65 år (2027-01, 13 mån = 16 900 kr)'
+);
+// ITP1: 4,5 % * 54 125 + 30 % * (65 000 - 54 125) = 2 435,625 + 3 262,50 = 5 698,13 kr/mån
+// Med 6 % avkastning måste startkapitalet vara > 100 000 + 13 * 5 698,13 (= 174 075,69)
+$expectedItp1Contrib = '74075.69';
+$assert(
+    $p8ById[4]['monthly_contribution_sek'] === '5698.13'
+        && $p8ById[4]['effective_contribution_end_month'] === '2027-01'
+        && $p8ById[4]['projected_contributions_total_sek'] === $expectedItp1Contrib
+        && DecimalMath::compare($p8ById[4]['projected_start_capital_sek'], '180000.00', 2) > 0,
+    'ITP1 (5 698,13 kr/mån, stopp vid 65 år) räknas upp med 6 % avkastning fram till uttagsstart (start=' . $p8ById[4]['projected_start_capital_sek'] . ')'
+);
+
+// 8c. DEFINED_BENEFIT_TARGET når fullt slutmål 6 200 kr/mån vid stopp >= 65 år
+$assert(
+    $p8ById[6]['estimated_monthly_payout_sek'] === '6200.00',
+    'DEFINED_BENEFIT_TARGET når fullt slutmål 6 200,00 kr/mån när stoppmånad >= 65 år'
+);
+
+// 8d. Skattefritt uttag (Mitt pensionsspar, 600 000 kr / 60 mån = 10 000,00 kr/mån)
+// Ska ligga i tax_free_payout_sek, INTE taxable_payout_sek, och 30 % skatt dras ENDAST på taxable_payout_sek
+$m2901 = $p8M['2029-01'];
+$expectedNet2901 = DecimalMath::round(
+    bcadd(bcmul($m2901['taxable_payout_sek'], '0.70', 12), $m2901['tax_free_payout_sek'], 12),
+    2
+);
+$assert(
+    $p8['has_tax_free_accounts'] === true
+        && $m2901['tax_free_payout_sek'] === '10000.00'
+        && $m2901['private_tax_free_sek'] === '10000.00'
+        && $m2901['private_taxable_sek'] === '0.00'
+        && $m2901['estimated_net_payout_sek'] === $expectedNet2901
+        && DecimalMath::compare($m2901['total_payout_sek'], bcadd($m2901['taxable_payout_sek'], '10000.00', 2), 2) === 0,
+    'Skattefritt uttag (10 000 kr/mån) hamnar 100 % i tax_free_payout_sek och beskattas INTE i estimated_net_payout_sek'
+);
+
+// 8e. Återimport av PENSION_SNAPSHOT får ALDRIG skriva över is_tax_free_payout eller inbetalningsregler
+$s8Disp = new \MinEkonomi\Services\Import\CanonicalImportDispatcher($s8Pdo);
+$s8Disp->dispatchMinPensionSnapshot($s8CtxOwner, [[
+    'target_account_id'            => 5,
+    'institution'                  => 'Avanza',
+    'product_name'                 => 'Mitt pensionsspar',
+    'pension_category'             => 'PRIVATE',
+    'pension_subtype'              => 'DEPOT',
+    'capital_sek'                  => '625000.00',
+    'value_date'                   => '2026-12-31',
+    'agreed_payout_start_month'    => '2035-01',
+    'agreed_payout_duration_type'  => 'LIFETIME',
+    'funds'                        => [],
+]], ['filename' => 'reimport_test.pdf', 'source_name' => 'minPension']);
+$plan5After = $s8Pdo->query('SELECT is_tax_free_payout, contribution_mode, payout_start_month, payout_duration_type FROM pension_account_plans WHERE account_id = 5')->fetch();
+$assert(
+    (int) $plan5After['is_tax_free_payout'] === 1
+        && $plan5After['payout_start_month'] === '2029-01'
+        && $plan5After['payout_duration_type'] === 'FIXED_YEARS',
+    'PENSION_SNAPSHOT-återimport bevarade is_tax_free_payout, uttagsstart och uttagslängd'
+);
+
+// 8f. READ_ONLY-fullmakt får 403 vid försök att ändra ägarens profil eller uttagsplan
+$s8Vis = new AccountVisibilityService($s8Pdo);
+$s8Vis->grantAccess(1, 1, 5, 2, 'FAMILY_ADMIN');
+$assertThrowsCode(static function () use ($s8Svc, $s8CtxViewer): void {
+    $s8Svc->saveUserProfile($s8CtxViewer, ['owner_user_id' => 1, 'monthly_gross_salary_sek' => '10000.00']);
+}, 403, 'READ_ONLY-fullmakt får 403 vid försök att ändra ägarens pensionsprofil');
+$viewerProf = $s8Svc->getUserProfile(1, 2, 1);
+$assert($viewerProf['can_edit'] === false && $viewerProf['monthly_gross_salary_sek'] === '65000.00', 'READ_ONLY-fullmakt kan läsa ägarens profil (can_edit=false)');
+$assertThrowsCode(static function () use ($s8Svc, $s8CtxViewer): void {
+    $s8Svc->saveAccountPlan($s8CtxViewer, 5, [
+        'pension_category' => 'PRIVATE', 'pension_subtype' => 'DEPOT',
+        'expected_annual_return_pct' => '0.00', 'payout_start_month' => '2030-01',
+        'payout_duration_type' => 'LIFETIME', 'is_tax_free_payout' => 0,
+    ]);
+}, 403, 'READ_ONLY-fullmakt får 403 vid försök att ändra uttagsplan');
 
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";

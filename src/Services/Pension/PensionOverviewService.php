@@ -164,6 +164,12 @@ final class PensionOverviewService
                 'payout_duration_years'      => is_array($plan) && $plan['payout_duration_years'] !== null ? (int) $plan['payout_duration_years'] : null,
                 'divisor_override'           => is_array($plan) && $plan['divisor_override'] !== null ? DecimalMath::normalize((string) $plan['divisor_override'], 2) : null,
                 'fixed_monthly_payout_sek'   => is_array($plan) && $plan['fixed_monthly_payout_sek'] !== null ? DecimalMath::normalize((string) $plan['fixed_monthly_payout_sek'], 2) : null,
+                'is_tax_free_payout'         => is_array($plan) && !empty($plan['is_tax_free_payout']),
+                'contribution_mode'          => is_array($plan) && !empty($plan['contribution_mode']) ? strtoupper((string) $plan['contribution_mode']) : 'NONE',
+                'contribution_monthly_sek'   => is_array($plan) && isset($plan['contribution_monthly_sek']) && $plan['contribution_monthly_sek'] !== null ? DecimalMath::normalize((string) $plan['contribution_monthly_sek'], 2) : null,
+                'contribution_salary_pct'    => is_array($plan) && isset($plan['contribution_salary_pct']) && $plan['contribution_salary_pct'] !== null ? DecimalMath::normalize((string) $plan['contribution_salary_pct'], 3) : null,
+                'contribution_end_month'     => is_array($plan) && isset($plan['contribution_end_month']) && $plan['contribution_end_month'] !== null && $plan['contribution_end_month'] !== '' ? (string) $plan['contribution_end_month'] : null,
+                'target_monthly_pension_sek' => is_array($plan) && isset($plan['target_monthly_pension_sek']) && $plan['target_monthly_pension_sek'] !== null ? DecimalMath::normalize((string) $plan['target_monthly_pension_sek'], 2) : null,
             ];
         }
 
@@ -340,6 +346,12 @@ final class PensionOverviewService
                 'payout_duration_years'      => is_array($plan) && $plan['payout_duration_years'] !== null ? (int) $plan['payout_duration_years'] : null,
                 'divisor_override'           => is_array($plan) && $plan['divisor_override'] !== null ? DecimalMath::normalize((string) $plan['divisor_override'], 2) : null,
                 'fixed_monthly_payout_sek'   => is_array($plan) && $plan['fixed_monthly_payout_sek'] !== null ? DecimalMath::normalize((string) $plan['fixed_monthly_payout_sek'], 2) : null,
+                'is_tax_free_payout'         => is_array($plan) && !empty($plan['is_tax_free_payout']),
+                'contribution_mode'          => is_array($plan) && !empty($plan['contribution_mode']) ? strtoupper((string) $plan['contribution_mode']) : 'NONE',
+                'contribution_monthly_sek'   => is_array($plan) && isset($plan['contribution_monthly_sek']) && $plan['contribution_monthly_sek'] !== null ? DecimalMath::normalize((string) $plan['contribution_monthly_sek'], 2) : null,
+                'contribution_salary_pct'    => is_array($plan) && isset($plan['contribution_salary_pct']) && $plan['contribution_salary_pct'] !== null ? DecimalMath::normalize((string) $plan['contribution_salary_pct'], 3) : null,
+                'contribution_end_month'     => is_array($plan) && isset($plan['contribution_end_month']) && $plan['contribution_end_month'] !== null && $plan['contribution_end_month'] !== '' ? (string) $plan['contribution_end_month'] : null,
+                'target_monthly_pension_sek' => is_array($plan) && isset($plan['target_monthly_pension_sek']) && $plan['target_monthly_pension_sek'] !== null ? DecimalMath::normalize((string) $plan['target_monthly_pension_sek'], 2) : null,
             ];
 
             if (DecimalMath::compare($totalVal, '0', 2) > 0) {
@@ -634,11 +646,15 @@ final class PensionOverviewService
         }
         $plansByAccId = [];
         try {
+            $hasExtendedCols = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'is_tax_free_payout');
+            $extraSelect = $hasExtendedCols
+                ? ', is_tax_free_payout, contribution_mode, contribution_monthly_sek, contribution_salary_pct, contribution_end_month, target_monthly_pension_sek'
+                : '';
             $ph = implode(',', array_fill(0, count($accountIds), '?'));
             $stmt = $this->pdo->prepare(
                 "SELECT account_id, pension_category, pension_subtype, expected_annual_return_pct,
                         payout_start_month, payout_duration_type, payout_duration_years,
-                        divisor_override, fixed_monthly_payout_sek
+                        divisor_override, fixed_monthly_payout_sek{$extraSelect}
                  FROM pension_account_plans
                  WHERE family_id = ? AND account_id IN ({$ph})"
             );
