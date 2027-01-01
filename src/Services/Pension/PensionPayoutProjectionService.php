@@ -53,12 +53,39 @@ final class PensionPayoutProjectionService
         'FIXED_MONTHLY',
         'DEFINED_BENEFIT_TARGET',
     ];
+    public const VALID_SCHEDULE_PCTS = [0, 25, 50, 75, 100];
     public const DEFAULT_IBB_SEK = '86600.00';
+
+    /** @var array<int, string> Inkomstpensionens åldersbaserade delningstal inkl. 1,60 % förskottsränta */
+    private const INCOME_PENSION_DIVISOR_ANCHORS = [
+        60 => '20.90',
+        62 => '19.70',
+        65 => '17.80',
+        67 => '16.50',
+        70 => '14.50',
+        75 => '11.40',
+        80 => '8.60',
+        85 => '6.20',
+        90 => '4.50',
+        95 => '4.00',
+    ];
+
+    /** @var array<int, string> Premiepensionens rena livslängdsdelningstal utan förskottsränta */
+    private const PREMIUM_PENSION_DIVISOR_ANCHORS = [
+        60 => '27.00',
+        62 => '25.00',
+        65 => '22.00',
+        67 => '20.00',
+        70 => '17.50',
+        75 => '13.50',
+        80 => '10.00',
+        85 => '7.00',
+        90 => '4.80',
+        95 => '4.00',
+    ];
 
     private const WORK_SCALE = 12;
     private const DEFAULT_REMAINING_YEARS = 22;
-    private const INCOME_PENSION_DIVISOR_BASE_YEARS = 21; // ~17,71 vid 65 år med 1,60 % förskottsränta
-    private const INCOME_PENSION_ADVANCE_RATE_PCT = '1.60';
     private const MAX_SIM_MONTHS_AHEAD = 600;
 
     private PDO $pdo;
@@ -375,7 +402,39 @@ final class PensionPayoutProjectionService
             throw new InvalidArgumentException('Ange förväntad månadspension vid fullt arbete till 65 år.');
         }
 
+        // Flerstegs-, del- och pausbart uttagsschema (endast PUBLIC: Inkomstpension & Premiepension)
+        $hasScheduleInput = array_key_exists('payout_schedule', $input) || array_key_exists('payout_schedule_json', $input);
+        $rawScheduleInput = array_key_exists('payout_schedule', $input)
+            ? $input['payout_schedule']
+            : ($input['payout_schedule_json'] ?? null);
+        $normalizedSchedule = [];
+        if ($hasScheduleInput) {
+            $normalizedSchedule = $this->validateAndNormalizePayoutSchedule($rawScheduleInput, $category);
+        } elseif ($category === 'PUBLIC' && CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'payout_schedule_json')) {
+            // Bevara befintligt schema om anroparen inte skickade payout_schedule i payloaden
+            $oldSchStmt = $this->pdo->prepare('SELECT payout_schedule_json FROM pension_account_plans WHERE account_id = :aid AND family_id = :fid LIMIT 1');
+            $oldSchStmt->execute([':aid' => $accountId, ':fid' => $familyId]);
+            $oldSchVal = $oldSchStmt->fetchColumn();
+            if ($oldSchVal !== false) {
+                $normalizedSchedule = self::decodePayoutSchedule($oldSchVal);
+            }
+        }
+        $payoutScheduleJson = ($category === 'PUBLIC' && $normalizedSchedule !== [])
+            ? (json_encode($normalizedSchedule, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: null)
+            : null;
+
+        // Synka payout_start_month till första aktiva steget (> 0 %) om flerstegsschema finns
+        if ($normalizedSchedule !== []) {
+            foreach ($normalizedSchedule as $step) {
+                if ((int) $step['payout_pct'] > 0) {
+                    $payoutStartMonth = (string) $step['start_month'];
+                    break;
+                }
+            }
+        }
+
         $hasExtendedCols = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'is_tax_free_payout');
+        $hasScheduleCol = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'payout_schedule_json');
 
         $chk = $this->pdo->prepare('SELECT account_id FROM pension_account_plans WHERE account_id = :aid LIMIT 1');
         $chk->execute([':aid' => $accountId]);
@@ -383,24 +442,8 @@ final class PensionPayoutProjectionService
 
         if ($exists) {
             if ($hasExtendedCols) {
-                $this->pdo->prepare(
-                    'UPDATE pension_account_plans
-                     SET pension_category = :cat,
-                         pension_subtype = :sub,
-                         expected_annual_return_pct = :ret,
-                         payout_start_month = :start_m,
-                         payout_duration_type = :dur_type,
-                         payout_duration_years = :dur_yrs,
-                         divisor_override = :div_ov,
-                         fixed_monthly_payout_sek = :fixed_pmt,
-                         is_tax_free_payout = :tax_free,
-                         contribution_mode = :c_mode,
-                         contribution_monthly_sek = :c_monthly,
-                         contribution_salary_pct = :c_pct,
-                         contribution_end_month = :c_end,
-                         target_monthly_pension_sek = :c_target
-                     WHERE account_id = :aid AND family_id = :fid'
-                )->execute([
+                $schSetSql = $hasScheduleCol ? ', payout_schedule_json = :p_sched' : '';
+                $execParams = [
                     ':cat'       => $category,
                     ':sub'       => $subtype,
                     ':ret'       => $returnPct,
@@ -417,7 +460,28 @@ final class PensionPayoutProjectionService
                     ':c_target'  => $targetMonthlyPension,
                     ':aid'       => $accountId,
                     ':fid'       => $familyId,
-                ]);
+                ];
+                if ($hasScheduleCol) {
+                    $execParams[':p_sched'] = $payoutScheduleJson;
+                }
+                $this->pdo->prepare(
+                    "UPDATE pension_account_plans
+                     SET pension_category = :cat,
+                         pension_subtype = :sub,
+                         expected_annual_return_pct = :ret,
+                         payout_start_month = :start_m,
+                         payout_duration_type = :dur_type,
+                         payout_duration_years = :dur_yrs,
+                         divisor_override = :div_ov,
+                         fixed_monthly_payout_sek = :fixed_pmt,
+                         is_tax_free_payout = :tax_free,
+                         contribution_mode = :c_mode,
+                         contribution_monthly_sek = :c_monthly,
+                         contribution_salary_pct = :c_pct,
+                         contribution_end_month = :c_end,
+                         target_monthly_pension_sek = :c_target{$schSetSql}
+                     WHERE account_id = :aid AND family_id = :fid"
+                )->execute($execParams);
             } else {
                 $this->pdo->prepare(
                     'UPDATE pension_account_plans
@@ -445,23 +509,9 @@ final class PensionPayoutProjectionService
             }
         } else {
             if ($hasExtendedCols) {
-                $this->pdo->prepare(
-                    'INSERT INTO pension_account_plans (
-                        account_id, family_id, pension_category, pension_subtype,
-                        expected_annual_return_pct, payout_start_month,
-                        payout_duration_type, payout_duration_years,
-                        divisor_override, fixed_monthly_payout_sek,
-                        is_tax_free_payout, contribution_mode, contribution_monthly_sek,
-                        contribution_salary_pct, contribution_end_month, target_monthly_pension_sek
-                     ) VALUES (
-                        :aid, :fid, :cat, :sub,
-                        :ret, :start_m,
-                        :dur_type, :dur_yrs,
-                        :div_ov, :fixed_pmt,
-                        :tax_free, :c_mode, :c_monthly,
-                        :c_pct, :c_end, :c_target
-                     )'
-                )->execute([
+                $schColSql = $hasScheduleCol ? ', payout_schedule_json' : '';
+                $schValSql = $hasScheduleCol ? ', :p_sched' : '';
+                $execParams = [
                     ':aid'       => $accountId,
                     ':fid'       => $familyId,
                     ':cat'       => $category,
@@ -478,7 +528,27 @@ final class PensionPayoutProjectionService
                     ':c_pct'     => $contribSalaryPct,
                     ':c_end'     => $contribEndMonth,
                     ':c_target'  => $targetMonthlyPension,
-                ]);
+                ];
+                if ($hasScheduleCol) {
+                    $execParams[':p_sched'] = $payoutScheduleJson;
+                }
+                $this->pdo->prepare(
+                    "INSERT INTO pension_account_plans (
+                        account_id, family_id, pension_category, pension_subtype,
+                        expected_annual_return_pct, payout_start_month,
+                        payout_duration_type, payout_duration_years,
+                        divisor_override, fixed_monthly_payout_sek,
+                        is_tax_free_payout, contribution_mode, contribution_monthly_sek,
+                        contribution_salary_pct, contribution_end_month, target_monthly_pension_sek{$schColSql}
+                     ) VALUES (
+                        :aid, :fid, :cat, :sub,
+                        :ret, :start_m,
+                        :dur_type, :dur_yrs,
+                        :div_ov, :fixed_pmt,
+                        :tax_free, :c_mode, :c_monthly,
+                        :c_pct, :c_end, :c_target{$schValSql}
+                     )"
+                )->execute($execParams);
             } else {
                 $this->pdo->prepare(
                     'INSERT INTO pension_account_plans (
@@ -524,6 +594,7 @@ final class PensionPayoutProjectionService
                     'contribution_salary_pct'    => $contribSalaryPct,
                     'contribution_end_month'     => $contribEndMonth,
                     'target_monthly_pension_sek' => $targetMonthlyPension,
+                    'payout_schedule'            => $normalizedSchedule,
                 ]);
             } catch (\Throwable) {
             }
@@ -545,6 +616,7 @@ final class PensionPayoutProjectionService
             'contribution_salary_pct'    => $contribSalaryPct,
             'contribution_end_month'     => $contribEndMonth,
             'target_monthly_pension_sek' => $targetMonthlyPension,
+            'payout_schedule'            => $normalizedSchedule,
         ];
     }
 
@@ -670,10 +742,44 @@ final class PensionPayoutProjectionService
                 $monthlyFactorCache[$returnPct] = bcadd('1', $rM, self::WORK_SCALE);
             }
 
+            $payoutSchedule = $cat === 'PUBLIC'
+                ? self::decodePayoutSchedule($acc['payout_schedule'] ?? ($acc['payout_schedule_json'] ?? null))
+                : [];
+            $effectiveSchedule = [];
+            if ($cat === 'PUBLIC' && !$usesDefinedBenefit && $durType === 'LIFETIME') {
+                if ($payoutSchedule !== []) {
+                    foreach ($payoutSchedule as $st) {
+                        $effectiveSchedule[] = [
+                            'idx'         => $this->ymToIndex((string) $st['start_month']),
+                            'start_month' => (string) $st['start_month'],
+                            'payout_pct'  => (int) $st['payout_pct'],
+                        ];
+                    }
+                } elseif ($startYm !== null) {
+                    $effectiveSchedule[] = [
+                        'idx'         => $this->ymToIndex($startYm),
+                        'start_month' => $startYm,
+                        'payout_pct'  => 100,
+                    ];
+                }
+            }
+
             $startIdx = null;
             $endIdx = null;
             $payoutEndMonth = null;
-            if ($startYm !== null) {
+            if ($effectiveSchedule !== []) {
+                foreach ($effectiveSchedule as $st) {
+                    if ($st['payout_pct'] > 0) {
+                        $startIdx = $st['idx'];
+                        $startYm = $st['start_month'];
+                        $startYear = (int) substr($startYm, 0, 4);
+                        if ($earliestStartYear === null || $startYear < $earliestStartYear) {
+                            $earliestStartYear = $startYear;
+                        }
+                        break;
+                    }
+                }
+            } elseif ($startYm !== null) {
                 $startYear = (int) substr($startYm, 0, 4);
                 if ($earliestStartYear === null || $startYear < $earliestStartYear) {
                     $earliestStartYear = $startYear;
@@ -693,9 +799,10 @@ final class PensionPayoutProjectionService
             $workEndYm = $ownerProfile['work_end_month'];
             $workEndIdx = $workEndYm !== null ? $this->ymToIndex($workEndYm) : null;
 
+            $isPublicContrib = in_array($contribMode, ['PUBLIC_INCOME', 'PUBLIC_PPM'], true);
             $autoContribEndIdx = null;
-            if (in_array($contribMode, ['PUBLIC_INCOME', 'PUBLIC_PPM'], true)) {
-                // Ingen 65-årsgräns för allmän pension
+            if ($isPublicContrib) {
+                // Ingen 65-årsgräns för allmän pension (fortsätter som jobbonär även efter påbörjat uttag)
                 $autoContribEndIdx = $workEndIdx;
             } elseif (in_array($contribMode, ['SALARY_PCT', 'ITP1', 'DEFINED_BENEFIT_TARGET'], true)) {
                 if ($workEndIdx !== null && $age65Idx !== null) {
@@ -710,8 +817,8 @@ final class PensionPayoutProjectionService
             $autoContribEndYm = $autoContribEndIdx !== null ? $this->indexToYm($autoContribEndIdx) : null;
             $effectiveContribEndIdx = $contribEndOverrideYm !== null ? $this->ymToIndex($contribEndOverrideYm) : $autoContribEndIdx;
 
-            // För kapitalbaserade konton utan uttrycklig egen stoppmånad: stoppa före uttagsstart
-            if (!$usesDefinedBenefit && $contribEndOverrideYm === null && $startIdx !== null && $effectiveContribEndIdx !== null && $effectiveContribEndIdx >= $startIdx) {
+            // För icke-allmänna kapitalbaserade konton utan uttrycklig egen stoppmånad: stoppa före uttagsstart
+            if (!$usesDefinedBenefit && !$isPublicContrib && $contribEndOverrideYm === null && $startIdx !== null && $effectiveContribEndIdx !== null && $effectiveContribEndIdx >= $startIdx) {
                 $effectiveContribEndIdx = $startIdx - 1;
             }
             $effectiveContribEndYm = $effectiveContribEndIdx !== null ? $this->indexToYm($effectiveContribEndIdx) : null;
@@ -737,19 +844,14 @@ final class PensionPayoutProjectionService
                 );
             }
 
-            // Delningstal för LIFETIME
+            // Initialt delningstal för LIFETIME
             $effectiveDivisor = null;
             if (!$usesDefinedBenefit && $startIdx !== null && $durType === 'LIFETIME') {
                 if ($divOverride !== null && DecimalMath::compare($divOverride, '0', 2) > 0) {
                     $effectiveDivisor = $divOverride;
-                } elseif ($sub === 'INCOME_PENSION') {
-                    // Pensionsmyndighetens delningstal inkl. 1,60 % förskottsränta (~17,71 vid 65 år)
-                    $remYrs = self::INCOME_PENSION_DIVISOR_BASE_YEARS;
-                    if ($birthIdx !== null) {
-                        $payoutAge = (int) round(($startIdx - $birthIdx) / 12);
-                        $remYrs = max(6, min(35, self::INCOME_PENSION_DIVISOR_BASE_YEARS + (65 - $payoutAge)));
-                    }
-                    $effectiveDivisor = $this->computeStandardDivisor(self::INCOME_PENSION_ADVANCE_RATE_PCT, $remYrs);
+                } elseif ($cat === 'PUBLIC') {
+                    $startAgeYears = $birthIdx !== null ? (($startIdx - $birthIdx) / 12.0) : 65.0;
+                    $effectiveDivisor = $this->resolveDivisorForAge($startAgeYears, $sub === 'INCOME_PENSION', null);
                 } else {
                     // Rent livslängdsdelningstal utan inbakad förskottsränta (ingen dubbelräkning)
                     $effectiveDivisor = DecimalMath::round((string) self::DEFAULT_REMAINING_YEARS, 2);
@@ -757,41 +859,44 @@ final class PensionPayoutProjectionService
             }
 
             $prepared[] = [
-                'account_id'                   => $aid,
-                'display_name'                 => (string) $acc['display_name'],
-                'institution'                  => (string) $acc['institution'],
-                'account_number_masked'        => $acc['account_number_masked'] ?? null,
-                'owner_user_id'                => $acc['owner_user_id'] ?? null,
-                'owner_name'                   => $acc['owner_name'] ?? null,
-                'is_owner'                     => !empty($acc['is_owner']),
-                'current_value_sek'            => $currentCapital,
-                'current_capital_sek'          => $currentCapital,
-                'pension_category'             => $cat,
-                'pension_subtype'              => $sub,
-                'expected_annual_return_pct'   => $returnPct,
-                'payout_start_month'           => $startYm,
-                'payout_duration_type'         => $durType,
-                'payout_duration_years'        => $durYears,
-                'divisor_override'             => $divOverride,
-                'fixed_monthly_payout_sek'     => $fixedMonthly,
-                'is_tax_free_payout'           => $isTaxFree,
-                'contribution_mode'            => $contribMode,
-                'contribution_monthly_sek'     => $contribMonthlyInput,
-                'contribution_salary_pct'      => $contribSalaryPct,
-                'contribution_end_month'       => $contribEndOverrideYm,
-                'target_monthly_pension_sek'   => $targetMonthlyPension,
-                'monthly_contribution_sek'     => $monthlyContribSek,
-                'auto_contribution_end_month'  => $autoContribEndYm,
+                'account_id'                       => $aid,
+                'display_name'                     => (string) $acc['display_name'],
+                'institution'                      => (string) $acc['institution'],
+                'account_number_masked'            => $acc['account_number_masked'] ?? null,
+                'owner_user_id'                    => $acc['owner_user_id'] ?? null,
+                'owner_name'                       => $acc['owner_name'] ?? null,
+                'is_owner'                         => !empty($acc['is_owner']),
+                'current_value_sek'                => $currentCapital,
+                'current_capital_sek'              => $currentCapital,
+                'pension_category'                 => $cat,
+                'pension_subtype'                  => $sub,
+                'expected_annual_return_pct'       => $returnPct,
+                'payout_start_month'               => $startYm,
+                'payout_duration_type'             => $durType,
+                'payout_duration_years'            => $durYears,
+                'divisor_override'                 => $divOverride,
+                'fixed_monthly_payout_sek'         => $fixedMonthly,
+                'is_tax_free_payout'               => $isTaxFree,
+                'contribution_mode'                => $contribMode,
+                'contribution_monthly_sek'         => $contribMonthlyInput,
+                'contribution_salary_pct'          => $contribSalaryPct,
+                'contribution_end_month'           => $contribEndOverrideYm,
+                'target_monthly_pension_sek'       => $targetMonthlyPension,
+                'monthly_contribution_sek'         => $monthlyContribSek,
+                'auto_contribution_end_month'      => $autoContribEndYm,
                 'effective_contribution_end_month' => $effectiveContribEndYm,
-                'effective_contrib_end_idx'    => $effectiveContribEndIdx,
-                'effective_db_monthly_sek'     => $effectiveDbMonthly,
-                'uses_defined_benefit'         => $usesDefinedBenefit,
-                'effective_divisor'            => $effectiveDivisor,
-                'payout_end_month'             => $payoutEndMonth,
-                'monthly_rate'                 => $monthlyRateCache[$returnPct],
-                'monthly_factor'               => $monthlyFactorCache[$returnPct],
-                'start_idx'                    => $startIdx,
-                'end_idx'                      => $endIdx,
+                'effective_contrib_end_idx'        => $effectiveContribEndIdx,
+                'effective_db_monthly_sek'         => $effectiveDbMonthly,
+                'payout_schedule'                  => $payoutSchedule,
+                'effective_schedule'               => $effectiveSchedule,
+                'birth_idx'                        => $birthIdx,
+                'uses_defined_benefit'             => $usesDefinedBenefit,
+                'effective_divisor'                => $effectiveDivisor,
+                'payout_end_month'                 => $payoutEndMonth,
+                'monthly_rate'                     => $monthlyRateCache[$returnPct],
+                'monthly_factor'                   => $monthlyFactorCache[$returnPct],
+                'start_idx'                        => $startIdx,
+                'end_idx'                          => $endIdx,
             ];
         }
 
@@ -853,6 +958,8 @@ final class PensionPayoutProjectionService
             $estimatedInitialPayout = null;
             $projectedContribTotal = '0.00';
 
+            $effectiveDivisorOut = $p['effective_divisor'];
+
             if ($p['uses_defined_benefit']) {
                 $basePmt = $p['effective_db_monthly_sek'];
                 $runningPmt = bcadd($basePmt, '0', self::WORK_SCALE);
@@ -892,6 +999,122 @@ final class PensionPayoutProjectionService
                     } elseif ($estimatedInitialPayout === null) {
                         $estimatedInitialPayout = DecimalMath::round($basePmt, 2);
                     }
+                }
+            } elseif ($cat === 'PUBLIC' && $p['payout_duration_type'] === 'LIFETIME') {
+                // Allmän pension (Inkomstpension & Premiepension) med stöd för flerstegs-, del- och pausbart uttag (0/25/50/75/100 %)
+                // samt fortsatt jobbonärs-intjänande med årlig januari-omräkning.
+                $remCap = bcadd($p['current_capital_sek'], '0', self::WORK_SCALE);
+                $effSchedule = $p['effective_schedule'];
+                $birthIdx = $p['birth_idx'];
+                $isIncomePension = ($p['pension_subtype'] === 'INCOME_PENSION');
+                $divOverride = $p['divisor_override'];
+
+                $hasStartedPayout = false;
+                $prevActivePct = 0;
+                $activeMonthlyExact = '0.000000000000';
+                $hadContribSinceRecalc = false;
+
+                if ($startIdx !== null && $startIdx <= $currentIdx) {
+                    $projectedStartCapital = DecimalMath::round($remCap, 2);
+                }
+
+                $loopStart = max($currentIdx, $simStartIdx);
+                $loopEnd = $simEndIdx;
+                if ($startIdx !== null && $startIdx > $simEndIdx) {
+                    $loopEnd = min($startIdx, $currentIdx + self::MAX_SIM_MONTHS_AHEAD);
+                }
+
+                for ($idx = $loopStart; $idx <= $loopEnd; $idx++) {
+                    // Bestäm aktiv uttagsgrad för månad $idx (senaste steg där step.idx <= idx)
+                    $activePct = 0;
+                    foreach ($effSchedule as $st) {
+                        if ($st['idx'] <= $idx) {
+                            $activePct = (int) $st['payout_pct'];
+                        } else {
+                            break;
+                        }
+                    }
+
+                    $contribThisMonth = ($hasContrib && $contribEndIdx !== null && $idx <= $contribEndIdx) ? $contribAmt : '0.00';
+                    if (bccomp($contribThisMonth, '0.00', 2) > 0) {
+                        $projectedContribTotal = bcadd($projectedContribTotal, $contribThisMonth, 2);
+                        if ($hasStartedPayout || $activePct > 0) {
+                            $hadContribSinceRecalc = true;
+                        }
+                    }
+
+                    $capBefore = bcadd($remCap, $contribThisMonth, self::WORK_SCALE);
+                    if ($hasGrowth && bccomp($capBefore, '0', self::WORK_SCALE) > 0) {
+                        $capBefore = bcmul($capBefore, $monthlyFactor, self::WORK_SCALE);
+                    }
+
+                    $pmtRounded = '0.00';
+                    if ($activePct === 0) {
+                        // Före uttagsstart eller pausat uttag: hela kapitalet stannar kvar och förräntas
+                        $remCap = bccomp($capBefore, '0', self::WORK_SCALE) > 0 ? $capBefore : '0.000000000000';
+                        $activeMonthlyExact = '0.000000000000';
+                        $prevActivePct = 0;
+                        if (!$hasStartedPayout && $startIdx !== null && $idx === $startIdx - 1) {
+                            $projectedStartCapital = DecimalMath::round($remCap, 2);
+                        }
+                    } else {
+                        if (!$hasStartedPayout && $projectedStartCapital === null) {
+                            $projectedStartCapital = DecimalMath::round($remCap, 2);
+                        }
+                        $stepChanged = ($activePct !== $prevActivePct);
+                        $janJobbonarRecalc = ($hasStartedPayout && ($idx % 12) === 0 && $hadContribSinceRecalc);
+
+                        if ($stepChanged || $janJobbonarRecalc) {
+                            $ageYears = $birthIdx !== null
+                                ? (($idx - $birthIdx) / 12.0)
+                                : ($startIdx !== null ? (65.0 + (($idx - $startIdx) / 12.0)) : 65.0);
+                            $divStr = $this->resolveDivisorForAge($ageYears, $isIncomePension, $divOverride);
+                            $divMonths = bcmul($divStr, '12', self::WORK_SCALE);
+                            $fullMonthly = (bccomp($capBefore, '0', self::WORK_SCALE) > 0 && bccomp($divMonths, '0', self::WORK_SCALE) > 0)
+                                ? bcdiv($capBefore, $divMonths, self::WORK_SCALE)
+                                : '0.000000000000';
+                            $pctFactor = bcdiv((string) $activePct, '100', self::WORK_SCALE);
+                            $activeMonthlyExact = bcmul($fullMonthly, $pctFactor, self::WORK_SCALE);
+                            if (!$hasStartedPayout) {
+                                $estimatedInitialPayout = DecimalMath::round($activeMonthlyExact, 2);
+                                $effectiveDivisorOut = $divStr;
+                            }
+                            $hadContribSinceRecalc = false;
+                        } else {
+                            // Inom samma uttagssteg: räkna upp om avkastning > 0 % (Inkomstpension 0 % = realt jämn)
+                            if ($hasGrowth) {
+                                $activeMonthlyExact = bcmul($activeMonthlyExact, $monthlyFactor, self::WORK_SCALE);
+                            }
+                        }
+
+                        $pmtRounded = DecimalMath::round($activeMonthlyExact, 2);
+                        $afterPmt = bcsub($capBefore, $pmtRounded, self::WORK_SCALE);
+                        $remCap = bccomp($afterPmt, '0', self::WORK_SCALE) > 0 ? $afterPmt : '0.000000000000';
+                        $hasStartedPayout = true;
+                        $prevActivePct = $activePct;
+                    }
+
+                    if ($idx >= $windowStartIdx && $idx <= $windowEndIdx) {
+                        if (bccomp($pmtRounded, '0', 2) > 0) {
+                            $this->addMonthlyPayout($monthlyBuckets[$idx], $cat, $isTaxFree, $pmtRounded);
+                        }
+                        if (($idx % 12) === 11) {
+                            $yrKey = intdiv($idx, 12);
+                            if (isset($yearlyRemainingCap[$yrKey])) {
+                                $yearlyRemainingCap[$yrKey] = bcadd($yearlyRemainingCap[$yrKey], DecimalMath::round($remCap, 2), 2);
+                            }
+                        }
+                        if ($idx === $windowEndIdx) {
+                            $projectedEndCapital = DecimalMath::round($remCap, 2);
+                        }
+                    }
+                }
+
+                if ($projectedStartCapital === null && $startIdx !== null) {
+                    $projectedStartCapital = DecimalMath::round($remCap, 2);
+                }
+                if ($projectedEndCapital === null) {
+                    $projectedEndCapital = DecimalMath::round($remCap, 2);
                 }
             } else {
                 // Kapitalbaserat konto (sparfas + uttagsfas)
@@ -1049,8 +1272,9 @@ final class PensionPayoutProjectionService
                 'projected_start_capital_sek'      => $projectedStartCapital,
                 'projected_end_capital_sek'        => $projectedEndCapital,
                 'estimated_monthly_payout_sek'     => $estimatedInitialPayout,
-                'effective_divisor'                => $p['effective_divisor'],
+                'effective_divisor'                => $effectiveDivisorOut,
                 'payout_end_month'                 => $p['payout_end_month'],
+                'payout_schedule'                  => $p['payout_schedule'],
             ];
 
             if ($startIdx === null) {
@@ -1158,6 +1382,143 @@ final class PensionPayoutProjectionService
             'accounts'                          => $accountsPlanOut,
             'unplanned_accounts'                => $unplanned,
         ];
+    }
+
+    /**
+     * Avkodar och normaliserar payout_schedule_json / array säkert utan att kasta fel.
+     *
+     * @return list<array{start_month: string, payout_pct: int}>
+     */
+    public static function decodePayoutSchedule(mixed $raw): array
+    {
+        if ($raw === null || $raw === '' || $raw === []) {
+            return [];
+        }
+        $decoded = is_string($raw) ? json_decode($raw, true) : $raw;
+        if (!is_array($decoded)) {
+            return [];
+        }
+        $byMonth = [];
+        foreach ($decoded as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $month = trim((string) ($item['start_month'] ?? ''));
+            if (preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month) !== 1) {
+                continue;
+            }
+            $pctRaw = (string) ($item['payout_pct'] ?? '');
+            if (preg_match('/^(0|25|50|75|100)$/', $pctRaw) !== 1) {
+                continue;
+            }
+            $byMonth[$month] = [
+                'start_month' => $month,
+                'payout_pct'  => (int) $pctRaw,
+            ];
+        }
+        ksort($byMonth);
+        return array_values($byMonth);
+    }
+
+    /**
+     * Validerar och sorterar payout_schedule strikt (endast PUBLIC, 0/25/50/75/100 %, inga dubbletter).
+     *
+     * @return list<array{start_month: string, payout_pct: int}>
+     */
+    private function validateAndNormalizePayoutSchedule(mixed $raw, string $category): array
+    {
+        if ($raw === null || $raw === '') {
+            return [];
+        }
+        $items = is_string($raw) ? json_decode($raw, true) : $raw;
+        if (!is_array($items)) {
+            throw new InvalidArgumentException('Ogiltigt format för uttagsschema (payout_schedule).');
+        }
+        if ($items === []) {
+            return [];
+        }
+        if ($category !== 'PUBLIC') {
+            throw new InvalidArgumentException('Flerstegs-, del- och pausbart uttagsschema kan endast användas för Allmän pension (PUBLIC).');
+        }
+
+        $seen = [];
+        $out = [];
+        foreach ($items as $idx => $item) {
+            if (!is_array($item)) {
+                throw new InvalidArgumentException('Ogiltigt steg i uttagsschemat på rad ' . ($idx + 1) . '.');
+            }
+            $month = trim((string) ($item['start_month'] ?? ''));
+            if (preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $month) !== 1) {
+                throw new InvalidArgumentException('Varje steg i uttagsschemat måste ha en giltig månad i formatet YYYY-MM.');
+            }
+            $pctRaw = $item['payout_pct'] ?? null;
+            $pctStr = is_int($pctRaw) || is_string($pctRaw) || is_float($pctRaw) ? trim((string) $pctRaw) : '';
+            if (preg_match('/^(0|25|50|75|100)$/', $pctStr) !== 1) {
+                throw new InvalidArgumentException("Ogiltig uttagsgrad ({$pctStr} %) i uttagsschemat. Tillåtna värden är 0, 25, 50, 75 eller 100 %.");
+            }
+            if (isset($seen[$month])) {
+                throw new InvalidArgumentException("Dubblett i uttagsschemat: månaden {$month} får bara förekomma en gång.");
+            }
+            $seen[$month] = true;
+            $out[] = [
+                'start_month' => $month,
+                'payout_pct'  => (int) $pctStr,
+            ];
+        }
+
+        usort($out, static fn (array $a, array $b): int => strcmp($a['start_month'], $b['start_month']));
+        return $out;
+    }
+
+    /**
+     * Åldersjusterat delningstal för Allmän pension (100 % bcmath, linjär interpolering per månad, golv 4,00).
+     *   - Inkomstpension: Pensionsmyndighetens delningstal inkl. 1,60 % förskottsränta (~17,80 vid 65 år)
+     *   - Premiepension: rent livslängdsdelningstal utan förskottsränta (~22,00 vid 65 år)
+     */
+    public function resolveDivisorForAge(float $ageYears, bool $isIncomePension, ?string $customDivisor = null): string
+    {
+        if ($customDivisor !== null && trim($customDivisor) !== '') {
+            $norm = DecimalMath::normalize($customDivisor, 2);
+            if (DecimalMath::compare($norm, '0.00', 2) > 0) {
+                return $norm;
+            }
+        }
+
+        $anchors = $isIncomePension
+            ? self::INCOME_PENSION_DIVISOR_ANCHORS
+            : self::PREMIUM_PENSION_DIVISOR_ANCHORS;
+        $ages = array_keys($anchors);
+        $minAge = $ages[0];
+        $maxAge = $ages[count($ages) - 1];
+
+        $ageStr = number_format($ageYears, 6, '.', '');
+        if ($ageYears <= $minAge) {
+            return $anchors[$minAge];
+        }
+        if ($ageYears >= $maxAge) {
+            return $anchors[$maxAge];
+        }
+
+        $prevAge = $minAge;
+        foreach ($ages as $a) {
+            if ($a < $ageYears) {
+                $prevAge = $a;
+                continue;
+            }
+            if ($a === (int) $ageYears && bccomp($ageStr, (string) $a, 6) === 0) {
+                return $anchors[$a];
+            }
+            $span = (string) ($a - $prevAge);
+            $offset = bcsub($ageStr, (string) $prevAge, self::WORK_SCALE);
+            $ratio = bcdiv($offset, $span, self::WORK_SCALE);
+            $dPrev = $anchors[$prevAge];
+            $dCurr = $anchors[$a];
+            $val = bcadd($dPrev, bcmul(bcsub($dCurr, $dPrev, self::WORK_SCALE), $ratio, self::WORK_SCALE), self::WORK_SCALE);
+            $rounded = DecimalMath::round($val, 2);
+            return DecimalMath::compare($rounded, '4.00', 2) < 0 ? '4.00' : $rounded;
+        }
+
+        return '4.00';
     }
 
     /**

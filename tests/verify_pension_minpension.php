@@ -283,6 +283,7 @@ CREATE TABLE pension_account_plans (
     contribution_salary_pct TEXT NULL,
     contribution_end_month TEXT NULL,
     target_monthly_pension_sek TEXT NULL,
+    payout_schedule_json TEXT NULL,
     updated_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE pension_user_profiles (
@@ -1175,8 +1176,8 @@ $s8Svc->saveAccountPlan($s8CtxOwner, 1, [
 $p8Age65 = $s8Svc->getProjection(1, 1, 2027, 2031, null, '2026-01');
 $inc65 = array_column($p8Age65['accounts_plan'], null, 'account_id')[1];
 $assert(
-    $inc65['effective_divisor'] === '17.72',
-    'Inkomstpension vid exakt 65 års ålder ger delningstal 17,72 (got=' . $inc65['effective_divisor'] . ')'
+    $inc65['effective_divisor'] === '17.80',
+    'Inkomstpension vid exakt 65 års ålder ger delningstal 17,80 (got=' . $inc65['effective_divisor'] . ')'
 );
 
 // 8b. ITPK (SALARY_PCT 2 %) & ITP1 stoppar automatiskt vid 65 år (2027-01 = 13 månader inkl. 2026-01..2027-01)
@@ -1258,6 +1259,241 @@ $assertThrowsCode(static function () use ($s8Svc, $s8CtxViewer): void {
         'payout_duration_type' => 'LIFETIME', 'is_tax_free_payout' => 0,
     ]);
 }, 403, 'READ_ONLY-fullmakt får 403 vid försök att ändra uttagsplan');
+
+echo "\n=== 9. Flerstegs-, del- och pausbart uttag (0/25/50/75/100 %) för Allmän pension (v2.22.0) ===\n";
+$s9Pdo = new PDO('sqlite::memory:', null, null, [
+    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+]);
+$s9Pdo->exec("
+    CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, display_name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE family_memberships (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'FAMILY_MEMBER', is_active INTEGER NOT NULL DEFAULT 1, UNIQUE(family_id, user_id));
+    CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_category TEXT NOT NULL,
+        owner_user_id INTEGER NULL, institution TEXT NOT NULL, display_name TEXT NOT NULL,
+        account_number_masked TEXT NULL, opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
+        opening_balance_date TEXT NULL, include_in_net_worth INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE account_access_grants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL, access_level TEXT NOT NULL DEFAULT 'READ_ONLY',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, account_id, granted_to_user_id)
+    );
+    CREATE TABLE account_balance_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        snapshot_date TEXT NOT NULL, balance_sek TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'MANUAL', import_batch_id INTEGER NULL, note TEXT NULL
+    );
+    CREATE TABLE pension_account_plans (
+        account_id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL, pension_category TEXT NOT NULL DEFAULT 'OCCUPATIONAL',
+        pension_subtype TEXT NOT NULL DEFAULT 'FUND', expected_annual_return_pct TEXT NOT NULL DEFAULT '0.00',
+        payout_start_month TEXT NULL, payout_duration_type TEXT NOT NULL DEFAULT 'LIFETIME',
+        payout_duration_years INTEGER NULL, divisor_override TEXT NULL, fixed_monthly_payout_sek TEXT NULL,
+        is_tax_free_payout INTEGER NOT NULL DEFAULT 0, contribution_mode TEXT NOT NULL DEFAULT 'NONE',
+        contribution_monthly_sek TEXT NULL, contribution_salary_pct TEXT NULL,
+        contribution_end_month TEXT NULL, target_monthly_pension_sek TEXT NULL,
+        payout_schedule_json TEXT NULL, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE pension_user_profiles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+        birth_month TEXT NULL, monthly_gross_salary_sek TEXT NULL, work_end_month TEXT NULL,
+        ibb_sek TEXT NOT NULL DEFAULT '86600.00', estimated_tax_rate_pct TEXT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, user_id)
+    );
+    CREATE TABLE import_batches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NULL,
+        import_profile_id INTEGER NULL, source_type TEXT NOT NULL, original_filename TEXT NOT NULL,
+        file_hash_sha256 TEXT NULL, status TEXT NOT NULL DEFAULT 'STAGING',
+        total_rows INTEGER NOT NULL DEFAULT 0, inserted_new INTEGER NOT NULL DEFAULT 0,
+        skipped_duplicates INTEGER NOT NULL DEFAULT 0, skipped_ignored_accounts INTEGER NOT NULL DEFAULT 0,
+        quarantined_rows INTEGER NOT NULL DEFAULT 0, summary_json TEXT NULL,
+        uploaded_by_user_id INTEGER NOT NULL, committed_at TEXT NULL, rolled_back_at TEXT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE investment_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, is_quarantined INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE position_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, family_asset_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, quantity TEXT NOT NULL DEFAULT '0.000000', avg_cost_sek TEXT NOT NULL DEFAULT '0.000000', market_price_native TEXT NOT NULL DEFAULT '0.000000', fx_rate TEXT NOT NULL DEFAULT '1.000000', market_value_sek TEXT NOT NULL DEFAULT '0.00', unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00', import_batch_id INTEGER NULL);
+    CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+");
+$s9Pdo->exec("INSERT INTO families (id, name) VALUES (1, 'Familj S9')");
+$s9Pdo->exec("INSERT INTO users (id, email, display_name) VALUES (1, 's9@test.local', 'Ägare S9')");
+$s9Pdo->exec("INSERT INTO family_memberships (family_id, user_id, role, is_active) VALUES (1, 1, 'FAMILY_ADMIN', 1)");
+$s9Ctx = new TenantContext(1, 's9@test.local', 'Ägare S9', false, 1, 'Familj S9', 'FAMILY_ADMIN', 120, 'csrf-s9');
+$s9Svc = new PensionPayoutProjectionService($s9Pdo);
+$s9Svc->saveUserProfile($s9Ctx, [
+    'birth_month'              => '1965-01', // 62 år i 2027-01, 64 år i 2029-01, 65 år i 2030-01
+    'monthly_gross_salary_sek' => '65000.00',
+    'work_end_month'           => '2028-12', // jobbonär under 2027–2028 trots uttag!
+    'ibb_sek'                  => '86600.00',
+]);
+
+$s9Pdo->exec("INSERT INTO accounts (id, family_id, account_category, owner_user_id, institution, display_name, opening_balance_sek, opening_balance_date) VALUES
+    (1, 1, 'PENSION', 1, 'Pensionsmyndigheten', 'Inkomstpension Direkt 100%', '2000000.00', '2027-01-01'),
+    (2, 1, 'PENSION', 1, 'Pensionsmyndigheten', 'Inkomstpension Trappa 25-100%', '2000000.00', '2027-01-01'),
+    (3, 1, 'PENSION', 1, 'Pensionsmyndigheten', 'Premiepension Paus 50-0-100%', '1000000.00', '2027-01-01')");
+
+// 9a. Deluttag -> höjning (25 % i 2 år -> 100 %) utan inbetalningar jämfört med direkt 100 %
+$s9Svc->saveAccountPlan($s9Ctx, 1, [
+    'pension_category' => 'PUBLIC', 'pension_subtype' => 'INCOME_PENSION',
+    'expected_annual_return_pct' => '0.00', 'payout_start_month' => '2027-01',
+    'payout_duration_type' => 'LIFETIME', 'contribution_mode' => 'NONE',
+]);
+$s9Svc->saveAccountPlan($s9Ctx, 2, [
+    'pension_category' => 'PUBLIC', 'pension_subtype' => 'INCOME_PENSION',
+    'expected_annual_return_pct' => '0.00', 'payout_duration_type' => 'LIFETIME',
+    'contribution_mode' => 'NONE',
+    'payout_schedule' => [
+        ['start_month' => '2029-01', 'payout_pct' => 100], // avsiktligt osorterat!
+        ['start_month' => '2027-01', 'payout_pct' => 25],
+    ],
+]);
+$p9Direct = $s9Svc->getProjection(1, 1, 2027, 2030, null, '2027-01');
+// Hämta separat per konto via temporär borttagning för exakt jämförelse
+$s9Pdo->exec('DELETE FROM pension_account_plans WHERE account_id = 2');
+$s9Pdo->exec('UPDATE accounts SET is_active = 0 WHERE id IN (2, 3)');
+$p9One = $s9Svc->getProjection(1, 1, 2027, 2030, null, '2027-01');
+$m9One = array_column($p9One['monthly_series'], 'public_sek', 'ym');
+$y9One = array_column($p9One['yearly_summary'], null, 'year');
+
+$s9Pdo->exec('UPDATE accounts SET is_active = 1 WHERE id = 2');
+$s9Pdo->exec('UPDATE accounts SET is_active = 0 WHERE id = 1');
+$s9Svc->saveAccountPlan($s9Ctx, 2, [
+    'pension_category' => 'PUBLIC', 'pension_subtype' => 'INCOME_PENSION',
+    'expected_annual_return_pct' => '0.00', 'payout_duration_type' => 'LIFETIME',
+    'contribution_mode' => 'NONE',
+    'payout_schedule' => [
+        ['start_month' => '2029-01', 'payout_pct' => 100],
+        ['start_month' => '2027-01', 'payout_pct' => 25],
+    ],
+]);
+$p9Step = $s9Svc->getProjection(1, 1, 2027, 2030, null, '2027-01');
+$m9Step = array_column($p9Step['monthly_series'], 'public_sek', 'ym');
+$y9Step = array_column($p9Step['yearly_summary'], null, 'year');
+$acc9Step = $p9Step['accounts_plan'][0];
+
+$assert(
+    $acc9Step['payout_start_month'] === '2027-01'
+        && $acc9Step['payout_schedule'][0]['start_month'] === '2027-01'
+        && $acc9Step['payout_schedule'][1]['start_month'] === '2029-01',
+    'Flerstegsschema sorteras kronologiskt och synkar payout_start_month till första aktiva steget'
+);
+$ratio25 = (float) $m9Step['2027-01'] / max(1.0, (float) $m9One['2027-01']);
+$assert(
+    abs($ratio25 - 0.25) < 0.001
+        && DecimalMath::compare($y9Step[2028]['remaining_capital_year_end_sek'], $y9One[2028]['remaining_capital_year_end_sek'], 2) > 0
+        && DecimalMath::compare($m9Step['2029-01'], $m9One['2029-01'], 2) > 0,
+    sprintf('Deluttag 25%% -> 100%%: år1 ratio=%.4f (~0.25), mer kapital kvar efter 2 år, högre 100%%-uttag 2029-01 (%s > %s)', $ratio25, $m9Step['2029-01'], $m9One['2029-01'])
+);
+
+// 9b. Paus (50 % -> 0 % -> 100 %) på Premiepension med 6 % avkastning
+$s9Pdo->exec('UPDATE accounts SET is_active = 0 WHERE id IN (1, 2)');
+$s9Pdo->exec('UPDATE accounts SET is_active = 1 WHERE id = 3');
+$s9Svc->saveAccountPlan($s9Ctx, 3, [
+    'pension_category' => 'PUBLIC', 'pension_subtype' => 'PREMIUM_PENSION',
+    'expected_annual_return_pct' => '6.00', 'payout_duration_type' => 'LIFETIME',
+    'contribution_mode' => 'NONE',
+    'payout_schedule' => [
+        ['start_month' => '2027-01', 'payout_pct' => 50],
+        ['start_month' => '2028-01', 'payout_pct' => 0],
+        ['start_month' => '2029-01', 'payout_pct' => 100],
+    ],
+]);
+$p9Pause = $s9Svc->getProjection(1, 1, 2027, 2030, null, '2027-01');
+$m9Pause = array_column($p9Pause['monthly_series'], 'public_sek', 'ym');
+$y9Pause = array_column($p9Pause['yearly_summary'], null, 'year');
+$assert(
+    DecimalMath::compare($m9Pause['2027-06'], '0.00', 2) > 0
+        && $m9Pause['2028-01'] === '0.00'
+        && $m9Pause['2028-12'] === '0.00'
+        && DecimalMath::compare($y9Pause[2028]['remaining_capital_year_end_sek'], $y9Pause[2027]['remaining_capital_year_end_sek'], 2) > 0
+        && DecimalMath::compare($m9Pause['2029-01'], $m9Pause['2027-06'], 2) > 0,
+    sprintf('Paus 50%% -> 0%% -> 100%%: 0 kr under 2028, kapitalet växer (%s -> %s), återstart 2029-01=%s kr/mån', $y9Pause[2027]['remaining_capital_year_end_sek'], $y9Pause[2028]['remaining_capital_year_end_sek'], $m9Pause['2029-01'])
+);
+
+// 9c. Jobbonärs-intjänande: PUBLIC_INCOME fortsätter efter 25 %-uttag och höjer pensionen i januari
+$s9Pdo->exec('UPDATE accounts SET is_active = 0 WHERE id IN (1, 3)');
+$s9Pdo->exec('UPDATE accounts SET is_active = 1 WHERE id = 2');
+$s9Svc->saveAccountPlan($s9Ctx, 2, [
+    'pension_category' => 'PUBLIC', 'pension_subtype' => 'INCOME_PENSION',
+    'expected_annual_return_pct' => '0.00', 'payout_duration_type' => 'LIFETIME',
+    'contribution_mode' => 'PUBLIC_INCOME',
+    'payout_schedule' => [
+        ['start_month' => '2027-01', 'payout_pct' => 25],
+    ],
+]);
+$p9Jobb = $s9Svc->getProjection(1, 1, 2027, 2029, null, '2027-01');
+$m9Jobb = array_column($p9Jobb['monthly_series'], 'public_sek', 'ym');
+$acc9Jobb = $p9Jobb['accounts_plan'][0];
+$assert(
+    $acc9Jobb['effective_contribution_end_month'] === '2028-12'
+        && DecimalMath::compare($acc9Jobb['projected_contributions_total_sek'], '200000.00', 2) > 0
+        && DecimalMath::compare($m9Jobb['2028-01'], $m9Jobb['2027-12'], 2) > 0
+        && DecimalMath::compare($m9Jobb['2029-01'], $m9Jobb['2028-12'], 2) > 0,
+    sprintf('Jobbonär 25%% + PUBLIC_INCOME t.o.m. 2028-12: inbet=%s kr, omräkning höjer 2027-12 (%s) -> 2028-01 (%s) -> 2029-01 (%s)', $acc9Jobb['projected_contributions_total_sek'], $m9Jobb['2027-12'], $m9Jobb['2028-01'], $m9Jobb['2029-01'])
+);
+
+// 9d. Validering av payout_schedule (ogiltig %, dubblettmånad, icke-PUBLIC)
+$badPctThrown = false;
+try {
+    $s9Svc->saveAccountPlan($s9Ctx, 2, [
+        'pension_category' => 'PUBLIC', 'pension_subtype' => 'INCOME_PENSION',
+        'expected_annual_return_pct' => '0.00', 'payout_duration_type' => 'LIFETIME',
+        'payout_schedule' => [['start_month' => '2027-01', 'payout_pct' => 33]],
+    ]);
+} catch (\InvalidArgumentException) {
+    $badPctThrown = true;
+}
+$dupMonthThrown = false;
+try {
+    $s9Svc->saveAccountPlan($s9Ctx, 2, [
+        'pension_category' => 'PUBLIC', 'pension_subtype' => 'INCOME_PENSION',
+        'expected_annual_return_pct' => '0.00', 'payout_duration_type' => 'LIFETIME',
+        'payout_schedule' => [
+            ['start_month' => '2027-01', 'payout_pct' => 25],
+            ['start_month' => '2027-01', 'payout_pct' => 100],
+        ],
+    ]);
+} catch (\InvalidArgumentException) {
+    $dupMonthThrown = true;
+}
+$nonPublicThrown = false;
+try {
+    $s9Svc->saveAccountPlan($s9Ctx, 2, [
+        'pension_category' => 'OCCUPATIONAL', 'pension_subtype' => 'FUND',
+        'expected_annual_return_pct' => '2.00', 'payout_duration_type' => 'LIFETIME',
+        'payout_schedule' => [['start_month' => '2027-01', 'payout_pct' => 25]],
+    ]);
+} catch (\InvalidArgumentException) {
+    $nonPublicThrown = true;
+}
+$planApiSrc = (string) file_get_contents(dirname(__DIR__) . '/public/api/pension/plan.php');
+$accPlanApiSrc = (string) file_get_contents(dirname(__DIR__) . '/public/api/pension/account-plan.php');
+$assert(
+    $badPctThrown && $dupMonthThrown && $nonPublicThrown
+        && str_contains($planApiSrc, 'account-plan.php')
+        && str_contains($accPlanApiSrc, '422'),
+    'Validering: 33 %, dubblettmånad och icke-PUBLIC avvisas med InvalidArgumentException (422 i plan.php)'
+);
+
+// 9e. Importskydd: PENSION_SNAPSHOT-återimport skriver ALDRIG över payout_schedule_json
+$s9Disp = new \MinEkonomi\Services\Import\CanonicalImportDispatcher($s9Pdo);
+$s9Disp->dispatchMinPensionSnapshot($s9Ctx, [[
+    'target_account_id'           => 2,
+    'institution'                 => 'Pensionsmyndigheten',
+    'product_name'                => 'Inkomstpension',
+    'pension_category'            => 'PUBLIC',
+    'pension_subtype'             => 'INCOME_PENSION',
+    'capital_sek'                 => '2100000.00',
+    'value_date'                  => '2027-01-02',
+    'agreed_payout_start_month'   => '2035-01',
+    'agreed_payout_duration_type' => 'LIFETIME',
+    'funds'                       => [],
+]], ['filename' => 'pub_reimport.pdf', 'source_name' => 'minPension']);
+$schedAfter = $s9Pdo->query('SELECT payout_schedule_json FROM pension_account_plans WHERE account_id = 2')->fetchColumn();
+$decodedAfter = PensionPayoutProjectionService::decodePayoutSchedule($schedAfter);
+$assert(
+    count($decodedAfter) === 1 && $decodedAfter[0]['start_month'] === '2027-01' && $decodedAfter[0]['payout_pct'] === 25,
+    'PENSION_SNAPSHOT-återimport bevarade payout_schedule_json oförändrat'
+);
 
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";

@@ -170,6 +170,7 @@ final class PensionOverviewService
                 'contribution_salary_pct'    => is_array($plan) && isset($plan['contribution_salary_pct']) && $plan['contribution_salary_pct'] !== null ? DecimalMath::normalize((string) $plan['contribution_salary_pct'], 3) : null,
                 'contribution_end_month'     => is_array($plan) && isset($plan['contribution_end_month']) && $plan['contribution_end_month'] !== null && $plan['contribution_end_month'] !== '' ? (string) $plan['contribution_end_month'] : null,
                 'target_monthly_pension_sek' => is_array($plan) && isset($plan['target_monthly_pension_sek']) && $plan['target_monthly_pension_sek'] !== null ? DecimalMath::normalize((string) $plan['target_monthly_pension_sek'], 2) : null,
+                'payout_schedule'            => is_array($plan) ? PensionPayoutProjectionService::decodePayoutSchedule($plan['payout_schedule_json'] ?? null) : [],
             ];
         }
 
@@ -352,6 +353,7 @@ final class PensionOverviewService
                 'contribution_salary_pct'    => is_array($plan) && isset($plan['contribution_salary_pct']) && $plan['contribution_salary_pct'] !== null ? DecimalMath::normalize((string) $plan['contribution_salary_pct'], 3) : null,
                 'contribution_end_month'     => is_array($plan) && isset($plan['contribution_end_month']) && $plan['contribution_end_month'] !== null && $plan['contribution_end_month'] !== '' ? (string) $plan['contribution_end_month'] : null,
                 'target_monthly_pension_sek' => is_array($plan) && isset($plan['target_monthly_pension_sek']) && $plan['target_monthly_pension_sek'] !== null ? DecimalMath::normalize((string) $plan['target_monthly_pension_sek'], 2) : null,
+                'payout_schedule'            => is_array($plan) ? PensionPayoutProjectionService::decodePayoutSchedule($plan['payout_schedule_json'] ?? null) : [],
             ];
 
             if (DecimalMath::compare($totalVal, '0', 2) > 0) {
@@ -647,9 +649,13 @@ final class PensionOverviewService
         $plansByAccId = [];
         try {
             $hasExtendedCols = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'is_tax_free_payout');
+            $hasScheduleCol = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'payout_schedule_json');
             $extraSelect = $hasExtendedCols
                 ? ', is_tax_free_payout, contribution_mode, contribution_monthly_sek, contribution_salary_pct, contribution_end_month, target_monthly_pension_sek'
                 : '';
+            if ($hasScheduleCol) {
+                $extraSelect .= ', payout_schedule_json';
+            }
             $ph = implode(',', array_fill(0, count($accountIds), '?'));
             $stmt = $this->pdo->prepare(
                 "SELECT account_id, pension_category, pension_subtype, expected_annual_return_pct,

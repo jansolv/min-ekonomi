@@ -213,6 +213,7 @@ CREATE TABLE IF NOT EXISTS `pension_account_plans` (
     `contribution_salary_pct` DECIMAL(6,3) NULL COMMENT 'Procentsats av bruttolön vid SALARY_PCT (t.ex. 2.000 för ITPK)',
     `contribution_end_month` CHAR(7) NULL COMMENT 'Valfri egen stoppmånad YYYY-MM för framtida inbetalningar',
     `target_monthly_pension_sek` DECIMAL(16,2) NULL COMMENT 'Förväntad månadspension vid fullt arbete till 65 för DEFINED_BENEFIT_TARGET',
+    `payout_schedule_json` TEXT NULL COMMENT 'JSON-array av {start_month: YYYY-MM, payout_pct: 0|25|50|75|100} för PUBLIC',
     `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     PRIMARY KEY (`account_id`),
     KEY `idx_pension_plans_family_category` (`family_id`, `pension_category`),

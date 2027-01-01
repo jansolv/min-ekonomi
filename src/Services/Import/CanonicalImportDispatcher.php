@@ -1663,7 +1663,7 @@ final class CanonicalImportDispatcher
 
                 // Förifyll pension_account_plans ENDAST om rad saknas — skriv ALDRIG över användarens manuella planinställningar:
                 // is_tax_free_payout, contribution_mode, contribution_monthly_sek, contribution_salary_pct,
-                // contribution_end_month, target_monthly_pension_sek, expected_annual_return_pct,
+                // contribution_end_month, target_monthly_pension_sek, payout_schedule_json, expected_annual_return_pct,
                 // payout_start_month, payout_duration_type, payout_duration_years, divisor_override, fixed_monthly_payout_sek.
                 if ($chkPlan !== null && $insertPlan !== null) {
                     $chkPlan->execute([':aid' => $aid]);

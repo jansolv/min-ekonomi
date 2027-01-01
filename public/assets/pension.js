@@ -186,6 +186,51 @@ window.MinEkonomiPension = (() => {
     return m;
   }
 
+  function renderPayoutStartCell(pl) {
+    const sched = Array.isArray(pl.payout_schedule) ? pl.payout_schedule : [];
+    if (sched.length === 0) {
+      return pl.payout_start_month ? esc(pl.payout_start_month) : '<span class="text-amber-700 font-medium">Ej satt</span>';
+    }
+    const fmtStep = (s) => `${s.start_month}: ${Number(s.payout_pct) === 0 ? '0 % (paus)' : `${s.payout_pct} %`}`;
+    const fullTitle = sched.map(fmtStep).join(' → ');
+    if (sched.length <= 2) {
+      return `<div class="space-y-0.5 text-[11px] tabular-nums" title="${esc(fullTitle)}">${sched.map((s) => `
+        <div class="${Number(s.payout_pct) === 0 ? 'text-amber-700 font-medium' : 'text-slate-800'}">${esc(fmtStep(s))}</div>
+      `).join('')}</div>`;
+    }
+    const first = sched[0];
+    return `
+      <div class="space-y-0.5 tabular-nums cursor-help" title="${esc(fullTitle)}">
+        <div class="text-[11px] text-slate-800">${esc(fmtStep(first))}</div>
+        <span class="inline-flex items-center rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10px] font-semibold text-blue-800">
+          ${sched.length} uttagssteg
+        </span>
+      </div>
+    `;
+  }
+
+  function renderScheduleRowHtml(row, idx) {
+    const pct = Number(row?.payout_pct ?? 25);
+    const month = String(row?.start_month || '');
+    return `
+      <div class="flex items-center gap-2" data-sched-row="${idx}">
+        <input type="month" data-sched-month value="${esc(month)}" required
+          class="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs tabular-nums text-slate-900">
+        <select data-sched-pct class="flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900">
+          <option value="25" ${pct === 25 ? 'selected' : ''}>25 %</option>
+          <option value="50" ${pct === 50 ? 'selected' : ''}>50 %</option>
+          <option value="75" ${pct === 75 ? 'selected' : ''}>75 %</option>
+          <option value="100" ${pct === 100 ? 'selected' : ''}>100 %</option>
+          <option value="0" ${pct === 0 ? 'selected' : ''}>0 % — Pausa uttag</option>
+        </select>
+        <button type="button" data-sched-remove="${idx}" title="Ta bort steg"
+          class="rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700">
+          ✕
+        </button>
+      </div>
+    `;
+  }
+
   function priceSourceLabel(src) {
     const s = String(src || '').toUpperCase();
     if (s === 'MINPENSION_SNAPSHOT') return 'minPension';
@@ -1327,7 +1372,7 @@ window.MinEkonomiPension = (() => {
                     <td class="px-3 py-2.5 text-[11px]">${formatContributionSummary(pl)}</td>
                     <td class="px-3 py-2.5 text-right tabular-nums font-medium text-slate-800">${hasStartCap ? formatKr(startCap, 0) : '—'}</td>
                     <td class="px-3 py-2.5 text-right tabular-nums text-slate-700">${formatPlainPct(pl.expected_annual_return_pct, 2)}</td>
-                    <td class="px-3 py-2.5 tabular-nums text-slate-800">${pl.payout_start_month ? esc(pl.payout_start_month) : '<span class="text-amber-700 font-medium">Ej satt</span>'}</td>
+                    <td class="px-3 py-2.5 tabular-nums text-slate-800">${renderPayoutStartCell(pl)}</td>
                     <td class="px-3 py-2.5 text-slate-700">${esc(formatDurationLabel(pl))}${pl.payout_end_month ? `<div class="text-[10px] text-slate-400 tabular-nums">t.o.m. ${esc(pl.payout_end_month)}</div>` : ''}</td>
                     <td class="px-3 py-2.5 text-right tabular-nums text-slate-600">${pl.effective_divisor ? esc(String(pl.effective_divisor).replace('.', ',')) : '—'}</td>
                     <td class="px-3 py-2.5 text-right font-semibold tabular-nums text-teal-800">
@@ -1557,7 +1602,7 @@ window.MinEkonomiPension = (() => {
             <div class="grid grid-cols-2 gap-3">
               <div>
                 <label class="block font-medium text-slate-600">Kategori</label>
-                <select name="pension_category" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
+                <select name="pension_category" id="plan-category-select" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
                   <option value="PUBLIC" ${d.pension_category === 'PUBLIC' ? 'selected' : ''}>Allmän pension</option>
                   <option value="OCCUPATIONAL" ${d.pension_category === 'OCCUPATIONAL' ? 'selected' : ''}>Tjänstepension</option>
                   <option value="PRIVATE" ${d.pension_category === 'PRIVATE' ? 'selected' : ''}>Privat pension</option>
@@ -1619,6 +1664,26 @@ window.MinEkonomiPension = (() => {
                   placeholder="t.ex. Alecta ITP2"
                   class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm tabular-nums">
               </div>
+            </div>
+
+            <!-- Flerstegs-, del- och pausbart uttagsschema (endast Allmän pension / PUBLIC) -->
+            <div id="plan-schedule-section" class="${d.pension_category === 'PUBLIC' ? '' : 'hidden'} rounded-lg border border-blue-200 bg-blue-50/50 p-3 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-semibold text-blue-950">Uttagsschema (deluttag, ändringar &amp; paus)</span>
+                <button type="button" id="plan-schedule-add-btn"
+                  class="rounded-md border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-800 hover:bg-blue-100">
+                  + Lägg till ändring
+                </button>
+              </div>
+              <div id="plan-schedule-rows" class="space-y-2">
+                ${(Array.isArray(d.payout_schedule) && d.payout_schedule.length > 0)
+                  ? d.payout_schedule.map((row, idx) => renderScheduleRowHtml(row, idx)).join('')
+                  : '<p id="plan-schedule-empty" class="text-[11px] text-blue-900/70">Inget flerstegsschema angivet — vanliga <em>Uttagsstart (YYYY-MM)</em> med 100 % används.</p>'
+                }
+              </div>
+              <p class="text-[10.5px] leading-relaxed text-blue-900/80">
+                Du kan ändra uttaget (25, 50, 75, 100 %) eller pausa (0 %) hur många gånger du vill — separat för Inkomstpension och Premiepension. Höjning gäller fr.o.m. ansökningsmånaden; sänkning/paus fr.o.m. månaden efter.
+              </p>
             </div>
 
             <!-- Skattefrihet -->
@@ -1901,6 +1966,9 @@ window.MinEkonomiPension = (() => {
         contribution_end_month: src.contribution_end_month || '',
         auto_contribution_end_month: src.auto_contribution_end_month || '',
         target_monthly_pension_sek: src.target_monthly_pension_sek ?? '',
+        payout_schedule: Array.isArray(src.payout_schedule)
+          ? src.payout_schedule.map((s) => ({ start_month: String(s.start_month || ''), payout_pct: Number(s.payout_pct ?? 100) }))
+          : [],
       },
       saving: false,
     };
@@ -2257,6 +2325,65 @@ window.MinEkonomiPension = (() => {
       if (state.planModal) state.planModal.draft.contribution_select = sel;
     });
 
+    // Dynamisk visning av flerstegsschema när kategori ändras (endast PUBLIC)
+    document.getElementById('plan-category-select')?.addEventListener('change', (e) => {
+      const cat = String(e.target.value || 'OCCUPATIONAL');
+      const sec = document.getElementById('plan-schedule-section');
+      if (sec) sec.classList.toggle('hidden', cat !== 'PUBLIC');
+      if (state.planModal) state.planModal.draft.pension_category = cat;
+    });
+
+    const syncScheduleDraftFromDom = () => {
+      const rowsEl = document.getElementById('plan-schedule-rows');
+      if (!rowsEl || !state.planModal) return [];
+      const list = [];
+      rowsEl.querySelectorAll('[data-sched-row]').forEach((rowEl) => {
+        const mInp = rowEl.querySelector('[data-sched-month]');
+        const pSel = rowEl.querySelector('[data-sched-pct]');
+        list.push({
+          start_month: String(mInp?.value || '').trim(),
+          payout_pct: Number(pSel?.value ?? 100),
+        });
+      });
+      state.planModal.draft.payout_schedule = list;
+      return list;
+    };
+
+    const rebindScheduleRemoveButtons = () => {
+      const rowsEl = document.getElementById('plan-schedule-rows');
+      if (!rowsEl) return;
+      rowsEl.querySelectorAll('[data-sched-remove]').forEach((btn) => {
+        btn.onclick = () => {
+          const rowEl = btn.closest('[data-sched-row]');
+          if (rowEl) rowEl.remove();
+          const left = syncScheduleDraftFromDom();
+          if (left.length === 0) {
+            rowsEl.innerHTML = '<p id="plan-schedule-empty" class="text-[11px] text-blue-900/70">Inget flerstegsschema angivet — vanliga <em>Uttagsstart (YYYY-MM)</em> med 100 % används.</p>';
+          }
+        };
+      });
+    };
+    rebindScheduleRemoveButtons();
+
+    document.getElementById('plan-schedule-add-btn')?.addEventListener('click', () => {
+      const rowsEl = document.getElementById('plan-schedule-rows');
+      if (!rowsEl || !state.planModal) return;
+      const cur = syncScheduleDraftFromDom();
+      let defaultMonth = String(document.querySelector('#pension-plan-form [name="payout_start_month"]')?.value || '');
+      if (cur.length > 0 && cur[cur.length - 1].start_month && /^\d{4}-\d{2}$/.test(cur[cur.length - 1].start_month)) {
+        const [yStr, mStr] = cur[cur.length - 1].start_month.split('-');
+        const nextYr = Number(yStr) + 1;
+        defaultMonth = `${nextYr}-${mStr}`;
+      }
+      const nextStep = { start_month: defaultMonth, payout_pct: cur.length === 0 ? 25 : 100 };
+      const emptyNote = document.getElementById('plan-schedule-empty');
+      if (emptyNote) emptyNote.remove();
+      rowsEl.insertAdjacentHTML('beforeend', renderScheduleRowHtml(nextStep, cur.length));
+      cur.push(nextStep);
+      state.planModal.draft.payout_schedule = cur;
+      rebindScheduleRemoveButtons();
+    });
+
     document.getElementById('pension-plan-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!state.planModal) return;
@@ -2266,9 +2393,13 @@ window.MinEkonomiPension = (() => {
       const selContrib = String(fd.get('contribution_select') || 'NONE');
       const contribMode = selContrib === 'ITPK_PRESET' ? 'SALARY_PCT' : selContrib;
       const pctValRaw = String(fd.get('contribution_salary_pct') || '').trim();
+      const cat = String(fd.get('pension_category') || 'OCCUPATIONAL');
+      const payoutSchedule = cat === 'PUBLIC'
+        ? syncScheduleDraftFromDom().filter((s) => s.start_month !== '')
+        : [];
       const body = {
         account_id: state.planModal.account.id,
-        pension_category: String(fd.get('pension_category') || 'OCCUPATIONAL'),
+        pension_category: cat,
         pension_subtype: String(fd.get('pension_subtype') || 'FUND'),
         expected_annual_return_pct: (retRaw !== null && String(retRaw).trim() !== '') ? String(retRaw).trim() : '2.10',
         payout_start_month: String(fd.get('payout_start_month') || '').trim() || null,
@@ -2282,11 +2413,12 @@ window.MinEkonomiPension = (() => {
         contribution_salary_pct: contribMode === 'SALARY_PCT' ? (pctValRaw || (selContrib === 'ITPK_PRESET' ? '2.000' : null)) : null,
         contribution_end_month: contribMode !== 'NONE' ? (String(fd.get('contribution_end_month') || '').trim() || null) : null,
         target_monthly_pension_sek: contribMode === 'DEFINED_BENEFIT_TARGET' ? (String(fd.get('target_monthly_pension_sek') || '').trim() || null) : null,
+        payout_schedule: payoutSchedule,
       };
       state.planModal.saving = true;
       render({ animateCharts: false });
       try {
-        await window.MinEkonomiApp.apiFetch('/api/pension/account-plan.php', {
+        await window.MinEkonomiApp.apiFetch('/api/pension/plan.php', {
           method: 'POST',
           body,
         });
