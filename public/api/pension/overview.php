@@ -12,6 +12,7 @@ Response::requireMethod('GET');
 
 // Tillgänglig för både FAMILY_ADMIN och FAMILY_MEMBER (alltid filtrerad på sessionens user_id + fullmakter)
 $ctx = TenantGuard::requireFamilyContext(false);
+TenantGuard::releaseSessionLock();
 
 $ownerUserId = isset($_GET['owner_user_id']) && ctype_digit((string) $_GET['owner_user_id']) && (int) $_GET['owner_user_id'] > 0
     ? (int) $_GET['owner_user_id']

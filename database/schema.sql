@@ -335,6 +335,7 @@ CREATE TABLE IF NOT EXISTS `account_balance_snapshots` (
     `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (`id`),
     KEY `idx_balance_snapshots_family_acct_date` (`family_id`, `account_id`, `snapshot_date`),
+    KEY `idx_balance_snapshots_acct_date` (`account_id`, `snapshot_date`),
     CONSTRAINT `fk_balance_snapshots_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_balance_snapshots_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_balance_snapshots_batch` FOREIGN KEY (`import_batch_id`) REFERENCES `import_batches` (`id`) ON DELETE SET NULL
@@ -667,7 +668,8 @@ CREATE TABLE IF NOT EXISTS `fx_rates` (
     `fetched_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (`id`),
     UNIQUE KEY `uq_fx_rates_pair_date` (`base_currency`, `quote_currency`, `rate_date`),
-    KEY `idx_fx_rates_date` (`rate_date`)
+    KEY `idx_fx_rates_date` (`rate_date`),
+    KEY `idx_fx_rates_base_date` (`base_currency`, `rate_date`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
@@ -813,6 +815,7 @@ CREATE TABLE IF NOT EXISTS `position_snapshots` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uq_pos_snap_family_acct_asset_date` (`family_id`, `account_id`, `family_asset_id`, `snapshot_date`),
     KEY `idx_pos_snap_family_date` (`family_id`, `snapshot_date`),
+    KEY `idx_pos_snap_family_acct_date` (`family_id`, `account_id`, `snapshot_date`),
     CONSTRAINT `fk_pos_snap_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_pos_snap_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_pos_snap_asset` FOREIGN KEY (`family_asset_id`) REFERENCES `family_assets` (`id`) ON DELETE CASCADE,

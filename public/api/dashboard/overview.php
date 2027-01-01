@@ -10,6 +10,7 @@ use MinEkonomi\Services\Dashboard\DashboardAnalyticsService;
 
 Response::requireMethod('GET');
 $ctx = TenantGuard::requireFamilyContext(false);
+TenantGuard::releaseSessionLock();
 
 try {
     $service = new DashboardAnalyticsService();

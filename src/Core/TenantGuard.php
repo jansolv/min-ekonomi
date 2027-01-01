@@ -83,6 +83,17 @@ final class TenantGuard
     }
 
     /**
+     * Släpper PHP:s exklusiva fil-/sessionslås på rena läsande GET-endpoints
+     * så parallella anrop från SPA:n aldrig köar efter varandra.
+     */
+    public static function releaseSessionLock(): void
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+    }
+
+    /**
      * Defense-in-depth: verifierar att en hämtad databasrad verkligen tillhör sessionens family_id.
      *
      * @param array<string, mixed> $row

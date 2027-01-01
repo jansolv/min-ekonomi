@@ -215,6 +215,7 @@ window.MinEkonomiApp = (() => {
         method,
         headers,
         credentials: 'same-origin',
+        signal: options.signal,
         body: options.body !== undefined ? (isFormData ? options.body : JSON.stringify(options.body)) : undefined,
       });
       let payload = null;

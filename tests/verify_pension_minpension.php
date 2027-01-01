@@ -649,6 +649,172 @@ $assert(
     'allocation_by_category respekterar AccountVisibilityService för fullmaktsinnehavare (100 % OCCUPATIONAL)'
 );
 
+echo "\n=== 6. Prestanda- & frågeräknartest (15 pensionskonton, 180 dagars historik) ===\n";
+$perfPdo = new class('sqlite::memory:') extends PDO {
+    /** @var list<string> */
+    public array $queries = [];
+
+    public function __construct(string $dsn)
+    {
+        parent::__construct($dsn, null, null, [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]);
+    }
+
+    public function resetQueries(): void
+    {
+        $this->queries = [];
+    }
+
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): PDOStatement|false
+    {
+        $this->queries[] = $query;
+        return $fetchMode !== null
+            ? parent::query($query, $fetchMode, ...$fetchModeArgs)
+            : parent::query($query);
+    }
+
+    public function prepare(string $query, array $options = []): PDOStatement|false
+    {
+        $this->queries[] = $query;
+        return parent::prepare($query, $options);
+    }
+};
+
+$perfPdo->exec("
+    CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, display_name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_category TEXT NOT NULL,
+        owner_user_id INTEGER NULL, institution TEXT NOT NULL, display_name TEXT NOT NULL,
+        account_number_masked TEXT NULL, opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
+        opening_balance_date TEXT NULL, include_in_net_worth INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE account_access_grants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL, access_level TEXT NOT NULL DEFAULT 'READ_ONLY'
+    );
+    CREATE TABLE pension_account_plans (
+        account_id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL, pension_category TEXT NOT NULL DEFAULT 'OCCUPATIONAL',
+        pension_subtype TEXT NOT NULL DEFAULT 'TRADITIONAL', expected_annual_return_pct TEXT NOT NULL DEFAULT '2.10',
+        payout_start_month TEXT NULL, payout_duration_type TEXT NOT NULL DEFAULT 'LIFETIME',
+        payout_duration_years INTEGER NULL, divisor_override TEXT NULL, fixed_monthly_payout_sek TEXT NULL
+    );
+    CREATE TABLE account_balance_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        snapshot_date TEXT NOT NULL, balance_sek TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'MANUAL'
+    );
+    CREATE TABLE reconciliation_checkpoints (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        checkpoint_date TEXT NOT NULL, expected_balance_sek TEXT NOT NULL, actual_balance_sek TEXT NOT NULL,
+        difference_sek TEXT NOT NULL DEFAULT '0.00', status TEXT NOT NULL DEFAULT 'MATCHED'
+    );
+    CREATE TABLE global_assets (id INTEGER PRIMARY KEY AUTOINCREMENT, isin TEXT NULL, ticker TEXT NULL, name TEXT NOT NULL, asset_type TEXT NOT NULL DEFAULT 'FUND', currency TEXT NOT NULL DEFAULT 'SEK', is_active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE family_assets (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, global_asset_id INTEGER NULL, parent_asset_id INTEGER NULL, underlying_asset_id INTEGER NULL, exposure_direction TEXT NULL, sector_id INTEGER NULL, isin TEXT NULL, ticker TEXT NULL, name TEXT NOT NULL, asset_type TEXT NOT NULL DEFAULT 'FUND', currency TEXT NOT NULL DEFAULT 'SEK', market_mic TEXT NULL, country TEXT NULL, price_symbol TEXT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE', is_active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE position_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        family_asset_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, quantity TEXT NOT NULL DEFAULT '0.000000',
+        avg_cost_sek TEXT NOT NULL DEFAULT '0.000000', market_price_native TEXT NOT NULL DEFAULT '0.000000',
+        fx_rate TEXT NOT NULL DEFAULT '1.000000', market_value_sek TEXT NOT NULL DEFAULT '0.00', unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00'
+    );
+    CREATE TABLE daily_prices (id INTEGER PRIMARY KEY AUTOINCREMENT, global_asset_id INTEGER NOT NULL, price_date TEXT NOT NULL, close_price TEXT NOT NULL, currency TEXT NOT NULL DEFAULT 'SEK', source TEXT NOT NULL DEFAULT 'MINPENSION_SNAPSHOT', rsi_14 TEXT NULL, change_1v_pct TEXT NULL, change_1m_pct TEXT NULL);
+    CREATE TABLE fx_rates (id INTEGER PRIMARY KEY AUTOINCREMENT, base_currency TEXT NOT NULL, quote_currency TEXT NOT NULL DEFAULT 'SEK', rate_date TEXT NOT NULL, rate TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'YAHOO_FX');
+    CREATE TABLE investment_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, family_asset_id INTEGER NULL, transaction_date TEXT NOT NULL, settlement_date TEXT NULL, intra_day_seq INTEGER NOT NULL DEFAULT 1, broker_type_raw TEXT NOT NULL, canonical_behavior_code TEXT NOT NULL, quantity TEXT NOT NULL DEFAULT '0.000000', price_native TEXT NULL, amount_native TEXT NULL, amount_sek TEXT NOT NULL DEFAULT '0.00', fee_sek TEXT NOT NULL DEFAULT '0.00', tax_sek TEXT NOT NULL DEFAULT '0.00', fx_rate TEXT NOT NULL DEFAULT '1.000000', currency TEXT NOT NULL DEFAULT 'SEK', is_quarantined INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE investment_performance_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NULL, snapshot_date TEXT NOT NULL, total_market_value_sek TEXT NOT NULL DEFAULT '0.00', total_cost_basis_sek TEXT NOT NULL DEFAULT '0.00', net_deposits_sek TEXT NOT NULL DEFAULT '0.00', realized_pnl_sek TEXT NOT NULL DEFAULT '0.00', unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00', dividends_sek TEXT NOT NULL DEFAULT '0.00', fees_sek TEXT NOT NULL DEFAULT '0.00', taxes_sek TEXT NOT NULL DEFAULT '0.00', twr_index TEXT NOT NULL DEFAULT '100.000000');
+");
+
+$perfPdo->exec("INSERT INTO families (name) VALUES ('Perf Familj')");
+$perfPdo->exec("INSERT INTO users (email, display_name) VALUES ('perf@test.se', 'Perf Ägare')");
+$perfPdo->exec("INSERT INTO global_assets (isin, name, asset_type, currency) VALUES ('SE0000999001', 'Perf Fond', 'FUND', 'SEK')");
+$pGid = (int) $perfPdo->lastInsertId();
+$perfPdo->exec("INSERT INTO family_assets (family_id, global_asset_id, isin, name, asset_type, currency, status, is_active) VALUES (1, {$pGid}, 'SE0000999001', 'Perf Fond', 'FUND', 'SEK', 'ACTIVE', 1)");
+$pFaId = (int) $perfPdo->lastInsertId();
+$perfPdo->exec("INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES ({$pGid}, '2026-12-30', '150.000000', 'SEK', 'MINPENSION_SNAPSHOT')");
+
+$perfStartDate = new DateTimeImmutable('2026-07-04');
+$expectedTotal = '0.00';
+$perfPdo->beginTransaction();
+$insAcc = $perfPdo->prepare("INSERT INTO accounts (family_id, account_category, owner_user_id, institution, display_name, account_number_masked, opening_balance_sek, opening_balance_date, include_in_net_worth, is_active) VALUES (1, 'PENSION', 1, 'Bolag', ?, ?, '0.00', '2026-07-04', 1, 1)");
+$insPlan = $perfPdo->prepare("INSERT INTO pension_account_plans (account_id, family_id, pension_category, pension_subtype, expected_annual_return_pct, payout_start_month, payout_duration_type) VALUES (?, 1, ?, ?, '2.10', '2030-01', 'LIFETIME')");
+$insBal = $perfPdo->prepare("INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source) VALUES (1, ?, ?, ?, 'MANUAL')");
+$insPos = $perfPdo->prepare("INSERT INTO position_snapshots (family_id, account_id, family_asset_id, snapshot_date, quantity, market_price_native, market_value_sek) VALUES (1, ?, ?, '2026-12-30', '100.000000', '150.000000', '15000.00')");
+$insPerf = $perfPdo->prepare("INSERT INTO investment_performance_snapshots (family_id, account_id, snapshot_date, total_market_value_sek) VALUES (1, ?, ?, ?)");
+
+for ($a = 1; $a <= 15; $a++) {
+    $cat = ($a <= 2) ? 'PUBLIC' : (($a <= 12) ? 'OCCUPATIONAL' : 'PRIVATE');
+    $isFundAcc = ($a >= 11 && $a <= 13);
+    $insAcc->execute(["Pension {$a}", "****-{$a}"]);
+    $aid = (int) $perfPdo->lastInsertId();
+    $insPlan->execute([$aid, $cat, $isFundAcc ? 'FUND' : 'TRADITIONAL']);
+    if ($isFundAcc) {
+        $insPos->execute([$aid, $pFaId]);
+        for ($d = 0; $d < 180; $d++) {
+            $dt = $perfStartDate->modify("+{$d} days")->format('Y-m-d');
+            $val = DecimalMath::normalize((string) (10000 + $d * 25), 2);
+            $insPerf->execute([$aid, $dt, $val]);
+        }
+        $expectedTotal = bcadd($expectedTotal, '15000.00', 2);
+    } else {
+        for ($d = 0; $d < 180; $d++) {
+            $dt = $perfStartDate->modify("+{$d} days")->format('Y-m-d');
+            $val = DecimalMath::normalize((string) (50000 + $a * 1000 + $d * 10), 2);
+            $insBal->execute([$aid, $dt, $val]);
+        }
+        $expectedTotal = bcadd($expectedTotal, DecimalMath::normalize((string) (50000 + $a * 1000 + 179 * 10), 2), 2);
+    }
+}
+$perfPdo->commit();
+
+$perfPdo->resetQueries();
+$t0 = microtime(true);
+$perfOv = (new PensionOverviewService($perfPdo))->getOverview(1, 1);
+$ovMs = (microtime(true) - $t0) * 1000.0;
+$ovQueryCount = count($perfPdo->queries);
+$assert(
+    DecimalMath::compare((string) $perfOv['kpis']['total_pension_sek'], $expectedTotal, 2) === 0,
+    'Perf-test (15 konton, 180 dagar): exakt total_pension_sek = ' . $expectedTotal . ' (fick ' . $perfOv['kpis']['total_pension_sek'] . ')'
+);
+$assert(
+    count($perfOv['history_series']['labels']) >= 180,
+    'Perf-test: history_series innehåller ' . count($perfOv['history_series']['labels']) . ' dagar via running pointers'
+);
+$ovDataQueries = count(array_filter(
+    $perfPdo->queries,
+    static fn (string $q): bool => !str_starts_with(strtoupper(ltrim($q)), 'PRAGMA')
+        && stripos($q, 'sqlite_master') === false
+        && stripos($q, 'INFORMATION_SCHEMA') === false
+));
+$assert(
+    $ovDataQueries < 45 && $ovMs < 2000.0,
+    sprintf('Perf-test getOverview(): %d datafrågor (%d totalt inkl. schema-cache) på %.1f ms', $ovDataQueries, $ovQueryCount, $ovMs)
+);
+
+$perfPdo->resetQueries();
+$t1 = microtime(true);
+$perfProj = (new PensionPayoutProjectionService($perfPdo))->getProjection(1, 1, 2030, 2050, null, '2026-12');
+$projMs = (microtime(true) - $t1) * 1000.0;
+$projQueryCount = count($perfPdo->queries);
+$touchedPerfHistory = false;
+foreach ($perfPdo->queries as $qStr) {
+    if (stripos($qStr, 'investment_performance_snapshots') !== false) {
+        $touchedPerfHistory = true;
+        break;
+    }
+}
+$projTotal = '0.00';
+foreach ($perfProj['accounts_plan'] as $plRow) {
+    $projTotal = bcadd($projTotal, (string) $plRow['current_value_sek'], 2);
+}
+$assert(
+    DecimalMath::compare($projTotal, $expectedTotal, 2) === 0,
+    'Perf-test getProjection(): matchar exakt totalt saldo (' . $projTotal . ')'
+);
+$assert(
+    !$touchedPerfHistory && $projQueryCount < 15 && $projMs < 1000.0,
+    sprintf('Perf-test getProjection(): %d SQL-frågor, 0 historikfrågor på %.1f ms', $projQueryCount, $projMs)
+);
+
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "====================================\n";

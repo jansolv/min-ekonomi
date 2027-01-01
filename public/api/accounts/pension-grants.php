@@ -13,6 +13,7 @@ $service = new AccountVisibilityService();
 
 if ($method === 'GET') {
     $ctx = TenantGuard::requireFamilyContext(false);
+    TenantGuard::releaseSessionLock();
     Response::ok($service->getPensionAccessSummary($ctx->requireFamilyId(), $ctx->userId));
 }
 

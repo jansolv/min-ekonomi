@@ -11,6 +11,7 @@ use MinEkonomi\Services\Pension\PensionPayoutProjectionService;
 Response::requireMethod('GET');
 
 $ctx = TenantGuard::requireFamilyContext(false);
+TenantGuard::releaseSessionLock();
 
 $fromYear = isset($_GET['from_year']) && ctype_digit((string) $_GET['from_year']) ? (int) $_GET['from_year'] : null;
 $toYear = isset($_GET['to_year']) && ctype_digit((string) $_GET['to_year']) ? (int) $_GET['to_year'] : null;

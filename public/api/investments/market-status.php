@@ -17,6 +17,7 @@ $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
 try {
     if ($method === 'GET') {
         $ctx = TenantGuard::requireFamilyContext(false);
+        TenantGuard::releaseSessionLock();
         $service = new AssetRegistryService();
         Response::ok($service->getMarketStatus($ctx));
     }

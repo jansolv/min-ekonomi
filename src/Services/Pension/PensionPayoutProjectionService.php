@@ -239,7 +239,7 @@ final class PensionPayoutProjectionService
         ?int $ownerUserId = null,
         ?string $asOfYm = null
     ): array {
-        $overview = (new PensionOverviewService($this->pdo))->getOverview($familyId, $userId, $ownerUserId);
+        $overview = (new PensionOverviewService($this->pdo))->getCurrentAccountBalances($familyId, $userId, $ownerUserId);
         $accounts = is_array($overview['accounts'] ?? null) ? $overview['accounts'] : [];
         $currentYm = ($asOfYm !== null && preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $asOfYm) === 1)
             ? $asOfYm
@@ -249,6 +249,10 @@ final class PensionPayoutProjectionService
         $planned = [];
         $unplanned = [];
         $earliestStartYear = null;
+        /** @var array<string, string> $monthlyRateCache */
+        $monthlyRateCache = [];
+        /** @var array<string, string> $divisorCache */
+        $divisorCache = [];
 
         foreach ($accounts as $acc) {
             $aid = (int) $acc['id'];
@@ -322,9 +326,12 @@ final class PensionPayoutProjectionService
             $startIdx = $this->ymToIndex($startYm);
             $monthsToStart = max(0, $startIdx - $currentIdx);
 
-            // Beräkna månatlig tillväxtränta r_m = (1 + r_år)^(1/12) - 1
-            $rYear = DecimalMath::div($returnPct, '100', self::WORK_SCALE);
-            $rMonth = $this->computeMonthlyRate($rYear);
+            // Beräkna månatlig tillväxtränta r_m = (1 + r_år)^(1/12) - 1 (cachad per räntesats)
+            if (!isset($monthlyRateCache[$returnPct])) {
+                $rYear = DecimalMath::div($returnPct, '100', self::WORK_SCALE);
+                $monthlyRateCache[$returnPct] = $this->computeMonthlyRate($rYear);
+            }
+            $rMonth = $monthlyRateCache[$returnPct];
 
             // Kapital vid uttagsstart K_0
             $k0 = $currentCapital;
@@ -355,7 +362,10 @@ final class PensionPayoutProjectionService
                         'PREMIUM_PENSION' => '1.75',
                         default           => $this->clampReturnForDivisor($returnPct),
                     };
-                    $effectiveDivisor = $this->computeStandardDivisor($rpPct, self::DEFAULT_REMAINING_YEARS);
+                    if (!isset($divisorCache[$rpPct])) {
+                        $divisorCache[$rpPct] = $this->computeStandardDivisor($rpPct, self::DEFAULT_REMAINING_YEARS);
+                    }
+                    $effectiveDivisor = $divisorCache[$rpPct];
                 }
                 if (DecimalMath::compare($k0, '0', 2) > 0 && DecimalMath::compare($effectiveDivisor, '0', 4) > 0) {
                     $denomMonths = bcmul($effectiveDivisor, '12', self::WORK_SCALE);
@@ -435,15 +445,15 @@ final class PensionPayoutProjectionService
                     }
                     $amt = (string) ($p['estimated_monthly_payout_sek'] ?? '0.00');
                     if ($p['pension_category'] === 'PUBLIC') {
-                        $pub = DecimalMath::add($pub, $amt, 2);
+                        $pub = bcadd($pub, $amt, 2);
                     } elseif ($p['pension_category'] === 'PRIVATE') {
-                        $prv = DecimalMath::add($prv, $amt, 2);
+                        $prv = bcadd($prv, $amt, 2);
                     } else {
-                        $occ = DecimalMath::add($occ, $amt, 2);
+                        $occ = bcadd($occ, $amt, 2);
                     }
                 }
 
-                $tot = DecimalMath::add(DecimalMath::add($pub, $occ, 2), $prv, 2);
+                $tot = bcadd(bcadd($pub, $occ, 2), $prv, 2);
                 $monthlySeries[] = [
                     'ym'               => $ym,
                     'year'             => $yr,
@@ -454,10 +464,10 @@ final class PensionPayoutProjectionService
                     'total_sek'        => $tot,
                 ];
 
-                $yearlyAcc[$yr]['public'] = DecimalMath::add($yearlyAcc[$yr]['public'], $pub, 2);
-                $yearlyAcc[$yr]['occupational'] = DecimalMath::add($yearlyAcc[$yr]['occupational'], $occ, 2);
-                $yearlyAcc[$yr]['private'] = DecimalMath::add($yearlyAcc[$yr]['private'], $prv, 2);
-                $yearlyAcc[$yr]['total'] = DecimalMath::add($yearlyAcc[$yr]['total'], $tot, 2);
+                $yearlyAcc[$yr]['public'] = bcadd($yearlyAcc[$yr]['public'], $pub, 2);
+                $yearlyAcc[$yr]['occupational'] = bcadd($yearlyAcc[$yr]['occupational'], $occ, 2);
+                $yearlyAcc[$yr]['private'] = bcadd($yearlyAcc[$yr]['private'], $prv, 2);
+                $yearlyAcc[$yr]['total'] = bcadd($yearlyAcc[$yr]['total'], $tot, 2);
                 $yearlyAcc[$yr]['months']++;
             }
         }

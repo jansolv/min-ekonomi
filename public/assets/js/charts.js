@@ -1119,6 +1119,7 @@ window.MinEkonomiCharts = (() => {
     };
 
     const height = Number(opts?.height || 350);
+    const animate = opts?.animate !== false;
 
     return mount(chartKey, el, {
       chart: {
@@ -1128,7 +1129,7 @@ window.MinEkonomiCharts = (() => {
         toolbar: { show: false },
         zoom: { enabled: false },
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
-        animations: { enabled: true, speed: 260 },
+        animations: { enabled: animate, speed: animate ? 260 : 0 },
       },
       series: [{ name: 'Pensionskapital', data: points }],
       colors: ['#0F766E'],
@@ -1198,6 +1199,95 @@ window.MinEkonomiCharts = (() => {
         },
       ],
     });
+  }
+
+  /**
+   * Uppdaterar befintlig Kapitalutveckling-graf utan animationer för omedelbart 0 ms tidsspannsbyte.
+   * Faller tillbaka till full nyrendering om instansen saknas.
+   */
+  function updatePensionHistoryChart(chartKey, historySeries, el = null) {
+    const key = chartKey || 'pension_history';
+    const inst = instances.get(key);
+    const labels = Array.isArray(historySeries?.labels) ? historySeries.labels : [];
+    const values = Array.isArray(historySeries?.total_sek) ? historySeries.total_sek : [];
+
+    if (!inst || labels.length === 0 || values.length === 0) {
+      const target = el || document.getElementById('pension-history-chart');
+      return target ? renderPensionHistoryChart(target, historySeries, { chartKey: key, animate: false }) : null;
+    }
+
+    const svMonths = ['jan', 'feb', 'mar', 'apr', 'maj', 'jun', 'jul', 'aug', 'sep', 'okt', 'nov', 'dec'];
+    const points = [];
+    let minVal = Number.POSITIVE_INFINITY;
+    let maxVal = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < labels.length; i++) {
+      const dtStr = String(labels[i] || '');
+      const ts = Date.parse(`${dtStr}T12:00:00Z`);
+      const v = Number(values[i]);
+      if (!Number.isFinite(ts) || !Number.isFinite(v)) continue;
+      points.push({ x: ts, y: v, dateStr: dtStr });
+      if (v < minVal) minVal = v;
+      if (v > maxVal) maxVal = v;
+    }
+    if (points.length === 0) {
+      const target = el || document.getElementById('pension-history-chart');
+      return target ? renderPensionHistoryChart(target, historySeries, { chartKey: key, animate: false }) : null;
+    }
+
+    const spanDays = points.length > 1
+      ? Math.max(1, Math.round((points[points.length - 1].x - points[0].x) / 86400000))
+      : 0;
+    let yMin;
+    let yMax;
+    if (maxVal > minVal) {
+      const pad = (maxVal - minVal) * 0.08;
+      yMin = minVal >= 0 ? Math.max(0, Math.floor(minVal - pad)) : Math.floor(minVal - pad);
+      yMax = Math.ceil(maxVal + pad);
+    } else {
+      yMin = minVal >= 0 ? Math.max(0, Math.floor(minVal * 0.9)) : Math.floor(minVal * 1.1);
+      yMax = Math.ceil(maxVal > 0 ? maxVal * 1.1 : 1000);
+    }
+
+    const formatTickDate = (val) => {
+      const d = new Date(Number(val));
+      if (!Number.isFinite(d.getTime())) return '';
+      const day = d.getUTCDate();
+      const mon = svMonths[d.getUTCMonth()] || '';
+      const yr = String(d.getUTCFullYear()).slice(-2);
+      return spanDays > 240 ? `${mon} '${yr}` : `${day} ${mon}`;
+    };
+
+    try {
+      inst.updateOptions({
+        chart: { animations: { enabled: false } },
+        markers: { size: points.length <= 2 ? 5 : 0 },
+        series: [{ name: 'Pensionskapital', data: points }],
+        xaxis: {
+          type: 'datetime',
+          tickAmount: Math.min(6, Math.max(2, points.length)),
+          labels: {
+            hideOverlappingLabels: true,
+            rotate: 0,
+            datetimeUTC: true,
+            style: { fontSize: '11px', colors: '#64748B' },
+            formatter: (value, timestamp) => formatTickDate(timestamp || value),
+          },
+        },
+        yaxis: {
+          min: yMin,
+          max: yMax,
+          tickAmount: 5,
+          labels: {
+            style: { fontSize: '11px', colors: '#64748B' },
+            formatter: (v) => formatSekChart(v, 0, false),
+          },
+        },
+      }, false, false);
+      return inst;
+    } catch {
+      const target = el || document.getElementById('pension-history-chart');
+      return target ? renderPensionHistoryChart(target, historySeries, { chartKey: key, animate: false }) : null;
+    }
   }
 
   /**
@@ -1321,6 +1411,7 @@ window.MinEkonomiCharts = (() => {
     renderValueCreationChart,
     renderPensionPayoutChart,
     renderPensionHistoryChart,
+    updatePensionHistoryChart,
     renderPensionAllocationDonut,
   };
 })();

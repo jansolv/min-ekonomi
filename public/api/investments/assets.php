@@ -14,6 +14,7 @@ $service = new AssetRegistryService();
 try {
     if ($method === 'GET') {
         $ctx = TenantGuard::requireFamilyContext(false);
+        TenantGuard::releaseSessionLock();
         $status = isset($_GET['status']) ? (string) $_GET['status'] : null;
         $search = isset($_GET['q']) ? (string) $_GET['q'] : null;
         Response::ok(['assets' => $service->listAssets($ctx, $status, $search)]);

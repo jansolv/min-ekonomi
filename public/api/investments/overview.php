@@ -12,6 +12,7 @@ use MinEkonomi\Services\Investments\PortfolioOverviewService;
 Response::requireMethod('GET');
 
 $ctx = TenantGuard::requireFamilyContext(false);
+TenantGuard::releaseSessionLock();
 $familyId = $ctx->requireFamilyId();
 
 $accountId = isset($_GET['account_id']) && ctype_digit((string) $_GET['account_id']) && (int) $_GET['account_id'] > 0

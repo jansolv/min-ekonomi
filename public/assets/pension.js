@@ -53,7 +53,12 @@ window.MinEkonomiPension = (() => {
     projectionLoading: false,
     projFromYear: null,
     projToYear: null,
+    activeWindowPreset: '25', // '5' | '10' | '20' | '25' | 'custom'
     projViewMode: 'monthly', // monthly | yearly_avg
+    projAbort: null,
+    projSeq: 0,
+    ovAbort: null,
+    ovSeq: 0,
     ownerFilter: '', // '' = alla synliga ägare
     accountFilter: '', // '' = alla synliga konton
     historyPeriod: 'ALL', // 1M | 3M | 6M | YTD | 1Y | 3Y | ALL | CUSTOM
@@ -194,36 +199,134 @@ window.MinEkonomiPension = (() => {
     const qs = new URLSearchParams();
     if (state.ownerFilter) qs.set('owner_user_id', String(state.ownerFilter));
     if (state.accountFilter) qs.set('account_id', String(state.accountFilter));
-    if (state.historyPeriod) qs.set('period', String(state.historyPeriod));
-    if (state.historyPeriod === 'CUSTOM') {
-      if (state.historyFromDate) qs.set('from_date', String(state.historyFromDate));
-      if (state.historyToDate) qs.set('to_date', String(state.historyToDate));
+    // Hämta alltid full kompakt tidsserie en gång så tidsspannsbyten sker lokalt på 0 ms
+    qs.set('period', 'ALL');
+    return `/api/pension/overview.php?${qs.toString()}`;
+  }
+
+  function formatIsoDateUtc(dateObj) {
+    const y = dateObj.getUTCFullYear();
+    const m = String(dateObj.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(dateObj.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  function shiftIsoMonths(isoDate, monthsDelta) {
+    const parts = String(isoDate || '').split('-').map((x) => Number.parseInt(x, 10));
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return isoDate;
+    const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], 12, 0, 0));
+    const targetDay = d.getUTCDate();
+    d.setUTCDate(1);
+    d.setUTCMonth(d.getUTCMonth() + monthsDelta);
+    const maxDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0, 12, 0, 0)).getUTCDate();
+    d.setUTCDate(Math.min(targetDay, maxDay));
+    return formatIsoDateUtc(d);
+  }
+
+  function filterHistorySeriesLocally(rawSeries, period, customFrom, customTo) {
+    const labels = Array.isArray(rawSeries?.labels) ? rawSeries.labels : [];
+    const totals = Array.isArray(rawSeries?.total_sek) ? rawSeries.total_sek : [];
+    if (labels.length === 0 || totals.length === 0) {
+      return {
+        labels: [],
+        total_sek: [],
+        period,
+        from_date: customFrom || null,
+        to_date: customTo || null,
+        period_change_sek: null,
+        period_change_pct: null,
+        available_min_date: rawSeries?.available_min_date || null,
+        available_max_date: rawSeries?.available_max_date || null,
+      };
     }
-    return `/api/pension/overview.php${qs.toString() ? `?${qs.toString()}` : ''}`;
+
+    const availMin = rawSeries?.available_min_date || labels[0];
+    const availMax = rawSeries?.available_max_date || labels[labels.length - 1];
+    const p = String(period || 'ALL').toUpperCase();
+    let effFrom = availMin;
+    let effTo = availMax;
+
+    if (p === '1M') effFrom = shiftIsoMonths(availMax, -1);
+    else if (p === '3M') effFrom = shiftIsoMonths(availMax, -3);
+    else if (p === '6M') effFrom = shiftIsoMonths(availMax, -6);
+    else if (p === 'YTD') effFrom = `${String(availMax).slice(0, 4)}-01-01`;
+    else if (p === '1Y') effFrom = shiftIsoMonths(availMax, -12);
+    else if (p === '3Y') effFrom = shiftIsoMonths(availMax, -36);
+    else if (p === 'CUSTOM') {
+      effFrom = customFrom || availMin;
+      effTo = customTo || availMax;
+    }
+
+    const fLabels = [];
+    const fTotals = [];
+    for (let i = 0; i < labels.length; i++) {
+      const dt = String(labels[i] || '');
+      if (dt >= effFrom && dt <= effTo) {
+        fLabels.push(dt);
+        fTotals.push(Number(totals[i] ?? 0));
+      }
+    }
+
+    let changeSek = null;
+    let changePct = null;
+    if (fTotals.length >= 2) {
+      const firstVal = fTotals[0];
+      const lastVal = fTotals[fTotals.length - 1];
+      changeSek = Math.round((lastVal - firstVal) * 100) / 100;
+      if (firstVal > 0) {
+        changePct = Math.round(((changeSek / firstVal) * 100) * 100) / 100;
+      }
+    }
+
+    return {
+      labels: fLabels,
+      total_sek: fTotals,
+      period: p,
+      from_date: effFrom,
+      to_date: effTo,
+      period_change_sek: changeSek,
+      period_change_pct: changePct,
+      available_min_date: availMin,
+      available_max_date: availMax,
+    };
+  }
+
+  function isAbortError(err) {
+    return Boolean(err && (err.name === 'AbortError' || String(err.message || '').toLowerCase().includes('abort')));
   }
 
   async function reloadOverviewOnly() {
     if (!state.container) return;
+    if (state.ovAbort) {
+      try { state.ovAbort.abort(); } catch { /* Ignorera */ }
+    }
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    state.ovAbort = ctrl;
+    const seq = ++state.ovSeq;
+
     state.overviewReloading = true;
     state.overviewError = null;
     render();
     try {
-      const res = await window.MinEkonomiApp.apiFetch(buildOverviewUrl());
+      const res = await window.MinEkonomiApp.apiFetch(
+        buildOverviewUrl(),
+        ctrl ? { signal: ctrl.signal } : {}
+      );
+      if (seq !== state.ovSeq) return;
       state.overview = res?.data || null;
-      const hs = state.overview?.history_series;
-      if (hs && state.historyPeriod === 'CUSTOM') {
-        if (!state.historyFromDate && hs.from_date) state.historyFromDate = hs.from_date;
-        if (!state.historyToDate && hs.to_date) state.historyToDate = hs.to_date;
-      }
     } catch (err) {
+      if (isAbortError(err) || seq !== state.ovSeq) return;
       state.overviewError = {
         message: err.message || 'Kunde inte uppdatera pensionsöversikten.',
         errorId: err.errorId || null,
       };
-      window.MinEkonomiApp.toast(err.message || 'Kunde inte uppdatera tidsperiod.', 'error');
+      window.MinEkonomiApp.toast(err.message || 'Kunde inte uppdatera pensionsöversikten.', 'error');
     } finally {
-      state.overviewReloading = false;
-      render();
+      if (seq === state.ovSeq) {
+        state.overviewReloading = false;
+        state.ovAbort = null;
+        render();
+      }
     }
   }
 
@@ -286,6 +389,13 @@ window.MinEkonomiPension = (() => {
   }
 
   async function reloadProjection() {
+    if (state.projAbort) {
+      try { state.projAbort.abort(); } catch { /* Ignorera */ }
+    }
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    state.projAbort = ctrl;
+    const seq = ++state.projSeq;
+
     state.projectionLoading = true;
     state.projectionError = null;
     render();
@@ -294,20 +404,28 @@ window.MinEkonomiPension = (() => {
       if (state.ownerFilter) projQs.set('owner_user_id', String(state.ownerFilter));
       if (state.projFromYear) projQs.set('from_year', String(state.projFromYear));
       if (state.projToYear) projQs.set('to_year', String(state.projToYear));
-      const res = await window.MinEkonomiApp.apiFetch(`/api/pension/payout-projection.php${projQs.toString() ? `?${projQs.toString()}` : ''}`);
+      const res = await window.MinEkonomiApp.apiFetch(
+        `/api/pension/payout-projection.php${projQs.toString() ? `?${projQs.toString()}` : ''}`,
+        ctrl ? { signal: ctrl.signal } : {}
+      );
+      if (seq !== state.projSeq) return;
       state.projection = res?.data || null;
       if (state.projection) {
         state.projFromYear = state.projection.from_year;
         state.projToYear = state.projection.to_year;
       }
     } catch (err) {
+      if (isAbortError(err) || seq !== state.projSeq) return;
       state.projectionError = {
         message: err.message || 'Kunde inte hämta uttagsprognosen.',
         errorId: err.errorId || null,
       };
     } finally {
-      state.projectionLoading = false;
-      render();
+      if (seq === state.projSeq) {
+        state.projectionLoading = false;
+        state.projAbort = null;
+        render();
+      }
     }
   }
 
@@ -551,7 +669,12 @@ window.MinEkonomiPension = (() => {
 
         <!-- Fullbredds diagramrad: Kapitalutveckling (~67%) + Fördelning (~33%) -->
         ${(() => {
-          const hs = d.history_series || {};
+          const hs = filterHistorySeriesLocally(
+            d.history_series || {},
+            state.historyPeriod,
+            state.historyFromDate,
+            state.historyToDate
+          );
           const selectedAcc = state.accountFilter
             ? accounts.find((x) => String(x.id) === String(state.accountFilter))
             : null;
@@ -579,11 +702,9 @@ window.MinEkonomiPension = (() => {
                   <div class="space-y-1.5 min-w-0">
                     <div class="flex flex-wrap items-center gap-2">
                       <h2 class="text-sm font-semibold text-slate-900">Kapitalutveckling (SEK)</h2>
-                      ${hasPeriodChg ? `
-                        <span class="inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums ${pChgCls}">
-                          ${formatSignedKr(hs.period_change_sek, 0)}${pChgPctText}
-                        </span>
-                      ` : ''}
+                      <span id="pension-period-badge" class="${hasPeriodChg ? 'inline-flex' : 'hidden'} items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums ${pChgCls}">
+                        ${hasPeriodChg ? `${formatSignedKr(hs.period_change_sek, 0)}${pChgPctText}` : ''}
+                      </span>
                       ${selectedAcc ? `
                         <button type="button" id="pension-clear-acc-pill"
                           class="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 px-2.5 py-0.5 text-[11px] font-semibold text-teal-800 hover:bg-teal-100"
@@ -868,16 +989,23 @@ window.MinEkonomiPension = (() => {
               <input type="number" id="proj-to-year" min="1990" max="2130" value="${toYr}"
                 class="w-20 rounded-lg border border-slate-300 px-2 py-1.5 text-xs tabular-nums text-slate-900">
             </label>
-            <button type="button" id="proj-apply-range-btn" class="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800">
+            <button type="button" id="proj-apply-range-btn" class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
               Visa
             </button>
-            <div class="flex items-center gap-1 pl-1">
-              ${[[5, '5 år'], [10, '10 år'], [20, '20 år'], [25, '25 år / till 90']].map(([span, lbl]) => `
-                <button type="button" data-proj-preset="${span}"
-                  class="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:border-teal-500 hover:bg-teal-50 hover:text-teal-800">
-                  ${lbl}
-                </button>
-              `).join('')}
+            <div class="flex flex-wrap items-center gap-1 pl-1">
+              ${[[5, '5 år'], [10, '10 år'], [20, '20 år'], [25, '25 år / till 90']].map(([span, lbl]) => {
+                const isActive = String(state.activeWindowPreset) === String(span);
+                return `
+                  <button type="button" data-proj-preset="${span}" aria-pressed="${isActive ? 'true' : 'false'}"
+                    class="rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      isActive
+                        ? 'border-teal-700 bg-teal-700 text-white shadow-sm'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-teal-500 hover:bg-teal-50 hover:text-teal-800'
+                    }">
+                    ${lbl}
+                  </button>
+                `;
+              }).join('')}
             </div>
           </div>
 
@@ -1418,7 +1546,13 @@ window.MinEkonomiPension = (() => {
 
     const histEl = document.getElementById('pension-history-chart');
     if (histEl && window.MinEkonomiCharts?.renderPensionHistoryChart) {
-      window.MinEkonomiCharts.renderPensionHistoryChart(histEl, d.history_series || { labels: [], total_sek: [] }, {
+      const filtered = filterHistorySeriesLocally(
+        d.history_series || { labels: [], total_sek: [] },
+        state.historyPeriod,
+        state.historyFromDate,
+        state.historyToDate
+      );
+      window.MinEkonomiCharts.renderPensionHistoryChart(histEl, filtered, {
         chartKey: 'pension_history',
         height: 350,
       });
@@ -1513,18 +1647,65 @@ window.MinEkonomiPension = (() => {
       });
     });
 
+    const updateLocalHistoryChartUI = (filtered) => {
+      const badge = document.getElementById('pension-period-badge');
+      if (badge) {
+        const hasChg = filtered.period_change_sek !== null && filtered.period_change_sek !== undefined;
+        badge.className = `${hasChg ? 'inline-flex' : 'hidden'} items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold tabular-nums`;
+        if (hasChg) {
+          const n = Number.parseFloat(String(filtered.period_change_sek));
+          const tone = n > 0
+            ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+            : (n < 0 ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-slate-200 bg-slate-50 text-slate-600');
+          badge.classList.add(...tone.split(' '));
+          const pctTxt = (filtered.period_change_pct !== null && filtered.period_change_pct !== undefined)
+            ? ` (${formatPct(filtered.period_change_pct, 2)})`
+            : '';
+          badge.textContent = `${formatSignedKr(filtered.period_change_sek, 0)}${pctTxt}`;
+        } else {
+          badge.textContent = '';
+        }
+      }
+      c.querySelectorAll('[data-pension-period]').forEach((b) => {
+        const isAct = (b.getAttribute('data-pension-period') || '') === state.historyPeriod;
+        b.className = `rounded-md px-2.5 py-1 font-semibold transition-colors ${
+          isAct
+            ? 'bg-teal-700 text-white shadow-sm'
+            : 'text-slate-600 hover:bg-white hover:text-slate-900'
+        }`;
+      });
+      const histEl = document.getElementById('pension-history-chart');
+      if (window.MinEkonomiCharts?.updatePensionHistoryChart) {
+        window.MinEkonomiCharts.updatePensionHistoryChart('pension_history', filtered, histEl);
+      } else if (histEl && window.MinEkonomiCharts?.renderPensionHistoryChart) {
+        window.MinEkonomiCharts.renderPensionHistoryChart(histEl, filtered, { chartKey: 'pension_history', height: 350, animate: false });
+      }
+    };
+
     c.querySelectorAll('[data-pension-period]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        const prevPeriod = state.historyPeriod;
         const nextPeriod = btn.getAttribute('data-pension-period') || 'ALL';
         state.historyPeriod = nextPeriod;
         if (nextPeriod === 'CUSTOM') {
           const hs = state.overview?.history_series || {};
-          if (!state.historyFromDate) state.historyFromDate = hs.from_date || hs.available_min_date || '';
-          if (!state.historyToDate) state.historyToDate = hs.to_date || hs.available_max_date || '';
+          if (!state.historyFromDate) state.historyFromDate = hs.available_min_date || hs.from_date || '';
+          if (!state.historyToDate) state.historyToDate = hs.available_max_date || hs.to_date || '';
           render();
           return;
         }
-        reloadOverviewOnly();
+        // Växla lokalt på 0 ms utan nätverksanrop (rendera endast om vid lämning av Eget-fältet)
+        if (prevPeriod === 'CUSTOM') {
+          render();
+          return;
+        }
+        const filtered = filterHistorySeriesLocally(
+          state.overview?.history_series || {},
+          nextPeriod,
+          state.historyFromDate,
+          state.historyToDate
+        );
+        updateLocalHistoryChartUI(filtered);
       });
     });
 
@@ -1538,7 +1719,13 @@ window.MinEkonomiPension = (() => {
       state.historyPeriod = 'CUSTOM';
       state.historyFromDate = f;
       state.historyToDate = t;
-      reloadOverviewOnly();
+      const filtered = filterHistorySeriesLocally(
+        state.overview?.history_series || {},
+        'CUSTOM',
+        f,
+        t
+      );
+      updateLocalHistoryChartUI(filtered);
     });
 
     c.querySelectorAll('[data-pension-alloc-mode]').forEach((btn) => {
@@ -1612,6 +1799,7 @@ window.MinEkonomiPension = (() => {
       const t = Number.parseInt(document.getElementById('proj-to-year')?.value || '', 10);
       if (Number.isFinite(f) && f >= 1990) state.projFromYear = f;
       if (Number.isFinite(t) && t >= (state.projFromYear || f)) state.projToYear = t;
+      state.activeWindowPreset = 'custom';
       reloadProjection();
     });
 
@@ -1621,6 +1809,7 @@ window.MinEkonomiPension = (() => {
         const f = Number.parseInt(document.getElementById('proj-from-year')?.value || String(state.projFromYear || new Date().getFullYear()), 10);
         state.projFromYear = Number.isFinite(f) ? f : new Date().getFullYear();
         state.projToYear = state.projFromYear + span;
+        state.activeWindowPreset = String(span);
         reloadProjection();
       });
     });
