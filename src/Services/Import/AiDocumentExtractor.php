@@ -244,16 +244,22 @@ final class AiDocumentExtractor
             throw new RuntimeException('MindStudio returnerade ett ogiltigt dokumentobjekt.');
         }
 
-        // Fyll i källnamn och måldomän från verifierad mall om svaret utelämnar dem
-        if (empty($rawDoc['source_name'])) {
-            $rawDoc['source_name'] = $sanitizedBp['source_name'];
+        // Defensiv uppackning om svaret ligger nästlat under 'extracted_document'
+        $dataPayload = self::mergeDocumentWithExtractedPayload($rawDoc);
+
+        // Fyll i källnamn, måldomän och kontokategori från verifierad mall om svaret utelämnar dem
+        if (empty($dataPayload['source_name'])) {
+            $dataPayload['source_name'] = $sanitizedBp['source_name'];
         }
-        if (empty($rawDoc['target_domain'])) {
-            $rawDoc['target_domain'] = $sanitizedBp['target_domain'];
+        if (empty($dataPayload['target_domain'])) {
+            $dataPayload['target_domain'] = $sanitizedBp['target_domain'];
+        }
+        if (empty($dataPayload['suggested_account_category']) && !empty($sanitizedBp['suggested_account_category'])) {
+            $dataPayload['suggested_account_category'] = $sanitizedBp['suggested_account_category'];
         }
 
         $sanitized = self::sanitizeExtractedDocument(
-            $rawDoc,
+            $dataPayload,
             $fileKind,
             $mimeType,
             $filenameClean,
@@ -308,10 +314,34 @@ final class AiDocumentExtractor
             throw new RuntimeException('MindStudio returnerade ett ogiltigt mallanalyssvar.');
         }
 
+        // Defensiv uppackning om svaret fortfarande är lindat i en känd resultatnyckel
+        foreach (['template_analysis_result', 'document_template_result', 'extracted_document_result'] as $wrapKey) {
+            if (isset($rawDoc[$wrapKey]) && is_array($rawDoc[$wrapKey])) {
+                $rawDoc = $rawDoc[$wrapKey];
+                break;
+            }
+        }
+
+        // Hämta rå mall innan sanitisering så att target_domain/source_name kan ärvas till extraherat data
+        $rawBlueprint = is_array($rawDoc['blueprint'] ?? null)
+            ? $rawDoc['blueprint']
+            : ($sanitizedPrev ?? []);
+
         // Vissa svar lägger extraherad data under nyckeln 'extracted_document' eller på toppnivå
-        $dataPayload = is_array($rawDoc['extracted_document'] ?? null)
-            ? array_merge($rawDoc, $rawDoc['extracted_document'])
-            : $rawDoc;
+        $dataPayload = self::mergeDocumentWithExtractedPayload($rawDoc);
+
+        if (empty($dataPayload['source_name']) && !empty($rawBlueprint['source_name'])) {
+            $dataPayload['source_name'] = $rawBlueprint['source_name'];
+        }
+        if (empty($dataPayload['target_domain']) && !empty($rawBlueprint['target_domain'])) {
+            $dataPayload['target_domain'] = $rawBlueprint['target_domain'];
+        }
+        if (empty($dataPayload['suggested_account_category']) && !empty($rawBlueprint['suggested_account_category'])) {
+            $dataPayload['suggested_account_category'] = $rawBlueprint['suggested_account_category'];
+        }
+        if (empty($dataPayload['target_domain']) && !empty($dataPayload['pension_accounts']) && is_array($dataPayload['pension_accounts'])) {
+            $dataPayload['target_domain'] = 'PENSION_SNAPSHOT';
+        }
 
         $sanitized = self::sanitizeExtractedDocument(
             $dataPayload,
@@ -322,9 +352,6 @@ final class AiDocumentExtractor
         );
 
         // Sanitisera föreslagen/förfinad dokumentmall (strikt 0 PII)
-        $rawBlueprint = is_array($rawDoc['blueprint'] ?? null)
-            ? $rawDoc['blueprint']
-            : ($sanitizedPrev ?? []);
         if (!isset($rawBlueprint['source_name']) || trim((string) $rawBlueprint['source_name']) === '') {
             $rawBlueprint['source_name'] = $sanitized['source_name'];
         }
@@ -396,20 +423,14 @@ final class AiDocumentExtractor
         string $filenameClean,
         string $fileHashSha256
     ): array {
-        $uncertainties = [];
-        if (isset($raw['uncertainties']) && is_array($raw['uncertainties'])) {
-            foreach ($raw['uncertainties'] as $u) {
-                $uStr = trim(PiiScrubber::scrubString((string) $u));
-                if ($uStr !== '') {
-                    $uncertainties[] = mb_substr($uStr, 0, 240);
-                }
-            }
-        }
+        $uncertainties = self::collectNormalizedWarnings($raw);
 
         // Vitlistvalidering av target_domain (alla 5 kanoniska domäner)
         $rawDomain = strtoupper(trim((string) ($raw['target_domain'] ?? '')));
         if (in_array($rawDomain, self::ALLOWED_DOMAINS, true)) {
             $targetDomain = $rawDomain;
+        } elseif ($rawDomain === '' && !empty($raw['pension_accounts']) && is_array($raw['pension_accounts'])) {
+            $targetDomain = 'PENSION_SNAPSHOT';
         } else {
             $targetDomain = 'BANK_TRANSACTIONS';
             if ($rawDomain !== '') {
@@ -446,9 +467,7 @@ final class AiDocumentExtractor
             ? mb_substr(PiiScrubber::scrubString($docAccountNameRaw), 0, 80)
             : null;
 
-        $snapshotDateRaw = isset($raw['snapshot_date']) && is_scalar($raw['snapshot_date'])
-            ? trim((string) $raw['snapshot_date'])
-            : (isset($raw['document_date']) && is_scalar($raw['document_date']) ? trim((string) $raw['document_date']) : '');
+        $snapshotDateRaw = self::firstScalar($raw, ['snapshot_date', 'document_date']);
         $snapshotDate = $snapshotDateRaw !== '' ? BankRowNormalizer::normalizeDate($snapshotDateRaw) : null;
 
         $confidencePct = max(0, min(100, (int) round((float) ($raw['confidence_pct'] ?? 0))));
@@ -493,6 +512,7 @@ final class AiDocumentExtractor
             'document_account_identifier' => $docAccountIdentifier,
             'document_account_name'       => $docAccountName,
             'snapshot_date'               => $snapshotDate,
+            'document_date'               => $snapshotDate,
             'pension_category'            => $pensionCategory,
             'document_total_sek'          => $documentTotalSek,
             'confidence_pct'              => $confidencePct,
@@ -1173,6 +1193,77 @@ final class AiDocumentExtractor
         }
 
         return '';
+    }
+
+    /**
+     * Slår samman ev. nästlat `extracted_document`-objekt med yttre fält och bevarar
+     * kombinerade `uncertainties` + `warnings` från båda nivåerna.
+     *
+     * @param array<string, mixed> $rawDoc
+     * @return array<string, mixed>
+     */
+    private static function mergeDocumentWithExtractedPayload(array $rawDoc): array
+    {
+        if (!is_array($rawDoc['extracted_document'] ?? null)) {
+            return $rawDoc;
+        }
+
+        $outerWarnings = self::collectNormalizedWarnings($rawDoc);
+        $inner = $rawDoc['extracted_document'];
+        $innerWarnings = self::collectNormalizedWarnings($inner);
+        $merged = array_merge($rawDoc, $inner);
+
+        $combined = [];
+        foreach (array_merge($outerWarnings, $innerWarnings) as $msg) {
+            if (!in_array($msg, $combined, true)) {
+                $combined[] = $msg;
+            }
+        }
+        $merged['uncertainties'] = $combined;
+        unset($merged['warnings']);
+
+        return $merged;
+    }
+
+    /**
+     * Samlar och PII-tvättar varnings-/osäkerhetslistor från både `uncertainties` och `warnings`
+     * (accepterar array eller enskild sträng).
+     *
+     * @param array<string, mixed> $raw
+     * @return list<string>
+     */
+    private static function collectNormalizedWarnings(array $raw): array
+    {
+        $items = [];
+        foreach (['uncertainties', 'warnings'] as $key) {
+            if (!array_key_exists($key, $raw) || $raw[$key] === null) {
+                continue;
+            }
+            $val = $raw[$key];
+            if (is_array($val)) {
+                foreach ($val as $entry) {
+                    if (!is_scalar($entry)) {
+                        continue;
+                    }
+                    $str = trim(PiiScrubber::scrubString((string) $entry));
+                    if ($str !== '') {
+                        $str = mb_substr($str, 0, 240);
+                        if (!in_array($str, $items, true)) {
+                            $items[] = $str;
+                        }
+                    }
+                }
+            } elseif (is_scalar($val)) {
+                $str = trim(PiiScrubber::scrubString((string) $val));
+                if ($str !== '') {
+                    $str = mb_substr($str, 0, 240);
+                    if (!in_array($str, $items, true)) {
+                        $items[] = $str;
+                    }
+                }
+            }
+        }
+        return $items;
     }
 
     public static function cleanFilename(string $originalFilename): string

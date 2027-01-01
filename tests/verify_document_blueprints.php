@@ -482,6 +482,232 @@ $assert(($callLog[$callCountBefore3]['workflow'] ?? '') === 'extract_document_ro
 $assert(($res3['matched_profile_is_global'] ?? false) === true && (int) ($res3['matched_profile_id'] ?? 0) === (int) ($globalProf['id'] ?? -1), 'Familj 2 matchade den globala mallen');
 $assert(count($res3['known_accounts'] ?? []) === 0 && count($res3['unknown_accounts'] ?? []) === 2, 'Tenant-isolering: 0 konton eller alias läckte från Familj 1 till Familj 2');
 
+echo "\n=== 4. Flexibel svarsuppackning: template_analysis_result + extracted_document + alias ===\n";
+
+$mockAliasAi = new MindStudioClient($pdo, static function (string $path, array $payload): array {
+    $wf = (string) ($payload['workflow'] ?? '');
+    if ($wf === 'analyze_document_template') {
+        return [
+            'success'     => true,
+            'model'       => 'claude-sonnet-4',
+            'billingCost' => '$0.004100',
+            'usage'       => ['tokensIn' => 1400, 'tokensOut' => 450],
+            'result'      => [
+                'template_analysis_result' => [
+                    'matched_profile_id' => null,
+                    'blueprint'          => [
+                        'template_name'      => 'minPension — Komplett översikt',
+                        'source_name'        => 'minPension',
+                        'target_domain'      => 'PENSION_SNAPSHOT',
+                        'document_signature' => [
+                            'title_contains'    => ['minPension'],
+                            'filename_contains' => ['minpension'],
+                            'visual_markers'    => ['Intjänat kapital'],
+                        ],
+                        'extraction_rules'   => ['Läs Intjänat kapital per försäkring.'],
+                        'ignore_rules'       => ['Ignorera sidfötter.'],
+                    ],
+                    'extracted_document' => [
+                        'snapshot_date'      => '2026-12-31',
+                        'warnings'           => ['Kontrollera avrundning på premiepension.'],
+                        'document_total_sek' => '1500000.00',
+                        'pension_accounts'   => [
+                            [
+                                'institution'        => 'Pensionsmyndigheten',
+                                'product_name'       => 'Inkomstpension',
+                                'account_identifier' => 'PM-INK-001',
+                                'pension_category'   => 'PUBLIC',
+                                'pension_subtype'    => 'INCOME_PENSION',
+                                'capital_sek'        => '1000000.00',
+                                'funds'              => [],
+                            ],
+                            [
+                                'institution'        => 'Pensionsmyndigheten',
+                                'product_name'       => 'Premiepension',
+                                'account_identifier' => 'PM-PREM-001',
+                                'pension_category'   => 'PUBLIC',
+                                'pension_subtype'    => 'PREMIUM_PENSION',
+                                'capital_sek'        => '500000.00',
+                                'funds'              => [
+                                    [
+                                        'fund_name' => 'AP7 Aktiefond Test',
+                                        'isin'      => 'SE0009999995',
+                                        'value_sek' => '500000.00',
+                                        'units'     => '1000.000000',
+                                        'nav_price' => '500.000000',
+                                    ],
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ];
+    }
+
+    // extract_document_rows: toppnivå + JSON-sträng med markdown-stängsel + document_date + warnings
+    $jsonPayload = json_encode([
+        'source_name'   => 'Skandiabanken',
+        'target_domain' => 'ACCOUNT_BALANCES',
+        'document_date' => '2026-12-31',
+        'warnings'      => ['Exempelvarning via Output/markdown.'],
+        'rows'          => [
+            [
+                'date'        => '2026-12-31',
+                'description' => 'Sparkonto saldo',
+                'balance'     => '125000.00',
+            ],
+        ],
+    ], JSON_UNESCAPED_UNICODE);
+
+    return [
+        'success'     => true,
+        'model'       => 'gemini-2.5-flash',
+        'billingCost' => '$0.000900',
+        'usage'       => ['tokensIn' => 600, 'tokensOut' => 180],
+        'extracted_document_result' => "```json\n{$jsonPayload}\n```",
+    ];
+});
+
+$extractorAlias = new \MinEkonomi\Services\Import\AiDocumentExtractor($mockAliasAi);
+$aliasRes = $extractorAlias->analyzeAndExtractDocument(
+    $ctxFam1Sys,
+    base64_encode('%PDF-1.7 test'),
+    'application/pdf',
+    'PDF_AI',
+    'minpension_alias.pdf',
+    hash('sha256', 'alias-test-1')
+);
+
+$assert(($aliasRes['target_domain'] ?? '') === 'PENSION_SNAPSHOT', 'template_analysis_result: ärvde target_domain=PENSION_SNAPSHOT från blueprint');
+$assert(($aliasRes['source_name'] ?? '') === 'minPension', 'template_analysis_result: ärvde source_name=minPension från blueprint');
+$assert(($aliasRes['snapshot_date'] ?? '') === '2026-12-31' && ($aliasRes['document_date'] ?? '') === '2026-12-31', 'snapshot_date/document_date normaliserades identiskt');
+$assert(in_array('Kontrollera avrundning på premiepension.', $aliasRes['uncertainties'] ?? [], true), 'warnings i extracted_document normaliserades till uncertainties');
+$assert(count($aliasRes['pension_accounts'] ?? []) === 2 && ($aliasRes['pension_accounts'][0]['value_date'] ?? '') === '2026-12-31', 'pension_accounts ärvde value_date från snapshot_date');
+$assert(($aliasRes['balance_check']['status'] ?? '') === 'VERIFIED', 'bcmath-kontroll verifierade template_analysis_result (1.5M == 1.5M)');
+
+// Testa även toppnivå + markdown-stängsel + document_date via extractWithBlueprint
+$topRes = $extractorAlias->extractWithBlueprint(
+    $ctxFam1Sys,
+    base64_encode('%PDF-1.7 top'),
+    'application/pdf',
+    'PDF_AI',
+    'skandia_top.pdf',
+    hash('sha256', 'alias-test-top'),
+    ['source_name' => 'Skandiabanken', 'target_domain' => 'ACCOUNT_BALANCES', 'template_name' => 'Skandia Saldo']
+);
+$assert(($topRes['document_date'] ?? '') === '2026-12-31' && ($topRes['snapshot_date'] ?? '') === '2026-12-31', 'Toppnivå + markdown-stängsel: document_date normaliserades till snapshot_date');
+$assert(in_array('Exempelvarning via Output/markdown.', $topRes['uncertainties'] ?? [], true), 'Toppnivå + markdown-stängsel: warnings normaliserades till uncertainties');
+
+// Testa JSON-sträng under result.Output med markdown-stängsel
+$mockOutputAi = new MindStudioClient($pdo, static function (string $path, array $payload): array {
+    $inner = json_encode([
+        'source_name'   => 'Avanza',
+        'target_domain' => 'ACCOUNT_BALANCES',
+        'document_date' => '2026-12-30',
+        'warnings'      => ['Läst från result.Output.'],
+        'rows'          => [['date' => '2026-12-30', 'description' => 'ISK saldo', 'balance' => '50000.00']],
+    ], JSON_UNESCAPED_UNICODE);
+    return [
+        'success'     => true,
+        'billingCost' => '$0.000500',
+        'usage'       => ['tokensIn' => 400, 'tokensOut' => 120],
+        'result'      => [
+            'Output' => "Här kommer extraherad JSON:\n```json\n{$inner}\n```",
+        ],
+    ];
+});
+$outputRes = (new \MinEkonomi\Services\Import\AiDocumentExtractor($mockOutputAi))->extractWithBlueprint(
+    $ctxFam1Sys,
+    base64_encode('%PDF-1.7 out'),
+    'application/pdf',
+    'PDF_AI',
+    'avanza_out.pdf',
+    hash('sha256', 'alias-test-out'),
+    ['source_name' => 'Avanza', 'target_domain' => 'ACCOUNT_BALANCES', 'template_name' => 'Avanza Saldo']
+);
+$assert(($outputRes['snapshot_date'] ?? '') === '2026-12-30' && in_array('Läst från result.Output.', $outputRes['uncertainties'] ?? [], true), 'result.Output med text + markdown-stängsel packades upp korrekt');
+
+echo "\n=== 5. Diagnostik vid avklippt JSON & saknad nyckel ===\n";
+$appErrLog = $tmpStorage . '/logs/app_errors.log';
+$lastRunLog = $tmpStorage . '/logs/mindstudio_last_run.json';
+@unlink($appErrLog);
+@unlink($lastRunLog);
+
+$mockTruncAi = new MindStudioClient($pdo, static function (): array {
+    return [
+        'success'     => true,
+        'billingCost' => '$0.003000',
+        'usage'       => ['tokensIn' => 1200, 'tokensOut' => 4096],
+        'result'      => [
+            'template_analysis_result' => "```json\n{\"blueprint\":{\"template_name\":\"Test 19800101-1234\"},\"extracted_document\":{\"pension_accounts\":[{\"institution\":\"Alecta\"",
+        ],
+    ];
+});
+
+$truncMsg = '';
+try {
+    (new \MinEkonomi\Services\Import\AiDocumentExtractor($mockTruncAi))->analyzeAndExtractDocument(
+        $ctxFam1Sys,
+        base64_encode('%PDF-1.7 truncated-bytes'),
+        'application/pdf',
+        'PDF_AI',
+        'avklippt.pdf',
+        hash('sha256', 'trunc-1')
+    );
+} catch (RuntimeException $e) {
+    $truncMsg = $e->getMessage();
+}
+
+$assert(
+    $truncMsg !== '' && str_contains($truncMsg, 'avklippt') && str_contains($truncMsg, 'Response Length'),
+    'Avklippt JSON kastade tydligt svenskt felmeddelande med Response Length-tips'
+);
+$errLogContent = is_file($appErrLog) ? (string) file_get_contents($appErrLog) : '';
+$lastRunContent = is_file($lastRunLog) ? (string) file_get_contents($lastRunLog) : '';
+$assert(
+    $errLogContent !== '' && str_contains($errLogContent, 'avklippt') && !str_contains($errLogContent, '19800101-1234'),
+    'app_errors.log skapades vid avklippt JSON utan läckt personnummer'
+);
+$assert(
+    $lastRunContent !== '' && str_contains($lastRunContent, '[BASE64_OMITTED:') && !str_contains($lastRunContent, '19800101-1234'),
+    'mindstudio_last_run.json sparade PII-tvättad dump utan file_base64 och personnummer'
+);
+
+@unlink($appErrLog);
+$mockMissingKeyAi = new MindStudioClient($pdo, static function (): array {
+    return [
+        'success'     => true,
+        'billingCost' => '$0.000200',
+        'usage'       => ['tokensIn' => 200, 'tokensOut' => 40],
+        'result'      => [
+            'unexpected_key' => 'hello',
+        ],
+    ];
+});
+$missingMsg = '';
+try {
+    (new \MinEkonomi\Services\Import\AiDocumentExtractor($mockMissingKeyAi))->analyzeAndExtractDocument(
+        $ctxFam1Sys,
+        base64_encode('%PDF-1.7 missing'),
+        'application/pdf',
+        'PDF_AI',
+        'missing_key.pdf',
+        hash('sha256', 'missing-1')
+    );
+} catch (RuntimeException $e) {
+    $missingMsg = $e->getMessage();
+}
+$missingLogContent = is_file($appErrLog) ? (string) file_get_contents($appErrLog) : '';
+$assert(
+    $missingMsg !== '' && str_contains($missingMsg, 'saknar förväntad nyckel') && str_contains($missingMsg, 'unexpected_key'),
+    'Saknad nyckel kastade tydligt svenskt felmeddelande med funna nycklar'
+);
+$assert(
+    $missingLogContent !== '' && str_contains($missingLogContent, 'unexpected_key'),
+    'Saknad nyckel loggades i app_errors.log'
+);
+
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "====================================\n";

@@ -1903,6 +1903,7 @@ final class UniversalImportGate
                 $fileHashSha256,
                 $matchedProfile['blueprint']
             );
+            $this->refreshPdoIfMysql();
             $blueprint = $matchedProfile['blueprint'];
             $blueprintSource = 'MATCHED_PROFILE';
             $matchedProfileId = (int) ($matchedProfile['id'] ?? 0) ?: null;
@@ -1921,6 +1922,7 @@ final class UniversalImportGate
                 null,
                 ''
             );
+            $this->refreshPdoIfMysql();
             $blueprint = is_array($extracted['blueprint'] ?? null)
                 ? $extracted['blueprint']
                 : DocumentTemplateService::sanitizeBlueprint([], (string) $extracted['source_name'], (string) $extracted['target_domain']);
@@ -2150,6 +2152,7 @@ final class UniversalImportGate
             $previousBlueprint,
             $userFeedback
         );
+        $this->refreshPdoIfMysql();
         unset($fileBase64, $sourceDoc);
 
         $refinedBlueprint = is_array($extracted['blueprint'] ?? null)
@@ -3870,6 +3873,22 @@ final class UniversalImportGate
             'total_data_rows' => $total,
             'validity_pct'    => $total > 0 ? (int) round(($valid / $total) * 100) : 0,
         ];
+    }
+
+    private function refreshPdoIfMysql(): void
+    {
+        try {
+            $driver = strtolower((string) $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME));
+            if ($driver === 'mysql') {
+                $this->pdo = Database::ensureAlive();
+            }
+        } catch (\Throwable) {
+            try {
+                $this->pdo = Database::reconnect();
+            } catch (\Throwable) {
+                // Ignorera om anslutning hanteras externt
+            }
+        }
     }
 
     /**

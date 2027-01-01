@@ -770,9 +770,10 @@ final class MindStudioClient
             ],
         ];
 
+        $timeout = self::resolveTimeoutSeconds(true);
         $startedAt = microtime(true);
         try {
-            $response = $this->postJson('/apps/run', $payload);
+            $response = $this->postJson('/apps/run', $payload, $timeout, true, true);
             $latencyMs = (int) round((microtime(true) - $startedAt) * 1000);
 
             if (($response['success'] ?? null) !== true) {
@@ -797,7 +798,12 @@ final class MindStudioClient
                 ?? '0.000000';
             $costUsd = AiUsageLogger::parseBillingCostUsd($rawCost);
 
-            $docResult = $this->extractDocumentResultFlexible($response, ['extracted_document_result', 'document_template_result']);
+            $docResult = $this->extractDocumentResultFlexible(
+                $response,
+                ['extracted_document_result', 'template_analysis_result', 'document_template_result'],
+                $workflow,
+                $payload
+            );
 
             $logged = $this->usageLogger->log(
                 $familyId,
@@ -918,7 +924,12 @@ final class MindStudioClient
                 ?? '0.000000';
             $costUsd = AiUsageLogger::parseBillingCostUsd($rawCost);
 
-            $docResult = $this->extractDocumentResultFlexible($response, ['document_template_result', 'extracted_document_result']);
+            $docResult = $this->extractDocumentResultFlexible(
+                $response,
+                ['template_analysis_result', 'document_template_result', 'extracted_document_result'],
+                $workflow,
+                $payload
+            );
 
             $logged = $this->usageLogger->log(
                 $familyId,
@@ -1098,49 +1109,350 @@ final class MindStudioClient
     }
 
     /**
-     * Avkodar ett JSON-objekt ur `result.<preferredKey>` eller direkt ur `result`.
+     * Flexibel uppackning av dokumentsvar från MindStudio:
+     * stöder både färdigavkodade JSON-objekt och JSON-strängar (med ev. markdown-stängsel)
+     * under `result.<preferredKey>`, `result.Output`/`result.output`, direkt under `result`,
+     * samt motsvarande nycklar på toppnivån.
      *
      * @param array<string, mixed> $response
      * @param list<string> $preferredKeys
+     * @param array<string, mixed> $requestPayload
      * @return array<string, mixed>
      */
-    private function extractDocumentResultFlexible(array $response, array $preferredKeys): array
+    private function extractDocumentResultFlexible(
+        array $response,
+        array $preferredKeys,
+        string $workflow = '',
+        array $requestPayload = []
+    ): array {
+        $wfLabel = $workflow !== '' ? $workflow : 'document_workflow';
+        $directMarkers = ['blueprint', 'extracted_document', 'rows', 'pension_accounts', 'target_domain'];
+
+        // 1. Sök under `result`
+        if (array_key_exists('result', $response)) {
+            $resultNode = $response['result'];
+            if (is_array($resultNode)) {
+                foreach ($preferredKeys as $key) {
+                    if (array_key_exists($key, $resultNode) && $resultNode[$key] !== null && $resultNode[$key] !== '') {
+                        $sourcePath = 'result.' . $key;
+                        $val = $resultNode[$key];
+                        $decoded = is_string($val)
+                            ? $this->decodeJsonObjectFlexible($val, $sourcePath, $wfLabel, $response, $requestPayload)
+                            : $val;
+                        if (is_array($decoded)) {
+                            return $this->unwrapDocumentPayload($decoded, $preferredKeys, $sourcePath, $wfLabel, $response, $requestPayload);
+                        }
+                    }
+                }
+
+                foreach (['Output', 'output'] as $outKey) {
+                    if (array_key_exists($outKey, $resultNode) && $resultNode[$outKey] !== null && $resultNode[$outKey] !== '') {
+                        $sourcePath = 'result.' . $outKey;
+                        $val = $resultNode[$outKey];
+                        $decoded = is_string($val)
+                            ? $this->decodeJsonObjectFlexible($val, $sourcePath, $wfLabel, $response, $requestPayload)
+                            : $val;
+                        if (is_array($decoded)) {
+                            return $this->unwrapDocumentPayload($decoded, $preferredKeys, $sourcePath, $wfLabel, $response, $requestPayload);
+                        }
+                    }
+                }
+
+                foreach ($directMarkers as $marker) {
+                    if (array_key_exists($marker, $resultNode)) {
+                        return $this->unwrapDocumentPayload($resultNode, $preferredKeys, 'result', $wfLabel, $response, $requestPayload);
+                    }
+                }
+            } elseif (is_string($resultNode) && trim($resultNode) !== '') {
+                $decoded = $this->decodeJsonObjectFlexible($resultNode, 'result', $wfLabel, $response, $requestPayload);
+                return $this->unwrapDocumentPayload($decoded, $preferredKeys, 'result', $wfLabel, $response, $requestPayload);
+            }
+        }
+
+        // 2. Sök på toppnivån
+        foreach ($preferredKeys as $key) {
+            if (array_key_exists($key, $response) && $response[$key] !== null && $response[$key] !== '') {
+                $val = $response[$key];
+                $decoded = is_string($val)
+                    ? $this->decodeJsonObjectFlexible($val, $key, $wfLabel, $response, $requestPayload)
+                    : $val;
+                if (is_array($decoded)) {
+                    return $this->unwrapDocumentPayload($decoded, $preferredKeys, $key, $wfLabel, $response, $requestPayload);
+                }
+            }
+        }
+
+        foreach (['Output', 'output'] as $outKey) {
+            if (array_key_exists($outKey, $response) && $response[$outKey] !== null && $response[$outKey] !== '') {
+                $val = $response[$outKey];
+                $decoded = is_string($val)
+                    ? $this->decodeJsonObjectFlexible($val, $outKey, $wfLabel, $response, $requestPayload)
+                    : $val;
+                if (is_array($decoded)) {
+                    return $this->unwrapDocumentPayload($decoded, $preferredKeys, $outKey, $wfLabel, $response, $requestPayload);
+                }
+            }
+        }
+
+        foreach ($directMarkers as $marker) {
+            if (array_key_exists($marker, $response)) {
+                return $this->unwrapDocumentPayload($response, $preferredKeys, 'top-level', $wfLabel, $response, $requestPayload);
+            }
+        }
+
+        // 3. Saknar förväntad nyckel — logga PII-tvättad diagnostik & kasta tydligt svenskt fel
+        $resultKeys = (isset($response['result']) && is_array($response['result']))
+            ? array_keys($response['result'])
+            : [];
+        $topKeys = array_keys($response);
+        $resultKeysStr = $resultKeys !== [] ? implode(', ', $resultKeys) : '(inga)';
+        $topKeysStr = $topKeys !== [] ? implode(', ', $topKeys) : '(inga)';
+
+        $msg = sprintf(
+            'MindStudio-svaret (%s) saknar förväntad nyckel (%s). Hittade nycklar i result: %s. Toppnivå: %s.',
+            $wfLabel,
+            implode('/', $preferredKeys),
+            $resultKeysStr,
+            $topKeysStr
+        );
+        $this->dumpDocumentDiagnostic($wfLabel, $requestPayload, $response, $msg);
+        throw new RuntimeException($msg);
+    }
+
+    /**
+     * Packar upp ev. nästlad nyckel eller JSON-strängade `extracted_document`/`blueprint`.
+     *
+     * @param array<string, mixed> $candidate
+     * @param list<string> $preferredKeys
+     * @param array<string, mixed> $response
+     * @param array<string, mixed> $requestPayload
+     * @return array<string, mixed>
+     */
+    private function unwrapDocumentPayload(
+        array $candidate,
+        array $preferredKeys,
+        string $sourcePath,
+        string $workflow,
+        array $response,
+        array $requestPayload,
+        int $depth = 0
+    ): array {
+        if ($depth >= 4) {
+            return $candidate;
+        }
+
+        foreach ($preferredKeys as $key) {
+            if (array_key_exists($key, $candidate) && $candidate[$key] !== null && $candidate[$key] !== '') {
+                $nestedPath = $sourcePath . '.' . $key;
+                $nestedVal = $candidate[$key];
+                $decoded = is_string($nestedVal)
+                    ? $this->decodeJsonObjectFlexible($nestedVal, $nestedPath, $workflow, $response, $requestPayload)
+                    : $nestedVal;
+                if (is_array($decoded)) {
+                    return $this->unwrapDocumentPayload($decoded, $preferredKeys, $nestedPath, $workflow, $response, $requestPayload, $depth + 1);
+                }
+            }
+        }
+
+        foreach (['extracted_document', 'blueprint'] as $subKey) {
+            if (isset($candidate[$subKey]) && is_string($candidate[$subKey]) && trim($candidate[$subKey]) !== '') {
+                $candidate[$subKey] = $this->decodeJsonObjectFlexible(
+                    $candidate[$subKey],
+                    $sourcePath . '.' . $subKey,
+                    $workflow,
+                    $response,
+                    $requestPayload
+                );
+            }
+        }
+
+        return $candidate;
+    }
+
+    /**
+     * Avkodar en JSON-sträng (inkl. markdown-kodblock och ev. inledande/avslutande text).
+     * Vid fel/avklippt JSON loggas PII-tvättad diagnostik till `app_errors.log` och
+     * `mindstudio_last_run.json`, och ett tydligt svenskt RuntimeException kastas.
+     *
+     * @param array<string, mixed> $response
+     * @param array<string, mixed> $requestPayload
+     * @return array<string, mixed>
+     */
+    private function decodeJsonObjectFlexible(
+        string $raw,
+        string $sourcePath,
+        string $workflow,
+        array $response,
+        array $requestPayload
+    ): array {
+        $clean = trim(preg_replace('/^\xEF\xBB\xBF/', '', $raw) ?? $raw);
+        $rawLen = strlen($clean);
+        $unclosedFence = false;
+
+        if (preg_match('/```(?:json)?\s*(.*?)\s*```/is', $clean, $m) === 1) {
+            $clean = trim($m[1]);
+        } elseif (preg_match('/^```(?:json)?\s*(.*)$/is', $clean, $m) === 1) {
+            $clean = trim($m[1]);
+            $unclosedFence = true;
+        }
+
+        $decoded = json_decode($clean, true);
+        $jsonErr = json_last_error();
+        $jsonErrMsg = json_last_error_msg();
+
+        if (($jsonErr !== JSON_ERROR_NONE || !is_array($decoded)) && !$unclosedFence) {
+            $firstBrace = strpos($clean, '{');
+            $lastBrace = strrpos($clean, '}');
+            if ($firstBrace !== false && $lastBrace !== false && $lastBrace > $firstBrace) {
+                $slice = substr($clean, $firstBrace, $lastBrace - $firstBrace + 1);
+                $sliceDecoded = json_decode($slice, true);
+                if (json_last_error() === JSON_ERROR_NONE && is_array($sliceDecoded)) {
+                    return $sliceDecoded;
+                }
+            }
+        }
+
+        if ($jsonErr === JSON_ERROR_NONE && is_array($decoded)) {
+            return $decoded;
+        }
+
+        $isTruncated = $unclosedFence || self::isLikelyTruncatedJson($clean);
+        if ($isTruncated) {
+            $msg = sprintf(
+                "AI-svaret från MindStudio (%s -> %s) blev avklippt mitt i JSON-datan (%d tecken, %s). Öka 'Response Length' i MindStudio-workflowet eller prova med ett mindre dokument.",
+                $workflow,
+                $sourcePath,
+                $rawLen,
+                $jsonErrMsg
+            );
+        } else {
+            $msg = sprintf(
+                'Kunde inte JSON-avkoda svaret från MindStudio (%s -> %s): %s.',
+                $workflow,
+                $sourcePath,
+                $jsonErrMsg
+            );
+        }
+
+        $this->dumpDocumentDiagnostic($workflow, $requestPayload, $response, $msg);
+        throw new RuntimeException($msg);
+    }
+
+    /**
+     * Heuristik som avgör om en trasig JSON-sträng sannolikt är avklippt i slutet
+     * (t.ex. p.g.a. för kort `Response Length` i MindStudio).
+     */
+    private static function isLikelyTruncatedJson(string $text): bool
     {
-        if (!isset($response['result'])) {
-            throw new RuntimeException('Saknar result i svar från MindStudio.');
+        $trimmed = trim($text);
+        if ($trimmed === '') {
+            return false;
         }
 
-        $resultNode = $response['result'];
-        if (is_array($resultNode)) {
-            foreach ($preferredKeys as $key) {
-                if (array_key_exists($key, $resultNode)) {
-                    return $this->extractJsonObjectFromResult($response, $key);
+        $firstChar = $trimmed[0];
+        $lastChar = $trimmed[strlen($trimmed) - 1];
+        if (($firstChar === '{' && $lastChar !== '}') || ($firstChar === '[' && $lastChar !== ']')) {
+            return true;
+        }
+
+        $len = strlen($trimmed);
+        $inString = false;
+        $escape = false;
+        $braces = 0;
+        $brackets = 0;
+
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $trimmed[$i];
+            if ($inString) {
+                if ($escape) {
+                    $escape = false;
+                } elseif ($ch === '\\') {
+                    $escape = true;
+                } elseif ($ch === '"') {
+                    $inString = false;
                 }
+                continue;
             }
-            if (isset($resultNode['blueprint']) || isset($resultNode['rows']) || isset($resultNode['pension_accounts']) || isset($resultNode['target_domain'])) {
-                return $resultNode;
-            }
-            // Fallback om MindStudio returnerar ett enda strängfält (t.ex. Output)
-            foreach (['Output', 'output'] as $outKey) {
-                if (array_key_exists($outKey, $resultNode)) {
-                    return $this->extractJsonObjectFromResult($response, $outKey);
-                }
-            }
-        } elseif (is_string($resultNode)) {
-            $clean = trim($resultNode);
-            if (preg_match('/^```(?:json)?\s*(.*?)\s*```$/is', $clean, $m) === 1) {
-                $clean = trim($m[1]);
-            }
-            $decoded = json_decode($clean, true);
-            if (is_array($decoded)) {
-                return $decoded;
+            if ($ch === '"') {
+                $inString = true;
+            } elseif ($ch === '{') {
+                $braces++;
+            } elseif ($ch === '}') {
+                $braces--;
+            } elseif ($ch === '[') {
+                $brackets++;
+            } elseif ($ch === ']') {
+                $brackets--;
             }
         }
 
-        throw new RuntimeException(sprintf(
-            'Saknar giltigt dokumentsvar (%s) i svar från MindStudio.',
-            implode('/', $preferredKeys)
-        ));
+        return $inString || $braces > 0 || $brackets > 0;
+    }
+
+    /**
+     * @param array<string, mixed> $requestPayload
+     * @param array<string, mixed> $response
+     */
+    private function dumpDocumentDiagnostic(
+        string $workflow,
+        array $requestPayload,
+        array $response,
+        string $message
+    ): void {
+        $apiKey = Config::isLoaded() ? (string) Config::get('mindstudio.api_key', '') : '';
+        $appId = (string) ($requestPayload['appId'] ?? '');
+        $variables = is_array($requestPayload['variables'] ?? null) ? $requestPayload['variables'] : [];
+        $rawBody = json_encode(
+            $response,
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE
+        );
+        $this->writeSanitizedDebugLog(
+            $appId,
+            $workflow,
+            $variables,
+            200,
+            0,
+            0,
+            $message,
+            $rawBody !== false ? $rawBody : null,
+            $apiKey,
+            true
+        );
+        $this->logAppError($workflow, $message);
+    }
+
+    private function logAppError(string $context, string $message): void
+    {
+        try {
+            $logsPath = Config::isLoaded()
+                ? rtrim((string) Config::get('storage.logs_path', dirname(__DIR__, 3) . '/storage/logs'), '/\\')
+                : dirname(__DIR__, 3) . '/storage/logs';
+
+            if (!is_dir($logsPath)) {
+                @mkdir($logsPath, 0750, true);
+            }
+            if (!is_dir($logsPath)) {
+                return;
+            }
+
+            $htaccessPath = $logsPath . '/.htaccess';
+            if (!is_file($htaccessPath)) {
+                @file_put_contents($htaccessPath, "Require all denied\n", LOCK_EX);
+            }
+
+            $apiKey = Config::isLoaded() ? (string) Config::get('mindstudio.api_key', '') : '';
+            $safeContext = PiiScrubber::scrubString($context);
+            $safeMsg = $this->redactSecret(PiiScrubber::scrubString($message), $apiKey);
+            $line = sprintf(
+                "[%s] [MINDSTUDIO:%s] %s\n",
+                date('Y-m-d H:i:s'),
+                $safeContext,
+                $safeMsg
+            );
+            @file_put_contents($logsPath . '/app_errors.log', $line, FILE_APPEND | LOCK_EX);
+        } catch (Throwable) {
+            // Loggningsfel får aldrig dölja ursprungsfelet
+        }
     }
 
     /**
@@ -1444,6 +1756,7 @@ final class MindStudioClient
                         $driver = strtolower((string) $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME));
                         if ($driver === 'mysql') {
                             $this->pdo = $fresh;
+                            $this->usageLogger = new AiUsageLogger($this->pdo);
                         }
                     }
                 } catch (Throwable) {
@@ -1486,7 +1799,19 @@ final class MindStudioClient
         }
 
         if (!is_array($decoded)) {
-            throw new RuntimeException('Ogiltigt JSON-svar från MindStudio API.');
+            $rawStr = trim((string) $raw);
+            $wfName = (string) ($payload['workflow'] ?? 'unknown');
+            $jsonErrMsg = json_last_error_msg();
+            $msg = self::isLikelyTruncatedJson($rawStr)
+                ? sprintf(
+                    "AI-svaret från MindStudio (%s) blev avklippt mitt i JSON-datan (%d tecken, %s). Öka 'Response Length' i MindStudio-workflowet eller prova med ett mindre dokument.",
+                    $wfName,
+                    strlen($rawStr),
+                    $jsonErrMsg
+                )
+                : sprintf('Ogiltigt JSON-svar från MindStudio API (%s): %s.', $wfName, $jsonErrMsg);
+            $this->logAppError($wfName, $msg);
+            throw new RuntimeException($msg);
         }
 
         return $decoded;
