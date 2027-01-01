@@ -23,6 +23,62 @@ window.MinEkonomiCharts = (() => {
 
   const instances = new Map();
   const cashflowHiddenGroups = new Map();
+  const cashflowMeta = new Map();
+
+  function buildCashflowMonthAnnotations(source, labels, selectedYm) {
+    if (!selectedYm || !Array.isArray(source) || !Array.isArray(labels)) {
+      return { xaxis: [] };
+    }
+    const target = String(selectedYm);
+    const idx = source.findIndex((m) => String(m && m.ym ? m.ym : '') === target);
+    if (idx < 0 || !labels[idx]) {
+      return { xaxis: [] };
+    }
+    return {
+      xaxis: [
+        {
+          x: labels[idx],
+          borderColor: '#0F766E',
+          strokeDashArray: 0,
+          borderWidth: 1.5,
+          opacity: 0.65,
+          label: {
+            text: 'Vald',
+            borderColor: '#0F766E',
+            orientation: 'horizontal',
+            offsetY: -4,
+            style: {
+              color: '#FFFFFF',
+              background: '#0F766E',
+              fontSize: '9.5px',
+              fontWeight: 600,
+              padding: { left: 5, right: 5, top: 1, bottom: 2 },
+            },
+          },
+        },
+      ],
+    };
+  }
+
+  function setCashflowSelectedMonth(chartKey, selectedYm) {
+    const key = chartKey || 'dash_cashflow';
+    const entry = instances.get(key);
+    const meta = cashflowMeta.get(key);
+    if (!entry || !entry.chart || !meta || !document.body.contains(entry.el)) {
+      return false;
+    }
+    meta.selectedYm = selectedYm ? String(selectedYm) : null;
+    try {
+      entry.chart.updateOptions(
+        { annotations: buildCashflowMonthAnnotations(meta.source, meta.labels, meta.selectedYm) },
+        false,
+        false
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   function formatSignedUnit(val, unit = 'SEK', decimals = null) {
     const num = Number(val);
@@ -63,6 +119,7 @@ window.MinEkonomiCharts = (() => {
       }
     }
     instances.delete(key);
+    cashflowMeta.delete(key);
   }
 
   function destroyPrefix(prefix) {
@@ -174,6 +231,44 @@ window.MinEkonomiCharts = (() => {
     const isForecastArr = source.map((m) => Boolean(m && (m.is_forecast === true || m.is_actual === false)));
     const forecastCount = isForecastArr.filter(Boolean).length;
     const allForecast = source.length > 0 && forecastCount >= source.length;
+    const onMonthSelect = typeof opts.onMonthSelect === 'function' ? opts.onMonthSelect : null;
+    const selectedYm = opts.selectedYm ? String(opts.selectedYm) : null;
+    const monthAnnotations = buildCashflowMonthAnnotations(source, labels, selectedYm);
+
+    el.classList.toggle('cashflow-clickable', Boolean(onMonthSelect));
+
+    let lastClickKey = '';
+    let lastClickAt = 0;
+    const triggerMonthSelect = (idx) => {
+      if (!onMonthSelect || typeof idx !== 'number' || idx < 0 || idx >= source.length) return;
+      const ym = source[idx] && source[idx].ym ? String(source[idx].ym) : '';
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(ym)) return;
+      const now = Date.now();
+      if (ym === lastClickKey && now - lastClickAt < 120) return;
+      lastClickKey = ym;
+      lastClickAt = now;
+      onMonthSelect(ym);
+    };
+
+    const chartEvents = onMonthSelect
+      ? {
+          dataPointSelection: (_event, _chartContext, config) => {
+            if (config && typeof config.dataPointIndex === 'number' && config.dataPointIndex >= 0) {
+              triggerMonthSelect(config.dataPointIndex);
+            }
+          },
+          xAxisLabelClick: (_event, _chartContext, config) => {
+            if (config && typeof config.labelIndex === 'number' && config.labelIndex >= 0) {
+              triggerMonthSelect(config.labelIndex);
+            }
+          },
+          click: (_event, _chartContext, config) => {
+            if (config && typeof config.dataPointIndex === 'number' && config.dataPointIndex >= 0) {
+              triggerMonthSelect(config.dataPointIndex);
+            }
+          },
+        }
+      : {};
 
     if (useR12) {
       if (el.querySelector('.cashflow-custom-legend')) {
@@ -187,7 +282,15 @@ window.MinEkonomiCharts = (() => {
           stacked: false,
           toolbar: { show: false },
           fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+          events: chartEvents,
         },
+        states: {
+          active: {
+            allowMultipleDataPointsSelection: false,
+            filter: { type: 'none' },
+          },
+        },
+        annotations: monthAnnotations,
         colors: ['#059669', '#E11D48', '#0F766E', '#94A3B8'],
         stroke: allForecast
           ? { width: [0, 0, 2.5, 2], dashArray: [0, 0, 4, 5], curve: 'smooth' }
@@ -225,7 +328,8 @@ window.MinEkonomiCharts = (() => {
               const base = item ? formatYmLabelSv(item.ym, item.label) : '';
               const fcSuffix = (idx >= 0 && isForecastArr[idx]) ? ' (Prognos)' : '';
               const cnt = item && Number.isFinite(Number(item.r12_months_count)) ? Number(item.r12_months_count) : 12;
-              return `${base}${fcSuffix} · Snitt ${cnt} mån`;
+              const hint = onMonthSelect ? ' · Klicka för att visa månaden' : '';
+              return `${base}${fcSuffix} · Snitt ${cnt} mån${hint}`;
             },
           },
           y: {
@@ -238,7 +342,9 @@ window.MinEkonomiCharts = (() => {
       } else if (forecastCount > 0) {
         r12Options.forecastDataPoints = { count: forecastCount, fillOpacity: 0.5, dashArray: 4 };
       }
-      return updateOrMount(chartKey, el, r12Options, { animate: opts.animate !== false });
+      const r12Chart = updateOrMount(chartKey, el, r12Options, { animate: opts.animate !== false });
+      cashflowMeta.set(chartKey, { source, labels, selectedYm, onMonthSelect });
+      return r12Chart;
     }
 
     // Månadsvis: stackade staplar (utfall inom budget + kvarvarande budget + överskjutande utfall) + ostackade linjer
@@ -342,7 +448,15 @@ window.MinEkonomiCharts = (() => {
         stackOnlyBar: true,
         toolbar: { show: false },
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+        events: chartEvents,
       },
+      states: {
+        active: {
+          allowMultipleDataPointsSelection: false,
+          filter: { type: 'none' },
+        },
+      },
+      annotations: monthAnnotations,
       colors: seriesColors,
       stroke: {
         width: [0, 1.5, 0, 0, 1.5, 0, 2.5, 2],
@@ -456,12 +570,17 @@ window.MinEkonomiCharts = (() => {
             ? '<div style="margin:5px 0;border-top:1px solid #E2E8F0;"></div>'
             : '';
 
+          const clickHint = onMonthSelect
+            ? '<div style="margin-top:6px;padding-top:5px;border-top:1px solid #F1F5F9;font-size:10.5px;color:#0F766E;font-weight:500;">Klicka för att visa månaden i tabellerna nedan</div>'
+            : '';
+
           return (
             '<div style="padding:10px 12px;font-family:Inter,ui-sans-serif,system-ui,sans-serif;font-size:12px;min-width:230px;">'
             + `<div style="font-weight:600;color:#0F172A;margin-bottom:6px;border-bottom:1px solid #E2E8F0;padding-bottom:4px;">${title}</div>`
             + rows.join('')
             + divider
             + lineRows.join('')
+            + clickHint
             + '</div>'
           );
         },
@@ -472,6 +591,7 @@ window.MinEkonomiCharts = (() => {
     }
 
     const chart = updateOrMount(chartKey, canvasEl, chartOptions, { animate: opts.animate !== false });
+    cashflowMeta.set(chartKey, { source, labels, selectedYm, onMonthSelect });
 
     // Rendera/återbind ren 4-punkts klickbar custom-legend
     legendEl.innerHTML = legendGroups.map((g) => (
@@ -1685,6 +1805,7 @@ window.MinEkonomiCharts = (() => {
     destroyPrefix,
     destroyAll,
     renderCashflowChart,
+    setCashflowSelectedMonth,
     renderNetWorthChart,
     renderAiUsageChart,
     renderAiChart,

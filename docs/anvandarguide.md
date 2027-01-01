@@ -1,6 +1,6 @@
-# Användarguide: Min Ekonomi (v1.64)
+# Användarguide: Min Ekonomi (v1.65)
 
-> **Version:** v1.64 | **Senast uppdaterad:** 2027-01-01
+> **Version:** v1.65 | **Senast uppdaterad:** 2027-01-01
 
 ## 1. Kom igång & Inloggning
 - **Roller i systemet:**
@@ -37,6 +37,7 @@
 - **Vänster kolumn på PC — Tidsperiod, årsspecifik budgetversion & Summeringstabell:**
   - Direkt ovanför tabellerna sitter kontrollraden för **År**, **YTD | Månad | Helår** (inkl. månadsväljare) samt **Budgetversion**, som enbart visar alternativ för det valda året: har året endast `v1` visas enbart *Ursprunglig (v1)* (inaktiverad), och vid revideringar (`v2+`) kan du välja *Aktuell budget (vN)*, eventuella mellanliggande versioner eller *Ursprunglig (v1)*. Vid årsskifte återställs valet automatiskt till `Aktuell budget`.
   - **Kompakt Summeringstabell:** Ersätter de tidigare separata KPI-korten för kassaflöde/budget och visar **Inkomster**, **Utgifter & Amortering**, **Helårsprognos resultat** och **Sparkvot** (inkl. sparat belopp) med kolumnerna *Nyckeltal*, *Utfall / Prognos*, *Budget* och färgkodad *Avvikelse*.
+  - **Klickbara månader i *Kassaflöde & Ackumulerad prognos*:** Klicka direkt på valfri månads stapel (oavsett segment — utfall, kvarvarande budget, överskott eller prognos) eller månadsetikett på X-axeln för att automatiskt växla **Summeringstabellen** och **Budget vs. Utfall & Helårsprognos** till just den månaden (direkt 3-nivåers drill-down). Diagrammets aktiva 12-månadersfönster ligger still och den valda månaden markeras diskret i diagrammet (`Vald`). Om du i stället byter **År**, **Månad**, **YTD** eller **Helår** i kontrollraden uppdateras markeringen (eller rensas vid `YTD`/`Helår`).
 - **3-nivåers Drill-down (*Budget vs. Utfall & Helårsprognos*):**
   1. **Nivå 1 (Huvudkategorier):** Se budget, utfall, avvikelse och helårsprognos med horisontella förbrukningsstaplar.
   2. **Nivå 2 (Underkategorier):** Klicka på en huvudkategori för att fälla ut samtliga underkategorier direkt i tabellen.
@@ -310,3 +311,4 @@ Systemadministratörsvyn nås via den mörka bottenlänken **Systemadmin** (`/sy
 | v1.62 | 2027-01-01 | Uppdaterade Avsnittet om **Kurssynk** (**v2.20.7**): aktiva fonder (`FUND`, inkl. pensionsfonder) med ISIN får nu automatisk historisk kurshistorik via Yahoo Finance Search (`0P...ST`) eller Avanza Fond-API (`AVANZA_FUND:<id>`) vid backfill och daglig synk, med Financial Times NAV som sista fallback. |
 | v1.63 | 2027-01-01 | Uppdaterade Avsnitt 7 (**v2.20.8**): förbättrad layout på `/pension` (*Översikt & Innehav*) med bredare/högre **Kapitalutveckling (SEK)** inkl. tidsspannsfilter (`1M`–`Allt`/`Eget`), **Fördelnings-donut** med snabbväxel **`Tillgångsslag \| Pensionskategori`** och `Pensionskonton` i kompakt fullbredds-grid. |
 | v1.64 | 2027-01-01 | Uppdaterade Avsnitt 2 (**v2.20.11**): **stackade utfall/budget-staplar** i *Kassaflöde & Ackumulerad prognos* (läget *Månadsvis*) med solid bas för utfall inom budget, nedtonad/prickad överdel för kvarvarande budget (inkl. innevarande månad innan utfall bokförts), mörkare topp vid överskjutande utfall, klickbar 4-punkts legend samt samlad tooltip med utfall, budget och avvikelse. R12-läget behåller ostackade snittstaplar. |
+| v1.65 | 2027-01-01 | Uppdaterade Avsnitt 2 (**v2.20.12**): **klickbara månader i *Kassaflöde & Ackumulerad prognos*** — klick på stapel eller månadsetikett växlar tabellerna under diagrammet till vald månad (inkl. över årsskiftet) utan att flytta diagrammets 12-månadersfönster, med diskret **`Vald`**-markering i diagrammet synkad åt båda hållen. |

@@ -12,6 +12,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+.cashflow-clickable .apexcharts-bar-area,
+.cashflow-clickable .apexcharts-xaxis-label,
+.cashflow-clickable .apexcharts-xaxis-label tspan {
+  cursor: pointer;
+}
+
 /* Hopfälld sidomeny (64px ikonläge) */
 .sidebar-collapsed {
   width: 64px !important;

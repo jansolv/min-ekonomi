@@ -1,21 +1,21 @@
 'use strict';
 
 /**
- * Min Ekonomi — Säkerhetshärdad Service Worker (v2.20.11)
+ * Min Ekonomi — Säkerhetshärdad Service Worker (v2.20.12)
  *
  * HÅRD SÄKERHETSREGEL:
  * Cachar ALDRIG /api/*, /login, /invite, /auth, icke-GET-anrop,
  * Authorization/X-CSRF-Token-anrop, autentiserad HTML eller ekonomiska data.
  */
-var CACHE_NAME = 'min-ekonomi-static-v2.20.11';
+var CACHE_NAME = 'min-ekonomi-static-v2.20.12';
 
 var PRECACHE_URLS = [
   '/manifest.webmanifest',
   '/favicon.ico',
-  '/favicon-32x32.png?v=2.20.11',
-  '/assets/icons/logo-mark.png?v=2.20.11',
+  '/favicon-32x32.png?v=2.20.12',
+  '/assets/icons/logo-mark.png?v=2.20.12',
   '/assets/icons/icon-192.png',
-  '/assets/styles.css?v=2.20.11'
+  '/assets/styles.css?v=2.20.12'
 ];
 
 var OFFLINE_HTML = '<!DOCTYPE html>'

@@ -48,6 +48,8 @@ window.MinEkonomiDashboard = (() => {
     data: null,
     reqAbort: null,
     reqSeq: 0,
+    tableAbort: null,
+    tableSeq: 0,
     hasRenderedOnce: false,
     expandedGroups: new Set(),
     chartMode: 'monthly', // monthly | r12
@@ -116,8 +118,154 @@ window.MinEkonomiDashboard = (() => {
     });
   }
 
+  function activeSelectedYm() {
+    if (state.filters.period_mode !== 'MONTH') return null;
+    const y = Number(state.filters.year);
+    const m = Number(state.filters.month);
+    if (!Number.isFinite(y) || !Number.isFinite(m) || m < 1 || m > 12) return null;
+    return `${y}-${String(m).padStart(2, '0')}`;
+  }
+
+  function syncCashflowSelectedMonth() {
+    if (window.MinEkonomiCharts && typeof window.MinEkonomiCharts.setCashflowSelectedMonth === 'function') {
+      window.MinEkonomiCharts.setCashflowSelectedMonth('dash_cashflow', activeSelectedYm());
+    }
+  }
+
+  async function loadTableSectionOnly() {
+    if (!state.container || !state.data) {
+      return loadOverview();
+    }
+    if (state.tableAbort) {
+      try {
+        state.tableAbort.abort();
+      } catch {
+        // Ignorera abort-fel
+      }
+      state.tableAbort = null;
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    state.tableAbort = controller;
+    const seq = ++state.tableSeq;
+    const targetContainer = state.container;
+
+    const summarySlot = document.getElementById('dash-summary-slot');
+    const groupsSlot = document.getElementById('dash-budget-groups-slot');
+    if (summarySlot) summarySlot.classList.add('opacity-60');
+    if (groupsSlot) groupsSlot.classList.add('opacity-60');
+
+    try {
+      const qs = new URLSearchParams({
+        year: String(state.filters.year),
+        period_mode: state.filters.period_mode,
+        month: String(state.filters.month),
+        end_month: state.endMonth,
+        budget_version: state.filters.budget_version,
+        include_extraordinary: state.filters.include_extraordinary ? '1' : '0',
+        include_real_estate: state.filters.include_real_estate ? '1' : '0',
+        include_pension: state.filters.include_pension ? '1' : '0',
+      });
+      const fetchOpts = controller ? { signal: controller.signal } : {};
+      const res = await window.MinEkonomiApp.apiFetch(`/api/dashboard/overview.php?${qs.toString()}`, fetchOpts);
+      if (seq !== state.tableSeq || state.container !== targetContainer || !document.body.contains(targetContainer)) {
+        return;
+      }
+      const next = res.data || null;
+      if (next && state.data) {
+        state.data.filters = next.filters || state.data.filters;
+        state.data.budget_groups = next.budget_groups || [];
+        const curKpis = state.data.kpis || {};
+        const nextKpis = next.kpis || {};
+        state.data.kpis = {
+          ...curKpis,
+          income: nextKpis.income || curKpis.income,
+          expenses: nextKpis.expenses || curKpis.expenses,
+          full_year_forecast: nextKpis.full_year_forecast || curKpis.full_year_forecast,
+          savings_rate: nextKpis.savings_rate || curKpis.savings_rate,
+        };
+        if (next.filters && next.filters.budget_version) {
+          state.filters.budget_version = String(next.filters.budget_version);
+        } else {
+          state.filters.budget_version = 'current';
+        }
+      }
+
+      const periodSlot = document.getElementById('dash-period-controls-slot');
+      if (periodSlot) {
+        periodSlot.innerHTML = renderPeriodControlsBar();
+        bindPeriodControlEvents(periodSlot);
+      }
+      const curSummary = document.getElementById('dash-summary-slot');
+      if (curSummary) {
+        curSummary.innerHTML = renderSummaryTable(state.data?.kpis || {});
+        curSummary.classList.remove('opacity-60');
+      }
+      const curGroups = document.getElementById('dash-budget-groups-slot');
+      if (curGroups) {
+        curGroups.innerHTML = renderBudgetGroupsCard(state.data?.budget_groups || []);
+        curGroups.classList.remove('opacity-60');
+        bindBudgetGroupEvents(curGroups);
+      }
+      syncCashflowSelectedMonth();
+    } catch (err) {
+      if (err && (err.name === 'AbortError' || err.code === 20)) {
+        return;
+      }
+      if (seq !== state.tableSeq || state.container !== targetContainer || !document.body.contains(targetContainer)) {
+        return;
+      }
+      const curSummary = document.getElementById('dash-summary-slot');
+      const curGroups = document.getElementById('dash-budget-groups-slot');
+      if (curSummary) curSummary.classList.remove('opacity-60');
+      if (curGroups) curGroups.classList.remove('opacity-60');
+      window.MinEkonomiApp.toast(err.message || 'Kunde inte uppdatera tabellerna för vald period.', 'error');
+    } finally {
+      if (state.tableAbort === controller) {
+        state.tableAbort = null;
+      }
+    }
+  }
+
+  function handleChartMonthSelect(monthKey) {
+    const m = String(monthKey || '').match(/^(\d{4})-(0[1-9]|1[0-2])$/);
+    if (!m) return;
+    const year = Number.parseInt(m[1], 10);
+    const month = Number.parseInt(m[2], 10);
+    if (
+      state.filters.period_mode === 'MONTH'
+      && Number(state.filters.year) === year
+      && Number(state.filters.month) === month
+    ) {
+      return;
+    }
+
+    const yearChanged = Number(state.filters.year) !== year;
+    state.filters.period_mode = 'MONTH';
+    state.filters.year = year;
+    state.filters.month = month;
+    if (yearChanged) {
+      state.filters.budget_version = 'current';
+    }
+
+    const periodSlot = document.getElementById('dash-period-controls-slot');
+    if (periodSlot) {
+      periodSlot.innerHTML = renderPeriodControlsBar();
+      bindPeriodControlEvents(periodSlot);
+    }
+    syncCashflowSelectedMonth();
+    loadTableSectionOnly();
+  }
+
   async function loadOverview() {
     if (!state.container) return;
+    if (state.tableAbort) {
+      try {
+        state.tableAbort.abort();
+      } catch {
+        // Ignorera abort-fel
+      }
+      state.tableAbort = null;
+    }
     if (state.reqAbort) {
       try {
         state.reqAbort.abort();
@@ -228,10 +376,14 @@ window.MinEkonomiDashboard = (() => {
 
   function renderPeriodControlsBar() {
     const df = state.data?.filters || {};
-    const availableYears = df.available_years || [state.filters.year];
+    const f = state.filters;
+    const rawYears = Array.isArray(df.available_years) ? df.available_years.map(Number).filter(Number.isFinite) : [];
+    if (!rawYears.includes(Number(f.year))) {
+      rawYears.push(Number(f.year));
+    }
+    const availableYears = Array.from(new Set(rawYears)).sort((a, b) => b - a);
     const versions = Array.isArray(df.available_budget_versions) ? df.available_budget_versions : [];
     const hasRevisions = Boolean(df.has_revisions) && versions.length > 1;
-    const f = state.filters;
 
     let budgetControlHtml = '';
     if (versions.length === 0) {
@@ -608,7 +760,15 @@ window.MinEkonomiDashboard = (() => {
     window.MinEkonomiCharts.renderCashflowChart(
       document.getElementById('dash-cashflow-chart'),
       d.charts?.monthly_cashflow || [],
-      { mode: state.chartMode, r12Data: d.charts?.cashflow_r12 || [], chartKey: 'dash_cashflow', periodLabel, animate }
+      {
+        mode: state.chartMode,
+        r12Data: d.charts?.cashflow_r12 || [],
+        chartKey: 'dash_cashflow',
+        periodLabel,
+        animate,
+        selectedYm: activeSelectedYm(),
+        onMonthSelect: handleChartMonthSelect,
+      }
     );
     window.MinEkonomiCharts.renderNetWorthChart(
       document.getElementById('dash-networth-chart'),
@@ -706,7 +866,7 @@ window.MinEkonomiDashboard = (() => {
         <!-- 3. 2-kolumnslayout under diagrammen -->
         <div class="grid grid-cols-12 gap-5 items-start">
           <div class="col-span-12 xl:col-span-7 space-y-5">
-            ${renderPeriodControlsBar()}
+            <div id="dash-period-controls-slot">${renderPeriodControlsBar()}</div>
             <div id="dash-summary-slot" class="transition-opacity">${renderSummaryTable(d.kpis || {})}</div>
             <div id="dash-budget-groups-slot" class="transition-opacity">${renderBudgetGroupsCard(d.budget_groups || [])}</div>
           </div>
@@ -722,29 +882,49 @@ window.MinEkonomiDashboard = (() => {
     renderCharts({ animate: animateCharts });
   }
 
+  function bindPeriodControlEvents(scopeEl) {
+    if (!scopeEl) return;
+    scopeEl.querySelector('#dash-year')?.addEventListener('change', (e) => {
+      const nextYear = Number(e.target.value);
+      if (!Number.isFinite(nextYear)) return;
+      state.filters.year = nextYear;
+      state.filters.budget_version = 'current';
+      syncCashflowSelectedMonth();
+      loadTableSectionOnly();
+    });
+    scopeEl.querySelectorAll('[data-dash-period]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.getAttribute('data-dash-period') || 'YTD';
+        if (state.filters.period_mode === nextMode) return;
+        state.filters.period_mode = nextMode;
+        const periodSlot = document.getElementById('dash-period-controls-slot');
+        if (periodSlot) {
+          periodSlot.innerHTML = renderPeriodControlsBar();
+          bindPeriodControlEvents(periodSlot);
+        }
+        syncCashflowSelectedMonth();
+        loadTableSectionOnly();
+      });
+    });
+    scopeEl.querySelector('#dash-month')?.addEventListener('change', (e) => {
+      const nextMonth = Number(e.target.value);
+      if (!Number.isFinite(nextMonth) || nextMonth < 1 || nextMonth > 12) return;
+      if (state.filters.period_mode === 'MONTH' && Number(state.filters.month) === nextMonth) return;
+      state.filters.month = nextMonth;
+      syncCashflowSelectedMonth();
+      loadTableSectionOnly();
+    });
+    scopeEl.querySelector('#dash-budget-version')?.addEventListener('change', (e) => {
+      state.filters.budget_version = e.target.value;
+      loadOverview();
+    });
+  }
+
   function bindEvents() {
     const c = state.container;
     if (!c) return;
 
-    document.getElementById('dash-year')?.addEventListener('change', (e) => {
-      state.filters.year = Number(e.target.value);
-      state.filters.budget_version = 'current';
-      loadOverview();
-    });
-    c.querySelectorAll('[data-dash-period]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.filters.period_mode = btn.getAttribute('data-dash-period') || 'YTD';
-        loadOverview();
-      });
-    });
-    document.getElementById('dash-month')?.addEventListener('change', (e) => {
-      state.filters.month = Number(e.target.value);
-      loadOverview();
-    });
-    document.getElementById('dash-budget-version')?.addEventListener('change', (e) => {
-      state.filters.budget_version = e.target.value;
-      loadOverview();
-    });
+    bindPeriodControlEvents(document.getElementById('dash-period-controls-slot'));
     document.getElementById('dash-extraordinary')?.addEventListener('change', (e) => {
       state.filters.include_extraordinary = e.target.checked;
       loadOverview();
@@ -828,6 +1008,14 @@ window.MinEkonomiDashboard = (() => {
         // Ignorera abort-fel
       }
       state.reqAbort = null;
+    }
+    if (state.tableAbort) {
+      try {
+        state.tableAbort.abort();
+      } catch {
+        // Ignorera abort-fel
+      }
+      state.tableAbort = null;
     }
     state.container = container;
     state.data = null;
