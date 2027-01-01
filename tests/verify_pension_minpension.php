@@ -936,6 +936,59 @@ $assert(
     'Test 7d (DEFINED_BENEFIT, 0%): ger exakt konstant 4 974,00 kr/mån'
 );
 
+// 7e. LIFETIME 1 000 000 kr, rent livslängdsdelningstal 22.00 (N = 264 månader) utan dubbelräknad förskottsränta
+$mathPdo->exec("UPDATE accounts SET opening_balance_sek = '1000000.00' WHERE id = 1");
+$mathPdo->exec("UPDATE pension_account_plans SET pension_subtype = 'FUND', payout_duration_type = 'LIFETIME', payout_duration_years = NULL, divisor_override = NULL, fixed_monthly_payout_sek = NULL, expected_annual_return_pct = '0.00', payout_start_month = '2027-01' WHERE account_id = 1");
+$p7e0 = $mathSvc->getProjection(1, 1, 2027, 2049, null, '2027-01');
+$acc7e0 = $p7e0['accounts_plan'][0];
+$m7e0 = array_column($p7e0['monthly_series'], 'occupational_sek', 'ym');
+$yr7e0 = array_column($p7e0['annual_summary'], null, 'year');
+$assert(
+    $acc7e0['effective_divisor'] === '22.00'
+        && $m7e0['2027-01'] === '3787.88'
+        && $m7e0['2048-12'] === '3787.88'
+        && $yr7e0[2048]['remaining_capital_year_end_sek'] === '0.00'
+        && $m7e0['2049-01'] === '3787.88'
+        && $yr7e0[2049]['remaining_capital_year_end_sek'] === '0.00',
+    sprintf(
+        'Test 7e (LIFETIME 1M, 0%%, D=22.00): div=%s, P1=%s, P264=%s, K264=%s, P265=%s, K2049=%s',
+        (string) $acc7e0['effective_divisor'],
+        $m7e0['2027-01'],
+        $m7e0['2048-12'],
+        $yr7e0[2048]['remaining_capital_year_end_sek'],
+        $m7e0['2049-01'],
+        $yr7e0[2049]['remaining_capital_year_end_sek']
+    )
+);
+
+$mathPdo->exec("UPDATE pension_account_plans SET expected_annual_return_pct = '5.00' WHERE account_id = 1");
+$p7e5 = $mathSvc->getProjection(1, 1, 2027, 2049, null, '2027-01');
+$acc7e5 = $p7e5['accounts_plan'][0];
+$m7e5 = array_column($p7e5['monthly_series'], 'occupational_sek', 'ym');
+$yr7e5 = array_column($p7e5['annual_summary'], null, 'year');
+$rem264 = (float) $yr7e5[2048]['remaining_capital_year_end_sek'];
+$assert(
+    $acc7e5['effective_divisor'] === '22.00'
+        && DecimalMath::compare($m7e5['2027-02'], $m7e5['2027-01'], 2) > 0
+        && DecimalMath::compare($m7e5['2037-12'], $m7e5['2027-02'], 2) > 0
+        && DecimalMath::compare($m7e5['2048-12'], $m7e5['2037-12'], 2) > 0
+        && DecimalMath::compare($yr7e5[2047]['remaining_capital_year_end_sek'], '0.00', 2) > 0
+        && $rem264 >= 0.0 && $rem264 < 1.0
+        && DecimalMath::compare($m7e5['2049-01'], $m7e5['2048-12'], 2) > 0
+        && $yr7e5[2049]['remaining_capital_year_end_sek'] === '0.00',
+    sprintf(
+        'Test 7e (LIFETIME 1M, 5%%, D=22.00): div=%s, P1=%s < P132=%s < P264=%s < P265=%s, K2047=%s > 0, K264=%s (<1 kr), K2049=%s',
+        (string) $acc7e5['effective_divisor'],
+        $m7e5['2027-01'],
+        $m7e5['2037-12'],
+        $m7e5['2048-12'],
+        $m7e5['2049-01'],
+        $yr7e5[2047]['remaining_capital_year_end_sek'],
+        $yr7e5[2048]['remaining_capital_year_end_sek'],
+        $yr7e5[2049]['remaining_capital_year_end_sek']
+    )
+);
+
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "====================================\n";

@@ -28,11 +28,11 @@ use RuntimeException;
  *        Varje månad k = 1..N räknas kvarvarande kapital först upp med (1 + r_m),
  *        utbetalningen beräknas som K_före / återstående_månader (sista månaden = hela K_före),
  *        och kvarvarande kapital = max(0, K_före - utbetalning) så saldot landar exakt på 0,00 kr.
- *      - Livsvarigt (LIFETIME, kapitalbaserat — delningstalsmodell):
- *        D = divisor_override (om satt) annars (1 - (1 + r_p)^-22) / r_p (eller 22 om r_p = 0)
- *        Första uttagsmånaden: P_1 = K_före / (D * 12).
- *        Efterföljande månader: både kvarvarande kapital och månadsutbetalningen räknas upp med (1 + r_m),
- *        och spårat kapital bottnar på 0,00 kr medan den livsvariga utbetalningen fortsätter.
+ *      - Livsvarigt (LIFETIME, kapitalbaserat — rent livslängdsdelningstal utan förskottsränta):
+ *        D = divisor_override (om satt) annars rent livslängdsdelningstal 22,00 (oberoende av förväntad avkastning), N = round(D * 12).
+ *        Första uttagsmånaden: K_före = K * (1 + r_m), P_1 = K_före / N, K_ny = max(0, K_före - P_1).
+ *        Efterföljande månader: K_före = K * (1 + r_m), P_k = P_{k-1} * (1 + r_m), K_ny = max(0, K_före - P_k),
+ *        så kvarvarande kapital landar på ~0,00 kr efter exakt N månader utan dubbelräkning, medan livsvarig utbetalning fortsätter därefter.
  */
 final class PensionPayoutProjectionService
 {
@@ -257,8 +257,6 @@ final class PensionPayoutProjectionService
         $monthlyRateCache = [];
         /** @var array<string, string> $monthlyFactorCache */
         $monthlyFactorCache = [];
-        /** @var array<string, string> $divisorCache */
-        $divisorCache = [];
 
         // Steg 1: Extrahera & normalisera samtliga synliga pensionskonton samt hitta tidigaste uttagsår
         foreach ($accounts as $acc) {
@@ -329,15 +327,7 @@ final class PensionPayoutProjectionService
                 if ($divOverride !== null && DecimalMath::compare($divOverride, '0', 2) > 0) {
                     $effectiveDivisor = $divOverride;
                 } else {
-                    $rpPct = match ($sub) {
-                        'INCOME_PENSION'  => '1.60',
-                        'PREMIUM_PENSION' => '1.75',
-                        default           => $this->clampReturnForDivisor($returnPct),
-                    };
-                    if (!isset($divisorCache[$rpPct])) {
-                        $divisorCache[$rpPct] = $this->computeStandardDivisor($rpPct, self::DEFAULT_REMAINING_YEARS);
-                    }
-                    $effectiveDivisor = $divisorCache[$rpPct];
+                    $effectiveDivisor = DecimalMath::round((string) self::DEFAULT_REMAINING_YEARS, 2);
                 }
             }
 
@@ -471,7 +461,7 @@ final class PensionPayoutProjectionService
                 $remCap = bcadd($p['current_capital_sek'], '0', self::WORK_SCALE);
                 $lifetimePmtExact = null;
                 $divisorMonths = ($p['effective_divisor'] !== null && DecimalMath::compare($p['effective_divisor'], '0', 4) > 0)
-                    ? bcmul($p['effective_divisor'], '12', self::WORK_SCALE)
+                    ? (string) max(1, (int) round((float) bcmul($p['effective_divisor'], '12', 4)))
                     : null;
 
                 if ($startIdx !== null && $startIdx <= $currentIdx) {
@@ -703,17 +693,6 @@ final class PensionPayoutProjectionService
         $powNeg = $this->bcPowInt($onePlusR, -$years, self::WORK_SCALE);
         $numer = bcsub('1', $powNeg, self::WORK_SCALE);
         return DecimalMath::round(bcdiv($numer, $r, self::WORK_SCALE), 2);
-    }
-
-    private function clampReturnForDivisor(string $returnPct): string
-    {
-        if (DecimalMath::compare($returnPct, '0.00', 2) < 0) {
-            return '0.00';
-        }
-        if (DecimalMath::compare($returnPct, '5.00', 2) > 0) {
-            return '5.00';
-        }
-        return $returnPct;
     }
 
     /**

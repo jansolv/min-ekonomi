@@ -1190,7 +1190,7 @@ window.MinEkonomiPension = (() => {
                   <th class="px-3 py-2.5 text-right">Avkastn./år</th>
                   <th class="px-3 py-2.5 text-left">Uttagsstart</th>
                   <th class="px-3 py-2.5 text-left">Längd</th>
-                  <th class="px-3 py-2.5 text-right">Delningstal</th>
+                  <th class="px-3 py-2.5 text-right cursor-help underline decoration-dotted decoration-slate-300 underline-offset-2" title="Antal beräknade utbetalningsår vid livsvarigt uttag (baserat på uttagsålder eller eget val). Kvarvarande kapital och utbetalning räknas upp löpande med vald årsavkastning.">Delningstal</th>
                   <th class="px-3 py-2.5 text-right">Prognos / mån</th>
                   <th class="px-4 py-2.5 text-right">Åtgärd</th>
                 </tr>
