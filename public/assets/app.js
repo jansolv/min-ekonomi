@@ -1067,6 +1067,7 @@ window.MinEkonomiApp = (() => {
   }
 
   function renderShell(activePath) {
+    window.MinEkonomiCharts?.destroyAll?.();
     const user = state.user;
     const isSysadminActive = activePath === '/sysadmin';
     const isGuideActive = activePath === '/guide';
@@ -1441,6 +1442,7 @@ window.MinEkonomiApp = (() => {
 
   function renderRoute() {
     stopLoginTimers();
+    window.MinEkonomiCharts?.destroyAll?.();
     const path = currentPath();
 
     if (path === '/invite') {

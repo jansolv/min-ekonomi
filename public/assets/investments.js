@@ -48,6 +48,9 @@ window.MinEkonomiInvestments = (() => {
     allAssets: [],
     container: null,
     chartInstance: null,
+    loadAbort: null,
+    loadSeq: 0,
+    hasRenderedCharts: false,
     chartToggles: {
       gav: true,
       ma50: true,
@@ -563,6 +566,17 @@ window.MinEkonomiInvestments = (() => {
   }
 
   function renderPerformanceSection(data, compact) {
+    return `
+      <section class="${compact ? 'rounded-2xl p-3.5' : 'rounded-xl p-5'} border border-slate-200 bg-white overflow-hidden min-w-0">
+        <div id="inv-perf-head-slot" class="min-w-0">
+          ${renderPerformanceHeaderInner(data, compact)}
+        </div>
+        <div id="portfolio-omxspi-chart" class="${compact ? 'h-56' : 'h-72'} w-full min-w-0"></div>
+      </section>
+    `;
+  }
+
+  function renderPerformanceHeaderInner(data, compact) {
     const accounts = data.accounts_matrix || [];
     const selectedAcc = findSelectedAccount(accounts);
     const bounds = getHistoryBounds(data);
@@ -608,7 +622,6 @@ window.MinEkonomiInvestments = (() => {
       : 'Omindexerad till 0,0 % vid startdatum.';
 
     return `
-      <section class="${compact ? 'rounded-2xl p-3.5' : 'rounded-xl p-5'} border border-slate-200 bg-white overflow-hidden min-w-0">
         <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5 mb-3 min-w-0">
           <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-2">
@@ -671,11 +684,9 @@ window.MinEkonomiInvestments = (() => {
             <span class="font-medium text-slate-500">OMXSPI: <span class="${pctClass(perfMeta.omxReturnPct)}">${formatPct(perfMeta.omxReturnPct)}</span></span>
           </div>
         ` : ''}
-
-        <div id="portfolio-omxspi-chart" class="${compact ? 'h-56' : 'h-72'} w-full min-w-0"></div>
-      </section>
     `;
   }
+
 
   function renderAccountsMatrixSection(data, compact) {
     const accounts = data.accounts_matrix || [];
@@ -989,8 +1000,7 @@ window.MinEkonomiInvestments = (() => {
     }
     if (window.MinEkonomiCharts) {
       window.MinEkonomiCharts.destroyKey('asset_detail_price');
-      window.MinEkonomiCharts.destroyKey('inv_allocation');
-      window.MinEkonomiCharts.destroyKey('inv_value_creation');
+      window.MinEkonomiCharts.destroyPrefix?.('inv_');
     }
   }
 
@@ -1032,16 +1042,83 @@ window.MinEkonomiInvestments = (() => {
     document.getElementById('inv-error-retry-btn')?.addEventListener('click', () => loadView());
   }
 
+  function applyInvPendingVisuals() {
+    const c = state.container;
+    if (!c) return;
+    const body = document.getElementById('inv-overview-body') || document.getElementById('inv-detail-body');
+    if (body) body.classList.add('opacity-60');
+    c.querySelectorAll('[data-inv-period]').forEach((btn) => {
+      const code = btn.getAttribute('data-inv-period') || 'ALL';
+      const active = state.periodFilter === code;
+      btn.classList.toggle('bg-teal-700', active);
+      btn.classList.toggle('text-white', active);
+      btn.classList.toggle('border-teal-700', active);
+      btn.classList.toggle('bg-white', !active);
+      btn.classList.toggle('text-slate-600', !active);
+      btn.classList.toggle('border-slate-200', !active);
+    });
+    c.querySelectorAll('[data-status-pill]').forEach((btn) => {
+      const active = (btn.getAttribute('data-status-pill') || 'ACTIVE') === state.statusFilter;
+      btn.classList.toggle('border-teal-700', active);
+      btn.classList.toggle('bg-teal-700', active);
+      btn.classList.toggle('text-white', active);
+      btn.classList.toggle('border-slate-200', !active);
+      btn.classList.toggle('bg-white', !active);
+      btn.classList.toggle('text-slate-600', !active);
+    });
+    c.querySelectorAll('[data-inv-pension-mode]').forEach((btn) => {
+      const active = (btn.getAttribute('data-inv-pension-mode') || 'exclude') === state.pensionMode;
+      btn.classList.toggle('bg-teal-700', active);
+      btn.classList.toggle('text-white', active);
+      btn.classList.toggle('text-slate-600', !active);
+    });
+  }
+
+  function clearInvPendingVisuals() {
+    ['inv-overview-body', 'inv-detail-body'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.classList.remove('opacity-60');
+    });
+  }
+
+  function filterAndSortHoldings(data) {
+    const rawHoldings = data?.holdings || [];
+    const q = state.search.trim().toLowerCase();
+    const filtered = rawHoldings.filter((h) => {
+      if (!q) return true;
+      return (h.name || '').toLowerCase().includes(q)
+        || (h.isin || '').toLowerCase().includes(q)
+        || (h.ticker || '').toLowerCase().includes(q)
+        || (h.sector_name || '').toLowerCase().includes(q);
+    });
+    return sortHoldings(filtered);
+  }
+
   async function loadView() {
     if (!state.container) return;
-    state.loading = true;
+    if (state.loadAbort) {
+      try { state.loadAbort.abort(); } catch { /* Ignorera */ }
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    state.loadAbort = controller;
+    const seq = ++state.loadSeq;
+    const targetContainer = state.container;
+    const needsSkeleton = state.assetId ? !state.detail : !state.overview;
+
+    state.loading = needsSkeleton;
     state.loadError = null;
-    destroyChart();
-    render();
+    if (needsSkeleton) {
+      destroyChart();
+      render({ animateCharts: false });
+    } else {
+      applyInvPendingVisuals();
+    }
 
     try {
+      const fetchOpts = controller ? { signal: controller.signal } : {};
       if (state.assetId) {
-        const res = await window.MinEkonomiApp.apiFetch(`/api/investments/asset.php?id=${state.assetId}`);
+        const res = await window.MinEkonomiApp.apiFetch(`/api/investments/asset.php?id=${state.assetId}`, fetchOpts);
+        if (seq !== state.loadSeq || state.container !== targetContainer || !document.body.contains(targetContainer)) return;
         state.detail = res.data;
         state.overview = null;
       } else {
@@ -1059,7 +1136,8 @@ window.MinEkonomiInvestments = (() => {
         if (state.statusFilter === 'ALL' || state.statusFilter === 'EXITED') {
           qs.set('include_exited', '1');
         }
-        const res = await window.MinEkonomiApp.apiFetch(`/api/investments/overview.php?${qs.toString()}`);
+        const res = await window.MinEkonomiApp.apiFetch(`/api/investments/overview.php?${qs.toString()}`, fetchOpts);
+        if (seq !== state.loadSeq || state.container !== targetContainer || !document.body.contains(targetContainer)) return;
         state.overview = res.data;
         state.detail = null;
         const tm = res.data?.timeline_meta || {};
@@ -1071,17 +1149,27 @@ window.MinEkonomiInvestments = (() => {
           state.chartEndDate = state.valueDate || tm.value_date || '';
         }
       }
-    } catch (err) {
-      console.error('[MinEkonomiInvestments] loadView error:', err);
-      state.loadError = err?.message || 'Kunde inte hämta investeringsdata.';
-      window.MinEkonomiApp.toast(state.loadError, 'error');
-    } finally {
       state.loading = false;
+      state.loadAbort = null;
+      const animateCharts = !state.hasRenderedCharts;
       try {
-        render();
+        render({ animateCharts });
+        state.hasRenderedCharts = true;
       } catch (renderErr) {
         console.error('[MinEkonomiInvestments] render error after loadView:', renderErr);
         renderErrorFallback(renderErr?.message || 'Ett oväntat renderingsfel inträffade.');
+      }
+    } catch (err) {
+      if (err && (err.name === 'AbortError' || err.code === 20)) return;
+      if (seq !== state.loadSeq || state.container !== targetContainer || !document.body.contains(targetContainer)) return;
+      console.error('[MinEkonomiInvestments] loadView error:', err);
+      state.loading = false;
+      state.loadAbort = null;
+      state.loadError = err?.message || 'Kunde inte hämta investeringsdata.';
+      clearInvPendingVisuals();
+      window.MinEkonomiApp.toast(state.loadError, 'error');
+      if (needsSkeleton) {
+        render({ animateCharts: false });
       }
     }
   }
@@ -1135,9 +1223,10 @@ window.MinEkonomiInvestments = (() => {
     return `<th class="px-3 py-3 ${alignCls} cursor-pointer select-none hover:text-slate-900 ${active ? 'text-teal-800' : ''}" data-sort-key="${key}">${esc(label)}${arrow}</th>`;
   }
 
-  function render() {
+  function render(opts = {}) {
     const c = state.container;
     if (!c) return;
+    const animateCharts = opts.animateCharts === undefined ? !state.hasRenderedCharts : Boolean(opts.animateCharts);
 
     if (state.loading) {
       const skelCols = isMobile() ? 'grid-cols-2 gap-2.5' : 'grid-cols-5 gap-3.5';
@@ -1178,8 +1267,8 @@ window.MinEkonomiInvestments = (() => {
       c.innerHTML = (mobile ? renderMobileOverview(state.overview || {}) : renderOverview(state.overview || {})) + renderAssetModal();
       bindOverviewEvents();
       bindModalEvents();
-      renderOverviewChart(state.overview || {});
-      renderBottomCharts(state.overview || {});
+      renderOverviewChart(state.overview || {}, { animate: animateCharts });
+      renderBottomCharts(state.overview || {}, { animate: animateCharts });
     } catch (err) {
       console.error('[MinEkonomiInvestments] render error:', err);
       renderErrorFallback(err?.message || 'Ett oväntat renderingsfel inträffade.');
@@ -1506,7 +1595,7 @@ window.MinEkonomiInvestments = (() => {
     `;
   }
 
-  function renderAllocationChartOnly(data) {
+  function renderAllocationChartOnly(data, opts = {}) {
     const el = document.getElementById('inv-allocation-chart');
     if (!el || !window.MinEkonomiCharts?.renderPortfolioAllocationChart) return;
     const alloc = data?.allocation || {};
@@ -1514,22 +1603,24 @@ window.MinEkonomiInvestments = (() => {
     window.MinEkonomiCharts.renderPortfolioAllocationChart(el, slices, {
       includeCash: Boolean(state.allocationIncludeCash),
       chartKey: 'inv_allocation',
+      animate: opts.animate !== false,
     });
   }
 
-  function renderValueCreationChartOnly(data) {
+  function renderValueCreationChartOnly(data, opts = {}) {
     const el = document.getElementById('inv-value-creation-chart');
     if (!el || !window.MinEkonomiCharts?.renderValueCreationChart) return;
     const mode = state.valueCreationMode === 'yearly' ? 'yearly' : 'total';
     const payload = mode === 'yearly' ? (data?.value_creation_by_year || null) : (data?.value_creation || null);
     window.MinEkonomiCharts.renderValueCreationChart(el, payload, mode, {
       chartKey: 'inv_value_creation',
+      animate: opts.animate !== false,
     });
   }
 
-  function renderBottomCharts(data) {
-    renderAllocationChartOnly(data);
-    renderValueCreationChartOnly(data);
+  function renderBottomCharts(data, opts = {}) {
+    renderAllocationChartOnly(data, opts);
+    renderValueCreationChartOnly(data, opts);
   }
 
   function renderOverview(data) {
@@ -1546,7 +1637,7 @@ window.MinEkonomiInvestments = (() => {
     const canSync = isAdmin();
 
     return `
-      <div class="space-y-5">
+      <div id="inv-overview-body" class="space-y-5 transition-opacity">
         <!-- Toppverktyg -->
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex flex-wrap items-center gap-2.5">
@@ -1596,7 +1687,7 @@ window.MinEkonomiInvestments = (() => {
         ${renderAccountsMatrixSection(data, false)}
 
         <!-- F. Innehavstabell (Okalens 10 kolumner + Min Ekonomis filterhuvud) -->
-        ${renderHoldingsSection(data, holdings, false)}
+        <div id="inv-holdings-container">${renderHoldingsSection(data, holdings, false)}</div>
 
         <!-- G. Bottendiagram: Portföljallokering & Totalt värdeskapande -->
         ${renderBottomChartsSection(data, false)}
@@ -1680,7 +1771,7 @@ window.MinEkonomiInvestments = (() => {
     }).join('');
 
     return `
-      <div class="space-y-5">
+      <div id="inv-detail-body" class="space-y-5 transition-opacity">
         <!-- Header & Asset-switcher -->
         <div class="flex flex-wrap items-start justify-between gap-4">
           <div>
@@ -2110,7 +2201,7 @@ window.MinEkonomiInvestments = (() => {
     const currentSortVal = `${state.sortKey}:${state.sortDir}`;
 
     return `
-      <div class="space-y-3.5 w-full max-w-full min-w-0">
+      <div id="inv-overview-body" class="space-y-3.5 w-full max-w-full min-w-0 transition-opacity">
         <!-- Mobil kontrollrad -->
         <div class="rounded-2xl border border-slate-200 bg-white p-3 space-y-2.5">
           <div class="grid grid-cols-3 gap-1 rounded-xl border border-slate-200 bg-slate-50 p-1" role="group" aria-label="Pensionsfilter">
@@ -2149,7 +2240,7 @@ window.MinEkonomiInvestments = (() => {
         ${renderAccountsMatrixSection(data, true)}
 
         <!-- Innehav (Okalens 10 kolumner / Mobilkort + Min Ekonomis filterhuvud) -->
-        ${renderHoldingsSection(data, holdings, true)}
+        <div id="inv-holdings-container">${renderHoldingsSection(data, holdings, true)}</div>
 
         <!-- Bottendiagram: Portföljallokering & Totalt värdeskapande -->
         ${renderBottomChartsSection(data, true)}
@@ -2232,7 +2323,7 @@ window.MinEkonomiInvestments = (() => {
     const bullets = Array.isArray(rawCard.key_points || rawCard.bullets) ? (rawCard.key_points || rawCard.bullets) : [];
 
     return `
-      <div class="space-y-3.5 w-full max-w-full min-w-0">
+      <div id="inv-detail-body" class="space-y-3.5 w-full max-w-full min-w-0 transition-opacity">
         <!-- Headerkort -->
         <div class="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
           <div class="flex items-center justify-between gap-2">
@@ -2655,10 +2746,9 @@ window.MinEkonomiInvestments = (() => {
     return `${sign}${Math.abs(normalized).toFixed(decimals).replace('.', ',')} %`;
   }
 
-  function renderOverviewChart(data) {
+  function renderOverviewChart(data, opts = {}) {
     const el = document.getElementById('portfolio-omxspi-chart');
     if (!el) return;
-    destroyChart();
     const accounts = data.accounts_matrix || [];
     const selectedAcc = findSelectedAccount(accounts);
     const scale = getTimelineScale(data);
@@ -2668,6 +2758,7 @@ window.MinEkonomiInvestments = (() => {
     const mobile = isMobile();
     const labels = series.labels || [];
     if (labels.length === 0 || typeof window.ApexCharts === 'undefined') {
+      window.MinEkonomiCharts?.destroyKey?.('inv_performance');
       el.innerHTML = '<div class="flex h-full items-center justify-center text-center text-xs text-slate-400 px-2">Ingen avkastningshistorik ännu — importera transaktioner eller synka kurser för att skapa första datapunkten.</div>';
       return;
     }
@@ -2681,7 +2772,7 @@ window.MinEkonomiInvestments = (() => {
     const maxVal = Math.max(...allVals);
     const yDecimals = (maxVal - minVal) < 5 ? 1 : 0;
 
-    state.chartInstance = new window.ApexCharts(el, {
+    const chartOptions = {
       chart: {
         type: 'line',
         height: mobile ? 220 : 280,
@@ -2729,8 +2820,14 @@ window.MinEkonomiInvestments = (() => {
           formatter: (v) => formatSignedChartPct(v, 2),
         },
       },
-    });
-    state.chartInstance.render();
+    };
+
+    if (window.MinEkonomiCharts?.renderPortfolioPerformanceChart) {
+      state.chartInstance = window.MinEkonomiCharts.renderPortfolioPerformanceChart(el, chartOptions, {
+        chartKey: 'inv_performance',
+        animate: opts.animate !== false,
+      });
+    }
   }
 
   function renderDetailChart(detail) {
@@ -2782,7 +2879,6 @@ window.MinEkonomiInvestments = (() => {
       render();
     };
     document.getElementById('new-watchlist-btn')?.addEventListener('click', openCreateModal);
-    document.getElementById('empty-new-watchlist-btn')?.addEventListener('click', openCreateModal);
 
     const clearAccountFilter = () => {
       if (!state.accountId) return;
@@ -2790,7 +2886,6 @@ window.MinEkonomiInvestments = (() => {
       loadView();
     };
     document.getElementById('clear-acc-filter-btn')?.addEventListener('click', clearAccountFilter);
-    document.getElementById('chart-clear-account-pill')?.addEventListener('click', clearAccountFilter);
     c.querySelectorAll('[data-clear-account-filter]').forEach((el) => {
       el.addEventListener('click', clearAccountFilter);
     });
@@ -2815,16 +2910,7 @@ window.MinEkonomiInvestments = (() => {
         const nextMode = btn.getAttribute('data-acc-view') === 'cards' ? 'cards' : 'table';
         if (state.accountsViewMode === nextMode) return;
         state.accountsViewMode = nextMode;
-        render();
-      });
-    });
-
-    c.querySelectorAll('[data-holdings-view]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const nextMode = btn.getAttribute('data-holdings-view') === 'cards' ? 'cards' : 'table';
-        if (state.holdingsViewMode === nextMode) return;
-        state.holdingsViewMode = nextMode;
-        render();
+        render({ animateCharts: false });
       });
     });
 
@@ -2846,7 +2932,7 @@ window.MinEkonomiInvestments = (() => {
             ? 'Aktiva innehav och kassa som andel av totalt portföljvärde'
             : 'Aktiva innehavs inbördes portföljvikt (exkl. kassa)';
         }
-        renderAllocationChartOnly(state.overview || {});
+        renderAllocationChartOnly(state.overview || {}, { animate: false });
       });
     });
 
@@ -2862,7 +2948,7 @@ window.MinEkonomiInvestments = (() => {
           b.classList.toggle('shadow-sm', isAct);
           b.classList.toggle('text-slate-600', !isAct);
         });
-        renderValueCreationChartOnly(state.overview || {});
+        renderValueCreationChartOnly(state.overview || {}, { animate: false });
       });
     });
 
@@ -2881,12 +2967,7 @@ window.MinEkonomiInvestments = (() => {
 
     document.getElementById('inv-toggle-mobile-period')?.addEventListener('click', () => {
       state.mobileFilterExpanded = !state.mobileFilterExpanded;
-      render();
-    });
-
-    document.getElementById('inv-toggle-mobile-chart-period')?.addEventListener('click', () => {
-      state.mobileChartFilterExpanded = !state.mobileChartFilterExpanded;
-      render();
+      render({ animateCharts: false });
     });
 
     c.querySelectorAll('[data-inv-period]').forEach((btn) => {
@@ -2935,7 +3016,7 @@ window.MinEkonomiInvestments = (() => {
         const valInp = document.getElementById('inv-value-date');
         if (valInp) { valInp.value = valDt; valInp.min = cmpDt; }
         applyDualSliderVisuals(c, scale.startDay, scale.endDay, scale.totalDays, activeThumb);
-        renderOverviewChart(state.overview || {});
+        renderOverviewChart(state.overview || {}, { animate: false });
         sliderFetchTimer = window.setTimeout(() => loadView(), 220);
         return;
       }
@@ -2984,116 +3065,167 @@ window.MinEkonomiInvestments = (() => {
       });
     }
 
-    // Grafens egna kontroller
-    c.querySelectorAll('[data-perf-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const nextMode = btn.getAttribute('data-perf-mode') === 'cumulative' ? 'cumulative' : 'rebased';
-        if (state.perfCurveMode === nextMode) return;
-        state.perfCurveMode = nextMode;
-        render();
-      });
-    });
-
-    c.querySelectorAll('[data-chart-preset]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const pid = btn.getAttribute('data-chart-preset') || 'ALL';
-        const cmpDt = btn.getAttribute('data-chart-compare') || '';
-        const bounds = getHistoryBounds(state.overview);
-        state.perfCurveMode = 'rebased';
-        state.chartPreset = pid;
-        state.chartStartDate = cmpDt || bounds.min;
-        state.chartEndDate = bounds.max;
-        state.chartDetached = state.chartStartDate !== state.compareDate || state.chartEndDate !== state.valueDate;
-        render();
-      });
-    });
-
-    document.getElementById('inv-chart-from')?.addEventListener('change', (e) => {
-      const val = e.target.value;
-      if (!val) return;
-      const bounds = getHistoryBounds(state.overview);
-      state.chartStartDate = val < bounds.min ? bounds.min : val;
-      if (state.chartEndDate && state.chartStartDate > state.chartEndDate) state.chartEndDate = state.chartStartDate;
-      state.chartPreset = 'CUSTOM';
-      state.chartDetached = state.chartStartDate !== state.compareDate || state.chartEndDate !== state.valueDate;
-      render();
-    });
-
-    document.getElementById('inv-chart-to')?.addEventListener('change', (e) => {
-      const val = e.target.value;
-      if (!val) return;
-      const bounds = getHistoryBounds(state.overview);
-      state.chartEndDate = val > bounds.max ? bounds.max : val;
-      if (state.chartStartDate && state.chartEndDate < state.chartStartDate) state.chartStartDate = state.chartEndDate;
-      state.chartPreset = 'CUSTOM';
-      state.chartDetached = state.chartStartDate !== state.compareDate || state.chartEndDate !== state.valueDate;
-      render();
-    });
-
-    document.getElementById('inv-chart-sync-btn')?.addEventListener('click', () => {
-      state.chartDetached = false;
-      state.chartPreset = state.periodFilter;
-      state.chartStartDate = state.compareDate;
-      state.chartEndDate = state.valueDate;
-      render();
-    });
-
-    document.getElementById('inv-mobile-sort')?.addEventListener('change', (e) => {
-      const [key, dir] = String(e.target.value || 'market_value_sek:desc').split(':');
-      if (key) {
-        state.sortKey = key;
-        state.sortDir = dir === 'asc' ? 'asc' : 'desc';
-        render();
+    const refreshPerformanceLocally = () => {
+      const slot = document.getElementById('inv-perf-head-slot');
+      if (slot && state.overview) {
+        slot.innerHTML = renderPerformanceHeaderInner(state.overview, isMobile());
+        bindPerfHeadEvents(slot);
       }
-    });
+      renderOverviewChart(state.overview || {}, { animate: false });
+    };
 
-    c.querySelectorAll('[data-status-pill]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.statusFilter = btn.getAttribute('data-status-pill') || 'ACTIVE';
+    const refreshHoldingsLocally = (restoreSearchFocus = false) => {
+      const container = document.getElementById('inv-holdings-container');
+      if (!container || !state.overview) return;
+      let selStart = null;
+      let selEnd = null;
+      if (restoreSearchFocus) {
+        const curInp = document.getElementById('inv-search-input');
+        if (curInp) {
+          selStart = curInp.selectionStart;
+          selEnd = curInp.selectionEnd;
+        }
+      }
+      const holdings = filterAndSortHoldings(state.overview);
+      container.innerHTML = renderHoldingsSection(state.overview, holdings, isMobile());
+      bindHoldingsEvents(container);
+      if (restoreSearchFocus) {
+        const inp = document.getElementById('inv-search-input');
+        if (inp) {
+          inp.focus();
+          const pos = selStart !== null ? selStart : inp.value.length;
+          const endPos = selEnd !== null ? selEnd : pos;
+          inp.setSelectionRange(pos, endPos);
+        }
+      }
+    };
+
+    const bindPerfHeadEvents = (scopeEl) => {
+      if (!scopeEl) return;
+      scopeEl.querySelector('#chart-clear-account-pill')?.addEventListener('click', clearAccountFilter);
+      scopeEl.querySelector('#inv-toggle-mobile-chart-period')?.addEventListener('click', () => {
+        state.mobileChartFilterExpanded = !state.mobileChartFilterExpanded;
+        refreshPerformanceLocally();
+      });
+      scopeEl.querySelectorAll('[data-perf-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const nextMode = btn.getAttribute('data-perf-mode') === 'cumulative' ? 'cumulative' : 'rebased';
+          if (state.perfCurveMode === nextMode) return;
+          state.perfCurveMode = nextMode;
+          refreshPerformanceLocally();
+        });
+      });
+      scopeEl.querySelectorAll('[data-chart-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const pid = btn.getAttribute('data-chart-preset') || 'ALL';
+          const cmpDt = btn.getAttribute('data-chart-compare') || '';
+          const bounds = getHistoryBounds(state.overview);
+          state.perfCurveMode = 'rebased';
+          state.chartPreset = pid;
+          state.chartStartDate = cmpDt || bounds.min;
+          state.chartEndDate = bounds.max;
+          state.chartDetached = state.chartStartDate !== state.compareDate || state.chartEndDate !== state.valueDate;
+          refreshPerformanceLocally();
+        });
+      });
+      scopeEl.querySelector('#inv-chart-from')?.addEventListener('change', (e) => {
+        const val = e.target.value;
+        if (!val) return;
+        const bounds = getHistoryBounds(state.overview);
+        state.chartStartDate = val < bounds.min ? bounds.min : val;
+        if (state.chartEndDate && state.chartStartDate > state.chartEndDate) state.chartEndDate = state.chartStartDate;
+        state.chartPreset = 'CUSTOM';
+        state.chartDetached = state.chartStartDate !== state.compareDate || state.chartEndDate !== state.valueDate;
+        refreshPerformanceLocally();
+      });
+      scopeEl.querySelector('#inv-chart-to')?.addEventListener('change', (e) => {
+        const val = e.target.value;
+        if (!val) return;
+        const bounds = getHistoryBounds(state.overview);
+        state.chartEndDate = val > bounds.max ? bounds.max : val;
+        if (state.chartStartDate && state.chartEndDate < state.chartStartDate) state.chartStartDate = state.chartEndDate;
+        state.chartPreset = 'CUSTOM';
+        state.chartDetached = state.chartStartDate !== state.compareDate || state.chartEndDate !== state.valueDate;
+        refreshPerformanceLocally();
+      });
+      scopeEl.querySelector('#inv-chart-sync-btn')?.addEventListener('click', () => {
+        state.chartDetached = false;
+        state.chartPreset = state.periodFilter;
+        state.chartStartDate = state.compareDate;
+        state.chartEndDate = state.valueDate;
+        refreshPerformanceLocally();
+      });
+    };
+
+    const bindHoldingsEvents = (scopeEl) => {
+      if (!scopeEl) return;
+      scopeEl.querySelector('#empty-new-watchlist-btn')?.addEventListener('click', openCreateModal);
+      scopeEl.querySelectorAll('[data-holdings-view]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const nextMode = btn.getAttribute('data-holdings-view') === 'cards' ? 'cards' : 'table';
+          if (state.holdingsViewMode === nextMode) return;
+          state.holdingsViewMode = nextMode;
+          refreshHoldingsLocally(false);
+        });
+      });
+      scopeEl.querySelector('#inv-mobile-sort')?.addEventListener('change', (e) => {
+        const [key, dir] = String(e.target.value || 'market_value_sek:desc').split(':');
+        if (key) {
+          state.sortKey = key;
+          state.sortDir = dir === 'asc' ? 'asc' : 'desc';
+          refreshHoldingsLocally(false);
+        }
+      });
+      scopeEl.querySelectorAll('[data-status-pill]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.statusFilter = btn.getAttribute('data-status-pill') || 'ACTIVE';
+          loadView();
+        });
+      });
+      scopeEl.querySelectorAll('[data-sort-key]').forEach((th) => {
+        th.addEventListener('click', () => {
+          const key = th.getAttribute('data-sort-key');
+          if (!key) return;
+          if (state.sortKey === key) {
+            state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
+          } else {
+            state.sortKey = key;
+            state.sortDir = key === 'name' ? 'asc' : 'desc';
+          }
+          refreshHoldingsLocally(false);
+        });
+      });
+      scopeEl.querySelector('#inv-account-filter')?.addEventListener('change', (e) => {
+        state.accountId = e.target.value;
         loadView();
       });
-    });
-
-    c.querySelectorAll('[data-sort-key]').forEach((th) => {
-      th.addEventListener('click', () => {
-        const key = th.getAttribute('data-sort-key');
-        if (!key) return;
-        if (state.sortKey === key) {
-          state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
-        } else {
-          state.sortKey = key;
-          state.sortDir = key === 'name' ? 'asc' : 'desc';
-        }
-        render();
+      scopeEl.querySelector('#inv-search-input')?.addEventListener('input', (e) => {
+        state.search = e.target.value;
+        refreshHoldingsLocally(true);
       });
-    });
+      scopeEl.querySelectorAll('[data-jump-asset]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const aid = btn.getAttribute('data-jump-asset');
+          if (aid) window.MinEkonomiApp.navigate(`/investments/asset/${aid}`);
+        });
+      });
+      scopeEl.querySelectorAll('[data-open-asset]').forEach((row) => {
+        row.addEventListener('click', () => {
+          const aid = row.getAttribute('data-open-asset');
+          if (aid) window.MinEkonomiApp.navigate(`/investments/asset/${aid}`);
+        });
+      });
+    };
 
-    document.getElementById('inv-account-filter')?.addEventListener('change', (e) => {
-      state.accountId = e.target.value;
-      loadView();
-    });
-
-    document.getElementById('inv-search-input')?.addEventListener('input', (e) => {
-      state.search = e.target.value;
-      render();
-      const inp = document.getElementById('inv-search-input');
-      if (inp) {
-        inp.focus();
-        inp.setSelectionRange(inp.value.length, inp.value.length);
-      }
-    });
+    bindPerfHeadEvents(document.getElementById('inv-perf-head-slot'));
+    bindHoldingsEvents(document.getElementById('inv-holdings-container'));
 
     c.querySelectorAll('[data-jump-asset]').forEach((btn) => {
+      if (btn.closest('#inv-holdings-container')) return;
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const aid = btn.getAttribute('data-jump-asset');
-        if (aid) window.MinEkonomiApp.navigate(`/investments/asset/${aid}`);
-      });
-    });
-
-    c.querySelectorAll('[data-open-asset]').forEach((row) => {
-      row.addEventListener('click', () => {
-        const aid = row.getAttribute('data-open-asset');
         if (aid) window.MinEkonomiApp.navigate(`/investments/asset/${aid}`);
       });
     });
@@ -3336,8 +3468,21 @@ window.MinEkonomiInvestments = (() => {
   }
 
   function mount(container, assetId = null) {
+    if (sliderFetchTimer) {
+      window.clearTimeout(sliderFetchTimer);
+      sliderFetchTimer = null;
+    }
+    if (state.loadAbort) {
+      try { state.loadAbort.abort(); } catch { /* Ignorera */ }
+      state.loadAbort = null;
+    }
+    destroyChart();
     state.container = container;
     state.assetId = assetId;
+    state.overview = null;
+    state.detail = null;
+    state.loadError = null;
+    state.hasRenderedCharts = false;
     loadView();
   }
 

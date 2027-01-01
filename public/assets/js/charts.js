@@ -47,9 +47,10 @@ window.MinEkonomiCharts = (() => {
 
   function destroyKey(key) {
     const prev = instances.get(key);
-    if (prev && typeof prev.destroy === 'function') {
+    const chart = prev && prev.chart ? prev.chart : prev;
+    if (chart && typeof chart.destroy === 'function') {
       try {
-        prev.destroy();
+        chart.destroy();
       } catch {
         // Ignorera redan borttagen DOM-nod
       }
@@ -65,16 +66,87 @@ window.MinEkonomiCharts = (() => {
     }
   }
 
-  function mount(key, el, options) {
+  function destroyAll() {
+    for (const key of Array.from(instances.keys())) {
+      destroyKey(key);
+    }
+  }
+
+  function normalizeChartOptions(options, animate = true) {
+    const baseChart = (options && options.chart && typeof options.chart === 'object') ? options.chart : {};
+    const existingAnim = (baseChart.animations && typeof baseChart.animations === 'object') ? baseChart.animations : null;
+    const explicitDisabled = existingAnim && existingAnim.enabled === false;
+    const shouldAnimate = Boolean(animate) && !explicitDisabled;
+    const normalizedAnimations = shouldAnimate
+      ? {
+          ...(existingAnim || {}),
+          enabled: true,
+          speed: Number.isFinite(Number(existingAnim?.speed)) ? Number(existingAnim.speed) : 240,
+          animateGradually: { enabled: false },
+          dynamicAnimation: { enabled: false },
+        }
+      : {
+          enabled: false,
+          animateGradually: { enabled: false },
+          dynamicAnimation: { enabled: false },
+        };
+
+    return {
+      ...options,
+      chart: {
+        ...baseChart,
+        animations: normalizedAnimations,
+      },
+    };
+  }
+
+  function mount(key, el, options, opts = {}) {
     if (!el || typeof window.ApexCharts === 'undefined') {
       return null;
     }
     destroyKey(key);
     el.innerHTML = '';
-    const chart = new window.ApexCharts(el, options);
-    instances.set(key, chart);
+    const animate = opts.animate !== false;
+    const finalOptions = normalizeChartOptions(options, animate);
+    const type = String(finalOptions.chart?.type || '');
+    const chart = new window.ApexCharts(el, finalOptions);
+    instances.set(key, { chart, el, type });
     chart.render();
     return chart;
+  }
+
+  function updateOrMount(key, el, options, opts = {}) {
+    if (!el || typeof window.ApexCharts === 'undefined') {
+      return null;
+    }
+    const prev = instances.get(key);
+    const type = String(options?.chart?.type || '');
+    const canReuse = prev
+      && prev.chart
+      && prev.el === el
+      && document.body.contains(el)
+      && prev.type === type
+      && typeof prev.chart.updateOptions === 'function';
+
+    if (canReuse) {
+      const noAnimOptions = normalizeChartOptions(options, false);
+      try {
+        prev.chart.updateOptions(noAnimOptions, false, false);
+        return prev.chart;
+      } catch {
+        return mount(key, el, options, { animate: false });
+      }
+    }
+
+    return mount(key, el, options, opts);
+  }
+
+  function renderPortfolioPerformanceChart(el, chartOptions, opts = {}) {
+    if (!el || !chartOptions || typeof window.ApexCharts === 'undefined') {
+      return null;
+    }
+    const chartKey = (opts && opts.chartKey) ? String(opts.chartKey) : 'inv_performance';
+    return updateOrMount(chartKey, el, chartOptions, { animate: opts.animate !== false });
   }
 
   function renderCashflowChart(el, monthlyCashflow, opts = {}) {
@@ -160,7 +232,7 @@ window.MinEkonomiCharts = (() => {
       chartOptions.forecastDataPoints = { count: forecastCount, fillOpacity: 0.5, dashArray: 4 };
     }
 
-    return mount(chartKey, el, chartOptions);
+    return updateOrMount(chartKey, el, chartOptions, { animate: opts.animate !== false });
   }
 
   function renderNetWorthChart(el, netWorthSeries, includeRealEstate = true, includePension = false, opts = {}) {
@@ -257,7 +329,7 @@ window.MinEkonomiCharts = (() => {
       nwOptions.forecastDataPoints = { count: forecastCount, fillOpacity: 0.45, dashArray: 4 };
     }
 
-    return mount(chartKey, el, nwOptions);
+    return updateOrMount(chartKey, el, nwOptions, { animate: opts.animate !== false });
   }
 
   function renderAiUsageChart(el, monthly) {
@@ -572,7 +644,7 @@ window.MinEkonomiCharts = (() => {
       });
     }
 
-    return mount('asset_detail_price', el, {
+    return updateOrMount('asset_detail_price', el, {
       chart: {
         height: 280,
         type: 'line',
@@ -610,7 +682,7 @@ window.MinEkonomiCharts = (() => {
           formatter: (v) => (Number.isFinite(v) ? `${formatNumber(v, 2)} ${currency}` : '—'),
         },
       },
-    });
+    }, { animate: false });
   }
 
   const DONUT_PALETTE = [
@@ -658,10 +730,10 @@ window.MinEkonomiCharts = (() => {
     if (!el || typeof window.ApexCharts === 'undefined') return null;
     const chartKey = options.chartKey || 'inv_allocation';
     const includeCash = options.includeCash !== false;
-    destroyKey(chartKey);
 
     const clean = (Array.isArray(slices) ? slices : []).filter((s) => Number(s?.value_sek ?? 0) > 0);
     if (clean.length === 0) {
+      destroyKey(chartKey);
       el.innerHTML = '<div class="flex h-full min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Inga positiva innehav att visa i allokeringsgrafen.</div>';
       return null;
     }
@@ -672,14 +744,14 @@ window.MinEkonomiCharts = (() => {
     const colors = clean.map((s, idx) => (s.is_cash ? '#CBD5E1' : DONUT_PALETTE[idx % DONUT_PALETTE.length]));
     const totalSum = series.reduce((acc, v) => acc + v, 0);
 
-    return mount(chartKey, el, {
+    return updateOrMount(chartKey, el, {
       chart: {
         type: 'donut',
         height: 330,
         width: '100%',
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
         toolbar: { show: false },
-        animations: { enabled: true, speed: 280 },
+        animations: { enabled: options.animate !== false, speed: 240 },
       },
       labels,
       series,
@@ -756,7 +828,7 @@ window.MinEkonomiCharts = (() => {
           },
         },
       ],
-    });
+    }, { animate: options.animate !== false });
   }
 
   /**
@@ -765,9 +837,9 @@ window.MinEkonomiCharts = (() => {
   function renderValueCreationChart(el, payload, mode = 'total', options = {}) {
     if (!el || typeof window.ApexCharts === 'undefined') return null;
     const chartKey = options.chartKey || 'inv_value_creation';
-    destroyKey(chartKey);
 
     if (!payload) {
+      destroyKey(chartKey);
       el.innerHTML = '<div class="flex h-full min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen data för värdeskapande ännu.</div>';
       return null;
     }
@@ -775,6 +847,7 @@ window.MinEkonomiCharts = (() => {
     if (mode === 'total') {
       const items = Array.isArray(payload.items) ? payload.items : [];
       if (items.length === 0) {
+        destroyKey(chartKey);
         el.innerHTML = '<div class="flex h-full min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen data för värdeskapande ännu.</div>';
         return null;
       }
@@ -784,14 +857,14 @@ window.MinEkonomiCharts = (() => {
       const values = items.map((it) => Number(Number(it.value_sek || 0).toFixed(2)));
       const colors = values.map((v) => (v >= 0 ? '#059669' : '#E11D48'));
 
-      return mount(chartKey, el, {
+      return updateOrMount(chartKey, el, {
         chart: {
           type: 'bar',
           height: 330,
           width: '100%',
           fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
           toolbar: { show: false },
-          animations: { enabled: true, speed: 280 },
+          animations: { enabled: options.animate !== false, speed: 240 },
         },
         series: [{ name: 'Bidrag (SEK)', data: values }],
         colors,
@@ -851,16 +924,17 @@ window.MinEkonomiCharts = (() => {
             },
           },
         ],
-      });
+      }, { animate: options.animate !== false });
     }
 
     const years = Array.isArray(payload.years) ? payload.years : [];
     if (years.length === 0) {
+      destroyKey(chartKey);
       el.innerHTML = '<div class="flex h-full min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen årsvis historik att visa ännu.</div>';
       return null;
     }
 
-    return mount(chartKey, el, {
+    return updateOrMount(chartKey, el, {
       chart: {
         type: 'bar',
         stacked: true,
@@ -868,7 +942,7 @@ window.MinEkonomiCharts = (() => {
         width: '100%',
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
         toolbar: { show: false },
-        animations: { enabled: true, speed: 280 },
+        animations: { enabled: options.animate !== false, speed: 240 },
       },
       series: [
         { name: 'Realiserat resultat', data: payload.realized || [] },
@@ -928,7 +1002,7 @@ window.MinEkonomiCharts = (() => {
           },
         },
       ],
-    });
+    }, { animate: options.animate !== false });
   }
 
   /**
@@ -938,7 +1012,6 @@ window.MinEkonomiCharts = (() => {
   function renderPensionPayoutChart(el, projection, mode = 'monthly', opts = {}) {
     if (!el || typeof window.ApexCharts === 'undefined') return null;
     const chartKey = (opts && opts.chartKey) ? String(opts.chartKey) : 'pension_payout_projection';
-    destroyKey(chartKey);
 
     const isYearly = mode === 'yearly_avg';
     const monthly = Array.isArray(projection?.monthly_series) ? projection.monthly_series : [];
@@ -946,6 +1019,7 @@ window.MinEkonomiCharts = (() => {
     const src = isYearly ? yearly : monthly;
 
     if (src.length === 0) {
+      destroyKey(chartKey);
       el.innerHTML = '<div class="flex h-64 items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Inga planerade pensionsuttag i valt tidsfönster. Ange uttagsstart på ett eller flera konton nedan.</div>';
       return null;
     }
@@ -967,7 +1041,7 @@ window.MinEkonomiCharts = (() => {
     const maxTicks = isYearly ? Math.min(30, categories.length) : Math.min(18, categories.length);
     const barWidth = isYearly ? '60%' : (categories.length > 120 ? '92%' : '76%');
 
-    return mount(chartKey, el, {
+    return updateOrMount(chartKey, el, {
       chart: {
         type: 'bar',
         stacked: true,
@@ -975,7 +1049,7 @@ window.MinEkonomiCharts = (() => {
         width: '100%',
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
         toolbar: { show: false },
-        animations: { enabled: true, speed: 240 },
+        animations: { enabled: opts.animate !== false, speed: 220 },
       },
       series: [
         { name: 'Allmän pension', data: pubData },
@@ -1057,7 +1131,7 @@ window.MinEkonomiCharts = (() => {
           `;
         },
       },
-    });
+    }, { animate: opts.animate !== false });
   }
 
   /**
@@ -1067,11 +1141,11 @@ window.MinEkonomiCharts = (() => {
   function renderPensionHistoryChart(el, historySeries, opts = {}) {
     if (!el || typeof window.ApexCharts === 'undefined') return null;
     const chartKey = (opts && opts.chartKey) ? String(opts.chartKey) : 'pension_history';
-    destroyKey(chartKey);
 
     const labels = Array.isArray(historySeries?.labels) ? historySeries.labels : [];
     const values = Array.isArray(historySeries?.total_sek) ? historySeries.total_sek : [];
     if (labels.length === 0 || values.length === 0) {
+      destroyKey(chartKey);
       el.innerHTML = '<div class="flex h-full min-h-[300px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen historik i valt tidsspann — välj ett annat intervall eller importera pensionsunderlag.</div>';
       return null;
     }
@@ -1091,6 +1165,7 @@ window.MinEkonomiCharts = (() => {
     }
 
     if (points.length === 0) {
+      destroyKey(chartKey);
       el.innerHTML = '<div class="flex h-full min-h-[300px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen historik att visa.</div>';
       return null;
     }
@@ -1121,7 +1196,7 @@ window.MinEkonomiCharts = (() => {
     const height = Number(opts?.height || 350);
     const animate = opts?.animate !== false;
 
-    return mount(chartKey, el, {
+    return updateOrMount(chartKey, el, {
       chart: {
         type: 'area',
         height,
@@ -1129,7 +1204,7 @@ window.MinEkonomiCharts = (() => {
         toolbar: { show: false },
         zoom: { enabled: false },
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
-        animations: { enabled: animate, speed: animate ? 260 : 0 },
+        animations: { enabled: animate, speed: animate ? 240 : 0 },
       },
       series: [{ name: 'Pensionskapital', data: points }],
       colors: ['#0F766E'],
@@ -1198,96 +1273,18 @@ window.MinEkonomiCharts = (() => {
           },
         },
       ],
-    });
+    }, { animate });
   }
 
   /**
    * Uppdaterar befintlig Kapitalutveckling-graf utan animationer för omedelbart 0 ms tidsspannsbyte.
-   * Faller tillbaka till full nyrendering om instansen saknas.
+   * Delegerar till renderPensionHistoryChart() (via updateOrMount) så ingen konfiguration dupliceras.
    */
   function updatePensionHistoryChart(chartKey, historySeries, el = null) {
     const key = chartKey || 'pension_history';
-    const inst = instances.get(key);
-    const labels = Array.isArray(historySeries?.labels) ? historySeries.labels : [];
-    const values = Array.isArray(historySeries?.total_sek) ? historySeries.total_sek : [];
-
-    if (!inst || labels.length === 0 || values.length === 0) {
-      const target = el || document.getElementById('pension-history-chart');
-      return target ? renderPensionHistoryChart(target, historySeries, { chartKey: key, animate: false }) : null;
-    }
-
-    const svMonths = ['jan', 'feb', 'mar', 'apr', 'maj', 'jun', 'jul', 'aug', 'sep', 'okt', 'nov', 'dec'];
-    const points = [];
-    let minVal = Number.POSITIVE_INFINITY;
-    let maxVal = Number.NEGATIVE_INFINITY;
-    for (let i = 0; i < labels.length; i++) {
-      const dtStr = String(labels[i] || '');
-      const ts = Date.parse(`${dtStr}T12:00:00Z`);
-      const v = Number(values[i]);
-      if (!Number.isFinite(ts) || !Number.isFinite(v)) continue;
-      points.push({ x: ts, y: v, dateStr: dtStr });
-      if (v < minVal) minVal = v;
-      if (v > maxVal) maxVal = v;
-    }
-    if (points.length === 0) {
-      const target = el || document.getElementById('pension-history-chart');
-      return target ? renderPensionHistoryChart(target, historySeries, { chartKey: key, animate: false }) : null;
-    }
-
-    const spanDays = points.length > 1
-      ? Math.max(1, Math.round((points[points.length - 1].x - points[0].x) / 86400000))
-      : 0;
-    let yMin;
-    let yMax;
-    if (maxVal > minVal) {
-      const pad = (maxVal - minVal) * 0.08;
-      yMin = minVal >= 0 ? Math.max(0, Math.floor(minVal - pad)) : Math.floor(minVal - pad);
-      yMax = Math.ceil(maxVal + pad);
-    } else {
-      yMin = minVal >= 0 ? Math.max(0, Math.floor(minVal * 0.9)) : Math.floor(minVal * 1.1);
-      yMax = Math.ceil(maxVal > 0 ? maxVal * 1.1 : 1000);
-    }
-
-    const formatTickDate = (val) => {
-      const d = new Date(Number(val));
-      if (!Number.isFinite(d.getTime())) return '';
-      const day = d.getUTCDate();
-      const mon = svMonths[d.getUTCMonth()] || '';
-      const yr = String(d.getUTCFullYear()).slice(-2);
-      return spanDays > 240 ? `${mon} '${yr}` : `${day} ${mon}`;
-    };
-
-    try {
-      inst.updateOptions({
-        chart: { animations: { enabled: false } },
-        markers: { size: points.length <= 2 ? 5 : 0 },
-        series: [{ name: 'Pensionskapital', data: points }],
-        xaxis: {
-          type: 'datetime',
-          tickAmount: Math.min(6, Math.max(2, points.length)),
-          labels: {
-            hideOverlappingLabels: true,
-            rotate: 0,
-            datetimeUTC: true,
-            style: { fontSize: '11px', colors: '#64748B' },
-            formatter: (value, timestamp) => formatTickDate(timestamp || value),
-          },
-        },
-        yaxis: {
-          min: yMin,
-          max: yMax,
-          tickAmount: 5,
-          labels: {
-            style: { fontSize: '11px', colors: '#64748B' },
-            formatter: (v) => formatSekChart(v, 0, false),
-          },
-        },
-      }, false, false);
-      return inst;
-    } catch {
-      const target = el || document.getElementById('pension-history-chart');
-      return target ? renderPensionHistoryChart(target, historySeries, { chartKey: key, animate: false }) : null;
-    }
+    const target = el || document.getElementById('pension-history-chart');
+    if (!target) return null;
+    return renderPensionHistoryChart(target, historySeries, { chartKey: key, animate: false });
   }
 
   /**
@@ -1299,10 +1296,10 @@ window.MinEkonomiCharts = (() => {
     if (!el || typeof window.ApexCharts === 'undefined') return null;
     const chartKey = (opts && opts.chartKey) ? String(opts.chartKey) : 'pension_alloc';
     const mode = opts?.mode === 'category' ? 'category' : 'asset_class';
-    destroyKey(chartKey);
 
     const clean = (Array.isArray(slices) ? slices : []).filter((s) => Number(s?.value_sek ?? s?.amount_sek ?? 0) > 0);
     if (clean.length === 0) {
+      destroyKey(chartKey);
       el.innerHTML = '<div class="flex h-full min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 text-center text-xs text-slate-500">Ingen fördelning att visa ännu.</div>';
       return null;
     }
@@ -1324,14 +1321,14 @@ window.MinEkonomiCharts = (() => {
     ));
     const totalSum = series.reduce((acc, v) => acc + v, 0);
 
-    return mount(chartKey, el, {
+    return updateOrMount(chartKey, el, {
       chart: {
         type: 'donut',
         height: Number(opts?.height || 235),
         width: '100%',
         fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
         toolbar: { show: false },
-        animations: { enabled: true, speed: 240 },
+        animations: { enabled: opts.animate !== false, speed: 240 },
       },
       labels,
       series,
@@ -1393,7 +1390,7 @@ window.MinEkonomiCharts = (() => {
           options: { chart: { height: 220 } },
         },
       ],
-    });
+    }, { animate: opts.animate !== false });
   }
 
   return {
@@ -1402,11 +1399,13 @@ window.MinEkonomiCharts = (() => {
     formatUnit,
     destroyKey,
     destroyPrefix,
+    destroyAll,
     renderCashflowChart,
     renderNetWorthChart,
     renderAiUsageChart,
     renderAiChart,
     renderAssetDetailChart,
+    renderPortfolioPerformanceChart,
     renderPortfolioAllocationChart,
     renderValueCreationChart,
     renderPensionPayoutChart,

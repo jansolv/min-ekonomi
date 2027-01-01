@@ -59,6 +59,10 @@ window.MinEkonomiPension = (() => {
     projSeq: 0,
     ovAbort: null,
     ovSeq: 0,
+    allAbort: null,
+    allSeq: 0,
+    hasRenderedOverviewCharts: false,
+    hasRenderedProjectionChart: false,
     ownerFilter: '', // '' = alla synliga ägare
     accountFilter: '', // '' = alla synliga konton
     historyPeriod: 'ALL', // 1M | 3M | 6M | YTD | 1Y | 3Y | ALL | CUSTOM
@@ -295,6 +299,63 @@ window.MinEkonomiPension = (() => {
     return Boolean(err && (err.name === 'AbortError' || String(err.message || '').toLowerCase().includes('abort')));
   }
 
+  function applyOverviewPendingVisuals() {
+    const c = state.container;
+    if (!c) return;
+    const row = document.getElementById('pension-charts-row');
+    if (row) row.classList.add('opacity-60');
+    const hCard = document.getElementById('pension-holdings-card');
+    if (hCard) hCard.classList.add('opacity-60');
+    const status = document.getElementById('pension-overview-reloading');
+    if (status) status.classList.remove('hidden');
+    c.querySelectorAll('[data-pension-select-acc]').forEach((el) => {
+      const aid = el.getAttribute('data-pension-select-acc') || '';
+      const card = el.closest('[data-pension-acc-card]');
+      if (!card) return;
+      const selected = String(state.accountFilter) === String(aid);
+      card.className = `rounded-xl border p-3.5 transition-colors flex flex-col justify-between ${selected ? 'border-teal-600 bg-teal-50/50 ring-1 ring-teal-600/20' : 'border-slate-200 bg-white hover:bg-slate-50'}`;
+    });
+  }
+
+  function clearOverviewPendingVisuals() {
+    ['pension-charts-row', 'pension-holdings-card'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.classList.remove('opacity-60');
+    });
+    const status = document.getElementById('pension-overview-reloading');
+    if (status) status.classList.add('hidden');
+  }
+
+  function applyProjectionPendingVisuals() {
+    const c = state.container;
+    if (!c) return;
+    const fromInp = document.getElementById('proj-from-year');
+    const toInp = document.getElementById('proj-to-year');
+    if (fromInp && state.projFromYear) fromInp.value = String(state.projFromYear);
+    if (toInp && state.projToYear) toInp.value = String(state.projToYear);
+    c.querySelectorAll('[data-proj-preset]').forEach((btn) => {
+      const span = btn.getAttribute('data-proj-preset') || '';
+      const isActive = String(state.activeWindowPreset) === String(span);
+      btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+      btn.className = `rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+        isActive
+          ? 'border-teal-700 bg-teal-700 text-white shadow-sm'
+          : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-teal-500 hover:bg-teal-50 hover:text-teal-800'
+      }`;
+    });
+    const chartCard = document.getElementById('pension-payout-card');
+    if (chartCard) chartCard.classList.add('opacity-60');
+    const status = document.getElementById('pension-projection-status');
+    if (status) status.classList.remove('hidden');
+  }
+
+  function clearProjectionPendingVisuals() {
+    const chartCard = document.getElementById('pension-payout-card');
+    if (chartCard) chartCard.classList.remove('opacity-60');
+    const status = document.getElementById('pension-projection-status');
+    if (status) status.classList.add('hidden');
+  }
+
   async function reloadOverviewOnly() {
     if (!state.container) return;
     if (state.ovAbort) {
@@ -303,41 +364,70 @@ window.MinEkonomiPension = (() => {
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     state.ovAbort = ctrl;
     const seq = ++state.ovSeq;
+    const targetContainer = state.container;
 
     state.overviewReloading = true;
     state.overviewError = null;
-    render();
+    if (!state.overview) {
+      render({ animateCharts: false });
+    } else {
+      applyOverviewPendingVisuals();
+    }
     try {
       const res = await window.MinEkonomiApp.apiFetch(
         buildOverviewUrl(),
         ctrl ? { signal: ctrl.signal } : {}
       );
-      if (seq !== state.ovSeq) return;
+      if (seq !== state.ovSeq || state.container !== targetContainer || !document.body.contains(targetContainer)) return;
       state.overview = res?.data || null;
+      state.overviewReloading = false;
+      state.ovAbort = null;
+      render({ animateCharts: false });
     } catch (err) {
-      if (isAbortError(err) || seq !== state.ovSeq) return;
+      if (isAbortError(err) || seq !== state.ovSeq || state.container !== targetContainer || !document.body.contains(targetContainer)) return;
+      state.overviewReloading = false;
+      state.ovAbort = null;
       state.overviewError = {
         message: err.message || 'Kunde inte uppdatera pensionsöversikten.',
         errorId: err.errorId || null,
       };
+      clearOverviewPendingVisuals();
       window.MinEkonomiApp.toast(err.message || 'Kunde inte uppdatera pensionsöversikten.', 'error');
-    } finally {
-      if (seq === state.ovSeq) {
-        state.overviewReloading = false;
-        state.ovAbort = null;
-        render();
+      if (!state.overview) {
+        render({ animateCharts: false });
       }
     }
   }
 
   async function loadAll() {
     if (!state.container) return;
+    if (state.allAbort) {
+      try { state.allAbort.abort(); } catch { /* Ignorera */ }
+    }
+    if (state.ovAbort) {
+      try { state.ovAbort.abort(); } catch { /* Ignorera */ }
+      state.ovAbort = null;
+    }
+    if (state.projAbort) {
+      try { state.projAbort.abort(); } catch { /* Ignorera */ }
+      state.projAbort = null;
+    }
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    state.allAbort = ctrl;
+    const seq = ++state.allSeq;
+    const targetContainer = state.container;
+
     state.loading = true;
     state.overviewError = null;
     state.grantsError = null;
     state.projectionError = null;
-    destroyCharts();
-    render();
+    if (!state.overview && !state.grantsData) {
+      destroyCharts();
+      render({ animateCharts: false });
+    } else {
+      applyOverviewPendingVisuals();
+      applyProjectionPendingVisuals();
+    }
 
     const ovUrl = buildOverviewUrl();
 
@@ -346,16 +436,21 @@ window.MinEkonomiPension = (() => {
     if (state.projFromYear) projQs.set('from_year', String(state.projFromYear));
     if (state.projToYear) projQs.set('to_year', String(state.projToYear));
     const projUrl = `/api/pension/payout-projection.php${projQs.toString() ? `?${projQs.toString()}` : ''}`;
+    const fetchOpts = ctrl ? { signal: ctrl.signal } : {};
 
     const [ovRes, grRes, prRes] = await Promise.allSettled([
-      window.MinEkonomiApp.apiFetch(ovUrl),
-      window.MinEkonomiApp.apiFetch('/api/accounts/pension-grants.php'),
-      window.MinEkonomiApp.apiFetch(projUrl),
+      window.MinEkonomiApp.apiFetch(ovUrl, fetchOpts),
+      window.MinEkonomiApp.apiFetch('/api/accounts/pension-grants.php', fetchOpts),
+      window.MinEkonomiApp.apiFetch(projUrl, fetchOpts),
     ]);
+
+    if (seq !== state.allSeq || state.container !== targetContainer || !document.body.contains(targetContainer)) {
+      return;
+    }
 
     if (ovRes.status === 'fulfilled') {
       state.overview = ovRes.value?.data || null;
-    } else {
+    } else if (!isAbortError(ovRes.reason)) {
       state.overviewError = {
         message: ovRes.reason?.message || 'Kunde inte hämta pensionsöversikten.',
         errorId: ovRes.reason?.errorId || null,
@@ -364,7 +459,7 @@ window.MinEkonomiPension = (() => {
 
     if (grRes.status === 'fulfilled') {
       state.grantsData = grRes.value?.data || null;
-    } else {
+    } else if (!isAbortError(grRes.reason)) {
       state.grantsError = {
         message: grRes.reason?.message || 'Kunde inte hämta fullmaktsöversikten.',
         errorId: grRes.reason?.errorId || null,
@@ -377,15 +472,19 @@ window.MinEkonomiPension = (() => {
         if (!state.projFromYear) state.projFromYear = state.projection.from_year;
         if (!state.projToYear) state.projToYear = state.projection.to_year;
       }
-    } else {
+    } else if (!isAbortError(prRes.reason)) {
       state.projectionError = {
         message: prRes.reason?.message || 'Kunde inte hämta uttagsprognosen.',
         errorId: prRes.reason?.errorId || null,
       };
     }
 
+    state.allAbort = null;
     state.loading = false;
-    render();
+    const isFirstRender = state.activeTab === 'overview'
+      ? !state.hasRenderedOverviewCharts
+      : !state.hasRenderedProjectionChart;
+    render({ animateCharts: isFirstRender });
   }
 
   async function reloadProjection() {
@@ -395,10 +494,15 @@ window.MinEkonomiPension = (() => {
     const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
     state.projAbort = ctrl;
     const seq = ++state.projSeq;
+    const targetContainer = state.container;
 
     state.projectionLoading = true;
     state.projectionError = null;
-    render();
+    if (!state.projection) {
+      render({ animateCharts: false });
+    } else {
+      applyProjectionPendingVisuals();
+    }
     try {
       const projQs = new URLSearchParams();
       if (state.ownerFilter) projQs.set('owner_user_id', String(state.ownerFilter));
@@ -408,24 +512,25 @@ window.MinEkonomiPension = (() => {
         `/api/pension/payout-projection.php${projQs.toString() ? `?${projQs.toString()}` : ''}`,
         ctrl ? { signal: ctrl.signal } : {}
       );
-      if (seq !== state.projSeq) return;
+      if (seq !== state.projSeq || state.container !== targetContainer || !document.body.contains(targetContainer)) return;
       state.projection = res?.data || null;
       if (state.projection) {
         state.projFromYear = state.projection.from_year;
         state.projToYear = state.projection.to_year;
       }
+      state.projectionLoading = false;
+      state.projAbort = null;
+      render({ animateCharts: false });
     } catch (err) {
-      if (isAbortError(err) || seq !== state.projSeq) return;
+      if (isAbortError(err) || seq !== state.projSeq || state.container !== targetContainer || !document.body.contains(targetContainer)) return;
+      state.projectionLoading = false;
+      state.projAbort = null;
       state.projectionError = {
         message: err.message || 'Kunde inte hämta uttagsprognosen.',
         errorId: err.errorId || null,
       };
-    } finally {
-      if (seq === state.projSeq) {
-        state.projectionLoading = false;
-        state.projAbort = null;
-        render();
-      }
+      clearProjectionPendingVisuals();
+      render({ animateCharts: false });
     }
   }
 
@@ -474,9 +579,10 @@ window.MinEkonomiPension = (() => {
     `;
   }
 
-  function render() {
+  function render(opts = {}) {
     const c = state.container;
     if (!c) return;
+    const animateCharts = opts.animateCharts !== false;
     destroyCharts();
 
     const grantsCount = (state.grantsData?.own_accounts || []).length;
@@ -557,13 +663,122 @@ window.MinEkonomiPension = (() => {
     bindEvents();
 
     if (state.activeTab === 'overview' && state.overview && !state.overviewError) {
-      renderCharts(state.overview);
+      renderCharts(state.overview, { animate: animateCharts });
+      state.hasRenderedOverviewCharts = true;
     } else if (state.activeTab === 'projection' && state.projection && !state.projectionError) {
       const el = document.getElementById('pension-payout-chart');
       if (el && window.MinEkonomiCharts?.renderPensionPayoutChart) {
-        window.MinEkonomiCharts.renderPensionPayoutChart(el, state.projection, state.projViewMode);
+        window.MinEkonomiCharts.renderPensionPayoutChart(el, state.projection, state.projViewMode, { animate: animateCharts });
+        state.hasRenderedProjectionChart = true;
       }
     }
+  }
+
+  function renderAllocLegendHtml(allocItems, allocTotal) {
+    if (!Array.isArray(allocItems) || allocItems.length === 0) return '';
+    return `
+      <div class="mt-3 pt-3 border-t border-slate-100 space-y-1.5 text-xs">
+        ${allocItems.map((item, idx) => {
+          const val = Number(item.value_sek ?? item.amount_sek ?? 0);
+          const pctVal = item.share_pct !== undefined && item.share_pct !== null
+            ? Number.parseFloat(String(item.share_pct))
+            : (allocTotal > 0 ? (val / allocTotal) * 100 : 0);
+          const color = state.allocMode === 'category'
+            ? (CATEGORY_META[String(item.key || '').toUpperCase()]?.color || '#64748B')
+            : ASSET_CLASS_COLORS[idx % ASSET_CLASS_COLORS.length];
+          return `
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="h-2.5 w-2.5 rounded-full shrink-0" style="background:${color};"></span>
+                <span class="truncate text-slate-700">${esc(item.label)}</span>
+              </div>
+              <div class="flex items-center gap-2.5 shrink-0 tabular-nums">
+                <span class="font-semibold text-slate-900">${formatKr(item.amount_sek ?? val, 0)}</span>
+                <span class="w-12 text-right text-[11px] text-slate-500">${formatPlainPct(pctVal, 1)}</span>
+              </div>
+            </div>
+          `;
+        }).join('')}
+      </div>
+    `;
+  }
+
+  function renderHoldingsCardInner(holdings) {
+    return `
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-4 py-3">
+        <div>
+          <h2 class="text-sm font-semibold text-slate-900">Innehav &amp; fonder i pensionskonton (${holdings.length})</h2>
+          <p class="text-[11px] text-slate-500">Ange ISIN på importerade minPension-fonder för att aktivera daglig kurssynk (FT NAV / Yahoo).</p>
+        </div>
+        <a href="/import" data-spa-link class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+          Importera PDF / Avanza CSV →
+        </a>
+      </div>
+      ${holdings.length === 0 ? `
+        <div class="p-8 text-center text-xs text-slate-500">
+          Inga värdepappers- eller fondinnehav registrerade på valda pensionskonton ännu. Saldobaserade konton visas i listan ovan.
+        </div>
+      ` : `
+        <div class="overflow-x-auto">
+          <table class="min-w-full divide-y divide-slate-200 text-xs">
+            <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
+              <tr>
+                ${sortTh('Värdepapper / Fond', 'name', 'left')}
+                ${sortTh('Antal', 'quantity')}
+                ${sortTh('GAV', 'avg_cost_sek')}
+                ${sortTh('Kurs', 'current_price_sek')}
+                <th class="px-3 py-2.5 text-left font-medium">Källa / Datum</th>
+                ${sortTh('1V', 'change_1v_pct')}
+                ${sortTh('1M', 'change_1m_pct')}
+                ${sortTh('RSI(14)', 'rsi_14')}
+                ${sortTh('Marknadsvärde', 'market_value_sek')}
+                ${sortTh('Orealiserat', 'unrealized_pnl_sek')}
+                ${sortTh('Andel', 'weight_pct')}
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 bg-white">
+              ${holdings.map((h) => {
+                const hasCost = Number.parseFloat(h.cost_basis_sek || '0') > 0;
+                const uNum = Number.parseFloat(h.unrealized_pnl_sek || '0');
+                const uCls = uNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
+                const isFundMissingIsin = String(h.asset_type || '').toUpperCase() === 'FUND' && !h.isin && Boolean(h.can_edit_isin);
+                return `
+                  <tr data-pension-open-asset="${h.id}" class="cursor-pointer hover:bg-teal-50/40">
+                    <td class="px-4 py-3">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="font-semibold text-slate-900">${esc(h.name)}</span>
+                        ${isFundMissingIsin ? `
+                          <button type="button" data-pension-set-isin="${h.id}"
+                            class="rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100">
+                            Ange ISIN
+                          </button>
+                        ` : ''}
+                      </div>
+                      <div class="text-[11px] text-slate-400 tabular-nums">${esc(h.isin || h.ticker || 'Saknar ISIN')} · ${esc(h.currency || 'SEK')}${h.sector_name ? ` · ${esc(h.sector_name)}` : ''}</div>
+                    </td>
+                    <td class="px-3 py-3 text-right font-medium tabular-nums text-slate-800">${formatQty(h.quantity)}</td>
+                    <td class="px-3 py-3 text-right tabular-nums text-slate-700">${hasCost ? formatKr(h.avg_cost_sek, 2) : '<span class="text-slate-400">—</span>'}</td>
+                    <td class="px-3 py-3 text-right tabular-nums text-slate-700">${h.current_price_sek ? formatKr(h.current_price_sek, 2) : '—'}</td>
+                    <td class="px-3 py-3 text-left text-[11px] text-slate-500 tabular-nums">
+                      <div>${esc(priceSourceLabel(h.price_source) || '—')}</div>
+                      <div class="text-[10px] text-slate-400">${esc(h.price_date || '')}</div>
+                    </td>
+                    <td class="px-3 py-3 text-right font-medium tabular-nums ${pctClass(h.change_1v_pct)}">${formatPct(h.change_1v_pct, 1)}</td>
+                    <td class="px-3 py-3 text-right font-medium tabular-nums ${pctClass(h.change_1m_pct)}">${formatPct(h.change_1m_pct, 1)}</td>
+                    <td class="px-3 py-3 text-right">${rsiBadge(h.rsi_14)}</td>
+                    <td class="px-3 py-3 text-right font-semibold tabular-nums text-slate-900">${formatKr(h.market_value_sek, 0)}</td>
+                    <td class="px-3 py-3 text-right font-semibold tabular-nums ${hasCost ? uCls : 'text-slate-400'}">
+                      ${hasCost ? `${formatSignedKr(h.unrealized_pnl_sek, 0)}<div class="text-[10px]">${formatPct(h.unrealized_pnl_pct)}</div>` : '—'}
+                    </td>
+                    <td class="px-3 py-3 text-right tabular-nums text-slate-500">${esc(String(h.weight_pct ?? '0').replace('.', ','))} %</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      `}
+    `;
   }
 
   function renderOverviewTab() {
@@ -696,7 +911,7 @@ window.MinEkonomiPension = (() => {
           const customTo = state.historyToDate || hs.to_date || hs.available_max_date || '';
 
           return `
-            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
+            <div id="pension-charts-row" class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch transition-opacity">
               <div class="lg:col-span-2 flex flex-col rounded-xl border border-slate-200 bg-white p-5">
                 <div class="flex flex-wrap items-start justify-between gap-3 mb-2">
                   <div class="space-y-1.5 min-w-0">
@@ -713,7 +928,7 @@ window.MinEkonomiPension = (() => {
                           <span aria-hidden="true">✕</span>
                         </button>
                       ` : ''}
-                      ${state.overviewReloading ? '<span class="text-[11px] text-slate-400">Uppdaterar…</span>' : ''}
+                      <span id="pension-overview-reloading" class="${state.overviewReloading ? '' : 'hidden'} text-[11px] text-slate-400">Uppdaterar…</span>
                     </div>
                     <p class="text-[11px] text-slate-500">Utan dubbelräkning mellan importerade innehav och manuella snapshots.</p>
                   </div>
@@ -733,27 +948,25 @@ window.MinEkonomiPension = (() => {
                   </div>
                 </div>
 
-                ${state.historyPeriod === 'CUSTOM' ? `
-                  <div class="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs">
-                    <label class="inline-flex items-center gap-1.5 font-medium text-slate-600">
-                      Från
-                      <input type="date" id="pension-custom-from" value="${esc(customFrom)}"
-                        class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums text-slate-900">
-                    </label>
-                    <label class="inline-flex items-center gap-1.5 font-medium text-slate-600">
-                      Till
-                      <input type="date" id="pension-custom-to" value="${esc(customTo)}"
-                        class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums text-slate-900">
-                    </label>
-                    <button type="button" id="pension-custom-apply-btn"
-                      class="rounded-md bg-teal-700 px-3 py-1 text-xs font-semibold text-white hover:bg-teal-800">
-                      Visa
-                    </button>
-                    ${hs.available_min_date && hs.available_max_date ? `
-                      <span class="text-[11px] text-slate-400 tabular-nums">Tillgängligt: ${esc(hs.available_min_date)} – ${esc(hs.available_max_date)}</span>
-                    ` : ''}
-                  </div>
-                ` : ''}
+                <div id="pension-custom-date-bar" class="${state.historyPeriod === 'CUSTOM' ? '' : 'hidden'} mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs">
+                  <label class="inline-flex items-center gap-1.5 font-medium text-slate-600">
+                    Från
+                    <input type="date" id="pension-custom-from" value="${esc(customFrom)}"
+                      class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums text-slate-900">
+                  </label>
+                  <label class="inline-flex items-center gap-1.5 font-medium text-slate-600">
+                    Till
+                    <input type="date" id="pension-custom-to" value="${esc(customTo)}"
+                      class="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums text-slate-900">
+                  </label>
+                  <button type="button" id="pension-custom-apply-btn"
+                    class="rounded-md bg-teal-700 px-3 py-1 text-xs font-semibold text-white hover:bg-teal-800">
+                    Visa
+                  </button>
+                  ${hs.available_min_date && hs.available_max_date ? `
+                    <span class="text-[11px] text-slate-400 tabular-nums">Tillgängligt: ${esc(hs.available_min_date)} – ${esc(hs.available_max_date)}</span>
+                  ` : ''}
+                </div>
 
                 <div id="pension-history-chart" class="flex-1 min-h-[300px] lg:min-h-[350px]"></div>
               </div>
@@ -762,7 +975,7 @@ window.MinEkonomiPension = (() => {
                 <div class="flex flex-wrap items-start justify-between gap-2 mb-2">
                   <div>
                     <h2 class="text-sm font-semibold text-slate-900">Fördelning</h2>
-                    <p class="text-[11px] text-slate-500">${state.allocMode === 'category' ? 'Allmän, tjänste- och privat pension.' : 'Tillgångsslag inkl. likvid och saldobaserad pension.'}</p>
+                    <p id="pension-alloc-subtitle" class="text-[11px] text-slate-500">${state.allocMode === 'category' ? 'Allmän, tjänste- och privat pension.' : 'Tillgångsslag inkl. likvid och saldobaserad pension.'}</p>
                   </div>
                   <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]" role="group" aria-label="Fördelningsläge">
                     <button type="button" data-pension-alloc-mode="asset_class"
@@ -778,31 +991,7 @@ window.MinEkonomiPension = (() => {
 
                 <div id="pension-alloc-chart" class="min-h-[235px]"></div>
 
-                ${allocItems.length > 0 ? `
-                  <div class="mt-3 pt-3 border-t border-slate-100 space-y-1.5 text-xs">
-                    ${allocItems.map((item, idx) => {
-                      const val = Number(item.value_sek ?? item.amount_sek ?? 0);
-                      const pctVal = item.share_pct !== undefined && item.share_pct !== null
-                        ? Number.parseFloat(String(item.share_pct))
-                        : (allocTotal > 0 ? (val / allocTotal) * 100 : 0);
-                      const color = state.allocMode === 'category'
-                        ? (CATEGORY_META[String(item.key || '').toUpperCase()]?.color || '#64748B')
-                        : ASSET_CLASS_COLORS[idx % ASSET_CLASS_COLORS.length];
-                      return `
-                        <div class="flex items-center justify-between gap-2">
-                          <div class="flex items-center gap-2 min-w-0">
-                            <span class="h-2.5 w-2.5 rounded-full shrink-0" style="background:${color};"></span>
-                            <span class="truncate text-slate-700">${esc(item.label)}</span>
-                          </div>
-                          <div class="flex items-center gap-2.5 shrink-0 tabular-nums">
-                            <span class="font-semibold text-slate-900">${formatKr(item.amount_sek ?? val, 0)}</span>
-                            <span class="w-12 text-right text-[11px] text-slate-500">${formatPlainPct(pctVal, 1)}</span>
-                          </div>
-                        </div>
-                      `;
-                    }).join('')}
-                  </div>
-                ` : ''}
+                <div id="pension-alloc-legend">${renderAllocLegendHtml(allocItems, allocTotal)}</div>
               </div>
             </div>
           `;
@@ -823,7 +1012,7 @@ window.MinEkonomiPension = (() => {
               const uNum = Number.parseFloat(a.unrealized_pnl_sek || '0');
               const uCls = uNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
               return `
-                <div class="rounded-xl border p-3.5 transition-colors flex flex-col justify-between ${selected ? 'border-teal-600 bg-teal-50/50 ring-1 ring-teal-600/20' : 'border-slate-200 bg-white hover:bg-slate-50'}">
+                <div data-pension-acc-card="${a.id}" class="rounded-xl border p-3.5 transition-colors flex flex-col justify-between ${selected ? 'border-teal-600 bg-teal-50/50 ring-1 ring-teal-600/20' : 'border-slate-200 bg-white hover:bg-slate-50'}">
                   <div class="flex items-start justify-between gap-2 cursor-pointer" data-pension-select-acc="${a.id}">
                     <div class="min-w-0">
                       <div class="flex flex-wrap items-center gap-1.5">
@@ -869,80 +1058,8 @@ window.MinEkonomiPension = (() => {
         </div>
 
         <!-- Innehavstabell (endast pension) -->
-        <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
-          <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-4 py-3">
-            <div>
-              <h2 class="text-sm font-semibold text-slate-900">Innehav &amp; fonder i pensionskonton (${holdings.length})</h2>
-              <p class="text-[11px] text-slate-500">Ange ISIN på importerade minPension-fonder för att aktivera daglig kurssynk (FT NAV / Yahoo).</p>
-            </div>
-            <a href="/import" data-spa-link class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
-              Importera PDF / Avanza CSV →
-            </a>
-          </div>
-          ${holdings.length === 0 ? `
-            <div class="p-8 text-center text-xs text-slate-500">
-              Inga värdepappers- eller fondinnehav registrerade på valda pensionskonton ännu. Saldobaserade konton visas i listan ovan.
-            </div>
-          ` : `
-            <div class="overflow-x-auto">
-              <table class="min-w-full divide-y divide-slate-200 text-xs">
-                <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500">
-                  <tr>
-                    ${sortTh('Värdepapper / Fond', 'name', 'left')}
-                    ${sortTh('Antal', 'quantity')}
-                    ${sortTh('GAV', 'avg_cost_sek')}
-                    ${sortTh('Kurs', 'current_price_sek')}
-                    <th class="px-3 py-2.5 text-left font-medium">Källa / Datum</th>
-                    ${sortTh('1V', 'change_1v_pct')}
-                    ${sortTh('1M', 'change_1m_pct')}
-                    ${sortTh('RSI(14)', 'rsi_14')}
-                    ${sortTh('Marknadsvärde', 'market_value_sek')}
-                    ${sortTh('Orealiserat', 'unrealized_pnl_sek')}
-                    ${sortTh('Andel', 'weight_pct')}
-                  </tr>
-                </thead>
-                <tbody class="divide-y divide-slate-100 bg-white">
-                  ${holdings.map((h) => {
-                    const hasCost = Number.parseFloat(h.cost_basis_sek || '0') > 0;
-                    const uNum = Number.parseFloat(h.unrealized_pnl_sek || '0');
-                    const uCls = uNum >= 0 ? 'text-emerald-600' : 'text-rose-600';
-                    const isFundMissingIsin = String(h.asset_type || '').toUpperCase() === 'FUND' && !h.isin && Boolean(h.can_edit_isin);
-                    return `
-                      <tr data-pension-open-asset="${h.id}" class="cursor-pointer hover:bg-teal-50/40">
-                        <td class="px-4 py-3">
-                          <div class="flex flex-wrap items-center gap-1.5">
-                            <span class="font-semibold text-slate-900">${esc(h.name)}</span>
-                            ${isFundMissingIsin ? `
-                              <button type="button" data-pension-set-isin="${h.id}"
-                                class="rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100">
-                                Ange ISIN
-                              </button>
-                            ` : ''}
-                          </div>
-                          <div class="text-[11px] text-slate-400 tabular-nums">${esc(h.isin || h.ticker || 'Saknar ISIN')} · ${esc(h.currency || 'SEK')}${h.sector_name ? ` · ${esc(h.sector_name)}` : ''}</div>
-                        </td>
-                        <td class="px-3 py-3 text-right font-medium tabular-nums text-slate-800">${formatQty(h.quantity)}</td>
-                        <td class="px-3 py-3 text-right tabular-nums text-slate-700">${hasCost ? formatKr(h.avg_cost_sek, 2) : '<span class="text-slate-400">—</span>'}</td>
-                        <td class="px-3 py-3 text-right tabular-nums text-slate-700">${h.current_price_sek ? formatKr(h.current_price_sek, 2) : '—'}</td>
-                        <td class="px-3 py-3 text-left text-[11px] text-slate-500 tabular-nums">
-                          <div>${esc(priceSourceLabel(h.price_source) || '—')}</div>
-                          <div class="text-[10px] text-slate-400">${esc(h.price_date || '')}</div>
-                        </td>
-                        <td class="px-3 py-3 text-right font-medium tabular-nums ${pctClass(h.change_1v_pct)}">${formatPct(h.change_1v_pct, 1)}</td>
-                        <td class="px-3 py-3 text-right font-medium tabular-nums ${pctClass(h.change_1m_pct)}">${formatPct(h.change_1m_pct, 1)}</td>
-                        <td class="px-3 py-3 text-right">${rsiBadge(h.rsi_14)}</td>
-                        <td class="px-3 py-3 text-right font-semibold tabular-nums text-slate-900">${formatKr(h.market_value_sek, 0)}</td>
-                        <td class="px-3 py-3 text-right font-semibold tabular-nums ${hasCost ? uCls : 'text-slate-400'}">
-                          ${hasCost ? `${formatSignedKr(h.unrealized_pnl_sek, 0)}<div class="text-[10px]">${formatPct(h.unrealized_pnl_pct)}</div>` : '—'}
-                        </td>
-                        <td class="px-3 py-3 text-right tabular-nums text-slate-500">${esc(String(h.weight_pct ?? '0').replace('.', ','))} %</td>
-                      </tr>
-                    `;
-                  }).join('')}
-                </tbody>
-              </table>
-            </div>
-          `}
+        <div id="pension-holdings-card" class="rounded-xl border border-slate-200 bg-white overflow-hidden transition-opacity">
+          ${renderHoldingsCardInner(holdings)}
         </div>
       </div>
     `;
@@ -1041,7 +1158,7 @@ window.MinEkonomiPension = (() => {
         </div>
 
         <!-- Stackat diagram -->
-        <div class="rounded-xl border border-slate-200 bg-white p-5">
+        <div id="pension-payout-card" class="rounded-xl border border-slate-200 bg-white p-5 transition-opacity">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div>
               <h2 class="text-sm font-semibold text-slate-900">Planerad månatlig pensionsutbetalning (före skatt)</h2>
@@ -1051,7 +1168,7 @@ window.MinEkonomiPension = (() => {
                 <span class="inline-block h-2 w-2 rounded-sm mx-1" style="background:#D97706;"></span>Privat pension
               </p>
             </div>
-            ${state.projectionLoading ? '<span class="text-xs text-slate-400">Räknar om…</span>' : ''}
+            <span id="pension-projection-status" class="${state.projectionLoading ? '' : 'hidden'} text-xs text-slate-400">Räknar om…</span>
           </div>
           <div id="pension-payout-chart" class="min-h-[340px]"></div>
         </div>
@@ -1527,8 +1644,9 @@ window.MinEkonomiPension = (() => {
     `;
   }
 
-  function renderCharts(d) {
+  function renderCharts(d, opts = {}) {
     if (typeof window.ApexCharts === 'undefined') return;
+    const animate = opts.animate !== false;
 
     const allocEl = document.getElementById('pension-alloc-chart');
     if (allocEl) {
@@ -1540,6 +1658,7 @@ window.MinEkonomiPension = (() => {
           chartKey: 'pension_alloc',
           mode: state.allocMode,
           height: 235,
+          animate,
         });
       }
     }
@@ -1555,6 +1674,7 @@ window.MinEkonomiPension = (() => {
       window.MinEkonomiCharts.renderPensionHistoryChart(histEl, filtered, {
         chartKey: 'pension_history',
         height: 350,
+        animate,
       });
     }
   }
@@ -1684,23 +1804,23 @@ window.MinEkonomiPension = (() => {
 
     c.querySelectorAll('[data-pension-period]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const prevPeriod = state.historyPeriod;
         const nextPeriod = btn.getAttribute('data-pension-period') || 'ALL';
         state.historyPeriod = nextPeriod;
+        const customBar = document.getElementById('pension-custom-date-bar');
+        const hs = state.overview?.history_series || {};
         if (nextPeriod === 'CUSTOM') {
-          const hs = state.overview?.history_series || {};
           if (!state.historyFromDate) state.historyFromDate = hs.available_min_date || hs.from_date || '';
           if (!state.historyToDate) state.historyToDate = hs.available_max_date || hs.to_date || '';
-          render();
-          return;
-        }
-        // Växla lokalt på 0 ms utan nätverksanrop (rendera endast om vid lämning av Eget-fältet)
-        if (prevPeriod === 'CUSTOM') {
-          render();
-          return;
+          const fInp = document.getElementById('pension-custom-from');
+          const tInp = document.getElementById('pension-custom-to');
+          if (fInp) fInp.value = state.historyFromDate;
+          if (tInp) tInp.value = state.historyToDate;
+          if (customBar) customBar.classList.remove('hidden');
+        } else if (customBar) {
+          customBar.classList.add('hidden');
         }
         const filtered = filterHistorySeriesLocally(
-          state.overview?.history_series || {},
+          hs,
           nextPeriod,
           state.historyFromDate,
           state.historyToDate
@@ -1730,8 +1850,38 @@ window.MinEkonomiPension = (() => {
 
     c.querySelectorAll('[data-pension-alloc-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.allocMode = btn.getAttribute('data-pension-alloc-mode') === 'category' ? 'category' : 'asset_class';
-        render();
+        const nextMode = btn.getAttribute('data-pension-alloc-mode') === 'category' ? 'category' : 'asset_class';
+        if (state.allocMode === nextMode) return;
+        state.allocMode = nextMode;
+        const d = state.overview || {};
+        const allocItems = nextMode === 'category'
+          ? (Array.isArray(d.allocation_by_category) ? d.allocation_by_category : [])
+          : (Array.isArray(d.allocation_by_asset_class) ? d.allocation_by_asset_class : []);
+        const allocTotal = allocItems.reduce((sum, it) => sum + Number(it.value_sek ?? it.amount_sek ?? 0), 0);
+
+        c.querySelectorAll('[data-pension-alloc-mode]').forEach((b) => {
+          const active = (b.getAttribute('data-pension-alloc-mode') === 'category') === (nextMode === 'category');
+          b.className = `rounded-md px-2.5 py-1 font-semibold transition-colors ${active ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`;
+        });
+        const subEl = document.getElementById('pension-alloc-subtitle');
+        if (subEl) {
+          subEl.textContent = nextMode === 'category'
+            ? 'Allmän, tjänste- och privat pension.'
+            : 'Tillgångsslag inkl. likvid och saldobaserad pension.';
+        }
+        const legEl = document.getElementById('pension-alloc-legend');
+        if (legEl) {
+          legEl.innerHTML = renderAllocLegendHtml(allocItems, allocTotal);
+        }
+        const allocEl = document.getElementById('pension-alloc-chart');
+        if (allocEl && window.MinEkonomiCharts?.renderPensionAllocationDonut) {
+          window.MinEkonomiCharts.renderPensionAllocationDonut(allocEl, allocItems, {
+            chartKey: 'pension_alloc',
+            mode: nextMode,
+            height: 235,
+            animate: false,
+          });
+        }
       });
     });
 
@@ -1755,43 +1905,53 @@ window.MinEkonomiPension = (() => {
       });
     });
 
-    c.querySelectorAll('[data-pension-set-isin]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const hid = Number(btn.getAttribute('data-pension-set-isin'));
-        const h = (state.overview?.holdings || []).find((x) => Number(x.id) === hid);
-        if (h) {
-          state.isinModal = {
-            holding: h,
-            isin: h.isin || '',
-            yahoo_symbol: '',
-            saving: false,
-          };
-          render();
-        }
+    const bindHoldingsCardEvents = (scopeEl) => {
+      if (!scopeEl) return;
+      scopeEl.querySelectorAll('[data-pension-set-isin]').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const hid = Number(btn.getAttribute('data-pension-set-isin'));
+          const h = (state.overview?.holdings || []).find((x) => Number(x.id) === hid);
+          if (h) {
+            state.isinModal = {
+              holding: h,
+              isin: h.isin || '',
+              yahoo_symbol: '',
+              saving: false,
+            };
+            render({ animateCharts: false });
+          }
+        });
       });
-    });
 
-    c.querySelectorAll('[data-p-sort]').forEach((th) => {
-      th.addEventListener('click', () => {
-        const key = th.getAttribute('data-p-sort');
-        if (!key) return;
-        if (state.sortKey === key) {
-          state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
-        } else {
-          state.sortKey = key;
-          state.sortDir = key === 'name' ? 'asc' : 'desc';
-        }
-        render();
+      scopeEl.querySelectorAll('[data-p-sort]').forEach((th) => {
+        th.addEventListener('click', () => {
+          const key = th.getAttribute('data-p-sort');
+          if (!key) return;
+          if (state.sortKey === key) {
+            state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
+          } else {
+            state.sortKey = key;
+            state.sortDir = key === 'name' ? 'asc' : 'desc';
+          }
+          const hCard = document.getElementById('pension-holdings-card');
+          if (hCard && state.overview) {
+            const sorted = sortHoldings(Array.isArray(state.overview.holdings) ? state.overview.holdings : []);
+            hCard.innerHTML = renderHoldingsCardInner(sorted);
+            bindHoldingsCardEvents(hCard);
+          }
+        });
       });
-    });
 
-    c.querySelectorAll('[data-pension-open-asset]').forEach((row) => {
-      row.addEventListener('click', () => {
-        const aid = row.getAttribute('data-pension-open-asset');
-        if (aid) window.MinEkonomiApp.navigate(`/investments/asset/${aid}`);
+      scopeEl.querySelectorAll('[data-pension-open-asset]').forEach((row) => {
+        row.addEventListener('click', () => {
+          const aid = row.getAttribute('data-pension-open-asset');
+          if (aid) window.MinEkonomiApp.navigate(`/investments/asset/${aid}`);
+        });
       });
-    });
+    };
+
+    bindHoldingsCardEvents(document.getElementById('pension-holdings-card'));
 
     // Prognoskontroller
     document.getElementById('proj-apply-range-btn')?.addEventListener('click', () => {
@@ -1816,8 +1976,17 @@ window.MinEkonomiPension = (() => {
 
     c.querySelectorAll('[data-proj-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        state.projViewMode = btn.getAttribute('data-proj-mode') || 'monthly';
-        render();
+        const nextMode = btn.getAttribute('data-proj-mode') || 'monthly';
+        if (state.projViewMode === nextMode) return;
+        state.projViewMode = nextMode;
+        c.querySelectorAll('[data-proj-mode]').forEach((b) => {
+          const active = (b.getAttribute('data-proj-mode') || 'monthly') === nextMode;
+          b.className = `rounded-md px-3 py-1 font-semibold transition-colors ${active ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`;
+        });
+        const chartEl = document.getElementById('pension-payout-chart');
+        if (chartEl && state.projection && window.MinEkonomiCharts?.renderPensionPayoutChart) {
+          window.MinEkonomiCharts.renderPensionPayoutChart(chartEl, state.projection, nextMode, { animate: false });
+        }
       });
     });
 
@@ -1995,7 +2164,28 @@ window.MinEkonomiPension = (() => {
   }
 
   function mount(container) {
+    if (state.allAbort) {
+      try { state.allAbort.abort(); } catch { /* Ignorera */ }
+      state.allAbort = null;
+    }
+    if (state.ovAbort) {
+      try { state.ovAbort.abort(); } catch { /* Ignorera */ }
+      state.ovAbort = null;
+    }
+    if (state.projAbort) {
+      try { state.projAbort.abort(); } catch { /* Ignorera */ }
+      state.projAbort = null;
+    }
+    destroyCharts();
     state.container = container;
+    state.overview = null;
+    state.grantsData = null;
+    state.projection = null;
+    state.overviewError = null;
+    state.grantsError = null;
+    state.projectionError = null;
+    state.hasRenderedOverviewCharts = false;
+    state.hasRenderedProjectionChart = false;
     loadAll();
   }
 
