@@ -228,6 +228,19 @@ final class PensionOptimizerService
         $rawPayload = $this->extractProposalPayload($aiRes['result'] ?? null);
         $sanitized = $this->sanitizeProposal($rawPayload, $ownAccounts, $rules);
 
+        // Säkerhetsspärr mot tyst tomhet: kasta 422 om inga giltiga kontoförslag extraherades
+        if ($sanitized['overrides'] === []) {
+            $topKeys = is_array($aiRes['result'] ?? null) ? array_keys($aiRes['result']) : [gettype($aiRes['result'] ?? null)];
+            $innerKeys = array_keys($rawPayload);
+            $keyInfo = PiiScrubber::scrubString(
+                'toppnycklar=[' . implode(', ', array_slice($topKeys, 0, 12)) . '], payloadnycklar=[' . implode(', ', array_slice($innerKeys, 0, 12)) . ']'
+            );
+            throw new RuntimeException(
+                'AI-pensionsoptimeraren returnerade inga giltiga kontoförslag (0 matchade account_overrides). ' . $keyInfo,
+                422
+            );
+        }
+
         $proposalName = trim((string) ($rawPayload['name'] ?? ($rawPayload['plan_name'] ?? '')));
         if ($proposalName === '') {
             $proposalName = 'AI-optimerad uttagsplan';
@@ -320,6 +333,7 @@ final class PensionOptimizerService
                 'applied_rules'           => $appliedRules,
                 'warnings'                => $sanitized['warnings'],
                 'work_end_month_override' => $workEndOverride,
+                'account_overrides'       => $sanitized['overrides'],
                 'overrides'               => $sanitized['overrides'],
                 'account_changes'         => $accountChanges,
                 'goal_description'        => $userGoal,
@@ -368,11 +382,17 @@ final class PensionOptimizerService
         $baseProjection = $this->projectionService->getProjection($familyId, $ctx->userId, null, null, $ctx->userId);
         $ownAccounts = is_array($baseProjection['accounts_plan'] ?? null) ? $baseProjection['accounts_plan'] : [];
 
-        $rawOverrides = is_array($input['overrides'] ?? null) ? $input['overrides'] : [];
+        $rawOverrides = is_array($input['account_overrides'] ?? null)
+            ? $input['account_overrides']
+            : (is_array($input['overrides'] ?? null) ? $input['overrides'] : []);
         $sanitized = $this->sanitizeProposal([
             'account_overrides'       => $rawOverrides,
             'work_end_month_override' => $input['work_end_month_override'] ?? null,
         ], $ownAccounts, []);
+
+        if ($sanitized['overrides'] === []) {
+            throw new InvalidArgumentException('Förslaget saknar giltiga kontoändringar (account_overrides) att spara.');
+        }
 
         $aiRationale = is_array($input['ai_rationale'] ?? null) ? $input['ai_rationale'] : [];
         if ($sanitized['warnings'] !== []) {
@@ -385,14 +405,17 @@ final class PensionOptimizerService
             $name = 'AI-optimerad uttagsplan';
         }
 
-        return $this->scenarioService->createOrCloneScenario($ctx, [
+        $saved = $this->scenarioService->createOrCloneScenario($ctx, [
             'name'                    => $name,
             'description'             => isset($input['description']) ? (string) $input['description'] : null,
             'source_type'             => 'AI_OPTIMIZER',
             'work_end_month_override' => $sanitized['work_end_month_override'],
             'ai_rationale'            => $aiRationale,
+            'account_overrides'       => $sanitized['overrides'],
             'overrides'               => $sanitized['overrides'],
         ]);
+        $saved['saved_overrides_count'] = (int) ($saved['override_count'] ?? count($sanitized['overrides']));
+        return $saved;
     }
 
     /**
@@ -652,37 +675,104 @@ final class PensionOptimizerService
     }
 
     /**
+     * Avkodar flexibel JSON (objekt, sträng, ev. ```json```-stängsel eller kringliggande text).
+     *
+     * @return array<string, mixed>|null
+     */
+    private function decodeJsonObjectFlexible(mixed $raw): ?array
+    {
+        if (is_array($raw)) {
+            return $raw;
+        }
+        if (!is_string($raw)) {
+            return null;
+        }
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return null;
+        }
+        if (preg_match('/```(?:json)?\s*(\{.*\})\s*```/is', $trimmed, $m) === 1) {
+            $trimmed = trim($m[1]);
+        }
+        $decoded = json_decode($trimmed, true);
+        if (is_array($decoded)) {
+            return $decoded;
+        }
+        // Fallback: plocka ut substring mellan första '{' och sista '}'
+        $firstBrace = strpos($trimmed, '{');
+        $lastBrace = strrpos($trimmed, '}');
+        if ($firstBrace !== false && $lastBrace !== false && $lastBrace > $firstBrace) {
+            $slice = substr($trimmed, $firstBrace, $lastBrace - $firstBrace + 1);
+            $decodedSlice = json_decode($slice, true);
+            if (is_array($decodedSlice)) {
+                return $decodedSlice;
+            }
+        }
+        return null;
+    }
+
+    /**
      * @return array<string, mixed>
      */
-    private function extractProposalPayload(mixed $rawResult): array
+    private function extractProposalPayload(mixed $rawResult, int $depth = 0): array
     {
-        if (is_string($rawResult)) {
-            $trimmed = trim($rawResult);
-            if (preg_match('/```(?:json)?\s*(\{.*\})\s*```/is', $trimmed, $m) === 1) {
-                $trimmed = $m[1];
-            }
-            $decoded = json_decode($trimmed, true);
-            if (!is_array($decoded)) {
+        if ($depth > 3) {
+            return is_array($rawResult) ? $rawResult : [];
+        }
+
+        $decoded = $this->decodeJsonObjectFlexible($rawResult);
+        if ($decoded === null) {
+            if (is_string($rawResult)) {
                 throw new RuntimeException('AI-pensionsoptimeraren returnerade inte giltig JSON.', 502);
             }
-            $rawResult = $decoded;
-        }
-        if (!is_array($rawResult)) {
             throw new RuntimeException('AI-pensionsoptimeraren returnerade ett tomt eller ogiltigt svar.', 502);
         }
 
-        foreach (['optimization_result', 'proposal', 'plan', 'result'] as $wrapKey) {
-            if (isset($rawResult[$wrapKey]) && is_array($rawResult[$wrapKey])) {
-                return $rawResult[$wrapKey];
+        // Redan uppackad om account_overrides eller overrides finns som array på denna nivå
+        if (
+            (isset($decoded['account_overrides']) && is_array($decoded['account_overrides']) && $decoded['account_overrides'] !== [])
+            || (isset($decoded['overrides']) && is_array($decoded['overrides']) && $decoded['overrides'] !== [])
+        ) {
+            return $decoded;
+        }
+
+        // Kända wrapper-nycklar från MindStudio-workflows (inkl. optimizer_result)
+        $wrapKeys = [
+            'optimizer_result',
+            'optimization_result',
+            'pension_optimizer_result',
+            'proposal',
+            'plan',
+            'result',
+            'output',
+            'Output',
+            'data',
+        ];
+        foreach ($wrapKeys as $wrapKey) {
+            if (!array_key_exists($wrapKey, $decoded)) {
+                continue;
             }
-            if (isset($rawResult[$wrapKey]) && is_string($rawResult[$wrapKey])) {
-                $inner = json_decode(trim($rawResult[$wrapKey]), true);
-                if (is_array($inner)) {
-                    return $inner;
-                }
+            $inner = $this->decodeJsonObjectFlexible($decoded[$wrapKey]);
+            if (is_array($inner)) {
+                return $this->extractProposalPayload($inner, $depth + 1);
             }
         }
 
-        return $rawResult;
+        // Fallback: sök igenom samtliga nycklar efter ett objekt som innehåller account_overrides / overrides / accounts
+        foreach ($decoded as $val) {
+            $inner = $this->decodeJsonObjectFlexible($val);
+            if (!is_array($inner)) {
+                continue;
+            }
+            if (
+                (isset($inner['account_overrides']) && is_array($inner['account_overrides']))
+                || (isset($inner['overrides']) && is_array($inner['overrides']))
+                || (isset($inner['accounts']) && is_array($inner['accounts']))
+            ) {
+                return $this->extractProposalPayload($inner, $depth + 1);
+            }
+        }
+
+        return $decoded;
     }
 }

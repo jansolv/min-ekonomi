@@ -22,7 +22,10 @@ $service = new PensionOptimizerService();
 try {
     if ($action === 'save_proposal') {
         $saved = $service->saveProposal($ctx, $body);
-        Response::ok(['scenario' => $saved]);
+        Response::ok([
+            'scenario'              => $saved,
+            'saved_overrides_count' => (int) ($saved['saved_overrides_count'] ?? ($saved['override_count'] ?? 0)),
+        ]);
     }
 
     if ($action !== 'generate') {
@@ -42,7 +45,7 @@ try {
         503     => 'AI_NOT_CONFIGURED',
         502     => 'AI_INVALID_RESPONSE',
         500     => 'SERVER_ERROR',
-        default => 'OPTIMIZE_ERROR',
+        default => str_contains($e->getMessage(), 'account_overrides') ? 'AI_OPTIMIZER_EMPTY_OVERRIDES' : 'OPTIMIZE_ERROR',
     };
     Response::error($e->getMessage(), $status, $errCode);
 } catch (\Throwable $e) {

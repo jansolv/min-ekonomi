@@ -188,7 +188,10 @@ final class PensionScenarioService
             }
         }
 
-        $hasExplicitOverrides = array_key_exists('overrides', $input) && is_array($input['overrides']);
+        $rawExplicitOverrides = array_key_exists('account_overrides', $input) && is_array($input['account_overrides'])
+            ? $input['account_overrides']
+            : (array_key_exists('overrides', $input) && is_array($input['overrides']) ? $input['overrides'] : null);
+        $hasExplicitOverrides = ($rawExplicitOverrides !== null);
         $sourceScenarioIdRaw = $input['source_scenario_id'] ?? null;
         $sourceScenarioId = ($sourceScenarioIdRaw !== null && $sourceScenarioIdRaw !== '' && strtoupper((string) $sourceScenarioIdRaw) !== 'BASE')
             ? (int) $sourceScenarioIdRaw
@@ -200,7 +203,7 @@ final class PensionScenarioService
         $ownSet = array_flip($ownAccountIds);
 
         if ($hasExplicitOverrides) {
-            foreach ($input['overrides'] as $ovr) {
+            foreach ($rawExplicitOverrides as $ovr) {
                 if (!is_array($ovr)) {
                     continue;
                 }
@@ -273,7 +276,9 @@ final class PensionScenarioService
             'overrides'   => count($overridesToWrite),
         ]);
 
-        return $this->getScenarioForUser($familyId, $ctx->userId, $newScenarioId);
+        $created = $this->getScenarioForUser($familyId, $ctx->userId, $newScenarioId);
+        $created['saved_overrides_count'] = count($overridesToWrite);
+        return $created;
     }
 
     /**
@@ -521,6 +526,52 @@ final class PensionScenarioService
         $rationale = null;
         if (isset($override['rationale']) && trim((string) $override['rationale']) !== '') {
             $rationale = mb_substr(trim((string) $override['rationale']), 0, 500, 'UTF-8');
+        }
+
+        $driver = '';
+        try {
+            $driver = strtolower((string) $pdo->getAttribute(PDO::ATTR_DRIVER_NAME));
+        } catch (\Throwable) {
+            $driver = '';
+        }
+
+        if ($driver === 'mysql') {
+            $pdo->prepare(
+                'INSERT INTO pension_scenario_account_overrides (
+                    scenario_id, account_id, payout_start_month, payout_duration_type,
+                    payout_duration_years, custom_divisor, payout_events_json,
+                    payout_schedule_json, rationale
+                 ) VALUES (
+                    :sid, :aid, :start_m, :dur_type,
+                    :dur_yrs, :c_div, :p_events,
+                    :p_sched, :rat
+                 ) ON DUPLICATE KEY UPDATE
+                    payout_start_month = :u_start_m,
+                    payout_duration_type = :u_dur_type,
+                    payout_duration_years = :u_dur_yrs,
+                    custom_divisor = :u_c_div,
+                    payout_events_json = :u_p_events,
+                    payout_schedule_json = :u_p_sched,
+                    rationale = :u_rat'
+            )->execute([
+                ':sid'        => $scenarioId,
+                ':aid'        => $accountId,
+                ':start_m'    => $startMonth,
+                ':dur_type'   => $durType,
+                ':dur_yrs'    => $durYears,
+                ':c_div'      => $customDiv,
+                ':p_events'   => $eventsJson,
+                ':p_sched'    => $scheduleJson,
+                ':rat'        => $rationale,
+                ':u_start_m'  => $startMonth,
+                ':u_dur_type' => $durType,
+                ':u_dur_yrs'  => $durYears,
+                ':u_c_div'    => $customDiv,
+                ':u_p_events' => $eventsJson,
+                ':u_p_sched'  => $scheduleJson,
+                ':u_rat'      => $rationale,
+            ]);
+            return;
         }
 
         $chk = $pdo->prepare(

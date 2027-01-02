@@ -3219,6 +3219,9 @@ window.MinEkonomiPension = (() => {
       m.saving = true;
       render({ animateCharts: false });
       try {
+        const ovrList = Array.isArray(prop.account_overrides) && prop.account_overrides.length > 0
+          ? prop.account_overrides
+          : (Array.isArray(prop.overrides) ? prop.overrides : []);
         const res = await window.MinEkonomiApp.apiFetch('/api/pension/optimize.php', {
           method: 'POST',
           body: {
@@ -3226,7 +3229,8 @@ window.MinEkonomiPension = (() => {
             name: planName,
             description: prop.description || prop.strategy_summary || null,
             work_end_month_override: prop.work_end_month_override || null,
-            overrides: prop.overrides || [],
+            account_overrides: ovrList,
+            overrides: ovrList,
             ai_rationale: {
               strategy_summary: prop.strategy_summary || '',
               applied_rules: prop.applied_rules || [],
@@ -3237,12 +3241,13 @@ window.MinEkonomiPension = (() => {
           },
         });
         const savedId = Number(res?.data?.scenario?.id || 0);
+        const savedCnt = Number(res?.data?.saved_overrides_count ?? res?.data?.scenario?.saved_overrides_count ?? ovrList.length);
         state.optimizerModal = null;
         if (savedId > 0) {
           state.activeScenarioId = savedId;
           state.compareScenarioId = 'BASE';
         }
-        window.MinEkonomiApp.toast(`AI-planen "${planName}" sparades och öppnades i jämförelse med Basplan.`, 'success');
+        window.MinEkonomiApp.toast(`AI-planen "${planName}" sparades (${savedCnt} kontoändringar) och öppnades i jämförelse med Basplan.`, 'success');
         await reloadProjection();
       } catch (err) {
         if (state.optimizerModal) state.optimizerModal.saving = false;

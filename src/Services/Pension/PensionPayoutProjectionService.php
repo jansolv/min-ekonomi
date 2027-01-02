@@ -1126,14 +1126,24 @@ final class PensionPayoutProjectionService
                     $accRef['divisor_override'] = $ovr['divisor_override'];
                 }
                 if (array_key_exists('payout_events', $ovr)) {
-                    $accRef['payout_events'] = $ovr['payout_events'];
+                    $evArr = is_array($ovr['payout_events']) ? $ovr['payout_events'] : self::decodePayoutEvents($ovr['payout_events']);
+                    $accRef['payout_events'] = $evArr;
+                    $accRef['payout_events_json'] = $evArr !== [] ? (json_encode($evArr, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: null) : null;
                 } elseif (array_key_exists('payout_events_json', $ovr)) {
+                    $accRef['payout_events_json'] = $ovr['payout_events_json'];
                     $accRef['payout_events'] = self::decodePayoutEvents($ovr['payout_events_json']);
                 }
                 if (array_key_exists('payout_schedule', $ovr)) {
-                    $accRef['payout_schedule'] = $ovr['payout_schedule'];
+                    $schArr = is_array($ovr['payout_schedule']) ? $ovr['payout_schedule'] : self::decodePayoutSchedule($ovr['payout_schedule']);
+                    $accRef['payout_schedule'] = $schArr;
+                    $accRef['payout_schedule_json'] = $schArr !== [] ? (json_encode($schArr, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: null) : null;
                 } elseif (array_key_exists('payout_schedule_json', $ovr)) {
+                    $accRef['payout_schedule_json'] = $ovr['payout_schedule_json'];
                     $accRef['payout_schedule'] = self::decodePayoutSchedule($ovr['payout_schedule_json']);
+                } elseif (array_key_exists('payout_start_month', $ovr) && strtoupper((string) ($accRef['pension_category'] ?? '')) === 'PUBLIC') {
+                    // Om override flyttar startmånad på PUBLIC utan att skicka nytt schema, rensa basplanens gamla schema
+                    $accRef['payout_schedule'] = [];
+                    $accRef['payout_schedule_json'] = null;
                 }
                 if (array_key_exists('rationale', $ovr)) {
                     $accRef['rationale'] = $ovr['rationale'];
@@ -1200,6 +1210,9 @@ final class PensionPayoutProjectionService
             $aid = (int) $acc['id'];
             $ownerUid = isset($acc['owner_user_id']) && $acc['owner_user_id'] !== null ? (int) $acc['owner_user_id'] : $activeProfileUid;
             $ownerProfile = $this->formatProfileRow($ownerUid, $profilesByUid[$ownerUid] ?? null, $ownerUid === $userId);
+            if ($workEndOverride !== null) {
+                $ownerProfile['work_end_month'] = $workEndOverride;
+            }
 
             $cat = strtoupper((string) ($acc['pension_category'] ?? 'OCCUPATIONAL'));
             if (!in_array($cat, self::VALID_CATEGORIES, true)) {
@@ -2379,8 +2392,12 @@ final class PensionPayoutProjectionService
         $kpiTotalStateTax = '0.00';
         $kpiYearsStateTax = 0;
         $kpiEndingCap = '0.00';
+        $kpiFirstPayoutYear = null;
         foreach ($yearlySummary as $ys) {
             $kpiTotalGross = bcadd($kpiTotalGross, (string) $ys['annual_total_sek'], 2);
+            if ($kpiFirstPayoutYear === null && bccomp((string) $ys['annual_total_sek'], '0.00', 2) > 0) {
+                $kpiFirstPayoutYear = (int) $ys['year'];
+            }
             $netYr = $ys['annual_estimated_net_sek'] !== null ? (string) $ys['annual_estimated_net_sek'] : (string) $ys['annual_total_sek'];
             $kpiTotalNet = bcadd($kpiTotalNet, $netYr, 2);
             $kpiTotalStateTax = bcadd($kpiTotalStateTax, (string) ($ys['annual_state_tax_sek'] ?? '0.00'), 2);
@@ -2391,6 +2408,7 @@ final class PensionPayoutProjectionService
         }
         $summaryKpis = [
             'window_months'                => $windowMonths,
+            'first_payout_year'            => $kpiFirstPayoutYear,
             'total_gross_payout_sek'       => $kpiTotalGross,
             'total_net_payout_sek'         => $kpiTotalNet,
             'avg_monthly_net_sek'          => $windowMonths > 0 ? DecimalMath::div($kpiTotalNet, (string) $windowMonths, 2) : '0.00',

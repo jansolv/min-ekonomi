@@ -652,6 +652,125 @@ try {
     }
 }
 
+echo "\n=== 5. Regressionstest: MindStudio optimizer_result, fenced JSON, save_proposal & tomhets-spärr (v2.24.2) ===\n";
+$pdo->exec("
+    INSERT INTO accounts (id, family_id, account_category, owner_user_id, institution, display_name, opening_balance_sek, opening_balance_date, include_in_net_worth, is_active)
+    VALUES
+      (30, 1, 'PENSION', 1, 'Pensionsmyndigheten', 'Inkomstpension v2242', '1000000.00', '2026-12-01', 1, 1),
+      (31, 1, 'PENSION', 1, 'Alecta', 'Tjänstepension v2242', '1500000.00', '2026-12-01', 1, 1);
+    INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source)
+    VALUES
+      (1, 30, '2026-12-01', '1000000.00', 'MANUAL'),
+      (1, 31, '2026-12-01', '1500000.00', 'MANUAL');
+    INSERT INTO pension_account_plans (account_id, family_id, pension_category, pension_subtype, expected_annual_return_pct, payout_start_month, payout_duration_type, payout_duration_years)
+    VALUES
+      (30, 1, 'PUBLIC', 'INCOME_PENSION', '0.00', '2027-06', 'LIFETIME', NULL),
+      (31, 1, 'OCCUPATIONAL', 'FUND', '3.00', '2028-06', 'FIXED_YEARS', 5);
+    -- Stäng av övriga testkonton i #20-#22 tillfälligt så vi kan isolera första uttagsår 2027 -> 2028
+    UPDATE accounts SET is_active = 0 WHERE id IN (20, 21, 22);
+");
+
+$baseCheck = $projSvc->getProjection(1, 1, 2027, 2040, null, '2026-12', 'REAL');
+ok((int) ($baseCheck['summary_kpis']['first_payout_year'] ?? 0) === 2027, 'Basplanens första uttagsår är 2027');
+
+$payloadObj = [
+    'name'             => 'Test 1',
+    'strategy_summary' => 'Flyttar allmän pension från 2027-06 till 2028-06 och tjänstepension till 2033-06 på 20 år.',
+    'applied_rules'    => ['Undvik statlig skatt'],
+    'account_overrides' => [
+        [
+            'account_id'            => 30,
+            'payout_start_month'    => '2028-06',
+            'payout_duration_type'  => 'LIFETIME',
+            'payout_duration_years' => null,
+            'payout_schedule'       => [['start_month' => '2028-06', 'payout_pct' => 100]],
+            'payout_events'         => [],
+            'rationale'             => 'Flytta allmän pension ett år framåt.',
+        ],
+        [
+            'account_id'            => 31,
+            'payout_start_month'    => '2033-06',
+            'payout_duration_type'  => 'FIXED_YEARS',
+            'payout_duration_years' => 20,
+            'payout_events'         => [],
+            'payout_schedule'       => [],
+            'rationale'             => 'Flytta tjänstepension till 2033-06 över 20 år.',
+        ],
+    ],
+];
+
+// 5a. MindStudio returnerar result.optimizer_result som objekt/array
+$optObj = new PensionOptimizerService($pdo, new MindStudioClient($pdo, static fn (): array => [
+    'success'     => true,
+    'result'      => ['optimizer_result' => $payloadObj],
+    'billingCost' => 0.0020,
+]));
+$resObj = $optObj->generateProposal($ctxAnna, [
+    'goal_description' => 'Flytta uttag framåt',
+    'from_year'        => 2027,
+    'to_year'          => 2040,
+    'as_of_ym'         => '2026-12',
+]);
+ok(count($resObj['proposal']['account_overrides'] ?? []) === 2, '5a: optimizer_result (objekt) gav exakt 2 account_overrides');
+ok((int) ($resObj['comparison']['baseline_kpis']['first_payout_year'] ?? 0) === 2027, '5a: förhandsvisningens Basplan startar 2027');
+ok((int) ($resObj['comparison']['proposed_kpis']['first_payout_year'] ?? 0) === 2028, '5a: förhandsvisningens AI-förslag startar 2028');
+ok(DecimalMath::compare($resObj['comparison']['diffs']['total_net_payout_diff_sek'], '0.00', 2) !== 0, '5a: KPI-diff mot Basplan är ej 0,00 kr');
+
+// 5b. MindStudio returnerar result.optimizer_result som ```json```-kodblocksträng
+$fencedJson = "Här är förslaget:\n```json\n" . json_encode($payloadObj, JSON_UNESCAPED_UNICODE) . "\n```";
+$optStr = new PensionOptimizerService($pdo, new MindStudioClient($pdo, static fn (): array => [
+    'success'     => true,
+    'result'      => ['optimizer_result' => $fencedJson],
+    'billingCost' => 0.0020,
+]));
+$resStr = $optStr->generateProposal($ctxAnna, [
+    'goal_description' => 'Flytta uttag framåt (sträng)',
+    'from_year'        => 2027,
+    'to_year'          => 2040,
+    'as_of_ym'         => '2026-12',
+]);
+ok(count($resStr['proposal']['account_overrides'] ?? []) === 2, '5b: optimizer_result (fenced JSON-sträng) gav exakt 2 account_overrides');
+ok((int) ($resStr['comparison']['proposed_kpis']['first_payout_year'] ?? 0) === 2028, '5b: fenced JSON-förslag startar 2028');
+
+// 5c. save_proposal -> pension_scenario_account_overrides -> getProjection(scenario_id, 'BASE')
+$savedTest1 = $optObj->saveProposal($ctxAnna, [
+    'name'              => 'Test 1',
+    'description'       => $resObj['proposal']['description'],
+    'account_overrides' => $resObj['proposal']['account_overrides'],
+]);
+$test1Id = (int) ($savedTest1['id'] ?? 0);
+ok((int) ($savedTest1['saved_overrides_count'] ?? 0) === 2, '5c: saveProposal returnerade saved_overrides_count === 2');
+$test1DbCnt = (int) $pdo->query("SELECT COUNT(*) FROM pension_scenario_account_overrides WHERE scenario_id = {$test1Id}")->fetchColumn();
+ok($test1DbCnt === 2, '5c: 2 rader sparades i pension_scenario_account_overrides');
+
+$test1Proj = $projSvc->getProjection(1, 1, 2027, 2040, null, '2026-12', 'REAL', $test1Id, 'BASE');
+$test1ByYr = [];
+foreach ($test1Proj['yearly_summary'] as $ys) {
+    $test1ByYr[(int) $ys['year']] = $ys;
+}
+ok((int) ($test1Proj['summary_kpis']['first_payout_year'] ?? 0) === 2028, '5c: sparat scenario Test 1 har first_payout_year === 2028');
+ok(DecimalMath::compare((string) ($test1ByYr[2027]['annual_total_sek'] ?? '0.00'), '0.00', 2) === 0, '5c: Test 1 betalar ut 0,00 kr under 2027');
+ok((int) ($test1Proj['comparison']['summary_kpis']['first_payout_year'] ?? 0) === 2027, '5c: jämförelse-Basplan har fortfarande first_payout_year === 2027');
+ok(DecimalMath::compare($test1Proj['comparison']['diffs']['total_net_payout_diff_sek'], '0.00', 2) !== 0, '5c: Test 1 skiljer sig tydligt från Basplan i KPI-diff');
+
+// 5d. Säkerhetsspärr mot tyst tomhet (422)
+$optEmpty = new PensionOptimizerService($pdo, new MindStudioClient($pdo, static fn (): array => [
+    'success'     => true,
+    'result'      => ['unknown_key' => ['foo' => 'bar']],
+    'billingCost' => 0.0010,
+]));
+okThrowsCode(static function () use ($optEmpty, $ctxAnna): void {
+    $optEmpty->generateProposal($ctxAnna, [
+        'goal_description' => 'Tomt svar ska stoppas',
+        'from_year'        => 2027,
+        'to_year'          => 2040,
+        'as_of_ym'         => '2026-12',
+    ]);
+}, 422, '5d: 0 giltiga account_overrides kastar RuntimeException med kod 422 (aldrig tyst Basplan)');
+
+// Återställ testkonton
+$pdo->exec('UPDATE accounts SET is_active = 1 WHERE id IN (20, 21, 22)');
+
 echo "\n========================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "========================================\n";
