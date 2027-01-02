@@ -111,19 +111,62 @@ final class PensionOptimizerService
             $genericLabel = sprintf('%s %s #%d', $catLbl, $subLbl, $counterByCat[$cat]);
             $inst = PiiScrubber::scrubString(trim((string) ($acc['institution'] ?? '')));
 
+            $capital = DecimalMath::normalize((string) ($acc['current_capital_sek'] ?? '0.00'), 2);
+            $fixedMonthly = isset($acc['fixed_monthly_payout_sek']) && $acc['fixed_monthly_payout_sek'] !== null && $acc['fixed_monthly_payout_sek'] !== ''
+                ? DecimalMath::normalize((string) $acc['fixed_monthly_payout_sek'], 2)
+                : null;
+            $hasPosCap = DecimalMath::compare($capital, '0.00', 2) > 0;
+            $hasPosFixed = $fixedMonthly !== null && DecimalMath::compare($fixedMonthly, '0.00', 2) > 0;
+            $isDefinedBenefit = ($sub === 'DEFINED_BENEFIT') || (!$hasPosCap && $hasPosFixed);
+
+            // Beräkna deterministiska riktvärden per konto i bcmath (dagens kapital)
+            $divisorRaw = $acc['divisor_override'] ?? ($acc['effective_divisor'] ?? null);
+            $divisorStr = ($divisorRaw !== null && $divisorRaw !== '' && is_numeric((string) $divisorRaw) && (float) $divisorRaw > 0)
+                ? DecimalMath::normalize((string) $divisorRaw, 2)
+                : ($sub === 'INCOME_PENSION' ? '17.80' : '22.00');
+            $lifeMonths = bcmul($divisorStr, '12', 6);
+            $lifeMonthly = ($hasPosCap && bccomp($lifeMonths, '0', 6) > 0)
+                ? DecimalMath::round(bcdiv($capital, $lifeMonths, 6), 2)
+                : '0.00';
+
+            if ($isDefinedBenefit) {
+                $approxMonthly = [
+                    'monthly_sek' => $fixedMonthly ?? '0.00',
+                ];
+            } elseif ($cat === 'PUBLIC') {
+                $approxMonthly = [
+                    'at_25pct'  => DecimalMath::round(bcmul($lifeMonthly, '0.25', 6), 2),
+                    'at_50pct'  => DecimalMath::round(bcmul($lifeMonthly, '0.50', 6), 2),
+                    'at_75pct'  => DecimalMath::round(bcmul($lifeMonthly, '0.75', 6), 2),
+                    'at_100pct' => $lifeMonthly,
+                ];
+            } else {
+                $approxMonthly = [
+                    'if_5_years'  => $hasPosCap ? DecimalMath::round(bcdiv($capital, '60', 6), 2) : '0.00',
+                    'if_10_years' => $hasPosCap ? DecimalMath::round(bcdiv($capital, '120', 6), 2) : '0.00',
+                    'if_15_years' => $hasPosCap ? DecimalMath::round(bcdiv($capital, '180', 6), 2) : '0.00',
+                    'if_20_years' => $hasPosCap ? DecimalMath::round(bcdiv($capital, '240', 6), 2) : '0.00',
+                    'if_lifetime' => $lifeMonthly,
+                ];
+            }
+
+            $repaymentApplicable = ($cat !== 'PUBLIC') && !$isDefinedBenefit;
+
             $accountsOut[] = [
                 'account_id'                       => (int) $acc['account_id'],
                 'label'                            => $genericLabel . ($inst !== '' ? " ({$inst})" : ''),
                 'institution'                      => $inst,
                 'pension_category'                 => $cat,
                 'pension_subtype'                  => $sub,
-                'current_capital_sek'              => (string) ($acc['current_capital_sek'] ?? '0.00'),
+                'current_capital_sek'              => $capital,
                 'expected_annual_return_pct'       => (string) ($acc['expected_annual_return_pct'] ?? '2.10'),
                 'capital_fee_pct'                  => (string) ($acc['capital_fee_pct'] ?? '0.000'),
                 'fixed_annual_fee_sek'             => (string) ($acc['fixed_annual_fee_sek'] ?? '0.00'),
+                'repayment_protection_applicable'  => $repaymentApplicable,
                 'has_repayment_protection'         => !empty($acc['has_repayment_protection']),
                 'is_tax_free_payout'               => !empty($acc['is_tax_free_payout']),
                 'earned_monthly_pension_sek'       => $acc['fixed_monthly_payout_sek'] ?? null,
+                'approx_monthly_gross_sek'         => $approxMonthly,
                 'contribution_mode'                => (string) ($acc['contribution_mode'] ?? 'NONE'),
                 'monthly_contribution_sek'         => (string) ($acc['monthly_contribution_sek'] ?? '0.00'),
                 'effective_contribution_end_month' => $acc['effective_contribution_end_month'] ?? null,
@@ -159,6 +202,7 @@ final class PensionOptimizerService
                 'public_payout_pcts_allowed'         => [0, 25, 50, 75, 100],
                 'pension_insurance_min_fixed_years'  => 5,
                 'flex_2025_rules_occupational_priv'  => 'PAUSE (start_month, duration_months) och EXTEND (effective_month, new_remaining_years >= kvarvarande år; förkortning förbjuden).',
+                'repayment_protection_note'          => 'Allmän pension (PUBLIC) och förmånsbestämd pension har repayment_protection_applicable = false och ska INTE tvingas upp till 100 % av regeln "utan återbetalningsskydd först".',
                 'tax_note'                           => 'Skattefria konton (is_tax_free_payout = true) beskattas inte vid uttag. Statlig skatt (+20 %) gäller över break_even_gross_monthly_sek.',
             ],
         ];
@@ -213,9 +257,11 @@ final class PensionOptimizerService
         if ($shouldCycleDb) {
             Database::reset();
         }
+        $goalText = $userGoal !== '' ? $userGoal : 'Optimera pensionsuttaget för jämn nettoinkomst och låg skatt.';
         try {
             $aiRes = $this->aiClient->optimizePensionPlan($familyId, $ctx->userId, [
-                'user_goal'               => $userGoal !== '' ? $userGoal : 'Optimera pensionsuttaget för jämn nettoinkomst och låg skatt.',
+                'user_goal'               => $goalText,
+                'user_goal_prompt'        => $goalText,
                 'optimization_rules_json' => json_encode($rules, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}',
                 'pension_context_json'    => json_encode($sanitizedContext, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}',
             ]);

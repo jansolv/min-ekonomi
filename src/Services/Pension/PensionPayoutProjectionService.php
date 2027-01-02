@@ -1163,6 +1163,7 @@ final class PensionPayoutProjectionService
             $profilesByUid[$activeProfileUid] ?? null,
             true
         );
+        $activeProfile['base_work_end_month'] = $activeProfile['work_end_month'] ?? null;
         if ($workEndOverride !== null) {
             $activeProfile['work_end_month'] = $workEndOverride;
         }

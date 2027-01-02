@@ -822,6 +822,75 @@ ok(
     '6e: dubbelkodad JSON-sträng via generateProposal() ger 1 override & suggested_plan_name'
 );
 
+echo "\n=== 7. Valfritt work_end_month, user_goal_prompt & approx_monthly_gross_sek (v2.24.5) ===\n";
+$pdo->exec("
+    INSERT INTO accounts (id, family_id, account_category, owner_user_id, institution, display_name, opening_balance_sek, opening_balance_date, include_in_net_worth, is_active)
+    VALUES (32, 1, 'PENSION', 1, 'Alecta', 'ITP2 Förmånsbestämd v2245', '0.00', '2026-12-01', 1, 1);
+    INSERT INTO pension_account_plans (account_id, family_id, pension_category, pension_subtype, expected_annual_return_pct, payout_start_month, payout_duration_type, fixed_monthly_payout_sek)
+    VALUES (32, 1, 'OCCUPATIONAL', 'DEFINED_BENEFIT', '0.00', '2030-04', 'LIFETIME', '5500.00');
+");
+$capturedVars7 = null;
+$opt7 = new PensionOptimizerService($pdo, new MindStudioClient($pdo, static function (string $path, array $payload) use (&$capturedVars7): array {
+    $capturedVars7 = is_array($payload['variables'] ?? null) ? $payload['variables'] : [];
+    return [
+        'success'     => true,
+        'result'      => [
+            'optimizer_result' => [
+                'name'              => 'Riktvärdesplan',
+                'account_overrides' => [
+                    [
+                        'account_id'            => 20,
+                        'payout_start_month'    => '2030-04',
+                        'payout_duration_type'  => 'LIFETIME',
+                        'payout_schedule'       => [['start_month' => '2030-04', 'payout_pct' => 50]],
+                    ],
+                ],
+            ],
+        ],
+        'billingCost' => 0.0010,
+    ];
+}));
+$res7 = $opt7->generateProposal($ctxAnna, [
+    'goal_description'   => 'Testa tom sista arbetsmånad',
+    'optimization_rules' => ['work_end_month' => null],
+    'from_year'          => 2028,
+    'to_year'            => 2040,
+    'as_of_ym'           => '2026-12',
+]);
+$ctx7 = json_decode((string) ($capturedVars7['pension_context_json'] ?? '{}'), true);
+$accs7 = [];
+foreach ($ctx7['accounts'] ?? [] as $a7) {
+    $accs7[(int) $a7['account_id']] = $a7;
+}
+ok(
+    ($capturedVars7['user_goal'] ?? '') === 'Testa tom sista arbetsmånad'
+        && ($capturedVars7['user_goal_prompt'] ?? '') === 'Testa tom sista arbetsmånad',
+    '7a: både user_goal och user_goal_prompt skickades till MindStudio'
+);
+$expectedProfWorkEnd = (string) $pdo->query('SELECT work_end_month FROM pension_user_profiles WHERE family_id = 1 AND user_id = 1')->fetchColumn();
+ok(
+    $res7['proposal']['work_end_month_override'] === null
+        && ($ctx7['profile']['work_end_month'] ?? null) === $expectedProfWorkEnd
+        && $expectedProfWorkEnd !== '',
+    "7b: work_end_month = null faller tillbaka på profilens sparade work_end_month ({$expectedProfWorkEnd})"
+);
+ok(
+    ($accs7[20]['repayment_protection_applicable'] ?? true) === false
+        && isset($accs7[20]['approx_monthly_gross_sek']['at_25pct'], $accs7[20]['approx_monthly_gross_sek']['at_50pct'], $accs7[20]['approx_monthly_gross_sek']['at_75pct'], $accs7[20]['approx_monthly_gross_sek']['at_100pct'])
+        && DecimalMath::compare((string) $accs7[20]['approx_monthly_gross_sek']['at_100pct'], '0.00', 2) > 0,
+    '7c: PUBLIC-konto har repayment_protection_applicable=false och approx_monthly_gross_sek (25/50/75/100 %)'
+);
+ok(
+    ($accs7[21]['repayment_protection_applicable'] ?? false) === true
+        && isset($accs7[21]['approx_monthly_gross_sek']['if_5_years'], $accs7[21]['approx_monthly_gross_sek']['if_10_years'], $accs7[21]['approx_monthly_gross_sek']['if_15_years'], $accs7[21]['approx_monthly_gross_sek']['if_20_years'], $accs7[21]['approx_monthly_gross_sek']['if_lifetime']),
+    '7d: kapitalbaserat OCCUPATIONAL-konto har repayment_protection_applicable=true och 5/10/15/20/lifetime-riktvärden'
+);
+ok(
+    ($accs7[32]['repayment_protection_applicable'] ?? true) === false
+        && ($accs7[32]['approx_monthly_gross_sek']['monthly_sek'] ?? null) === '5500.00',
+    '7e: DEFINED_BENEFIT-konto har monthly_sek=5500.00 och repayment_protection_applicable=false'
+);
+
 echo "\n========================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "========================================\n";

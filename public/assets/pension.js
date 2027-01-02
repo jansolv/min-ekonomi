@@ -2488,8 +2488,15 @@ window.MinEkonomiPension = (() => {
               </div>
               <div>
                 <label class="block font-medium text-slate-600">Sista arbetsmånad (valfritt)</label>
-                <input type="month" name="work_end_month" value="${esc(rules.work_end_month || '')}"
-                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm tabular-nums">
+                <div class="mt-1 flex items-center gap-1.5">
+                  <input type="month" name="work_end_month" id="optimizer-work-end-input" value="${esc(rules.work_end_month || '')}"
+                    class="w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm tabular-nums">
+                  <button type="button" id="optimizer-clear-work-end-btn" title="Rensa sista arbetsmånad" aria-label="Rensa sista arbetsmånad"
+                    class="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-50 hover:text-slate-900">
+                    ✕
+                  </button>
+                </div>
+                <p class="mt-0.5 text-[10.5px] text-slate-500">Lämnas tomt = använder profilens sista arbetsmånad</p>
               </div>
             </div>
 
@@ -3136,7 +3143,7 @@ window.MinEkonomiPension = (() => {
             defer_high_return_funds: false,
             smooth_net_income: true,
             target_net_monthly_sek: '',
-            work_end_month: prof.work_end_month || '',
+            work_end_month: prof.base_work_end_month ?? prof.work_end_month ?? '',
             custom_rules: '',
           },
         },
@@ -3155,6 +3162,14 @@ window.MinEkonomiPension = (() => {
       });
     });
 
+    document.getElementById('optimizer-clear-work-end-btn')?.addEventListener('click', () => {
+      const inp = document.getElementById('optimizer-work-end-input');
+      if (inp) inp.value = '';
+      if (state.optimizerModal?.draft?.optimization_rules) {
+        state.optimizerModal.draft.optimization_rules.work_end_month = '';
+      }
+    });
+
     document.getElementById('optimizer-back-btn')?.addEventListener('click', () => {
       if (!state.optimizerModal) return;
       state.optimizerModal.step = 1;
@@ -3168,6 +3183,7 @@ window.MinEkonomiPension = (() => {
       if (!m || m.loading) return;
       const fd = new FormData(e.target);
       const goal = String(fd.get('goal_description') || '').trim();
+      const rawWorkEnd = String(fd.get('work_end_month') || '').trim();
       const rules = {
         withdraw_no_repayment_protection_first: Boolean(fd.get('withdraw_no_repayment_protection_first')),
         avoid_state_tax: Boolean(fd.get('avoid_state_tax')),
@@ -3175,10 +3191,13 @@ window.MinEkonomiPension = (() => {
         defer_high_return_funds: Boolean(fd.get('defer_high_return_funds')),
         smooth_net_income: Boolean(fd.get('smooth_net_income')),
         target_net_monthly_sek: String(fd.get('target_net_monthly_sek') || '').trim(),
-        work_end_month: String(fd.get('work_end_month') || '').trim(),
+        work_end_month: rawWorkEnd !== '' ? rawWorkEnd : null,
         custom_rules: String(fd.get('custom_rules') || '').trim(),
       };
-      m.draft = { goal_description: goal, optimization_rules: rules };
+      m.draft = {
+        goal_description: goal,
+        optimization_rules: { ...rules, work_end_month: rawWorkEnd },
+      };
       m.loading = true;
       m.error = null;
       render({ animateCharts: false });
