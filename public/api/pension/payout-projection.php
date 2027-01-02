@@ -18,6 +18,13 @@ $toYear = isset($_GET['to_year']) && ctype_digit((string) $_GET['to_year']) ? (i
 $ownerUserId = isset($_GET['owner_user_id']) && ctype_digit((string) $_GET['owner_user_id']) && (int) $_GET['owner_user_id'] > 0
     ? (int) $_GET['owner_user_id']
     : null;
+$displayModeOverride = null;
+if (isset($_GET['display_mode']) && is_string($_GET['display_mode'])) {
+    $rawDm = strtoupper(trim($_GET['display_mode']));
+    if ($rawDm === 'REAL' || $rawDm === 'NOMINAL') {
+        $displayModeOverride = $rawDm;
+    }
+}
 
 $service = new PensionPayoutProjectionService();
 
@@ -27,7 +34,9 @@ try {
         $ctx->userId,
         $fromYear,
         $toYear,
-        $ownerUserId
+        $ownerUserId,
+        null,
+        $displayModeOverride
     );
     Response::ok($data);
 } catch (RuntimeException $e) {

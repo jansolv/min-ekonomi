@@ -55,6 +55,9 @@ window.MinEkonomiPension = (() => {
     projToYear: null,
     activeWindowPreset: '25', // '5' | '10' | '20' | '25' | 'custom'
     projViewMode: 'monthly', // monthly | yearly_avg
+    projDisplayMode: null, // null = från profil | 'REAL' | 'NOMINAL'
+    projValueMode: 'gross', // gross | net
+    macroExpanded: false,
     projAbort: null,
     projSeq: 0,
     ovAbort: null,
@@ -207,6 +210,49 @@ window.MinEkonomiPension = (() => {
         </span>
       </div>
     `;
+  }
+
+  function renderPayoutEventsRowHtml(ev, idx) {
+    const type = String(ev?.type || 'PAUSE').toUpperCase();
+    if (type === 'EXTEND') {
+      return `
+        <div class="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-white px-2.5 py-2" data-event-row="${idx}" data-event-type="EXTEND">
+          <span class="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">Förläng</span>
+          <input type="month" data-event-month value="${esc(ev?.effective_month || '')}" required title="Gäller från månad"
+            class="w-36 rounded border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums text-slate-900">
+          <span class="text-[11px] text-slate-500">→ ny återstående tid</span>
+          <input type="number" data-event-years min="1" max="60" value="${esc(ev?.new_remaining_years ?? '')}" required placeholder="år"
+            class="w-16 rounded border border-slate-300 bg-white px-2 py-1 text-right text-xs tabular-nums text-slate-900">
+          <span class="text-[11px] text-slate-500">år</span>
+          <button type="button" data-event-remove="${idx}" title="Ta bort händelse"
+            class="ml-auto rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700">✕</button>
+        </div>
+      `;
+    }
+    return `
+      <div class="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-white px-2.5 py-2" data-event-row="${idx}" data-event-type="PAUSE">
+        <span class="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-800">Pausa</span>
+        <input type="month" data-event-month value="${esc(ev?.start_month || '')}" required title="Paus från månad"
+          class="w-36 rounded border border-slate-300 bg-white px-2 py-1 text-xs tabular-nums text-slate-900">
+        <span class="text-[11px] text-slate-500">i</span>
+        <input type="number" data-event-months min="1" max="240" value="${esc(ev?.duration_months ?? 12)}" required placeholder="mån"
+          class="w-16 rounded border border-slate-300 bg-white px-2 py-1 text-right text-xs tabular-nums text-slate-900">
+        <span class="text-[11px] text-slate-500">månader</span>
+        <button type="button" data-event-remove="${idx}" title="Ta bort händelse"
+          class="ml-auto rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-700">✕</button>
+      </div>
+    `;
+  }
+
+  function formatPayoutEventsBadges(pl) {
+    const evs = Array.isArray(pl.payout_events) ? pl.payout_events : [];
+    if (evs.length === 0) return '';
+    const desc = evs.map((e) => (
+      e.type === 'PAUSE'
+        ? `Paus ${e.start_month} (${e.duration_months} mån)`
+        : `Förläng ${e.effective_month} → ${e.new_remaining_years} år`
+    )).join(' · ');
+    return `<div class="mt-0.5"><span class="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-900 cursor-help" title="${esc(desc)}">${evs.length} flexhändelse${evs.length > 1 ? 'r' : ''}</span></div>`;
   }
 
   function renderScheduleRowHtml(row, idx) {
@@ -511,6 +557,7 @@ window.MinEkonomiPension = (() => {
     if (state.ownerFilter) projQs.set('owner_user_id', String(state.ownerFilter));
     if (state.projFromYear) projQs.set('from_year', String(state.projFromYear));
     if (state.projToYear) projQs.set('to_year', String(state.projToYear));
+    if (state.projDisplayMode) projQs.set('display_mode', String(state.projDisplayMode));
     const projUrl = `/api/pension/payout-projection.php${projQs.toString() ? `?${projQs.toString()}` : ''}`;
     const fetchOpts = ctrl ? { signal: ctrl.signal } : {};
 
@@ -584,6 +631,7 @@ window.MinEkonomiPension = (() => {
       if (state.ownerFilter) projQs.set('owner_user_id', String(state.ownerFilter));
       if (state.projFromYear) projQs.set('from_year', String(state.projFromYear));
       if (state.projToYear) projQs.set('to_year', String(state.projToYear));
+      if (state.projDisplayMode) projQs.set('display_mode', String(state.projDisplayMode));
       const res = await window.MinEkonomiApp.apiFetch(
         `/api/pension/payout-projection.php${projQs.toString() ? `?${projQs.toString()}` : ''}`,
         ctrl ? { signal: ctrl.signal } : {}
@@ -744,7 +792,10 @@ window.MinEkonomiPension = (() => {
     } else if (state.activeTab === 'projection' && state.projection && !state.projectionError) {
       const el = document.getElementById('pension-payout-chart');
       if (el && window.MinEkonomiCharts?.renderPensionPayoutChart) {
-        window.MinEkonomiCharts.renderPensionPayoutChart(el, state.projection, state.projViewMode, { animate: animateCharts });
+        window.MinEkonomiCharts.renderPensionPayoutChart(el, state.projection, state.projViewMode, {
+          animate: animateCharts,
+          valueMode: state.projValueMode,
+        });
         state.hasRenderedProjectionChart = true;
       }
     }
@@ -1153,6 +1204,14 @@ window.MinEkonomiPension = (() => {
       work_end_month: '',
       ibb_sek: '86600.00',
       estimated_tax_rate_pct: '',
+      display_mode: 'REAL',
+      inflation_rate_pct: '2.00',
+      slr_rate_pct: '2.50',
+      target_retirement_age: null,
+      resolved_target_retirement_age: 67,
+      municipal_tax_rate_pct: '32.40',
+      state_tax_threshold_sek: '643100.00',
+      pbb_sek: '59600.00',
       can_edit: true,
     };
     const canEditProfile = prof.can_edit !== false;
@@ -1162,7 +1221,13 @@ window.MinEkonomiPension = (() => {
     const fromYr = Number(state.projFromYear || p.from_year || new Date().getFullYear());
     const toYr = Number(state.projToYear || p.to_year || (fromYr + 25));
     const hasTaxFree = Boolean(p.has_tax_free_accounts);
-    const hasTaxRate = prof.estimated_tax_rate_pct !== null && prof.estimated_tax_rate_pct !== undefined && String(prof.estimated_tax_rate_pct) !== '';
+    const activeDisplayMode = String(state.projDisplayMode || p.display_mode || prof.display_mode || 'REAL').toUpperCase() === 'NOMINAL' ? 'NOMINAL' : 'REAL';
+    const isReal = activeDisplayMode === 'REAL';
+    const usesSwTax = Boolean(p.uses_swedish_tax_module);
+    const hasFlatTaxRate = prof.estimated_tax_rate_pct !== null && prof.estimated_tax_rate_pct !== undefined && String(prof.estimated_tax_rate_pct) !== '';
+    const hasTaxCalc = usesSwTax || hasFlatTaxRate;
+    const taxWarnings = Array.isArray(p.tax_warning_years) ? p.tax_warning_years : [];
+    const resolvedTargetAge = Number(p.target_retirement_age ?? prof.resolved_target_retirement_age ?? 67);
     const totalContribNum = Number.parseFloat(String(p.total_projected_contributions_sek || '0'));
 
     const firstPositiveYr = yearly.find((y) => Number.parseFloat(y.avg_monthly_total_sek || '0') > 0);
@@ -1170,66 +1235,139 @@ window.MinEkonomiPension = (() => {
       Number.parseFloat(cur.avg_monthly_total_sek || '0') > Number.parseFloat(best?.avg_monthly_total_sek || '0') ? cur : best
     ), null);
 
-    const salaryDisplay = prof.monthly_gross_salary_sek !== null && prof.monthly_gross_salary_sek !== undefined && String(prof.monthly_gross_salary_sek) !== ''
-      ? String(Number.parseFloat(String(prof.monthly_gross_salary_sek)))
-      : '';
-    const ibbDisplay = prof.ibb_sek !== null && prof.ibb_sek !== undefined && String(prof.ibb_sek) !== ''
-      ? String(Number.parseFloat(String(prof.ibb_sek)))
-      : '86600';
-    const taxDisplay = hasTaxRate
-      ? String(Number.parseFloat(String(prof.estimated_tax_rate_pct))).replace('.', ',')
-      : '';
+    const fmtInputNum = (v, fallback = '') => {
+      if (v === null || v === undefined || String(v) === '') return fallback;
+      const n = Number.parseFloat(String(v));
+      return Number.isFinite(n) ? String(n) : fallback;
+    };
+    const fmtInputDec = (v, fallback = '') => {
+      if (v === null || v === undefined || String(v) === '') return fallback;
+      const n = Number.parseFloat(String(v));
+      return Number.isFinite(n) ? String(n).replace('.', ',') : fallback;
+    };
+
+    const salaryDisplay = fmtInputNum(prof.monthly_gross_salary_sek, '');
+    const ibbDisplay = fmtInputNum(prof.ibb_sek, '86600');
+    const pbbDisplay = fmtInputNum(prof.pbb_sek, '59600');
+    const stateThrDisplay = fmtInputNum(prof.state_tax_threshold_sek, '643100');
+    const inflDisplay = fmtInputDec(prof.inflation_rate_pct, '2');
+    const slrDisplay = fmtInputDec(prof.slr_rate_pct, '2,5');
+    const munTaxDisplay = fmtInputDec(prof.municipal_tax_rate_pct, '32,4');
+    const taxDisplay = hasFlatTaxRate ? fmtInputDec(prof.estimated_tax_rate_pct, '') : '';
+    const targetAgeDisplay = prof.target_retirement_age !== null && prof.target_retirement_age !== undefined ? String(prof.target_retirement_age) : '';
+
+    let taxWarningBannerHtml = '';
+    if (taxWarnings.length > 0) {
+      const warnYears = taxWarnings.map((w) => Number(w.year));
+      const firstWarnYr = Math.min(...warnYears);
+      const lastWarnYr = Math.max(...warnYears);
+      const maxStateTaxM = Math.max(...taxWarnings.map((w) => Number.parseFloat(String(w.state_tax_monthly_sek || '0'))));
+      const yrSpan = firstWarnYr === lastWarnYr ? `${firstWarnYr}` : `${firstWarnYr}–${lastWarnYr}`;
+      taxWarningBannerHtml = `
+        <div class="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-950 flex flex-wrap items-start gap-2">
+          <span class="font-bold text-rose-700" aria-hidden="true">⚠</span>
+          <div>
+            <strong>Statlig inkomstskatt (+20 %) utlöses ${esc(yrSpan)}</strong>
+            (upp till <span class="font-semibold tabular-nums">${formatKr(maxStateTaxM, 0)}/mån</span> i statlig skatt${isReal ? ', realt' : ', nominellt'}).
+            Överväg att pausa eller förlänga uttagstiden på ett tjänstepensionskonto eller sänka uttagsgraden på allmän pension.
+          </div>
+        </div>
+      `;
+    }
 
     return `
       <div class="space-y-5">
         ${renderErrorBanner(state.projectionError, 'pension-retry-btn')}
 
-        <!-- Kompakt profilpanel: Inkomst & Prognosantaganden -->
+        <!-- Kompakt & ihopfällbar profilpanel: Inkomst, Makro & Skatteantaganden -->
         <div class="rounded-xl border border-slate-200 bg-white p-4">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div>
-              <h2 class="text-sm font-semibold text-slate-900">Inkomst &amp; Prognosantaganden</h2>
-              <p class="text-[11px] text-slate-500">Används för framtida inbetalningar (Allmän pension, ITPK, ITP1), automatisk 65-årsgräns och uppskattat netto.</p>
+              <h2 class="text-sm font-semibold text-slate-900">Inkomst, Makro &amp; Skatteantaganden</h2>
+              <p class="text-[11px] text-slate-500">Styr framtida inbetalningar, riktålder (förhöjt grundavdrag vid ${resolvedTargetAge} år), svensk inkomstskatt (+20 % statlig) och avkastningsskatt.</p>
             </div>
-            ${!canEditProfile ? '<span class="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-800">Endast läsning (delad profil)</span>' : ''}
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" id="pension-macro-toggle-btn" aria-expanded="${state.macroExpanded ? 'true' : 'false'}"
+                class="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100">
+                ${state.macroExpanded ? 'Dölj makro- & skattedetaljer ▲' : 'Makro- & skattedetaljer ▼'}
+              </button>
+              ${!canEditProfile ? '<span class="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-800">Endast läsning (delad profil)</span>' : ''}
+            </div>
           </div>
-          <form id="pension-profile-form" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end text-xs">
-            <div>
-              <label class="block font-medium text-slate-600">Födelsemånad</label>
-              <input type="month" name="birth_month" value="${esc(prof.birth_month || '')}" ${!canEditProfile ? 'disabled' : ''}
-                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs tabular-nums text-slate-900 disabled:bg-slate-100 disabled:text-slate-500">
+          <form id="pension-profile-form" class="space-y-3 text-xs">
+            <input type="hidden" name="display_mode" value="${esc(activeDisplayMode)}">
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+              <div>
+                <label class="block font-medium text-slate-600">Födelsemånad</label>
+                <input type="month" name="birth_month" value="${esc(prof.birth_month || '')}" ${!canEditProfile ? 'disabled' : ''}
+                  class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs tabular-nums text-slate-900 disabled:bg-slate-100 disabled:text-slate-500">
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600">Riktålder (auto/egen)</label>
+                <input type="number" name="target_retirement_age" min="60" max="75" value="${esc(targetAgeDisplay)}" placeholder="Auto (${resolvedTargetAge} år)" ${!canEditProfile ? 'disabled' : ''}
+                  class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100 disabled:text-slate-500">
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600">Bruttolön/mån (kr)</label>
+                <input type="text" inputmode="decimal" name="monthly_gross_salary_sek" value="${esc(salaryDisplay)}" placeholder="t.ex. 55000" ${!canEditProfile ? 'disabled' : ''}
+                  class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100 disabled:text-slate-500">
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600">Sista arbetsmånad</label>
+                <input type="month" name="work_end_month" value="${esc(prof.work_end_month || '')}" ${!canEditProfile ? 'disabled' : ''}
+                  class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs tabular-nums text-slate-900 disabled:bg-slate-100 disabled:text-slate-500">
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600">Kommunalskatt (%)</label>
+                <input type="text" inputmode="decimal" name="municipal_tax_rate_pct" value="${esc(munTaxDisplay)}" placeholder="32,4" ${!canEditProfile ? 'disabled' : ''}
+                  class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100 disabled:text-slate-500">
+              </div>
+              <div>
+                ${canEditProfile ? `
+                  <button type="submit" id="pension-profile-save-btn" ${state.profileSaving ? 'disabled' : ''}
+                    class="w-full rounded-lg bg-teal-700 px-3 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+                    ${state.profileSaving ? 'Sparar…' : 'Spara antaganden'}
+                  </button>
+                ` : '<div class="py-2 text-center text-[11px] text-slate-400">Endast ägaren ändrar</div>'}
+              </div>
             </div>
-            <div>
-              <label class="block font-medium text-slate-600">Bruttolön/mån (kr)</label>
-              <input type="text" inputmode="decimal" name="monthly_gross_salary_sek" value="${esc(salaryDisplay)}" placeholder="t.ex. 55000" ${!canEditProfile ? 'disabled' : ''}
-                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100 disabled:text-slate-500">
-            </div>
-            <div>
-              <label class="block font-medium text-slate-600">Sista arbetsmånad</label>
-              <input type="month" name="work_end_month" value="${esc(prof.work_end_month || '')}" ${!canEditProfile ? 'disabled' : ''}
-                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs tabular-nums text-slate-900 disabled:bg-slate-100 disabled:text-slate-500">
-            </div>
-            <div>
-              <label class="block font-medium text-slate-600">IBB (kr)</label>
-              <input type="text" inputmode="decimal" name="ibb_sek" value="${esc(ibbDisplay)}" placeholder="86600" ${!canEditProfile ? 'disabled' : ''}
-                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100 disabled:text-slate-500">
-            </div>
-            <div>
-              <label class="block font-medium text-slate-600">Uppsk. skatt (%)</label>
-              <input type="text" inputmode="decimal" name="estimated_tax_rate_pct" value="${esc(taxDisplay)}" placeholder="t.ex. 30" ${!canEditProfile ? 'disabled' : ''}
-                class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100 disabled:text-slate-500">
-            </div>
-            <div>
-              ${canEditProfile ? `
-                <button type="submit" id="pension-profile-save-btn" ${state.profileSaving ? 'disabled' : ''}
-                  class="w-full rounded-lg bg-teal-700 px-3 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
-                  ${state.profileSaving ? 'Sparar…' : 'Spara antaganden'}
-                </button>
-              ` : '<div class="py-2 text-center text-[11px] text-slate-400">Endast ägaren ändrar</div>'}
+
+            <div id="pension-macro-panel" class="${state.macroExpanded ? '' : 'hidden'} rounded-lg border border-slate-200 bg-slate-50/70 p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
+              <div>
+                <label class="block font-medium text-slate-600">Inflation (%)</label>
+                <input type="text" inputmode="decimal" name="inflation_rate_pct" value="${esc(inflDisplay)}" placeholder="2,0" ${!canEditProfile ? 'disabled' : ''}
+                  class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100">
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600">Statslåneränta SLR (%)</label>
+                <input type="text" inputmode="decimal" name="slr_rate_pct" value="${esc(slrDisplay)}" placeholder="2,5" ${!canEditProfile ? 'disabled' : ''}
+                  class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100">
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600">Skiktgräns statlig (kr/år)</label>
+                <input type="text" inputmode="decimal" name="state_tax_threshold_sek" value="${esc(stateThrDisplay)}" placeholder="643100" ${!canEditProfile ? 'disabled' : ''}
+                  class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100">
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600">IBB (kr)</label>
+                <input type="text" inputmode="decimal" name="ibb_sek" value="${esc(ibbDisplay)}" placeholder="86600" ${!canEditProfile ? 'disabled' : ''}
+                  class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100">
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600">PBB (kr)</label>
+                <input type="text" inputmode="decimal" name="pbb_sek" value="${esc(pbbDisplay)}" placeholder="59600" ${!canEditProfile ? 'disabled' : ''}
+                  class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100">
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600" title="Lämna tomt för att använda den svenska skattemodulen med grundavdrag och statlig skatt">Platt skatt-override (%)</label>
+                <input type="text" inputmode="decimal" name="estimated_tax_rate_pct" value="${esc(taxDisplay)}" placeholder="Auto (sv. skatt)" ${!canEditProfile ? 'disabled' : ''}
+                  class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-xs tabular-nums text-slate-900 disabled:bg-slate-100">
+              </div>
             </div>
           </form>
-          <p class="mt-2.5 text-[11px] text-slate-500">
-            Alla belopp och avkastningar anges i dagens penningvärde (real nettoavkastning). Riktmärken: Inkomstpension 0 %, Traditionell 1–2 %, Fond 2–3,5 %.
+          <p class="mt-2 text-[11px] text-slate-500">
+            Simuleringen räknar internt nominellt med bruttoavkastning, avgifter, årlig avkastningsskatt (15 % × max(SLR, 0,5 %)) och ev. arvsvinst — och deflaterar tillbaka till dagens värde i <em>Realt</em>-läget.
+            ${hasFlatTaxRate ? ` <strong>Manuell platt skatt (${formatPlainPct(prof.estimated_tax_rate_pct, 1)})</strong> är aktiv.` : ''}
           </p>
         </div>
 
@@ -1273,15 +1411,37 @@ window.MinEkonomiPension = (() => {
             </div>
           </div>
 
-          <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
-            <button type="button" data-proj-mode="monthly"
-              class="rounded-md px-3 py-1 font-semibold transition-colors ${state.projViewMode === 'monthly' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
-              Månadsvis
-            </button>
-            <button type="button" data-proj-mode="yearly_avg"
-              class="rounded-md px-3 py-1 font-semibold transition-colors ${state.projViewMode === 'yearly_avg' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
-              Årssnitt/mån
-            </button>
+          <div class="flex flex-wrap items-center gap-2">
+            <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs" role="group" aria-label="Penningvärde">
+              <button type="button" data-proj-display="REAL"
+                class="rounded-md px-2.5 py-1 font-semibold transition-colors ${isReal ? 'bg-teal-700 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+                Realt (dagens värde)
+              </button>
+              <button type="button" data-proj-display="NOMINAL"
+                class="rounded-md px-2.5 py-1 font-semibold transition-colors ${!isReal ? 'bg-teal-700 text-white shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+                Nominellt
+              </button>
+            </div>
+            <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs" role="group" aria-label="Brutto eller netto">
+              <button type="button" data-proj-value-mode="gross"
+                class="rounded-md px-2.5 py-1 font-semibold transition-colors ${state.projValueMode === 'gross' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+                Brutto (före skatt)
+              </button>
+              <button type="button" data-proj-value-mode="net"
+                class="rounded-md px-2.5 py-1 font-semibold transition-colors ${state.projValueMode === 'net' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+                Netto (efter skatt)
+              </button>
+            </div>
+            <div class="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs" role="group" aria-label="Tidsupplösning">
+              <button type="button" data-proj-mode="monthly"
+                class="rounded-md px-2.5 py-1 font-semibold transition-colors ${state.projViewMode === 'monthly' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+                Månadsvis
+              </button>
+              <button type="button" data-proj-mode="yearly_avg"
+                class="rounded-md px-2.5 py-1 font-semibold transition-colors ${state.projViewMode === 'yearly_avg' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}">
+                Årssnitt/mån
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1289,35 +1449,44 @@ window.MinEkonomiPension = (() => {
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div class="rounded-xl border border-slate-200 bg-white p-4">
             <div class="text-[11px] font-medium uppercase tracking-wider text-slate-500">Första uttagsår</div>
-            <div class="mt-1 text-xl font-bold tabular-nums text-slate-900">${firstPositiveYr ? `${firstPositiveYr.year}` : '—'}</div>
+            <div class="mt-1 text-xl font-bold tabular-nums text-slate-900">${firstPositiveYr ? `${firstPositiveYr.year}${firstPositiveYr.age_at_year_end !== null && firstPositiveYr.age_at_year_end !== undefined ? ` (${firstPositiveYr.age_at_year_end} år)` : ''}` : '—'}</div>
             <div class="text-[11px] tabular-nums text-slate-500">
-              ${firstPositiveYr ? `Snitt ${formatKr(firstPositiveYr.avg_monthly_total_sek, 0)}/mån${hasTaxRate && firstPositiveYr.avg_monthly_estimated_net_sek !== null ? ` · netto ${formatKr(firstPositiveYr.avg_monthly_estimated_net_sek, 0)}` : ''}` : 'Ange uttagsstart på ett konto'}
+              ${firstPositiveYr ? `Brutto ${formatKr(firstPositiveYr.avg_monthly_total_sek, 0)}/mån${hasTaxCalc && firstPositiveYr.avg_monthly_estimated_net_sek !== null ? ` · netto ${formatKr(firstPositiveYr.avg_monthly_estimated_net_sek, 0)}` : ''}` : 'Ange uttagsstart på ett konto'}
             </div>
           </div>
           <div class="rounded-xl border border-slate-200 bg-white p-4">
             <div class="text-[11px] font-medium uppercase tracking-wider text-slate-500">Högsta prognos / mån</div>
-            <div class="mt-1 text-xl font-bold tabular-nums text-teal-800">${peakYr ? formatKr(peakYr.avg_monthly_total_sek, 0) : '0 kr'}</div>
+            <div class="mt-1 text-xl font-bold tabular-nums text-teal-800">${peakYr ? formatKr(state.projValueMode === 'net' && peakYr.avg_monthly_estimated_net_sek !== null ? peakYr.avg_monthly_estimated_net_sek : peakYr.avg_monthly_total_sek, 0) : '0 kr'}</div>
             <div class="text-[11px] tabular-nums text-slate-500">
-              ${peakYr ? `År ${peakYr.year}${hasTaxRate && peakYr.avg_monthly_estimated_net_sek !== null ? ` · uppsk. netto ${formatKr(peakYr.avg_monthly_estimated_net_sek, 0)}/mån` : ' (före skatt, realt)'}` : '—'}
+              ${peakYr ? `År ${peakYr.year} (${isReal ? 'realt' : 'nominellt'})${hasTaxCalc && peakYr.avg_monthly_estimated_net_sek !== null ? ` · netto ${formatKr(peakYr.avg_monthly_estimated_net_sek, 0)}/mån` : ''}` : '—'}
             </div>
           </div>
           <div class="rounded-xl border border-slate-200 bg-white p-4">
             <div class="text-[11px] font-medium uppercase tracking-wider text-slate-500">Framtida inbetalningar</div>
             <div class="mt-1 text-xl font-bold tabular-nums text-emerald-700">${totalContribNum > 0 ? `+${formatKr(totalContribNum, 0)}` : '0 kr'}</div>
-            <div class="text-[11px] text-slate-500">${totalContribNum > 0 ? 'Före avkastning (realt, bcmath)' : 'Fribrev / ej angivet på konton'}</div>
+            <div class="text-[11px] text-slate-500">${totalContribNum > 0 ? `Före avkastning (${isReal ? 'realt' : 'nominellt'}, bcmath)` : 'Fribrev / ej angivet på konton'}</div>
           </div>
         </div>
+
+        ${taxWarningBannerHtml}
 
         <!-- Stackat diagram -->
         <div id="pension-payout-card" class="rounded-xl border border-slate-200 bg-white p-5 transition-opacity">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
             <div>
-              <h2 class="text-sm font-semibold text-slate-900">Planerad månatlig pensionsutbetalning${hasTaxFree ? ' (skattepliktig &amp; skattefri)' : ' (före skatt)'}</h2>
+              <h2 class="text-sm font-semibold text-slate-900">
+                Planerad månatlig pensionsutbetalning — ${state.projValueMode === 'net' ? 'Netto (efter skatt)' : (hasTaxFree ? 'Brutto (skattepliktig & skattefri)' : 'Brutto (före skatt)')} · ${isReal ? 'Realt' : 'Nominellt'}
+              </h2>
               <p class="text-[11px] text-slate-500">
-                <span class="inline-block h-2 w-2 rounded-sm mr-1" style="background:#2563EB;"></span>Allmän pension ·
-                <span class="inline-block h-2 w-2 rounded-sm mx-1" style="background:#0F766E;"></span>Tjänstepension ·
-                <span class="inline-block h-2 w-2 rounded-sm mx-1" style="background:#D97706;"></span>${hasTaxFree ? 'Privat (skattepliktig)' : 'Privat pension'}
-                ${hasTaxFree ? ' · <span class="inline-block h-2 w-2 rounded-sm mx-1" style="background:#10B981;"></span>Skattefritt uttag' : ''}
+                ${state.projValueMode === 'net' ? `
+                  <span class="inline-block h-2 w-2 rounded-sm mr-1" style="background:#0F766E;"></span>Netto skattepliktig pension
+                  ${hasTaxFree ? ' · <span class="inline-block h-2 w-2 rounded-sm mx-1" style="background:#10B981;"></span>Skattefritt uttag' : ''}
+                ` : `
+                  <span class="inline-block h-2 w-2 rounded-sm mr-1" style="background:#2563EB;"></span>Allmän pension ·
+                  <span class="inline-block h-2 w-2 rounded-sm mx-1" style="background:#0F766E;"></span>Tjänstepension ·
+                  <span class="inline-block h-2 w-2 rounded-sm mx-1" style="background:#D97706;"></span>${hasTaxFree ? 'Privat (skattepliktig)' : 'Privat pension'}
+                  ${hasTaxFree ? ' · <span class="inline-block h-2 w-2 rounded-sm mx-1" style="background:#10B981;"></span>Skattefritt uttag' : ''}
+                `}
               </p>
             </div>
             <span id="pension-projection-status" class="${state.projectionLoading ? '' : 'hidden'} text-xs text-slate-400">Räknar om…</span>
@@ -1373,7 +1542,7 @@ window.MinEkonomiPension = (() => {
                     <td class="px-3 py-2.5 text-right tabular-nums font-medium text-slate-800">${hasStartCap ? formatKr(startCap, 0) : '—'}</td>
                     <td class="px-3 py-2.5 text-right tabular-nums text-slate-700">${formatPlainPct(pl.expected_annual_return_pct, 2)}</td>
                     <td class="px-3 py-2.5 tabular-nums text-slate-800">${renderPayoutStartCell(pl)}</td>
-                    <td class="px-3 py-2.5 text-slate-700">${esc(formatDurationLabel(pl))}${pl.payout_end_month ? `<div class="text-[10px] text-slate-400 tabular-nums">t.o.m. ${esc(pl.payout_end_month)}</div>` : ''}</td>
+                    <td class="px-3 py-2.5 text-slate-700">${esc(formatDurationLabel(pl))}${pl.payout_end_month ? `<div class="text-[10px] text-slate-400 tabular-nums">t.o.m. ${esc(pl.payout_end_month)}</div>` : ''}${formatPayoutEventsBadges(pl)}</td>
                     <td class="px-3 py-2.5 text-right tabular-nums text-slate-600">${pl.effective_divisor ? esc(String(pl.effective_divisor).replace('.', ',')) : '—'}</td>
                     <td class="px-3 py-2.5 text-right font-semibold tabular-nums text-teal-800">
                       ${pl.estimated_monthly_payout_sek !== null ? `${formatKr(pl.estimated_monthly_payout_sek, 0)}${hasPosRet ? '<div class="text-[10px] font-normal text-slate-400">vid start</div>' : ''}` : '—'}
@@ -1397,35 +1566,53 @@ window.MinEkonomiPension = (() => {
         <!-- Årssummeringstabell -->
         <div class="rounded-xl border border-slate-200 bg-white overflow-hidden">
           <div class="border-b border-slate-200 bg-slate-50/70 px-5 py-3">
-            <h2 class="text-sm font-semibold text-slate-900">Årssummering (${fromYr}–${toYr})</h2>
-            <p class="text-[11px] text-slate-500">Genomsnittlig månadsutbetalning (skattepliktig &amp; skattefri)${hasTaxRate ? `, uppskattat netto (${formatPlainPct(prof.estimated_tax_rate_pct, 1)} skatt på skattepliktig del)` : ''} och kvarvarande kapital vid årsskifte.</p>
+            <h2 class="text-sm font-semibold text-slate-900">Årssummering (${fromYr}–${toYr}) — ${isReal ? 'Realt (dagens värde)' : 'Nominellt'}</h2>
+            <p class="text-[11px] text-slate-500">
+              Genomsnittlig månadsutbetalning (brutto &amp; netto)${usesSwTax ? ` med svensk skattemodul (${formatPlainPct(prof.municipal_tax_rate_pct, 1)} kommunal + 20 % statlig över brytpunkt, förhöjt grundavdrag fr.o.m. ${resolvedTargetAge} år)` : (hasFlatTaxRate ? ` med platt override (${formatPlainPct(prof.estimated_tax_rate_pct, 1)})` : '')} samt kvarvarande kapital vid årsskifte.
+            </p>
           </div>
           <div class="overflow-x-auto max-h-96 overflow-y-auto">
             <table class="min-w-full divide-y divide-slate-200 text-xs">
               <thead class="bg-slate-50 text-[11px] font-medium uppercase tracking-wider text-slate-500 sticky top-0">
                 <tr>
-                  <th class="px-4 py-2.5 text-left">År</th>
+                  <th class="px-4 py-2.5 text-left">År (ålder)</th>
                   <th class="px-3 py-2.5 text-right" style="color:#2563EB;">Allmän / mån</th>
-                  <th class="px-3 py-2.5 text-right" style="color:#0F766E;">Tjänstepension / mån</th>
-                  <th class="px-3 py-2.5 text-right" style="color:#D97706;">Privat (skattepl.) / mån</th>
+                  <th class="px-3 py-2.5 text-right" style="color:#0F766E;">Tjänstep. / mån</th>
+                  <th class="px-3 py-2.5 text-right" style="color:#D97706;">Privat / mån</th>
                   <th class="px-3 py-2.5 text-right" style="color:#059669;">Skattefritt / mån</th>
-                  <th class="px-3 py-2.5 text-right">Totalt / mån</th>
-                  ${hasTaxRate ? '<th class="px-3 py-2.5 text-right text-emerald-800">Uppsk. netto / mån</th>' : ''}
+                  <th class="px-3 py-2.5 text-right">Totalt brutto / mån</th>
+                  ${hasTaxCalc ? '<th class="px-3 py-2.5 text-right text-rose-800">Skatt / mån</th>' : ''}
+                  ${hasTaxCalc ? '<th class="px-3 py-2.5 text-right text-emerald-800">Netto / mån</th>' : ''}
                   <th class="px-4 py-2.5 text-right">Kvarvarande kapital</th>
                 </tr>
               </thead>
               <tbody class="divide-y divide-slate-100 bg-white tabular-nums">
                 ${yearly.map((y) => {
                   const tfVal = Number.parseFloat(String(y.avg_monthly_tax_free_payout_sek || '0'));
+                  const taxVal = y.estimated_tax_monthly_sek ?? y.avg_monthly_estimated_tax_sek;
+                  const netVal = y.estimated_net_monthly_sek ?? y.avg_monthly_estimated_net_sek;
+                  const isState = Boolean(y.is_above_state_tax_threshold);
+                  const isEnh = Boolean(y.has_enhanced_basic_deduction);
+                  const ageTxt = (y.age_at_year_end !== null && y.age_at_year_end !== undefined) ? ` (${y.age_at_year_end} år)` : '';
+                  const effPct = (y.effective_tax_rate_pct !== null && y.effective_tax_rate_pct !== undefined) ? ` (${formatPlainPct(y.effective_tax_rate_pct, 1)})` : '';
                   return `
                   <tr class="hover:bg-slate-50/60">
-                    <td class="px-4 py-2 font-semibold text-slate-900">${y.year}</td>
+                    <td class="px-4 py-2 font-semibold text-slate-900 whitespace-nowrap">
+                      ${y.year}<span class="font-normal text-slate-400">${esc(ageTxt)}</span>
+                      ${isEnh ? '<span class="ml-1 inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-800" title="Förhöjt grundavdrag gäller fr.o.m. detta år">Förhöjt GA</span>' : ''}
+                    </td>
                     <td class="px-3 py-2 text-right text-slate-700">${formatKr(y.avg_monthly_public_sek, 0)}</td>
                     <td class="px-3 py-2 text-right text-slate-700">${formatKr(y.avg_monthly_occupational_sek, 0)}</td>
                     <td class="px-3 py-2 text-right text-slate-700">${formatKr(y.avg_monthly_private_taxable_sek ?? y.avg_monthly_private_sek, 0)}</td>
                     <td class="px-3 py-2 text-right ${tfVal > 0 ? 'font-semibold text-emerald-700' : 'text-slate-400'}">${formatKr(tfVal, 0)}</td>
                     <td class="px-3 py-2 text-right font-semibold text-slate-900">${formatKr(y.avg_monthly_total_sek, 0)}</td>
-                    ${hasTaxRate ? `<td class="px-3 py-2 text-right font-semibold text-emerald-800">${y.avg_monthly_estimated_net_sek !== null ? formatKr(y.avg_monthly_estimated_net_sek, 0) : '—'}</td>` : ''}
+                    ${hasTaxCalc ? `
+                      <td class="px-3 py-2 text-right">
+                        <div class="font-medium text-rose-700">${taxVal !== null && taxVal !== undefined ? `\u2212${formatKr(taxVal, 0)}` : '—'}</div>
+                        <div class="text-[10px] text-slate-400">${esc(effPct.trim())}${isState ? ' <span class="rounded bg-rose-100 px-1 py-0.5 font-semibold text-rose-800">+20 % statlig</span>' : ''}</div>
+                      </td>
+                    ` : ''}
+                    ${hasTaxCalc ? `<td class="px-3 py-2 text-right font-semibold text-emerald-800">${netVal !== null && netVal !== undefined ? formatKr(netVal, 0) : '—'}</td>` : ''}
                     <td class="px-4 py-2 text-right font-medium text-slate-800">${formatKr(y.remaining_capital_year_end_sek ?? 0, 0)}</td>
                   </tr>
                 `;
@@ -1582,124 +1769,115 @@ window.MinEkonomiPension = (() => {
     const d = m.draft;
     const isFixed = d.payout_duration_type === 'FIXED_YEARS';
     const isDefBen = d.pension_subtype === 'DEFINED_BENEFIT';
+    const isTrad = d.pension_subtype === 'TRADITIONAL';
+    const isPublic = d.pension_category === 'PUBLIC';
     const cSel = d.contribution_select || contribSelectValueFromPlan(d.contribution_mode, d.contribution_salary_pct);
     const showPct = cSel === 'SALARY_PCT' || cSel === 'ITPK_PRESET';
     const showMonthly = cSel === 'FIXED_MONTHLY';
     const showTarget = cSel === 'DEFINED_BENEFIT_TARGET';
     const showEndMonth = cSel !== 'NONE';
     const autoEndHint = d.auto_contribution_end_month ? `Auto: ${d.auto_contribution_end_month}` : 'Auto från profil';
+    const capFeeDisplay = String(d.capital_fee_pct ?? '0.000').replace('.', ',');
+    const fixFeeDisplay = String(d.fixed_annual_fee_sek ?? '0.00').replace('.', ',');
+    const fcRateDisplay = d.forecast_rate_pct !== null && d.forecast_rate_pct !== undefined && String(d.forecast_rate_pct) !== ''
+      ? String(d.forecast_rate_pct).replace('.', ',')
+      : '';
+    const guarDisplay = d.guaranteed_monthly_sek !== null && d.guaranteed_monthly_sek !== undefined && String(d.guaranteed_monthly_sek) !== ''
+      ? String(d.guaranteed_monthly_sek).replace('.', ',')
+      : '';
+    const eventsList = Array.isArray(d.payout_events) ? d.payout_events : [];
 
     return `
       <div class="fixed inset-0 z-50 flex items-center justify-center drawer-backdrop p-4 overflow-y-auto">
-        <div class="w-full max-w-xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl my-6">
+        <div class="w-full max-w-2xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl my-6 max-h-[92vh] overflow-y-auto">
           <div class="flex items-center justify-between">
             <h3 class="text-base font-semibold text-slate-900">Uttags- &amp; avkastningsplan</h3>
             <button type="button" data-close-pension-modals class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
           </div>
           <p class="mt-1 text-xs text-slate-500">${esc(m.account.display_name)} (${esc(m.account.institution)})</p>
 
-          <form id="pension-plan-form" class="mt-4 space-y-3.5 text-xs">
-            <div class="grid grid-cols-2 gap-3">
-              <div>
-                <label class="block font-medium text-slate-600">Kategori</label>
-                <select name="pension_category" id="plan-category-select" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
-                  <option value="PUBLIC" ${d.pension_category === 'PUBLIC' ? 'selected' : ''}>Allmän pension</option>
-                  <option value="OCCUPATIONAL" ${d.pension_category === 'OCCUPATIONAL' ? 'selected' : ''}>Tjänstepension</option>
-                  <option value="PRIVATE" ${d.pension_category === 'PRIVATE' ? 'selected' : ''}>Privat pension</option>
-                </select>
+          <form id="pension-plan-form" class="mt-4 space-y-4 text-xs">
+            <!-- Avsnitt 1: Avkastning, avgifter & skydd -->
+            <div class="rounded-lg border border-slate-200 bg-slate-50/60 p-3.5 space-y-3">
+              <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-600">1. Avkastning, avgifter &amp; skydd</div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block font-medium text-slate-600">Kategori</label>
+                  <select name="pension_category" id="plan-category-select" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
+                    <option value="PUBLIC" ${isPublic ? 'selected' : ''}>Allmän pension</option>
+                    <option value="OCCUPATIONAL" ${d.pension_category === 'OCCUPATIONAL' ? 'selected' : ''}>Tjänstepension</option>
+                    <option value="PRIVATE" ${d.pension_category === 'PRIVATE' ? 'selected' : ''}>Privat pension</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600">Typ</label>
+                  <select name="pension_subtype" id="plan-subtype-select" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
+                    <option value="INCOME_PENSION" ${d.pension_subtype === 'INCOME_PENSION' ? 'selected' : ''}>Inkomstpension</option>
+                    <option value="PREMIUM_PENSION" ${d.pension_subtype === 'PREMIUM_PENSION' ? 'selected' : ''}>Premiepension</option>
+                    <option value="DEFINED_BENEFIT" ${d.pension_subtype === 'DEFINED_BENEFIT' ? 'selected' : ''}>Förmånsbestämd</option>
+                    <option value="TRADITIONAL" ${isTrad ? 'selected' : ''}>Traditionell</option>
+                    <option value="FUND" ${d.pension_subtype === 'FUND' ? 'selected' : ''}>Fond</option>
+                    <option value="DEPOT" ${d.pension_subtype === 'DEPOT' ? 'selected' : ''}>Depå</option>
+                  </select>
+                </div>
               </div>
-              <div>
-                <label class="block font-medium text-slate-600">Typ</label>
-                <select name="pension_subtype" id="plan-subtype-select" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
-                  <option value="INCOME_PENSION" ${d.pension_subtype === 'INCOME_PENSION' ? 'selected' : ''}>Inkomstpension</option>
-                  <option value="PREMIUM_PENSION" ${d.pension_subtype === 'PREMIUM_PENSION' ? 'selected' : ''}>Premiepension</option>
-                  <option value="DEFINED_BENEFIT" ${d.pension_subtype === 'DEFINED_BENEFIT' ? 'selected' : ''}>Förmånsbestämd</option>
-                  <option value="TRADITIONAL" ${d.pension_subtype === 'TRADITIONAL' ? 'selected' : ''}>Traditionell</option>
-                  <option value="FUND" ${d.pension_subtype === 'FUND' ? 'selected' : ''}>Fond</option>
-                  <option value="DEPOT" ${d.pension_subtype === 'DEPOT' ? 'selected' : ''}>Depå</option>
-                </select>
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label class="block font-medium text-slate-600">Bruttoavkastning / återbäring (%)</label>
+                  <input type="text" inputmode="decimal" name="expected_annual_return_pct" value="${esc(d.expected_annual_return_pct)}" required
+                    class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-sm tabular-nums">
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600">Kapitalavgift (%/år)</label>
+                  <input type="text" inputmode="decimal" name="capital_fee_pct" value="${esc(capFeeDisplay)}" placeholder="t.ex. 0,40"
+                    class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-sm tabular-nums">
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600">Fast årsavgift (kr/år)</label>
+                  <input type="text" inputmode="decimal" name="fixed_annual_fee_sek" value="${esc(fixFeeDisplay)}" placeholder="0"
+                    class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-sm tabular-nums">
+                </div>
+              </div>
+
+              <div id="plan-trad-section" class="${isTrad ? '' : 'hidden'} grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-indigo-200 bg-indigo-50/50 p-2.5">
+                <div>
+                  <label class="block font-medium text-indigo-900">Prognosränta (%, trad.)</label>
+                  <input type="text" inputmode="decimal" name="forecast_rate_pct" value="${esc(fcRateDisplay)}" placeholder="t.ex. 2,00"
+                    class="mt-1 w-full rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-right text-sm tabular-nums">
+                </div>
+                <div>
+                  <label class="block font-medium text-indigo-900">Garanterat månadsbelopp (kr, valfritt)</label>
+                  <input type="text" inputmode="decimal" name="guaranteed_monthly_sek" value="${esc(guarDisplay)}" placeholder="Golv"
+                    class="mt-1 w-full rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-right text-sm tabular-nums">
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label class="flex items-start gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 cursor-pointer">
+                  <input type="checkbox" name="has_repayment_protection" value="1" ${d.has_repayment_protection !== false ? 'checked' : ''}
+                    class="mt-0.5 h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600">
+                  <span class="text-[11px] text-slate-700">
+                    <strong>Återbetalningsskydd</strong><br>
+                    Avbockad lägger på åldersbaserad arvsvinst.
+                  </span>
+                </label>
+                <label class="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/60 px-3 py-2 cursor-pointer">
+                  <input type="checkbox" name="is_tax_free_payout" value="1" ${d.is_tax_free_payout ? 'checked' : ''}
+                    class="mt-0.5 h-4 w-4 rounded border-emerald-300 text-emerald-700 focus:ring-emerald-600">
+                  <span class="text-[11px] text-emerald-950">
+                    <strong>Skattefritt uttag</strong><br>
+                    Redan skattade medel (t.ex. ISK/KF).
+                  </span>
+                </label>
               </div>
             </div>
 
-            <div class="grid grid-cols-2 gap-3">
+            <!-- Avsnitt 2: Framtida inbetalningar -->
+            <div class="rounded-lg border border-slate-200 bg-slate-50/60 p-3.5 space-y-3">
+              <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-600">2. Framtida inbetalningar</div>
               <div>
-                <label class="block font-medium text-slate-600">Real årsavkastning (%)</label>
-                <input type="text" inputmode="decimal" name="expected_annual_return_pct" value="${esc(d.expected_annual_return_pct)}" required
-                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm tabular-nums">
-              </div>
-              <div>
-                <label class="block font-medium text-slate-600">Uttagsstart (YYYY-MM)</label>
-                <input type="month" name="payout_start_month" value="${esc(d.payout_start_month || '')}"
-                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums">
-              </div>
-            </div>
-
-            <div class="grid grid-cols-2 gap-3">
-              <div>
-                <label class="block font-medium text-slate-600">Uttagslängd</label>
-                <select name="payout_duration_type" id="plan-duration-type" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
-                  <option value="LIFETIME" ${!isFixed ? 'selected' : ''}>Livet ut</option>
-                  <option value="FIXED_YEARS" ${isFixed ? 'selected' : ''}>Tidsbegränsat (antal år)</option>
-                </select>
-              </div>
-              <div>
-                <label class="block font-medium text-slate-600">Antal år ${isFixed ? '*' : ''}</label>
-                <input type="number" name="payout_duration_years" id="plan-duration-years" min="1" max="60"
-                  value="${esc(d.payout_duration_years ?? (isFixed ? '10' : ''))}" ${!isFixed ? 'disabled' : ''}
-                  placeholder="t.ex. 5, 10, 20"
-                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm tabular-nums disabled:bg-slate-100 disabled:text-slate-400">
-              </div>
-            </div>
-
-            <div class="grid grid-cols-2 gap-3">
-              <div>
-                <label class="block font-medium text-slate-600">Delningstal (valfritt, Livet ut)</label>
-                <input type="text" inputmode="decimal" name="divisor_override" value="${esc(d.divisor_override ?? '')}"
-                  placeholder="Auto (minPension)"
-                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm tabular-nums">
-              </div>
-              <div>
-                <label class="block font-medium text-slate-600">Fast månadsbelopp (kr)${isDefBen ? ' *' : ''}</label>
-                <input type="text" inputmode="decimal" name="fixed_monthly_payout_sek" value="${esc(d.fixed_monthly_payout_sek ?? '')}"
-                  placeholder="t.ex. Alecta ITP2"
-                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm tabular-nums">
-              </div>
-            </div>
-
-            <!-- Flerstegs-, del- och pausbart uttagsschema (endast Allmän pension / PUBLIC) -->
-            <div id="plan-schedule-section" class="${d.pension_category === 'PUBLIC' ? '' : 'hidden'} rounded-lg border border-blue-200 bg-blue-50/50 p-3 space-y-2.5">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="font-semibold text-blue-950">Uttagsschema (deluttag, ändringar &amp; paus)</span>
-                <button type="button" id="plan-schedule-add-btn"
-                  class="rounded-md border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-800 hover:bg-blue-100">
-                  + Lägg till ändring
-                </button>
-              </div>
-              <div id="plan-schedule-rows" class="space-y-2">
-                ${(Array.isArray(d.payout_schedule) && d.payout_schedule.length > 0)
-                  ? d.payout_schedule.map((row, idx) => renderScheduleRowHtml(row, idx)).join('')
-                  : '<p id="plan-schedule-empty" class="text-[11px] text-blue-900/70">Inget flerstegsschema angivet — vanliga <em>Uttagsstart (YYYY-MM)</em> med 100 % används.</p>'
-                }
-              </div>
-              <p class="text-[10.5px] leading-relaxed text-blue-900/80">
-                Du kan ändra uttaget (25, 50, 75, 100 %) eller pausa (0 %) hur många gånger du vill — separat för Inkomstpension och Premiepension. Höjning gäller fr.o.m. ansökningsmånaden; sänkning/paus fr.o.m. månaden efter.
-              </p>
-            </div>
-
-            <!-- Skattefrihet -->
-            <label class="flex items-start gap-2.5 rounded-lg border border-emerald-200 bg-emerald-50/60 px-3 py-2.5 cursor-pointer">
-              <input type="checkbox" name="is_tax_free_payout" value="1" ${d.is_tax_free_payout ? 'checked' : ''}
-                class="mt-0.5 h-4 w-4 rounded border-emerald-300 text-emerald-700 focus:ring-emerald-600">
-              <span class="text-xs text-emerald-950">
-                <strong>Skattefritt uttag</strong> (redan skattade medel, t.ex. ISK/KF som <em>Mitt pensionsspar</em>) — särredovisas i diagram och årssummering och beskattas inte i uppskattat netto.
-              </span>
-            </label>
-
-            <!-- Framtida inbetalningar -->
-            <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3">
-              <div>
-                <label class="block font-semibold text-slate-700">Framtida inbetalningar</label>
-                <select name="contribution_select" id="plan-contrib-mode" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
+                <select name="contribution_select" id="plan-contrib-mode" class="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-sm">
                   <option value="NONE" ${cSel === 'NONE' ? 'selected' : ''}>Inga fler inbetalningar (Fribrev)</option>
                   <option value="PUBLIC_INCOME" ${cSel === 'PUBLIC_INCOME' ? 'selected' : ''}>Allmän inkomstpension (16 % av PGI upp till 7,5 IBB)</option>
                   <option value="PUBLIC_PPM" ${cSel === 'PUBLIC_PPM' ? 'selected' : ''}>Premiepension (2,5 % av PGI upp till 7,5 IBB)</option>
@@ -1744,8 +1922,96 @@ window.MinEkonomiPension = (() => {
               </div>
             </div>
 
+            <!-- Avsnitt 3: Uttagsplan & flexibilitet -->
+            <div class="rounded-lg border border-slate-200 bg-slate-50/60 p-3.5 space-y-3">
+              <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-600">3. Uttagsplan &amp; flexibilitet</div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label class="block font-medium text-slate-600">Uttagsstart (YYYY-MM)</label>
+                  <input type="month" name="payout_start_month" id="plan-start-month" value="${esc(d.payout_start_month || '')}"
+                    class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm tabular-nums">
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600">Uttagslängd</label>
+                  <select name="payout_duration_type" id="plan-duration-type" class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm">
+                    <option value="LIFETIME" ${!isFixed ? 'selected' : ''}>Livet ut</option>
+                    <option value="FIXED_YEARS" ${isFixed ? 'selected' : ''}>Tidsbegränsat (antal år)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600">Antal år ${isFixed ? '*' : ''}</label>
+                  <input type="number" name="payout_duration_years" id="plan-duration-years" min="1" max="60"
+                    value="${esc(d.payout_duration_years ?? (isFixed ? '10' : ''))}" ${!isFixed ? 'disabled' : ''}
+                    placeholder="t.ex. 5, 10, 20"
+                    class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-sm tabular-nums disabled:bg-slate-100 disabled:text-slate-400">
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block font-medium text-slate-600">Delningstal (valfritt, Livet ut)</label>
+                  <input type="text" inputmode="decimal" name="divisor_override" value="${esc(d.divisor_override ?? '')}"
+                    placeholder="Auto (minPension)"
+                    class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-sm tabular-nums">
+                </div>
+                <div>
+                  <label class="block font-medium text-slate-600">Fast månadsbelopp (kr)${isDefBen ? ' *' : ''}</label>
+                  <input type="text" inputmode="decimal" name="fixed_monthly_payout_sek" value="${esc(d.fixed_monthly_payout_sek ?? '')}"
+                    placeholder="t.ex. Alecta ITP2"
+                    class="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-right text-sm tabular-nums">
+                </div>
+              </div>
+
+              <!-- Flerstegs-, del- och pausbart uttagsschema (endast Allmän pension / PUBLIC) -->
+              <div id="plan-schedule-section" class="${isPublic ? '' : 'hidden'} rounded-lg border border-blue-200 bg-blue-50/50 p-3 space-y-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="font-semibold text-blue-950">Uttagsschema (deluttag, ändringar &amp; paus)</span>
+                  <button type="button" id="plan-schedule-add-btn"
+                    class="rounded-md border border-blue-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-blue-800 hover:bg-blue-100">
+                    + Lägg till ändring
+                  </button>
+                </div>
+                <div id="plan-schedule-rows" class="space-y-2">
+                  ${(Array.isArray(d.payout_schedule) && d.payout_schedule.length > 0)
+                    ? d.payout_schedule.map((row, idx) => renderScheduleRowHtml(row, idx)).join('')
+                    : '<p id="plan-schedule-empty" class="text-[11px] text-blue-900/70">Inget flerstegsschema angivet — vanliga <em>Uttagsstart (YYYY-MM)</em> med 100 % används.</p>'
+                  }
+                </div>
+                <p class="text-[10.5px] leading-relaxed text-blue-900/80">
+                  Du kan ändra uttaget (25, 50, 75, 100 %) eller pausa (0 %) hur många gånger du vill — separat för Inkomstpension och Premiepension.
+                </p>
+              </div>
+
+              <!-- 2025 års flexibla uttagshändelser (OCCUPATIONAL & PRIVATE) -->
+              <div id="plan-events-section" class="${!isPublic ? '' : 'hidden'} rounded-lg border border-amber-200 bg-amber-50/50 p-3 space-y-2.5">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="font-semibold text-amber-950">Ändringar under uttag (2025 års regler)</span>
+                  <div class="flex items-center gap-1.5">
+                    <button type="button" id="plan-event-add-pause-btn"
+                      class="rounded-md border border-amber-300 bg-white px-2 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100">
+                      + Pausa uttag
+                    </button>
+                    <button type="button" id="plan-event-add-extend-btn"
+                      class="rounded-md border border-amber-300 bg-white px-2 py-1 text-[11px] font-semibold text-amber-900 hover:bg-amber-100">
+                      + Förläng uttagstid
+                    </button>
+                  </div>
+                </div>
+                <div id="plan-events-rows" class="space-y-2">
+                  ${eventsList.length > 0
+                    ? eventsList.map((ev, idx) => renderPayoutEventsRowHtml(ev, idx)).join('')
+                    : '<p id="plan-events-empty" class="text-[11px] text-amber-900/75">Inga pauser eller förlängningar tillagda ännu.</p>'
+                  }
+                </div>
+                <p class="text-[10.5px] leading-relaxed text-amber-900/80">
+                  En paus stoppar utbetalningar (0 kr) utan att förbruka utbetalningsmånader medan kapitalet fortsätter förräntas. Vid förlängning måste ny återstående tid vara minst lika lång som redan återstående tid (förkortning är inte tillåten).
+                </p>
+              </div>
+            </div>
+
             <p class="text-[11px] text-slate-500">
-              Kapitalbaserade konton räknas upp månadsvis med real årsavkastning och framtida inbetalningar. Manuellt ändrade inställningar skrivs aldrig över vid framtida PDF-importer.
+              Manuellt ändrade inställningar skrivs aldrig över vid framtida PDF-importer.
             </p>
 
             <div class="flex justify-end gap-2 border-t border-slate-100 pt-3">
@@ -1959,6 +2225,14 @@ window.MinEkonomiPension = (() => {
         divisor_override: src.divisor_override ?? '',
         fixed_monthly_payout_sek: src.fixed_monthly_payout_sek ?? '',
         is_tax_free_payout: Boolean(src.is_tax_free_payout),
+        capital_fee_pct: src.capital_fee_pct ?? '0.000',
+        fixed_annual_fee_sek: src.fixed_annual_fee_sek ?? '0.00',
+        has_repayment_protection: src.has_repayment_protection !== false,
+        forecast_rate_pct: src.forecast_rate_pct ?? '',
+        guaranteed_monthly_sek: src.guaranteed_monthly_sek ?? '',
+        payout_events: Array.isArray(src.payout_events)
+          ? src.payout_events.map((ev) => ({ ...ev }))
+          : [],
         contribution_mode: cMode,
         contribution_select: contribSelectValueFromPlan(cMode, cPct),
         contribution_monthly_sek: src.contribution_monthly_sek ?? '',
@@ -2244,6 +2518,36 @@ window.MinEkonomiPension = (() => {
       });
     });
 
+    // Makro-panel toggle
+    document.getElementById('pension-macro-toggle-btn')?.addEventListener('click', (e) => {
+      state.macroExpanded = !state.macroExpanded;
+      const panel = document.getElementById('pension-macro-panel');
+      if (panel) panel.classList.toggle('hidden', !state.macroExpanded);
+      e.currentTarget.setAttribute('aria-expanded', state.macroExpanded ? 'true' : 'false');
+      e.currentTarget.textContent = state.macroExpanded ? 'Dölj makro- & skattedetaljer ▲' : 'Makro- & skattedetaljer ▼';
+    });
+
+    // Realt / Nominellt-växel
+    c.querySelectorAll('[data-proj-display]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextDm = btn.getAttribute('data-proj-display') === 'NOMINAL' ? 'NOMINAL' : 'REAL';
+        const curDm = String(state.projDisplayMode || state.projection?.display_mode || 'REAL').toUpperCase();
+        if (nextDm === curDm) return;
+        state.projDisplayMode = nextDm;
+        reloadProjection();
+      });
+    });
+
+    // Brutto / Netto-växel (uppdaterar diagram direkt utan nytt API-anrop)
+    c.querySelectorAll('[data-proj-value-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextVm = btn.getAttribute('data-proj-value-mode') === 'net' ? 'net' : 'gross';
+        if (state.projValueMode === nextVm) return;
+        state.projValueMode = nextVm;
+        render({ animateCharts: false });
+      });
+    });
+
     c.querySelectorAll('[data-proj-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextMode = btn.getAttribute('data-proj-mode') || 'monthly';
@@ -2251,11 +2555,14 @@ window.MinEkonomiPension = (() => {
         state.projViewMode = nextMode;
         c.querySelectorAll('[data-proj-mode]').forEach((b) => {
           const active = (b.getAttribute('data-proj-mode') || 'monthly') === nextMode;
-          b.className = `rounded-md px-3 py-1 font-semibold transition-colors ${active ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`;
+          b.className = `rounded-md px-2.5 py-1 font-semibold transition-colors ${active ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'}`;
         });
         const chartEl = document.getElementById('pension-payout-chart');
         if (chartEl && state.projection && window.MinEkonomiCharts?.renderPensionPayoutChart) {
-          window.MinEkonomiCharts.renderPensionPayoutChart(chartEl, state.projection, nextMode, { animate: false });
+          window.MinEkonomiCharts.renderPensionPayoutChart(chartEl, state.projection, nextMode, {
+            animate: false,
+            valueMode: state.projValueMode,
+          });
         }
       });
     });
@@ -2265,13 +2572,22 @@ window.MinEkonomiPension = (() => {
       e.preventDefault();
       if (state.profileSaving) return;
       const fd = new FormData(e.target);
+      const dmVal = String(fd.get('display_mode') || 'REAL').toUpperCase() === 'NOMINAL' ? 'NOMINAL' : 'REAL';
       const body = {
         birth_month: String(fd.get('birth_month') || '').trim() || null,
         monthly_gross_salary_sek: String(fd.get('monthly_gross_salary_sek') || '').trim() || null,
         work_end_month: String(fd.get('work_end_month') || '').trim() || null,
         ibb_sek: String(fd.get('ibb_sek') || '').trim() || '86600',
         estimated_tax_rate_pct: String(fd.get('estimated_tax_rate_pct') || '').trim() || null,
+        display_mode: dmVal,
+        inflation_rate_pct: String(fd.get('inflation_rate_pct') || '').trim() || '2.00',
+        slr_rate_pct: String(fd.get('slr_rate_pct') || '').trim() || '2.50',
+        target_retirement_age: String(fd.get('target_retirement_age') || '').trim() || null,
+        municipal_tax_rate_pct: String(fd.get('municipal_tax_rate_pct') || '').trim() || '32.40',
+        state_tax_threshold_sek: String(fd.get('state_tax_threshold_sek') || '').trim() || '643100',
+        pbb_sek: String(fd.get('pbb_sek') || '').trim() || '59600',
       };
+      state.projDisplayMode = dmVal;
       state.profileSaving = true;
       const saveBtn = document.getElementById('pension-profile-save-btn');
       if (saveBtn) {
@@ -2283,7 +2599,7 @@ window.MinEkonomiPension = (() => {
           method: 'POST',
           body,
         });
-        window.MinEkonomiApp.toast('Prognosantaganden sparades — prognosen räknas om.', 'success');
+        window.MinEkonomiApp.toast('Inkomst-, makro- och skatteantaganden sparades.', 'success');
         state.profileSaving = false;
         await reloadProjection();
       } catch (err) {
@@ -2325,12 +2641,109 @@ window.MinEkonomiPension = (() => {
       if (state.planModal) state.planModal.draft.contribution_select = sel;
     });
 
-    // Dynamisk visning av flerstegsschema när kategori ändras (endast PUBLIC)
+    // Dynamisk visning av flerstegsschema / 2025-händelser när kategori ändras
     document.getElementById('plan-category-select')?.addEventListener('change', (e) => {
       const cat = String(e.target.value || 'OCCUPATIONAL');
       const sec = document.getElementById('plan-schedule-section');
+      const evSec = document.getElementById('plan-events-section');
       if (sec) sec.classList.toggle('hidden', cat !== 'PUBLIC');
+      if (evSec) evSec.classList.toggle('hidden', cat === 'PUBLIC');
       if (state.planModal) state.planModal.draft.pension_category = cat;
+    });
+
+    // Dynamisk visning av prognosränta & garantigolv när subtyp ändras (endast TRADITIONAL)
+    document.getElementById('plan-subtype-select')?.addEventListener('change', (e) => {
+      const sub = String(e.target.value || 'FUND');
+      const tradSec = document.getElementById('plan-trad-section');
+      if (tradSec) tradSec.classList.toggle('hidden', sub !== 'TRADITIONAL');
+      if (state.planModal) state.planModal.draft.pension_subtype = sub;
+    });
+
+    // 2025 års flexibla uttagshändelser (PAUSE & EXTEND) i plan-modal
+    const syncEventsDraftFromDom = () => {
+      const rowsEl = document.getElementById('plan-events-rows');
+      if (!rowsEl || !state.planModal) return [];
+      const list = [];
+      rowsEl.querySelectorAll('[data-event-row]').forEach((rowEl) => {
+        const type = String(rowEl.getAttribute('data-event-type') || 'PAUSE').toUpperCase();
+        const mInp = rowEl.querySelector('[data-event-month]');
+        const monthVal = String(mInp?.value || '').trim();
+        if (type === 'EXTEND') {
+          const yInp = rowEl.querySelector('[data-event-years]');
+          list.push({
+            type: 'EXTEND',
+            effective_month: monthVal,
+            new_remaining_years: Number.parseInt(String(yInp?.value || '0'), 10) || 0,
+          });
+        } else {
+          const dInp = rowEl.querySelector('[data-event-months]');
+          list.push({
+            type: 'PAUSE',
+            start_month: monthVal,
+            duration_months: Number.parseInt(String(dInp?.value || '0'), 10) || 0,
+          });
+        }
+      });
+      state.planModal.draft.payout_events = list;
+      return list;
+    };
+
+    const rebindEventRemoveButtons = () => {
+      const rowsEl = document.getElementById('plan-events-rows');
+      if (!rowsEl) return;
+      rowsEl.querySelectorAll('[data-event-remove]').forEach((btn) => {
+        btn.onclick = () => {
+          const rowEl = btn.closest('[data-event-row]');
+          if (rowEl) rowEl.remove();
+          const left = syncEventsDraftFromDom();
+          if (left.length === 0) {
+            rowsEl.innerHTML = '<p id="plan-events-empty" class="text-[11px] text-amber-900/75">Inga pauser eller förlängningar tillagda ännu.</p>';
+          }
+        };
+      });
+    };
+    rebindEventRemoveButtons();
+
+    document.getElementById('plan-event-add-pause-btn')?.addEventListener('click', () => {
+      const rowsEl = document.getElementById('plan-events-rows');
+      if (!rowsEl || !state.planModal) return;
+      const cur = syncEventsDraftFromDom();
+      const baseYm = String(document.getElementById('plan-start-month')?.value || '').trim();
+      let defaultMonth = baseYm;
+      if (baseYm && /^\d{4}-\d{2}$/.test(baseYm)) {
+        const [yStr, mStr] = baseYm.split('-');
+        defaultMonth = `${Number(yStr) + 1}-${mStr}`;
+      }
+      const nextEv = { type: 'PAUSE', start_month: defaultMonth, duration_months: 12 };
+      document.getElementById('plan-events-empty')?.remove();
+      rowsEl.insertAdjacentHTML('beforeend', renderPayoutEventsRowHtml(nextEv, cur.length));
+      cur.push(nextEv);
+      state.planModal.draft.payout_events = cur;
+      rebindEventRemoveButtons();
+    });
+
+    document.getElementById('plan-event-add-extend-btn')?.addEventListener('click', () => {
+      const rowsEl = document.getElementById('plan-events-rows');
+      if (!rowsEl || !state.planModal) return;
+      const durType = String(document.getElementById('plan-duration-type')?.value || 'LIFETIME');
+      if (durType !== 'FIXED_YEARS') {
+        window.MinEkonomiApp.toast('Förlängning kan endast läggas till på tidsbegränsade uttag (antal år).', 'warning');
+        return;
+      }
+      const cur = syncEventsDraftFromDom();
+      const baseYm = String(document.getElementById('plan-start-month')?.value || '').trim();
+      const durYrs = Number.parseInt(String(document.getElementById('plan-duration-years')?.value || '5'), 10) || 5;
+      let defaultMonth = baseYm;
+      if (baseYm && /^\d{4}-\d{2}$/.test(baseYm)) {
+        const [yStr, mStr] = baseYm.split('-');
+        defaultMonth = `${Number(yStr) + 1}-${mStr}`;
+      }
+      const nextEv = { type: 'EXTEND', effective_month: defaultMonth, new_remaining_years: Math.max(durYrs, 10) };
+      document.getElementById('plan-events-empty')?.remove();
+      rowsEl.insertAdjacentHTML('beforeend', renderPayoutEventsRowHtml(nextEv, cur.length));
+      cur.push(nextEv);
+      state.planModal.draft.payout_events = cur;
+      rebindEventRemoveButtons();
     });
 
     const syncScheduleDraftFromDom = () => {
@@ -2394,26 +2807,77 @@ window.MinEkonomiPension = (() => {
       const contribMode = selContrib === 'ITPK_PRESET' ? 'SALARY_PCT' : selContrib;
       const pctValRaw = String(fd.get('contribution_salary_pct') || '').trim();
       const cat = String(fd.get('pension_category') || 'OCCUPATIONAL');
+      const sub = String(fd.get('pension_subtype') || 'FUND');
       const payoutSchedule = cat === 'PUBLIC'
         ? syncScheduleDraftFromDom().filter((s) => s.start_month !== '')
         : [];
+      const payoutEvents = cat !== 'PUBLIC'
+        ? syncEventsDraftFromDom().filter((ev) => (ev.type === 'PAUSE' ? ev.start_month !== '' : ev.effective_month !== ''))
+        : [];
+      const startYmVal = String(fd.get('payout_start_month') || '').trim();
+      const durYearsVal = durType === 'FIXED_YEARS' ? (Number(fd.get('payout_duration_years') || 0) || null) : null;
+
+      // Klientspärr mot förkortning (2025 års regler — serverspärren validerar också med 422)
+      if (cat !== 'PUBLIC' && durType === 'FIXED_YEARS' && durYearsVal && startYmVal && /^\d{4}-\d{2}$/.test(startYmVal)) {
+        const ymToI = (ym) => {
+          const [yy, mm] = ym.split('-').map(Number);
+          return yy * 12 + (mm - 1);
+        };
+        const stI = ymToI(startYmVal);
+        const pausedSet = new Set();
+        payoutEvents.forEach((ev) => {
+          if (ev.type === 'PAUSE' && /^\d{4}-\d{2}$/.test(ev.start_month) && ev.duration_months > 0) {
+            const ps = ymToI(ev.start_month);
+            for (let pi = ps; pi < ps + ev.duration_months; pi++) pausedSet.add(pi);
+          }
+        });
+        const extList = payoutEvents
+          .filter((ev) => ev.type === 'EXTEND' && /^\d{4}-\d{2}$/.test(ev.effective_month))
+          .sort((a, b) => a.effective_month.localeCompare(b.effective_month));
+        if (extList.length > 0) {
+          let remM = durYearsVal * 12;
+          let cursor = stI;
+          for (const ex of extList) {
+            const exI = ymToI(ex.effective_month);
+            while (cursor < exI) {
+              if (!pausedSet.has(cursor) && remM > 0) remM--;
+              cursor++;
+            }
+            if (ex.new_remaining_years * 12 < remM) {
+              window.MinEkonomiApp.toast(
+                `Uttagstiden får inte förkortas (2025 års regler). Vid ${ex.effective_month} återstår ${remM} månader (${(remM / 12).toFixed(1).replace('.', ',')} år).`,
+                'error'
+              );
+              return;
+            }
+            remM = ex.new_remaining_years * 12;
+          }
+        }
+      }
+
       const body = {
         account_id: state.planModal.account.id,
         pension_category: cat,
-        pension_subtype: String(fd.get('pension_subtype') || 'FUND'),
+        pension_subtype: sub,
         expected_annual_return_pct: (retRaw !== null && String(retRaw).trim() !== '') ? String(retRaw).trim() : '2.10',
-        payout_start_month: String(fd.get('payout_start_month') || '').trim() || null,
+        payout_start_month: startYmVal || null,
         payout_duration_type: durType,
-        payout_duration_years: durType === 'FIXED_YEARS' ? (Number(fd.get('payout_duration_years') || 0) || null) : null,
+        payout_duration_years: durYearsVal,
         divisor_override: String(fd.get('divisor_override') || '').trim() || null,
         fixed_monthly_payout_sek: String(fd.get('fixed_monthly_payout_sek') || '').trim() || null,
         is_tax_free_payout: fd.get('is_tax_free_payout') ? 1 : 0,
+        capital_fee_pct: String(fd.get('capital_fee_pct') || '').trim() || '0.000',
+        fixed_annual_fee_sek: String(fd.get('fixed_annual_fee_sek') || '').trim() || '0.00',
+        has_repayment_protection: fd.get('has_repayment_protection') ? 1 : 0,
+        forecast_rate_pct: sub === 'TRADITIONAL' ? (String(fd.get('forecast_rate_pct') || '').trim() || null) : null,
+        guaranteed_monthly_sek: sub === 'TRADITIONAL' ? (String(fd.get('guaranteed_monthly_sek') || '').trim() || null) : null,
         contribution_mode: contribMode,
         contribution_monthly_sek: contribMode === 'FIXED_MONTHLY' ? (String(fd.get('contribution_monthly_sek') || '').trim() || null) : null,
         contribution_salary_pct: contribMode === 'SALARY_PCT' ? (pctValRaw || (selContrib === 'ITPK_PRESET' ? '2.000' : null)) : null,
         contribution_end_month: contribMode !== 'NONE' ? (String(fd.get('contribution_end_month') || '').trim() || null) : null,
         target_monthly_pension_sek: contribMode === 'DEFINED_BENEFIT_TARGET' ? (String(fd.get('target_monthly_pension_sek') || '').trim() || null) : null,
         payout_schedule: payoutSchedule,
+        payout_events: payoutEvents,
       };
       state.planModal.saving = true;
       render({ animateCharts: false });

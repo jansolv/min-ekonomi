@@ -1410,13 +1410,15 @@ window.MinEkonomiCharts = (() => {
   }
 
   /**
-   * Stackat stapeldiagram för pensionsuttagsprognos (minPensions modell).
+   * Stackat stapeldiagram för pensionsuttagsprognos (minPensions modell + svensk skattemodul).
    * Färger: Allmän pension (#2563EB), Tjänstepension (#0F766E),
    * Privat pension (skattepliktig) (#D97706), Skattefritt uttag (#10B981).
+   * Stöder opts.valueMode = 'gross' | 'net' samt brytpunktslinje för statlig inkomstskatt (+20 %).
    */
   function renderPensionPayoutChart(el, projection, mode = 'monthly', opts = {}) {
     if (!el || typeof window.ApexCharts === 'undefined') return null;
     const chartKey = (opts && opts.chartKey) ? String(opts.chartKey) : 'pension_payout_projection';
+    const valueMode = (opts && opts.valueMode === 'net') ? 'net' : 'gross';
 
     const isYearly = mode === 'yearly_avg';
     const monthly = Array.isArray(projection?.monthly_series) ? projection.monthly_series : [];
@@ -1444,6 +1446,15 @@ window.MinEkonomiCharts = (() => {
     const taxFreeData = isYearly
       ? yearly.map((y) => Math.round(Number(y.avg_monthly_tax_free_payout_sek || 0)))
       : monthly.map((m) => Math.round(Number(m.tax_free_payout_sek || 0)));
+    const taxData = isYearly
+      ? yearly.map((y) => (y.estimated_tax_monthly_sek !== null && y.estimated_tax_monthly_sek !== undefined ? Math.round(Number(y.estimated_tax_monthly_sek)) : (y.avg_monthly_estimated_tax_sek !== null && y.avg_monthly_estimated_tax_sek !== undefined ? Math.round(Number(y.avg_monthly_estimated_tax_sek)) : null)))
+      : monthly.map((m) => (m.estimated_tax_sek !== null && m.estimated_tax_sek !== undefined ? Math.round(Number(m.estimated_tax_sek)) : null));
+    const stateTaxData = isYearly
+      ? yearly.map((y) => Math.round(Number(y.state_tax_monthly_sek ?? y.avg_monthly_state_tax_sek ?? 0)))
+      : monthly.map((m) => Math.round(Number(m.state_tax_monthly_sek || 0)));
+    const aboveStateTax = isYearly
+      ? yearly.map((y) => Boolean(y.is_above_state_tax_threshold))
+      : monthly.map((m) => Boolean(m.is_above_state_tax_threshold));
     const netData = isYearly
       ? yearly.map((y) => (y.avg_monthly_estimated_net_sek !== null && y.avg_monthly_estimated_net_sek !== undefined ? Math.round(Number(y.avg_monthly_estimated_net_sek)) : null))
       : monthly.map((m) => (m.estimated_net_payout_sek !== null && m.estimated_net_payout_sek !== undefined ? Math.round(Number(m.estimated_net_payout_sek)) : null));
@@ -1452,21 +1463,68 @@ window.MinEkonomiCharts = (() => {
     const hasTaxEstimate = netData.some((v) => v !== null);
     const totals = categories.map((_, i) => (pubData[i] || 0) + (occData[i] || 0) + (prvData[i] || 0) + (showTaxFree ? (taxFreeData[i] || 0) : 0));
 
-    const series = [
-      { name: 'Allmän pension', data: pubData },
-      { name: 'Tjänstepension', data: occData },
-      { name: showTaxFree ? 'Privat pension (skattepliktig)' : 'Privat pension', data: prvData },
-    ];
-    const colors = ['#2563EB', '#0F766E', '#D97706'];
-    if (showTaxFree) {
-      series.push({ name: 'Skattefritt uttag', data: taxFreeData });
-      colors.push('#10B981');
+    let series;
+    let colors;
+    if (valueMode === 'net' && hasTaxEstimate) {
+      const netTaxableData = categories.map((_, i) => {
+        const n = netData[i] !== null ? netData[i] : totals[i];
+        const tf = showTaxFree ? (taxFreeData[i] || 0) : 0;
+        return Math.max(0, Math.round(n - tf));
+      });
+      series = [{ name: 'Netto skattepliktig pension', data: netTaxableData }];
+      colors = ['#0F766E'];
+      if (showTaxFree) {
+        series.push({ name: 'Skattefritt uttag', data: taxFreeData });
+        colors.push('#10B981');
+      }
+    } else {
+      series = [
+        { name: 'Allmän pension', data: pubData },
+        { name: 'Tjänstepension', data: occData },
+        { name: showTaxFree ? 'Privat pension (skattepliktig)' : 'Privat pension', data: prvData },
+      ];
+      colors = ['#2563EB', '#0F766E', '#D97706'];
+      if (showTaxFree) {
+        series.push({ name: 'Skattefritt uttag', data: taxFreeData });
+        colors.push('#10B981');
+      }
     }
 
-    // Återskapa instans om antalet serier ändrats (t.ex. 3 <-> 4) så legend & färger uppdateras rent
+    // Brytpunktslinje för statlig inkomstskatt (+20 %) i brutto-läge
+    const breakEvenMonthly = Number.parseFloat(String(projection?.break_even_gross_monthly_sek ?? '0'));
+    const showBreakEvenLine = valueMode === 'gross' && Number.isFinite(breakEvenMonthly) && breakEvenMonthly > 0;
+    const yMaxGross = totals.length > 0 ? Math.max(...totals) : 0;
+    const yAnnotations = showBreakEvenLine && (yMaxGross >= breakEvenMonthly * 0.55)
+      ? [
+          {
+            y: Math.round(breakEvenMonthly),
+            borderColor: '#DC2626',
+            strokeDashArray: 5,
+            borderWidth: 1.5,
+            label: {
+              text: `Brytpunkt statlig skatt (+20 %): ${formatSekChart(breakEvenMonthly, 0)}/mån`,
+              borderColor: '#DC2626',
+              style: {
+                color: '#FFFFFF',
+                background: '#DC2626',
+                fontSize: '10px',
+                fontWeight: 600,
+                padding: { left: 6, right: 6, top: 2, bottom: 2 },
+              },
+              position: 'left',
+              textAnchor: 'start',
+              offsetX: 6,
+            },
+          },
+        ]
+      : [];
+
+    // Återskapa instans om antalet serier eller visningsläge ändrats (ingen dubbelritning)
     const prevEntry = instances.get(chartKey);
-    const prevSeriesCount = prevEntry?.chart?.w?.config?.series?.length ?? null;
-    if (prevSeriesCount !== null && prevSeriesCount !== series.length) {
+    const prevSeries = prevEntry?.chart?.w?.config?.series;
+    const prevSeriesCount = Array.isArray(prevSeries) ? prevSeries.length : null;
+    const prevFirstName = Array.isArray(prevSeries) && prevSeries[0] ? prevSeries[0].name : null;
+    if (prevSeriesCount !== null && (prevSeriesCount !== series.length || prevFirstName !== series[0].name)) {
       destroyKey(chartKey);
     }
 
@@ -1485,6 +1543,7 @@ window.MinEkonomiCharts = (() => {
       },
       series,
       colors,
+      annotations: { yaxis: yAnnotations },
       plotOptions: {
         bar: {
           horizontal: false,
@@ -1537,9 +1596,12 @@ window.MinEkonomiCharts = (() => {
           const prv = prvData[idx] || 0;
           const tf = taxFreeData[idx] || 0;
           const tot = totals[idx] || 0;
+          const taxVal = hasTaxEstimate ? taxData[idx] : null;
+          const sTax = stateTaxData[idx] || 0;
+          const isSt = aboveStateTax[idx];
           const netVal = hasTaxEstimate ? netData[idx] : null;
           return `
-            <div style="padding:10px 12px;font-family:Inter,sans-serif;font-size:12px;min-width:230px;">
+            <div style="padding:10px 12px;font-family:Inter,sans-serif;font-size:12px;min-width:245px;">
               <div style="font-weight:600;color:#0F172A;margin-bottom:6px;border-bottom:1px solid #E2E8F0;padding-bottom:4px;">${lbl}</div>
               <div style="display:flex;justify-content:space-between;gap:14px;margin:3px 0;">
                 <span style="color:#475569;"><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:#2563EB;margin-right:6px;"></span>Allmän pension</span>
@@ -1560,12 +1622,24 @@ window.MinEkonomiCharts = (() => {
                 </div>
               ` : ''}
               <div style="display:flex;justify-content:space-between;gap:14px;margin-top:6px;padding-top:5px;border-top:1px solid #E2E8F0;">
-                <span style="font-weight:700;color:#0F172A;">Totalt / mån</span>
-                <span style="font-variant-numeric:tabular-nums;font-weight:700;color:#0F766E;">${formatSekChart(tot, 0)}</span>
+                <span style="font-weight:700;color:#0F172A;">Totalt brutto / mån</span>
+                <span style="font-variant-numeric:tabular-nums;font-weight:700;color:#0F172A;">${formatSekChart(tot, 0)}</span>
               </div>
-              ${netVal !== null && netVal !== undefined ? `
+              ${taxVal !== null && taxVal !== undefined ? `
                 <div style="display:flex;justify-content:space-between;gap:14px;margin-top:3px;">
-                  <span style="font-weight:600;color:#334155;">Uppskattat netto / mån</span>
+                  <span style="color:#475569;">Skatt / mån${isSt ? ' <span style="color:#DC2626;font-weight:600;">(+20 % statlig)</span>' : ''}</span>
+                  <span style="font-variant-numeric:tabular-nums;font-weight:600;color:#BE123C;">\u2212${formatSekChart(taxVal, 0)}</span>
+                </div>
+              ` : ''}
+              ${isSt && sTax > 0 ? `
+                <div style="display:flex;justify-content:space-between;gap:14px;margin-top:1px;font-size:11px;color:#B91C1C;">
+                  <span>varav statlig skatt</span>
+                  <span style="font-variant-numeric:tabular-nums;font-weight:600;">\u2212${formatSekChart(sTax, 0)}</span>
+                </div>
+              ` : ''}
+              ${netVal !== null && netVal !== undefined ? `
+                <div style="display:flex;justify-content:space-between;gap:14px;margin-top:4px;padding-top:4px;border-top:1px dashed #CBD5E1;">
+                  <span style="font-weight:700;color:#065F46;">Netto / mån</span>
                   <span style="font-variant-numeric:tabular-nums;font-weight:700;color:#047857;">${formatSekChart(netVal, 0)}</span>
                 </div>
               ` : ''}

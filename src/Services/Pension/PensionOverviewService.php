@@ -171,6 +171,12 @@ final class PensionOverviewService
                 'contribution_end_month'     => is_array($plan) && isset($plan['contribution_end_month']) && $plan['contribution_end_month'] !== null && $plan['contribution_end_month'] !== '' ? (string) $plan['contribution_end_month'] : null,
                 'target_monthly_pension_sek' => is_array($plan) && isset($plan['target_monthly_pension_sek']) && $plan['target_monthly_pension_sek'] !== null ? DecimalMath::normalize((string) $plan['target_monthly_pension_sek'], 2) : null,
                 'payout_schedule'            => is_array($plan) ? PensionPayoutProjectionService::decodePayoutSchedule($plan['payout_schedule_json'] ?? null) : [],
+                'capital_fee_pct'            => is_array($plan) && isset($plan['capital_fee_pct']) && $plan['capital_fee_pct'] !== null ? DecimalMath::normalize((string) $plan['capital_fee_pct'], 3) : '0.000',
+                'fixed_annual_fee_sek'       => is_array($plan) && isset($plan['fixed_annual_fee_sek']) && $plan['fixed_annual_fee_sek'] !== null ? DecimalMath::normalize((string) $plan['fixed_annual_fee_sek'], 2) : '0.00',
+                'has_repayment_protection'   => is_array($plan) && array_key_exists('has_repayment_protection', $plan) ? ((int) $plan['has_repayment_protection'] !== 0) : true,
+                'forecast_rate_pct'          => is_array($plan) && isset($plan['forecast_rate_pct']) && $plan['forecast_rate_pct'] !== null && $plan['forecast_rate_pct'] !== '' ? DecimalMath::normalize((string) $plan['forecast_rate_pct'], 2) : null,
+                'guaranteed_monthly_sek'     => is_array($plan) && isset($plan['guaranteed_monthly_sek']) && $plan['guaranteed_monthly_sek'] !== null && $plan['guaranteed_monthly_sek'] !== '' ? DecimalMath::normalize((string) $plan['guaranteed_monthly_sek'], 2) : null,
+                'payout_events'              => is_array($plan) ? PensionPayoutProjectionService::decodePayoutEvents($plan['payout_events_json'] ?? null) : [],
             ];
         }
 
@@ -354,6 +360,12 @@ final class PensionOverviewService
                 'contribution_end_month'     => is_array($plan) && isset($plan['contribution_end_month']) && $plan['contribution_end_month'] !== null && $plan['contribution_end_month'] !== '' ? (string) $plan['contribution_end_month'] : null,
                 'target_monthly_pension_sek' => is_array($plan) && isset($plan['target_monthly_pension_sek']) && $plan['target_monthly_pension_sek'] !== null ? DecimalMath::normalize((string) $plan['target_monthly_pension_sek'], 2) : null,
                 'payout_schedule'            => is_array($plan) ? PensionPayoutProjectionService::decodePayoutSchedule($plan['payout_schedule_json'] ?? null) : [],
+                'capital_fee_pct'            => is_array($plan) && isset($plan['capital_fee_pct']) && $plan['capital_fee_pct'] !== null ? DecimalMath::normalize((string) $plan['capital_fee_pct'], 3) : '0.000',
+                'fixed_annual_fee_sek'       => is_array($plan) && isset($plan['fixed_annual_fee_sek']) && $plan['fixed_annual_fee_sek'] !== null ? DecimalMath::normalize((string) $plan['fixed_annual_fee_sek'], 2) : '0.00',
+                'has_repayment_protection'   => is_array($plan) && array_key_exists('has_repayment_protection', $plan) ? ((int) $plan['has_repayment_protection'] !== 0) : true,
+                'forecast_rate_pct'          => is_array($plan) && isset($plan['forecast_rate_pct']) && $plan['forecast_rate_pct'] !== null && $plan['forecast_rate_pct'] !== '' ? DecimalMath::normalize((string) $plan['forecast_rate_pct'], 2) : null,
+                'guaranteed_monthly_sek'     => is_array($plan) && isset($plan['guaranteed_monthly_sek']) && $plan['guaranteed_monthly_sek'] !== null && $plan['guaranteed_monthly_sek'] !== '' ? DecimalMath::normalize((string) $plan['guaranteed_monthly_sek'], 2) : null,
+                'payout_events'              => is_array($plan) ? PensionPayoutProjectionService::decodePayoutEvents($plan['payout_events_json'] ?? null) : [],
             ];
 
             if (DecimalMath::compare($totalVal, '0', 2) > 0) {
@@ -650,11 +662,15 @@ final class PensionOverviewService
         try {
             $hasExtendedCols = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'is_tax_free_payout');
             $hasScheduleCol = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'payout_schedule_json');
+            $hasCalcCols = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'capital_fee_pct');
             $extraSelect = $hasExtendedCols
                 ? ', is_tax_free_payout, contribution_mode, contribution_monthly_sek, contribution_salary_pct, contribution_end_month, target_monthly_pension_sek'
                 : '';
             if ($hasScheduleCol) {
                 $extraSelect .= ', payout_schedule_json';
+            }
+            if ($hasCalcCols) {
+                $extraSelect .= ', capital_fee_pct, fixed_annual_fee_sek, has_repayment_protection, forecast_rate_pct, guaranteed_monthly_sek, payout_events_json';
             }
             $ph = implode(',', array_fill(0, count($accountIds), '?'));
             $stmt = $this->pdo->prepare(
