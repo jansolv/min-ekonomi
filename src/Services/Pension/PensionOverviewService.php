@@ -37,13 +37,21 @@ final class PensionOverviewService
         'UNCLASSIFIED' => 'Ej kategoriserad',
     ];
 
-    private PDO $pdo;
+    private ?PDO $injectedPdo;
     private AccountVisibilityService $visibility;
 
     public function __construct(?PDO $pdo = null)
     {
-        $this->pdo = $pdo ?? Database::connection();
-        $this->visibility = new AccountVisibilityService($this->pdo);
+        $this->injectedPdo = $pdo;
+        $this->visibility = new AccountVisibilityService($this->injectedPdo);
+    }
+
+    /**
+     * Hämtar alltid en levande PDO-anslutning (SQLite-test-PDO behålls; MySQL via Database::ensureAlive()).
+     */
+    private function db(): PDO
+    {
+        return Database::resolveLive($this->injectedPdo);
     }
 
     public static function normalizePeriod(?string $raw): string
@@ -119,7 +127,7 @@ final class PensionOverviewService
         $portfolioByAcc = [];
         if ($activity['tx_ids'] !== []) {
             try {
-                $po = (new PortfolioOverviewService($this->pdo))->getOverview(
+                $po = (new PortfolioOverviewService($this->db()))->getOverview(
                     $familyId,
                     null,
                     false,
@@ -244,7 +252,7 @@ final class PensionOverviewService
         $holdings = [];
         if ($secCandidateIds !== []) {
             try {
-                $po = (new PortfolioOverviewService($this->pdo))->getOverview(
+                $po = (new PortfolioOverviewService($this->db()))->getOverview(
                     $familyId,
                     $accountId,
                     false,
@@ -521,7 +529,7 @@ final class PensionOverviewService
         $ownerJoin = $hasOwner ? 'LEFT JOIN users u ON u.id = a.owner_user_id' : '';
         $ph = implode(',', array_fill(0, count($visibleIds), '?'));
 
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT a.id, a.family_id, a.account_category, {$ownerSelect}
                     a.institution, a.display_name, a.account_number_masked,
                     a.opening_balance_sek, a.opening_balance_date, a.include_in_net_worth
@@ -541,7 +549,7 @@ final class PensionOverviewService
         try {
             $accIds = array_map(static fn (array $r): int => (int) $r['id'], $rows);
             $sPh = implode(',', array_fill(0, count($accIds), '?'));
-            $sStmt = $this->pdo->prepare(
+            $sStmt = $this->db()->prepare(
                 "SELECT account_id, snapshot_date, balance_sek, source
                  FROM account_balance_snapshots
                  WHERE family_id = ? AND account_id IN ({$sPh})
@@ -663,14 +671,14 @@ final class PensionOverviewService
      */
     private function loadPensionPlansBatch(int $familyId, array $accountIds): array
     {
-        if ($accountIds === [] || !CorporateActionEngine::hasTable($this->pdo, 'pension_account_plans')) {
+        if ($accountIds === [] || !CorporateActionEngine::hasTable($this->db(), 'pension_account_plans')) {
             return [];
         }
         $plansByAccId = [];
         try {
-            $hasExtendedCols = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'is_tax_free_payout');
-            $hasScheduleCol = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'payout_schedule_json');
-            $hasCalcCols = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'capital_fee_pct');
+            $hasExtendedCols = CorporateActionEngine::hasColumn($this->db(), 'pension_account_plans', 'is_tax_free_payout');
+            $hasScheduleCol = CorporateActionEngine::hasColumn($this->db(), 'pension_account_plans', 'payout_schedule_json');
+            $hasCalcCols = CorporateActionEngine::hasColumn($this->db(), 'pension_account_plans', 'capital_fee_pct');
             $extraSelect = $hasExtendedCols
                 ? ', is_tax_free_payout, contribution_mode, contribution_monthly_sek, contribution_salary_pct, contribution_end_month, target_monthly_pension_sek'
                 : '';
@@ -681,7 +689,7 @@ final class PensionOverviewService
                 $extraSelect .= ', capital_fee_pct, fixed_annual_fee_sek, has_repayment_protection, forecast_rate_pct, guaranteed_monthly_sek, payout_events_json';
             }
             $ph = implode(',', array_fill(0, count($accountIds), '?'));
-            $stmt = $this->pdo->prepare(
+            $stmt = $this->db()->prepare(
                 "SELECT account_id, pension_category, pension_subtype, expected_annual_return_pct,
                         payout_start_month, payout_duration_type, payout_duration_years,
                         divisor_override, fixed_monthly_payout_sek{$extraSelect}
@@ -714,9 +722,9 @@ final class PensionOverviewService
         $txIds = [];
         $posIds = [];
 
-        if (CorporateActionEngine::hasTable($this->pdo, 'investment_transactions')) {
+        if (CorporateActionEngine::hasTable($this->db(), 'investment_transactions')) {
             try {
-                $stmt = $this->pdo->prepare(
+                $stmt = $this->db()->prepare(
                     "SELECT DISTINCT account_id FROM investment_transactions
                      WHERE family_id = ? AND account_id IN ({$ph}) AND is_quarantined = 0"
                 );
@@ -728,9 +736,9 @@ final class PensionOverviewService
             }
         }
 
-        if (CorporateActionEngine::hasTable($this->pdo, 'position_snapshots')) {
+        if (CorporateActionEngine::hasTable($this->db(), 'position_snapshots')) {
             try {
-                $stmt = $this->pdo->prepare(
+                $stmt = $this->db()->prepare(
                     "SELECT DISTINCT account_id FROM position_snapshots
                      WHERE family_id = ? AND account_id IN ({$ph})"
                 );
@@ -757,12 +765,12 @@ final class PensionOverviewService
      */
     private function computePositionSnapshotTotalsBatch(int $familyId, array $posOnlyAccountIds): array
     {
-        if ($posOnlyAccountIds === [] || !CorporateActionEngine::hasTable($this->pdo, 'position_snapshots')) {
+        if ($posOnlyAccountIds === [] || !CorporateActionEngine::hasTable($this->db(), 'position_snapshots')) {
             return [];
         }
 
         $ph = implode(',', array_fill(0, count($posOnlyAccountIds), '?'));
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT ps.account_id, ps.family_asset_id, ps.snapshot_date,
                     ps.quantity, ps.market_price_native, ps.fx_rate, ps.market_value_sek,
                     fa.global_asset_id, fa.currency
@@ -797,11 +805,11 @@ final class PensionOverviewService
 
         // Batcha senaste daily_prices per global_asset_id
         $latestPrices = [];
-        if ($gids !== [] && CorporateActionEngine::hasTable($this->pdo, 'daily_prices')) {
+        if ($gids !== [] && CorporateActionEngine::hasTable($this->db(), 'daily_prices')) {
             try {
                 $gidList = array_keys($gids);
                 $gPh = implode(',', array_fill(0, count($gidList), '?'));
-                $dpStmt = $this->pdo->prepare(
+                $dpStmt = $this->db()->prepare(
                     "SELECT global_asset_id, close_price, currency
                      FROM daily_prices
                      WHERE global_asset_id IN ({$gPh}) AND (close_price + 0) > 0
@@ -824,11 +832,11 @@ final class PensionOverviewService
 
         // Batcha senaste fx_rates mot SEK
         $latestFx = ['SEK' => '1.000000'];
-        if ($currencies !== [] && CorporateActionEngine::hasTable($this->pdo, 'fx_rates')) {
+        if ($currencies !== [] && CorporateActionEngine::hasTable($this->db(), 'fx_rates')) {
             try {
                 $ccyList = array_keys($currencies);
                 $cPh = implode(',', array_fill(0, count($ccyList), '?'));
-                $fxStmt = $this->pdo->prepare(
+                $fxStmt = $this->db()->prepare(
                     "SELECT base_currency, rate
                      FROM fx_rates
                      WHERE base_currency IN ({$cPh}) AND quote_currency = 'SEK' AND (rate + 0) > 0
@@ -950,7 +958,7 @@ final class PensionOverviewService
         if ($balAccIds !== []) {
             try {
                 $bPh = implode(',', array_fill(0, count($balAccIds), '?'));
-                $bStmt = $this->pdo->prepare(
+                $bStmt = $this->db()->prepare(
                     "SELECT account_id, snapshot_date, balance_sek
                      FROM account_balance_snapshots
                      WHERE family_id = ? AND account_id IN ({$bPh})
@@ -968,10 +976,10 @@ final class PensionOverviewService
         }
 
         // 2. Per-konto portföljsnapshots för värdepappersbaserade konton
-        if ($secAccIds !== [] && CorporateActionEngine::hasTable($this->pdo, 'investment_performance_snapshots')) {
+        if ($secAccIds !== [] && CorporateActionEngine::hasTable($this->db(), 'investment_performance_snapshots')) {
             try {
                 $pPh = implode(',', array_fill(0, count($secAccIds), '?'));
-                $pStmt = $this->pdo->prepare(
+                $pStmt = $this->db()->prepare(
                     "SELECT account_id, snapshot_date, total_market_value_sek
                      FROM investment_performance_snapshots
                      WHERE family_id = ? AND account_id IN ({$pPh})
@@ -989,9 +997,9 @@ final class PensionOverviewService
         }
 
         // 3. Historisk kassa (likvid) endast om minst ett värdepapperskonto faktiskt har investment_transactions
-        if ($txSecAccIds !== [] && CorporateActionEngine::hasTable($this->pdo, 'investment_transactions')) {
+        if ($txSecAccIds !== [] && CorporateActionEngine::hasTable($this->db(), 'investment_transactions')) {
             try {
-                $calc = (new CorporateActionEngine($this->pdo))->recalculateForFamily($familyId, false);
+                $calc = (new CorporateActionEngine($this->db()))->recalculateForFamily($familyId, false);
                 $rawCash = is_array($calc['account_cash_timeline'] ?? null) ? $calc['account_cash_timeline'] : [];
                 foreach ($txSecAccIds as $secAid) {
                     if (!isset($rawCash[$secAid]) || !is_array($rawCash[$secAid])) {

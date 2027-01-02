@@ -41,17 +41,47 @@ final class PensionOptimizerService
         'PRIVATE'      => 'Privat pension',
     ];
 
-    private PDO $pdo;
+    private ?PDO $injectedPdo;
     private MindStudioClient $aiClient;
     private PensionPayoutProjectionService $projectionService;
     private PensionScenarioService $scenarioService;
 
     public function __construct(?PDO $pdo = null, ?MindStudioClient $aiClient = null)
     {
-        $this->pdo = $pdo ?? Database::connection();
-        $this->aiClient = $aiClient ?? new MindStudioClient($this->pdo);
-        $this->projectionService = new PensionPayoutProjectionService($this->pdo);
-        $this->scenarioService = new PensionScenarioService($this->pdo);
+        $this->injectedPdo = $pdo;
+        $this->aiClient = $aiClient ?? new MindStudioClient($this->injectedPdo);
+        $this->projectionService = new PensionPayoutProjectionService($this->injectedPdo);
+        $this->scenarioService = new PensionScenarioService($this->injectedPdo);
+    }
+
+    /**
+     * Hämtar alltid en levande PDO-anslutning (SQLite-test-PDO behålls; MySQL via Database::ensureAlive()).
+     */
+    private function db(): PDO
+    {
+        return Database::resolveLive($this->injectedPdo);
+    }
+
+    /**
+     * Returnerar true endast i MySQL-drift (inte för injicerade eller globala SQLite-testanslutningar).
+     */
+    private function isMysqlRuntime(): bool
+    {
+        if ($this->injectedPdo !== null) {
+            try {
+                if (strtolower((string) $this->injectedPdo->getAttribute(PDO::ATTR_DRIVER_NAME)) === 'sqlite') {
+                    return false;
+                }
+            } catch (\Throwable) {
+                return true;
+            }
+        }
+        try {
+            $driver = strtolower((string) Database::connection()->getAttribute(PDO::ATTR_DRIVER_NAME));
+            return $driver !== 'sqlite';
+        } catch (\Throwable) {
+            return true;
+        }
     }
 
     /**
@@ -177,11 +207,23 @@ final class PensionOptimizerService
         $rules = $this->normalizeOptimizationRules(is_array($input['optimization_rules'] ?? null) ? $input['optimization_rules'] : []);
         $sanitizedContext = $this->buildSanitizedContext($baseProjection);
 
-        $aiRes = $this->aiClient->optimizePensionPlan($familyId, $ctx->userId, [
-            'user_goal'               => $userGoal !== '' ? $userGoal : 'Optimera pensionsuttaget för jämn nettoinkomst och låg skatt.',
-            'optimization_rules_json' => json_encode($rules, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}',
-            'pension_context_json'    => json_encode($sanitizedContext, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}',
-        ]);
+        // Stäng DB-anslutningen före det långa MindStudio-anropet (undviker MySQL wait_timeout / felkod 2006)
+        // och återanslut direkt efteråt i finally.
+        $shouldCycleDb = $this->isMysqlRuntime() && !Database::hasActiveTransaction();
+        if ($shouldCycleDb) {
+            Database::reset();
+        }
+        try {
+            $aiRes = $this->aiClient->optimizePensionPlan($familyId, $ctx->userId, [
+                'user_goal'               => $userGoal !== '' ? $userGoal : 'Optimera pensionsuttaget för jämn nettoinkomst och låg skatt.',
+                'optimization_rules_json' => json_encode($rules, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}',
+                'pension_context_json'    => json_encode($sanitizedContext, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{}',
+            ]);
+        } finally {
+            if ($shouldCycleDb && !Database::hasActiveTransaction()) {
+                Database::reconnect();
+            }
+        }
 
         $rawPayload = $this->extractProposalPayload($aiRes['result'] ?? null);
         $sanitized = $this->sanitizeProposal($rawPayload, $ownAccounts, $rules);
@@ -216,7 +258,8 @@ final class PensionOptimizerService
             'overrides'               => $sanitized['overrides'],
         ];
 
-        // Deterministisk verifiering i PHP (Zero AI Math)
+        // Verifiera levande DB-anslutning före den deterministiska PHP-simuleringen (Zero AI Math)
+        $this->db();
         $proposedProjection = $this->projectionService->getProjection(
             $familyId,
             $ctx->userId,

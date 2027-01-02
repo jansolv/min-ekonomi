@@ -94,13 +94,21 @@ final class PensionPayoutProjectionService
     private const DEFAULT_REMAINING_YEARS = 22;
     private const MAX_SIM_MONTHS_AHEAD = 600;
 
-    private PDO $pdo;
+    private ?PDO $injectedPdo;
     private AccountVisibilityService $visibility;
 
     public function __construct(?PDO $pdo = null)
     {
-        $this->pdo = $pdo ?? Database::connection();
-        $this->visibility = new AccountVisibilityService($this->pdo);
+        $this->injectedPdo = $pdo;
+        $this->visibility = new AccountVisibilityService($this->injectedPdo);
+    }
+
+    /**
+     * Hämtar alltid en levande PDO-anslutning (SQLite-test-PDO behålls; MySQL via Database::ensureAlive()).
+     */
+    private function db(): PDO
+    {
+        return Database::resolveLive($this->injectedPdo);
     }
 
     /**
@@ -121,12 +129,12 @@ final class PensionPayoutProjectionService
         }
 
         $row = null;
-        if (CorporateActionEngine::hasTable($this->pdo, 'pension_user_profiles')) {
+        if (CorporateActionEngine::hasTable($this->db(), 'pension_user_profiles')) {
             $hasMacro = $this->hasProfileMacroColumns();
             $macroSelect = $hasMacro
                 ? ', display_mode, inflation_rate_pct, slr_rate_pct, target_retirement_age, municipal_tax_rate_pct, state_tax_threshold_sek, pbb_sek'
                 : '';
-            $stmt = $this->pdo->prepare(
+            $stmt = $this->db()->prepare(
                 "SELECT user_id, birth_month, monthly_gross_salary_sek, work_end_month, ibb_sek, estimated_tax_rate_pct{$macroSelect}, updated_at
                  FROM pension_user_profiles
                  WHERE family_id = :fid AND user_id = :uid
@@ -161,7 +169,7 @@ final class PensionPayoutProjectionService
             }
         }
 
-        if (!CorporateActionEngine::hasTable($this->pdo, 'pension_user_profiles')) {
+        if (!CorporateActionEngine::hasTable($this->db(), 'pension_user_profiles')) {
             throw new RuntimeException(
                 'Tabellen pension_user_profiles saknas. Kör migreringen 2027_01_01_pension_profile_contributions_taxfree.sql.',
                 500
@@ -264,7 +272,7 @@ final class PensionPayoutProjectionService
         }
 
         $hasMacro = $this->hasProfileMacroColumns();
-        $chk = $this->pdo->prepare(
+        $chk = $this->db()->prepare(
             'SELECT id FROM pension_user_profiles WHERE family_id = :fid AND user_id = :uid LIMIT 1'
         );
         $chk->execute([':fid' => $familyId, ':uid' => $ctx->userId]);
@@ -272,7 +280,7 @@ final class PensionPayoutProjectionService
 
         if ($existingId !== false) {
             if ($hasMacro) {
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     'UPDATE pension_user_profiles
                      SET birth_month = :bmonth,
                          monthly_gross_salary_sek = :salary,
@@ -305,7 +313,7 @@ final class PensionPayoutProjectionService
                     ':uid'    => $ctx->userId,
                 ]);
             } else {
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     'UPDATE pension_user_profiles
                      SET birth_month = :bmonth,
                          monthly_gross_salary_sek = :salary,
@@ -326,7 +334,7 @@ final class PensionPayoutProjectionService
             }
         } else {
             if ($hasMacro) {
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     'INSERT INTO pension_user_profiles (
                         family_id, user_id, birth_month, monthly_gross_salary_sek,
                         work_end_month, ibb_sek, estimated_tax_rate_pct,
@@ -357,7 +365,7 @@ final class PensionPayoutProjectionService
                     ':pbb'    => $pbbSek,
                 ]);
             } else {
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     'INSERT INTO pension_user_profiles (
                         family_id, user_id, birth_month, monthly_gross_salary_sek,
                         work_end_month, ibb_sek, estimated_tax_rate_pct
@@ -377,7 +385,7 @@ final class PensionPayoutProjectionService
             }
         }
 
-        if (CorporateActionEngine::hasTable($this->pdo, 'audit_logs')) {
+        if (CorporateActionEngine::hasTable($this->db(), 'audit_logs')) {
             try {
                 Auth::auditLog($familyId, $ctx->userId, $ctx->actorRole(), 'PENSION_USER_PROFILE_UPDATED', 'pension_user_profile', (string) $ctx->userId, [
                     'birth_month'              => $birthMonth,
@@ -433,11 +441,11 @@ final class PensionPayoutProjectionService
             throw new InvalidArgumentException('Ogiltigt pensionskonto-ID.');
         }
 
-        if (!CorporateActionEngine::hasTable($this->pdo, 'pension_account_plans')) {
+        if (!CorporateActionEngine::hasTable($this->db(), 'pension_account_plans')) {
             throw new RuntimeException('Tabellen pension_account_plans saknas. Kör migreringen 2026_12_31_pension_minpension_payout_plan.sql.', 500);
         }
 
-        $aStmt = $this->pdo->prepare(
+        $aStmt = $this->db()->prepare(
             'SELECT id, account_category, owner_user_id FROM accounts WHERE id = :aid AND family_id = :fid LIMIT 1'
         );
         $aStmt->execute([':aid' => $accountId, ':fid' => $familyId]);
@@ -567,9 +575,9 @@ final class PensionPayoutProjectionService
         $normalizedSchedule = [];
         if ($hasScheduleInput) {
             $normalizedSchedule = $this->validateAndNormalizePayoutSchedule($rawScheduleInput, $category);
-        } elseif ($category === 'PUBLIC' && CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'payout_schedule_json')) {
+        } elseif ($category === 'PUBLIC' && CorporateActionEngine::hasColumn($this->db(), 'pension_account_plans', 'payout_schedule_json')) {
             // Bevara befintligt schema om anroparen inte skickade payout_schedule i payloaden
-            $oldSchStmt = $this->pdo->prepare('SELECT payout_schedule_json FROM pension_account_plans WHERE account_id = :aid AND family_id = :fid LIMIT 1');
+            $oldSchStmt = $this->db()->prepare('SELECT payout_schedule_json FROM pension_account_plans WHERE account_id = :aid AND family_id = :fid LIMIT 1');
             $oldSchStmt->execute([':aid' => $accountId, ':fid' => $familyId]);
             $oldSchVal = $oldSchStmt->fetchColumn();
             if ($oldSchVal !== false) {
@@ -636,7 +644,7 @@ final class PensionPayoutProjectionService
             : null;
         $scenarioService = null;
         if ($scenarioId !== null) {
-            $scenarioService = new PensionScenarioService($this->pdo);
+            $scenarioService = new PensionScenarioService($this->injectedPdo);
             $scenarioService->getScenarioForUser($familyId, $ctx->userId, $scenarioId);
         }
 
@@ -656,7 +664,7 @@ final class PensionPayoutProjectionService
             );
         } elseif ($scenarioId === null && $category !== 'PUBLIC' && $hasCalcCols) {
             // Bevara befintliga uttagshändelser om anroparen inte skickade payout_events
-            $oldEvStmt = $this->pdo->prepare('SELECT payout_events_json FROM pension_account_plans WHERE account_id = :aid AND family_id = :fid LIMIT 1');
+            $oldEvStmt = $this->db()->prepare('SELECT payout_events_json FROM pension_account_plans WHERE account_id = :aid AND family_id = :fid LIMIT 1');
             $oldEvStmt->execute([':aid' => $accountId, ':fid' => $familyId]);
             $oldEvVal = $oldEvStmt->fetchColumn();
             if ($oldEvVal !== false) {
@@ -667,10 +675,10 @@ final class PensionPayoutProjectionService
             ? (json_encode($normalizedEvents, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: null)
             : null;
 
-        $hasExtendedCols = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'is_tax_free_payout');
-        $hasScheduleCol = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'payout_schedule_json');
+        $hasExtendedCols = CorporateActionEngine::hasColumn($this->db(), 'pension_account_plans', 'is_tax_free_payout');
+        $hasScheduleCol = CorporateActionEngine::hasColumn($this->db(), 'pension_account_plans', 'payout_schedule_json');
 
-        $chk = $this->pdo->prepare('SELECT account_id FROM pension_account_plans WHERE account_id = :aid LIMIT 1');
+        $chk = $this->db()->prepare('SELECT account_id FROM pension_account_plans WHERE account_id = :aid LIMIT 1');
         $chk->execute([':aid' => $accountId]);
         $exists = $chk->fetchColumn() !== false;
 
@@ -734,7 +742,7 @@ final class PensionPayoutProjectionService
                         }
                     }
                 }
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     'UPDATE pension_account_plans SET ' . implode(', ', $setParts) . ' WHERE account_id = :aid AND family_id = :fid'
                 )->execute($baseParams);
             } else {
@@ -767,7 +775,7 @@ final class PensionPayoutProjectionService
                         $baseParams[':fc_rate'] = $forecastRatePct;
                         $baseParams[':guar_pmt'] = $guaranteedMonthlySek;
                     }
-                    $this->pdo->prepare(
+                    $this->db()->prepare(
                         "INSERT INTO pension_account_plans (
                             account_id, family_id, pension_category, pension_subtype,
                             expected_annual_return_pct, fixed_monthly_payout_sek,
@@ -781,7 +789,7 @@ final class PensionPayoutProjectionService
                          )"
                     )->execute($baseParams);
                 } else {
-                    $this->pdo->prepare(
+                    $this->db()->prepare(
                         'INSERT INTO pension_account_plans (
                             account_id, family_id, pension_category, pension_subtype,
                             expected_annual_return_pct, fixed_monthly_payout_sek
@@ -847,7 +855,7 @@ final class PensionPayoutProjectionService
                     $execParams[':guar_pmt'] = $guaranteedMonthlySek;
                     $execParams[':p_events'] = $payoutEventsJson;
                 }
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     "UPDATE pension_account_plans
                      SET pension_category = :cat,
                          pension_subtype = :sub,
@@ -866,7 +874,7 @@ final class PensionPayoutProjectionService
                      WHERE account_id = :aid AND family_id = :fid"
                 )->execute($execParams);
             } else {
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     'UPDATE pension_account_plans
                      SET pension_category = :cat,
                          pension_subtype = :sub,
@@ -929,7 +937,7 @@ final class PensionPayoutProjectionService
                     $execParams[':guar_pmt'] = $guaranteedMonthlySek;
                     $execParams[':p_events'] = $payoutEventsJson;
                 }
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     "INSERT INTO pension_account_plans (
                         account_id, family_id, pension_category, pension_subtype,
                         expected_annual_return_pct, payout_start_month,
@@ -947,7 +955,7 @@ final class PensionPayoutProjectionService
                      )"
                 )->execute($execParams);
             } else {
-                $this->pdo->prepare(
+                $this->db()->prepare(
                     'INSERT INTO pension_account_plans (
                         account_id, family_id, pension_category, pension_subtype,
                         expected_annual_return_pct, payout_start_month,
@@ -974,7 +982,7 @@ final class PensionPayoutProjectionService
             }
         }
 
-        if (CorporateActionEngine::hasTable($this->pdo, 'audit_logs')) {
+        if (CorporateActionEngine::hasTable($this->db(), 'audit_logs')) {
             try {
                 Auth::auditLog($familyId, $ctx->userId, $ctx->actorRole(), 'PENSION_ACCOUNT_PLAN_UPDATED', 'account', (string) $accountId, [
                     'pension_category'           => $category,
@@ -1053,14 +1061,14 @@ final class PensionPayoutProjectionService
         ?array $ephemeralScenario = null
     ): array {
         // Strikt egen-användar-isolering: endast konton där owner_user_id === $userId
-        $overview = (new PensionOverviewService($this->pdo))->getCurrentAccountBalances($familyId, $userId, $userId, true);
+        $overview = (new PensionOverviewService($this->injectedPdo))->getCurrentAccountBalances($familyId, $userId, $userId, true);
         $accounts = is_array($overview['accounts'] ?? null) ? $overview['accounts'] : [];
         $currentYm = ($asOfYm !== null && preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $asOfYm) === 1)
             ? $asOfYm
             : date('Y-m');
         $currentIdx = $this->ymToIndex($currentYm);
 
-        $scenarioSvc = new PensionScenarioService($this->pdo);
+        $scenarioSvc = new PensionScenarioService($this->injectedPdo);
         $scenariosList = ($ephemeralScenario === null) ? $scenarioSvc->listScenarios($familyId, $userId) : [];
         $activeScenario = null;
         $scenarioOverrides = [];
@@ -2947,14 +2955,14 @@ final class PensionPayoutProjectionService
 
     private function hasProfileMacroColumns(): bool
     {
-        return CorporateActionEngine::hasTable($this->pdo, 'pension_user_profiles')
-            && CorporateActionEngine::hasColumn($this->pdo, 'pension_user_profiles', 'inflation_rate_pct');
+        return CorporateActionEngine::hasTable($this->db(), 'pension_user_profiles')
+            && CorporateActionEngine::hasColumn($this->db(), 'pension_user_profiles', 'inflation_rate_pct');
     }
 
     private function hasPlanCalcColumns(): bool
     {
-        return CorporateActionEngine::hasTable($this->pdo, 'pension_account_plans')
-            && CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'capital_fee_pct');
+        return CorporateActionEngine::hasTable($this->db(), 'pension_account_plans')
+            && CorporateActionEngine::hasColumn($this->db(), 'pension_account_plans', 'capital_fee_pct');
     }
 
     /**
@@ -2985,7 +2993,7 @@ final class PensionPayoutProjectionService
      */
     private function loadProfilesBatch(int $familyId, array $userIds): array
     {
-        if ($userIds === [] || !CorporateActionEngine::hasTable($this->pdo, 'pension_user_profiles')) {
+        if ($userIds === [] || !CorporateActionEngine::hasTable($this->db(), 'pension_user_profiles')) {
             return [];
         }
         $hasMacro = $this->hasProfileMacroColumns();
@@ -2993,7 +3001,7 @@ final class PensionPayoutProjectionService
             ? ', display_mode, inflation_rate_pct, slr_rate_pct, target_retirement_age, municipal_tax_rate_pct, state_tax_threshold_sek, pbb_sek'
             : '';
         $ph = implode(',', array_fill(0, count($userIds), '?'));
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT user_id, birth_month, monthly_gross_salary_sek, work_end_month, ibb_sek, estimated_tax_rate_pct{$macroSelect}, updated_at
              FROM pension_user_profiles
              WHERE family_id = ? AND user_id IN ({$ph})"
@@ -3073,7 +3081,7 @@ final class PensionPayoutProjectionService
             return false;
         }
         $ph = implode(',', array_fill(0, count($visibleIds), '?'));
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT 1 FROM accounts
              WHERE family_id = ? AND owner_user_id = ? AND account_category = 'PENSION' AND id IN ({$ph})
              LIMIT 1"

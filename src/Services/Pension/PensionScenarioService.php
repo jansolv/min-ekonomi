@@ -27,17 +27,25 @@ final class PensionScenarioService
 {
     public const VALID_SOURCE_TYPES = ['MANUAL', 'AI_OPTIMIZER'];
 
-    private PDO $pdo;
+    private ?PDO $injectedPdo;
 
     public function __construct(?PDO $pdo = null)
     {
-        $this->pdo = $pdo ?? Database::connection();
+        $this->injectedPdo = $pdo;
+    }
+
+    /**
+     * Hämtar alltid en levande PDO-anslutning (SQLite-test-PDO behålls; MySQL via Database::ensureAlive()).
+     */
+    private function db(): PDO
+    {
+        return Database::resolveLive($this->injectedPdo);
     }
 
     public function hasTables(): bool
     {
-        return CorporateActionEngine::hasTable($this->pdo, 'pension_scenarios')
-            && CorporateActionEngine::hasTable($this->pdo, 'pension_scenario_account_overrides');
+        return CorporateActionEngine::hasTable($this->db(), 'pension_scenarios')
+            && CorporateActionEngine::hasTable($this->db(), 'pension_scenario_account_overrides');
     }
 
     /**
@@ -51,7 +59,7 @@ final class PensionScenarioService
             return [];
         }
 
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'SELECT s.id, s.family_id, s.user_id, s.name, s.description, s.source_type,
                     s.work_end_month_override, s.ai_rationale_json, s.created_at, s.updated_at,
                     (SELECT COUNT(*) FROM pension_scenario_account_overrides o WHERE o.scenario_id = s.id) AS override_count
@@ -83,7 +91,7 @@ final class PensionScenarioService
             throw new RuntimeException('Scenariotabellerna saknas. Kör migreringen 2027_01_02_pension_scenarios_and_optimizer.sql.', 500);
         }
 
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'SELECT id, family_id, user_id, name, description, source_type,
                     work_end_month_override, ai_rationale_json, created_at, updated_at
              FROM pension_scenarios
@@ -99,7 +107,7 @@ final class PensionScenarioService
             throw new RuntimeException('Åtkomst nekad. Du kan endast hantera dina egna alternativa uttagsplaner.', 403);
         }
 
-        $cntStmt = $this->pdo->prepare('SELECT COUNT(*) FROM pension_scenario_account_overrides WHERE scenario_id = :sid');
+        $cntStmt = $this->db()->prepare('SELECT COUNT(*) FROM pension_scenario_account_overrides WHERE scenario_id = :sid');
         $cntStmt->execute([':sid' => $scenarioId]);
         $row['override_count'] = (int) $cntStmt->fetchColumn();
 
@@ -117,7 +125,7 @@ final class PensionScenarioService
             return [];
         }
 
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             'SELECT account_id, payout_start_month, payout_duration_type, payout_duration_years,
                     custom_divisor, payout_events_json, payout_schedule_json, rationale
              FROM pension_scenario_account_overrides
@@ -219,12 +227,13 @@ final class PensionScenarioService
             $overridesToWrite = $this->loadOwnBasePlansMap($familyId, $ctx->userId);
         }
 
-        $inTx = $this->pdo->inTransaction();
+        $pdo = $this->db();
+        $inTx = $pdo->inTransaction();
         if (!$inTx) {
-            $this->pdo->beginTransaction();
+            $pdo->beginTransaction();
         }
         try {
-            $ins = $this->pdo->prepare(
+            $ins = $pdo->prepare(
                 'INSERT INTO pension_scenarios (
                     family_id, user_id, name, description, source_type,
                     work_end_month_override, ai_rationale_json
@@ -242,18 +251,18 @@ final class PensionScenarioService
                 ':wend'  => $workEndOverride,
                 ':airat' => $aiRationaleJson,
             ]);
-            $newScenarioId = (int) $this->pdo->lastInsertId();
+            $newScenarioId = (int) $pdo->lastInsertId();
 
             foreach ($overridesToWrite as $aid => $ovr) {
-                $this->upsertAccountOverride($newScenarioId, (int) $aid, $ovr);
+                $this->upsertAccountOverride($newScenarioId, (int) $aid, $ovr, $pdo);
             }
 
             if (!$inTx) {
-                $this->pdo->commit();
+                $pdo->commit();
             }
         } catch (\Throwable $e) {
-            if (!$inTx && $this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
+            if (!$inTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
             }
             throw $e;
         }
@@ -292,7 +301,7 @@ final class PensionScenarioService
             ? $this->parseOptionalYearMonth($input['work_end_month_override'], 'Sista arbetsmånad (scenario)')
             : $existing['work_end_month_override'];
 
-        $this->pdo->prepare(
+        $this->db()->prepare(
             'UPDATE pension_scenarios
              SET name = :name,
                  description = :descr,
@@ -324,9 +333,9 @@ final class PensionScenarioService
         $familyId = $ctx->requireFamilyId();
         $this->getScenarioForUser($familyId, $ctx->userId, $scenarioId);
 
-        $this->pdo->prepare('DELETE FROM pension_scenario_account_overrides WHERE scenario_id = :sid')
+        $this->db()->prepare('DELETE FROM pension_scenario_account_overrides WHERE scenario_id = :sid')
             ->execute([':sid' => $scenarioId]);
-        $this->pdo->prepare('DELETE FROM pension_scenarios WHERE id = :sid AND family_id = :fid AND user_id = :uid')
+        $this->db()->prepare('DELETE FROM pension_scenarios WHERE id = :sid AND family_id = :fid AND user_id = :uid')
             ->execute([':sid' => $scenarioId, ':fid' => $familyId, ':uid' => $ctx->userId]);
 
         $this->safeAuditLog($familyId, $ctx->userId, $ctx->actorRole(), 'PENSION_SCENARIO_DELETED', (string) $scenarioId, []);
@@ -348,20 +357,21 @@ final class PensionScenarioService
         $ownIds = $this->loadOwnPensionAccountIds($familyId, $ctx->userId);
         $ownSet = array_flip($ownIds);
 
-        $hasEventsCol = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'payout_events_json');
-        $hasScheduleCol = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'payout_schedule_json');
+        $pdo = $this->db();
+        $hasEventsCol = CorporateActionEngine::hasColumn($pdo, 'pension_account_plans', 'payout_events_json');
+        $hasScheduleCol = CorporateActionEngine::hasColumn($pdo, 'pension_account_plans', 'payout_schedule_json');
 
         $updatedCount = 0;
-        $inTx = $this->pdo->inTransaction();
+        $inTx = $pdo->inTransaction();
         if (!$inTx) {
-            $this->pdo->beginTransaction();
+            $pdo->beginTransaction();
         }
         try {
             foreach ($overrides as $aid => $ovr) {
                 if (!isset($ownSet[$aid])) {
                     continue;
                 }
-                $chk = $this->pdo->prepare('SELECT account_id FROM pension_account_plans WHERE account_id = :aid AND family_id = :fid LIMIT 1');
+                $chk = $pdo->prepare('SELECT account_id FROM pension_account_plans WHERE account_id = :aid AND family_id = :fid LIMIT 1');
                 $chk->execute([':aid' => $aid, ':fid' => $familyId]);
                 $exists = $chk->fetchColumn() !== false;
 
@@ -386,7 +396,7 @@ final class PensionScenarioService
                         $extraSql .= ', payout_events_json = :p_events';
                         $params[':p_events'] = $ovr['payout_events_json'];
                     }
-                    $this->pdo->prepare(
+                    $pdo->prepare(
                         "UPDATE pension_account_plans
                          SET payout_start_month = :start_m,
                              payout_duration_type = :dur_type,
@@ -415,7 +425,7 @@ final class PensionScenarioService
                         $valSql .= ', :p_events';
                         $params[':p_events'] = $ovr['payout_events_json'];
                     }
-                    $this->pdo->prepare(
+                    $pdo->prepare(
                         "INSERT INTO pension_account_plans (
                             account_id, family_id, pension_category, pension_subtype,
                             expected_annual_return_pct, payout_start_month,
@@ -430,12 +440,12 @@ final class PensionScenarioService
                 $updatedCount++;
             }
 
-            if ($scenario['work_end_month_override'] !== null && CorporateActionEngine::hasTable($this->pdo, 'pension_user_profiles')) {
-                $pChk = $this->pdo->prepare('SELECT id FROM pension_user_profiles WHERE family_id = :fid AND user_id = :uid LIMIT 1');
+            if ($scenario['work_end_month_override'] !== null && CorporateActionEngine::hasTable($pdo, 'pension_user_profiles')) {
+                $pChk = $pdo->prepare('SELECT id FROM pension_user_profiles WHERE family_id = :fid AND user_id = :uid LIMIT 1');
                 $pChk->execute([':fid' => $familyId, ':uid' => $ctx->userId]);
                 $profId = $pChk->fetchColumn();
                 if ($profId !== false) {
-                    $this->pdo->prepare(
+                    $pdo->prepare(
                         'UPDATE pension_user_profiles SET work_end_month = :wend WHERE id = :pid AND family_id = :fid AND user_id = :uid'
                     )->execute([
                         ':wend' => $scenario['work_end_month_override'],
@@ -447,11 +457,11 @@ final class PensionScenarioService
             }
 
             if (!$inTx) {
-                $this->pdo->commit();
+                $pdo->commit();
             }
         } catch (\Throwable $e) {
-            if (!$inTx && $this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
+            if (!$inTx && $pdo->inTransaction()) {
+                $pdo->rollBack();
             }
             throw $e;
         }
@@ -471,8 +481,9 @@ final class PensionScenarioService
      *
      * @param array<string, mixed> $override
      */
-    public function upsertAccountOverride(int $scenarioId, int $accountId, array $override): void
+    public function upsertAccountOverride(int $scenarioId, int $accountId, array $override, ?PDO $conn = null): void
     {
+        $pdo = $conn ?? $this->db();
         $startMonth = $this->parseOptionalYearMonth($override['payout_start_month'] ?? null, 'Uttagsstart');
         $durType = null;
         if (isset($override['payout_duration_type']) && trim((string) $override['payout_duration_type']) !== '') {
@@ -512,14 +523,14 @@ final class PensionScenarioService
             $rationale = mb_substr(trim((string) $override['rationale']), 0, 500, 'UTF-8');
         }
 
-        $chk = $this->pdo->prepare(
+        $chk = $pdo->prepare(
             'SELECT id FROM pension_scenario_account_overrides WHERE scenario_id = :sid AND account_id = :aid LIMIT 1'
         );
         $chk->execute([':sid' => $scenarioId, ':aid' => $accountId]);
         $existingId = $chk->fetchColumn();
 
         if ($existingId !== false) {
-            $this->pdo->prepare(
+            $pdo->prepare(
                 'UPDATE pension_scenario_account_overrides
                  SET payout_start_month = :start_m,
                      payout_duration_type = :dur_type,
@@ -542,7 +553,7 @@ final class PensionScenarioService
                 ':aid'      => $accountId,
             ]);
         } else {
-            $this->pdo->prepare(
+            $pdo->prepare(
                 'INSERT INTO pension_scenario_account_overrides (
                     scenario_id, account_id, payout_start_month, payout_duration_type,
                     payout_duration_years, custom_divisor, payout_events_json,
@@ -571,7 +582,7 @@ final class PensionScenarioService
      */
     private function loadOwnPensionAccountIds(int $familyId, int $userId): array
     {
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT id FROM accounts
              WHERE family_id = :fid AND account_category = 'PENSION' AND owner_user_id = :uid AND is_active = 1"
         );
@@ -585,14 +596,14 @@ final class PensionScenarioService
     private function loadOwnBasePlansMap(int $familyId, int $userId): array
     {
         $ownIds = $this->loadOwnPensionAccountIds($familyId, $userId);
-        if ($ownIds === [] || !CorporateActionEngine::hasTable($this->pdo, 'pension_account_plans')) {
+        if ($ownIds === [] || !CorporateActionEngine::hasTable($this->db(), 'pension_account_plans')) {
             return [];
         }
-        $hasScheduleCol = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'payout_schedule_json');
-        $hasEventsCol = CorporateActionEngine::hasColumn($this->pdo, 'pension_account_plans', 'payout_events_json');
+        $hasScheduleCol = CorporateActionEngine::hasColumn($this->db(), 'pension_account_plans', 'payout_schedule_json');
+        $hasEventsCol = CorporateActionEngine::hasColumn($this->db(), 'pension_account_plans', 'payout_events_json');
         $extra = ($hasScheduleCol ? ', payout_schedule_json' : '') . ($hasEventsCol ? ', payout_events_json' : '');
         $ph = implode(',', array_fill(0, count($ownIds), '?'));
-        $stmt = $this->pdo->prepare(
+        $stmt = $this->db()->prepare(
             "SELECT account_id, payout_start_month, payout_duration_type, payout_duration_years, divisor_override{$extra}
              FROM pension_account_plans
              WHERE family_id = ? AND account_id IN ({$ph})"
@@ -670,7 +681,7 @@ final class PensionScenarioService
      */
     private function safeAuditLog(int $familyId, int $userId, string $role, string $action, string $entityId, array $meta): void
     {
-        if (!CorporateActionEngine::hasTable($this->pdo, 'audit_logs')) {
+        if (!CorporateActionEngine::hasTable($this->db(), 'audit_logs')) {
             return;
         }
         try {

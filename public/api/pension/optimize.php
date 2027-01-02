@@ -11,6 +11,9 @@ use MinEkonomi\Services\Pension\PensionOptimizerService;
 Response::requireMethod('POST');
 
 $ctx = TenantGuard::requireFamilyContext(true);
+// Släpp PHP-sessionslåset omedelbart så långa MindStudio-anrop aldrig låser användarens session
+TenantGuard::releaseSessionLock();
+
 $body = Response::readJsonBody();
 $action = strtolower(trim((string) ($body['action'] ?? 'generate')));
 
@@ -25,9 +28,6 @@ try {
     if ($action !== 'generate') {
         Response::error('Ogiltig åtgärd. Använd generate eller save_proposal.', 422, 'INVALID_ACTION');
     }
-
-    // Släpp PHP-sessionslåset före det potentiellt långa MindStudio-anropet
-    TenantGuard::releaseSessionLock();
 
     $result = $service->generateProposal($ctx, $body);
     Response::ok($result);

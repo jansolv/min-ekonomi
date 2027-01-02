@@ -509,6 +509,149 @@ $scenSvc->deleteScenario($ctxAnna, $scenId);
 $leftCnt = (int) $pdo->query("SELECT COUNT(*) FROM pension_scenarios WHERE id = {$scenId}")->fetchColumn();
 ok($leftCnt === 0, 'deleteScenario raderade scenariot korrekt');
 
+echo "\n=== 4. Regressionstest: MySQL 2006 / Database::reset() under MindStudio-anrop (v2.24.1) ===\n";
+
+final class GoneAwaySimulatingPdo extends PDO
+{
+    public bool $goneAway = false;
+    public int $queriesAfterReset = 0;
+    public int $totalQueries = 0;
+
+    public function markGoneAway(): void
+    {
+        $this->goneAway = true;
+    }
+
+    private function guardOrCount(): void
+    {
+        $this->totalQueries++;
+        if ($this->goneAway) {
+            $this->queriesAfterReset++;
+            $ex = new \PDOException('SQLSTATE[HY000]: General error: 2006 MySQL server has gone away', 2006);
+            $ex->errorInfo = ['HY000', 2006, 'MySQL server has gone away'];
+            throw $ex;
+        }
+    }
+
+    public function prepare(string $query, array $options = []): \PDOStatement|false
+    {
+        $this->guardOrCount();
+        return parent::prepare($query, $options);
+    }
+
+    public function query(string $query, ?int $fetchMode = null, mixed ...$fetchModeArgs): \PDOStatement|false
+    {
+        $this->guardOrCount();
+        if ($fetchMode === null) {
+            return parent::query($query);
+        }
+        return parent::query($query, $fetchMode, ...$fetchModeArgs);
+    }
+
+    public function exec(string $statement): int|false
+    {
+        $this->guardOrCount();
+        return parent::exec($statement);
+    }
+}
+
+$tmpSqliteFile = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'min_ekonomi_opt_reconnect_' . uniqid('', true) . '.sqlite';
+try {
+    $pdo1 = new GoneAwaySimulatingPdo('sqlite:' . $tmpSqliteFile, null, null, [
+        PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+    ]);
+    // Kopiera schema och syntetiska testrader till filbaserad SQLite
+    $pdo1->exec("
+        CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+        CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, display_name TEXT NOT NULL);
+        CREATE TABLE family_memberships (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'FAMILY_ADMIN', is_active INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_category TEXT NOT NULL, owner_user_id INTEGER NULL, institution TEXT NOT NULL, display_name TEXT NOT NULL, account_number_masked TEXT NULL, opening_balance_sek TEXT NOT NULL DEFAULT '0.00', opening_balance_date TEXT NULL, include_in_net_worth INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE account_access_grants (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, owner_user_id INTEGER NOT NULL, granted_to_user_id INTEGER NOT NULL, permission TEXT NOT NULL DEFAULT 'READ_ONLY', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE account_balance_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, balance_sek TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'MANUAL', import_batch_id INTEGER NULL, note TEXT NULL);
+        CREATE TABLE pension_account_plans (account_id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL, pension_category TEXT NOT NULL DEFAULT 'OCCUPATIONAL', pension_subtype TEXT NOT NULL DEFAULT 'FUND', expected_annual_return_pct TEXT NOT NULL DEFAULT '2.10', payout_start_month TEXT NULL, payout_duration_type TEXT NOT NULL DEFAULT 'LIFETIME', payout_duration_years INTEGER NULL, divisor_override TEXT NULL, fixed_monthly_payout_sek TEXT NULL, is_tax_free_payout INTEGER NOT NULL DEFAULT 0, contribution_mode TEXT NOT NULL DEFAULT 'NONE', contribution_monthly_sek TEXT NULL, contribution_salary_pct TEXT NULL, contribution_end_month TEXT NULL, target_monthly_pension_sek TEXT NULL, payout_schedule_json TEXT NULL, capital_fee_pct TEXT NOT NULL DEFAULT '0.000', fixed_annual_fee_sek TEXT NOT NULL DEFAULT '0.00', has_repayment_protection INTEGER NOT NULL DEFAULT 1, forecast_rate_pct TEXT NULL, guaranteed_monthly_sek TEXT NULL, payout_events_json TEXT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE pension_user_profiles (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, birth_month TEXT NULL, monthly_gross_salary_sek TEXT NULL, work_end_month TEXT NULL, ibb_sek TEXT NOT NULL DEFAULT '86600.00', estimated_tax_rate_pct TEXT NULL, display_mode TEXT NOT NULL DEFAULT 'REAL', inflation_rate_pct TEXT NOT NULL DEFAULT '2.00', slr_rate_pct TEXT NOT NULL DEFAULT '2.50', target_retirement_age INTEGER NULL, municipal_tax_rate_pct TEXT NOT NULL DEFAULT '32.40', state_tax_threshold_sek TEXT NOT NULL DEFAULT '643100.00', pbb_sek TEXT NOT NULL DEFAULT '59600.00', updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE (family_id, user_id));
+        CREATE TABLE pension_scenarios (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, name TEXT NOT NULL, description TEXT NULL, source_type TEXT NOT NULL DEFAULT 'MANUAL', work_end_month_override TEXT NULL, ai_rationale_json TEXT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE pension_scenario_account_overrides (id INTEGER PRIMARY KEY AUTOINCREMENT, scenario_id INTEGER NOT NULL, account_id INTEGER NOT NULL, payout_start_month TEXT NULL, payout_duration_type TEXT NULL, payout_duration_years INTEGER NULL, custom_divisor TEXT NULL, payout_events_json TEXT NULL, payout_schedule_json TEXT NULL, rationale TEXT NULL, UNIQUE (scenario_id, account_id));
+        CREATE TABLE ai_usage_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, workflow_type TEXT NOT NULL, model_name TEXT NULL, model_mode TEXT NULL, tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, cost_usd TEXT NOT NULL DEFAULT '0.000000', cost_sek TEXT NOT NULL DEFAULT '0.00', fx_usd_sek TEXT NOT NULL DEFAULT '10.5000', latency_ms INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'SUCCESS', error_code TEXT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE position_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, asset_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, quantity TEXT NOT NULL DEFAULT '0', market_value_sek TEXT NOT NULL DEFAULT '0.00');
+        CREATE TABLE family_assets (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, global_asset_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE');
+        CREATE TABLE global_assets (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, asset_type TEXT NOT NULL DEFAULT 'FUND', currency TEXT NOT NULL DEFAULT 'SEK', isin TEXT NULL);
+        CREATE TABLE transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, type TEXT NOT NULL, amount_sek TEXT NOT NULL DEFAULT '0.00');
+
+        INSERT INTO families (id, name) VALUES (1, 'Testfamiljen');
+        INSERT INTO users (id, email, display_name) VALUES (1, 'anna@example.test', 'Anna');
+        INSERT INTO family_memberships (family_id, user_id, role, is_active) VALUES (1, 1, 'FAMILY_ADMIN', 1);
+        INSERT INTO accounts (id, family_id, account_category, owner_user_id, institution, display_name, opening_balance_sek, opening_balance_date, include_in_net_worth, is_active)
+        VALUES (21, 1, 'PENSION', 1, 'SEB', 'Tjänstepension Fond', '1200000.00', '2026-12-01', 1, 1);
+        INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source)
+        VALUES (1, 21, '2026-12-01', '1200000.00', 'MANUAL');
+        INSERT INTO pension_user_profiles (family_id, user_id, birth_month, monthly_gross_salary_sek, work_end_month, ibb_sek, display_mode)
+        VALUES (1, 1, '1965-03', '50000.00', '2030-03', '86600.00', 'REAL');
+        INSERT INTO pension_account_plans (account_id, family_id, pension_category, pension_subtype, expected_annual_return_pct, payout_start_month, payout_duration_type, payout_duration_years)
+        VALUES (21, 1, 'OCCUPATIONAL', 'FUND', '4.50', '2030-04', 'FIXED_YEARS', 5);
+    ");
+
+    Database::setConnection($pdo1);
+    $pdo2 = null;
+
+    // Produktionsliknande koppling med $pdo = null i samtliga tjänster
+    $reconnectTransport = static function (string $path, array $payload) use ($pdo1, &$pdo2, $tmpSqliteFile): array {
+        // Simulera att gamla PDO-anslutningen dog under ett 66,6 s MindStudio-anrop
+        $pdo1->markGoneAway();
+        Database::reset();
+        $pdo2 = new GoneAwaySimulatingPdo('sqlite:' . $tmpSqliteFile, null, null, [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]);
+        Database::setConnection($pdo2);
+
+        return [
+            'success' => true,
+            'result'  => [
+                'name'              => 'Återansluten AI-plan',
+                'strategy_summary'  => 'Verifierar att både AI-logg och PHP-simulering använder ny PDO.',
+                'account_overrides' => [
+                    [
+                        'account_id'            => 21,
+                        'payout_start_month'    => '2030-04',
+                        'payout_duration_type'  => 'FIXED_YEARS',
+                        'payout_duration_years' => 10,
+                        'rationale'             => 'Förlängt uttag efter reconnect.',
+                    ],
+                ],
+            ],
+            'billingCost' => 0.0015,
+        ];
+    };
+
+    $liveOptSvc = new PensionOptimizerService(null, new MindStudioClient(null, $reconnectTransport));
+    $genLive = $liveOptSvc->generateProposal($ctxAnna, [
+        'goal_description' => 'Undvik statlig skatt efter långt AI-anrop',
+        'from_year'        => 2030,
+        'to_year'          => 2042,
+        'as_of_ym'         => '2026-12',
+    ]);
+
+    ok($pdo1->queriesAfterReset === 0, 'Gamla PDO-instansen ($pdo1) fick 0 anrop efter Database::reset()');
+    ok($pdo2 instanceof GoneAwaySimulatingPdo && $pdo2->totalQueries > 0, 'Nya PDO-instansen ($pdo2) användes efter Database::reset()');
+    $logCnt2 = (int) $pdo2->query("SELECT COUNT(*) FROM ai_usage_logs WHERE workflow_type = 'PENSION_OPTIMIZE'")->fetchColumn();
+    ok($logCnt2 === 1, 'AiUsageLogger::log() skrev PENSION_OPTIMIZE via ny PDO ($pdo2) utan felkod 2006');
+    ok(isset($genLive['comparison']['proposed_kpis']['avg_monthly_net_sek']), 'PensionPayoutProjectionService simulerade klart via ny PDO ($pdo2)');
+
+    // Även efterföljande saveProposal() på samma tjänstinstans ska använda $pdo2
+    $savedLive = $liveOptSvc->saveProposal($ctxAnna, [
+        'name'      => 'Sparad efter reconnect',
+        'overrides' => $genLive['proposal']['overrides'],
+    ]);
+    ok((int) ($savedLive['id'] ?? 0) > 0 && $pdo1->queriesAfterReset === 0, 'saveProposal() på samma PensionOptimizerService-instans använde ny PDO ($pdo2)');
+} finally {
+    Database::setConnection($pdo);
+    if (is_file($tmpSqliteFile)) {
+        @unlink($tmpSqliteFile);
+    }
+}
+
 echo "\n========================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "========================================\n";

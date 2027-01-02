@@ -250,7 +250,8 @@ final class MindStudioClient
         string $usageWorkflowType,
         array $variables,
         bool $longRunning = true,
-        bool $scrubPii = true
+        bool $scrubPii = true,
+        int $minTimeoutSeconds = 0
     ): array {
         $appId = self::resolveAppId($purpose);
         $varsToSend = $scrubPii ? PiiScrubber::scrubArray($variables) : $variables;
@@ -261,7 +262,7 @@ final class MindStudioClient
             'variables'          => $varsToSend,
         ];
 
-        $timeout = self::resolveTimeoutSeconds($longRunning);
+        $timeout = max(self::resolveTimeoutSeconds($longRunning), $minTimeoutSeconds);
         $startedAt = microtime(true);
         try {
             $response = $this->postJson('/apps/run', $payload, $timeout, $longRunning, $scrubPii);
@@ -362,7 +363,8 @@ final class MindStudioClient
             'PENSION_OPTIMIZE',
             $variables,
             true,
-            true
+            true,
+            180
         );
     }
 
