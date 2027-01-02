@@ -148,6 +148,7 @@ final class AiUsageLogger
             'DAILY_NEWS_SWEEP',
             'WEEKLY_NEWSLETTER',
             'SINGLE_ASSET_ANALYSIS',
+            'PENSION_OPTIMIZE',
         ];
         $wf = strtoupper(trim($workflowType));
         if (!in_array($wf, $allowedTypes, true)) {

@@ -100,6 +100,7 @@ final class MindStudioClient
             'daily_news_sweep'          => 'news_workflow',
             'weekly_newsletter'         => 'newsletter_workflow',
             'single_asset_analysis'     => 'single_asset_workflow',
+            'optimize_pension_plan'     => 'optimize_pension_workflow',
         ];
         if (isset($legacyAliases[$key])) {
             $legacy = trim((string) Config::get('mindstudio.' . $legacyAliases[$key], ''));
@@ -323,6 +324,46 @@ final class MindStudioClient
             );
             throw $e;
         }
+    }
+
+    /**
+     * AI-pensionsoptimerare (v2.24.0): tar PII-tvättad pensionskontext och optimeringsregler,
+     * returnerar strukturerat planförslag som sedan verifieras deterministiskt i PHP (bcmath).
+     *
+     * @param array<string, mixed> $variables
+     * @return array{
+     *   result: mixed,
+     *   model_name: string,
+     *   tokens_in: int,
+     *   tokens_out: int,
+     *   cost_usd: string,
+     *   usage: array<string, mixed>
+     * }
+     */
+    public function optimizePensionPlan(int $familyId, int $userId, array $variables): array
+    {
+        $workflow = self::resolveWorkflowName('optimize_pension_plan', 'optimize_pension_plan');
+        if ($this->transport === null) {
+            $apiKey = Config::isLoaded() ? trim((string) Config::get('mindstudio.api_key', '')) : '';
+            $appId = self::resolveAppId('default');
+            if ($apiKey === '' || str_contains($apiKey, 'BYT_UT_MOT') || $appId === '') {
+                throw new RuntimeException(
+                    'MindStudio-workflowet optimize_pension_plan är ännu inte konfigurerat i config/.env.php.',
+                    503
+                );
+            }
+        }
+
+        return $this->runWorkflow(
+            $familyId,
+            $userId,
+            'default',
+            $workflow,
+            'PENSION_OPTIMIZE',
+            $variables,
+            true,
+            true
+        );
     }
 
     public static function lastRunLogPath(): string

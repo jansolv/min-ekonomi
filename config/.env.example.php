@@ -103,6 +103,7 @@ return [
             'daily_news_sweep'      => 'daily_news_sweep.flow',
             'weekly_newsletter'     => 'WeeklyNewsletter.flow',
             'single_asset_analysis' => 'single_asset_analysis.flow',
+            'optimize_pension_plan' => 'optimize_pension_plan',       // AI-pensionsoptimerare (v2.24.0)
         ],
         'extract_max_file_bytes'    => 10 * 1024 * 1024, // Max filstorlek (10 MB) för Spår 2 (PDF/skärmdump)
         'import_auto_confidence'    => 90,    // Lägsta AI-konfidens (%) för importprofil utan extra paus

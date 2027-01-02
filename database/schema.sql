@@ -147,7 +147,7 @@ CREATE TABLE IF NOT EXISTS `audit_logs` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- -----------------------------------------------------------------------------
--- DOMÄN 2: Konton, Skulder, Fullmakter & Pensionsplaner (8 tabeller; inkl. account_import_aliases, account_access_grants, pension_account_plans & pension_user_profiles)
+-- DOMÄN 2: Konton, Skulder, Fullmakter & Pensionsplaner (10 tabeller; inkl. account_import_aliases, account_access_grants, pension_account_plans, pension_user_profiles, pension_scenarios & pension_scenario_account_overrides)
 -- (import_profiles och import_batches skapas före account_balance_snapshots för FK-stöd)
 -- -----------------------------------------------------------------------------
 
@@ -249,6 +249,41 @@ CREATE TABLE IF NOT EXISTS `pension_user_profiles` (
     KEY `idx_pension_user_profiles_user` (`user_id`),
     CONSTRAINT `fk_pension_user_profiles_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
     CONSTRAINT `fk_pension_user_profiles_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `pension_scenarios` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `family_id` INT UNSIGNED NOT NULL,
+    `user_id` INT UNSIGNED NOT NULL,
+    `name` VARCHAR(120) NOT NULL,
+    `description` TEXT NULL,
+    `source_type` VARCHAR(16) NOT NULL DEFAULT 'MANUAL' COMMENT 'MANUAL eller AI_OPTIMIZER',
+    `work_end_month_override` CHAR(7) NULL COMMENT 'Valfri scenariosspecifik sista arbetsmånad YYYY-MM',
+    `ai_rationale_json` TEXT NULL COMMENT 'JSON med applied_rules, warnings och strategisammanfattning från AI-optimeraren',
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (`id`),
+    KEY `idx_pension_scenarios_family_user` (`family_id`, `user_id`),
+    CONSTRAINT `fk_pension_scenarios_family` FOREIGN KEY (`family_id`) REFERENCES `families` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_pension_scenarios_user` FOREIGN KEY (`user_id`) REFERENCES `users` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `pension_scenario_account_overrides` (
+    `id` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+    `scenario_id` INT UNSIGNED NOT NULL,
+    `account_id` INT UNSIGNED NOT NULL,
+    `payout_start_month` CHAR(7) NULL,
+    `payout_duration_type` VARCHAR(16) NULL COMMENT 'LIFETIME eller FIXED_YEARS',
+    `payout_duration_years` TINYINT UNSIGNED NULL,
+    `custom_divisor` DECIMAL(6,2) NULL,
+    `payout_events_json` TEXT NULL COMMENT '2025 års paus- och förlängningshändelser för detta scenario',
+    `payout_schedule_json` TEXT NULL COMMENT '0/25/50/75/100 %-schema för PUBLIC i detta scenario',
+    `rationale` VARCHAR(500) NULL COMMENT 'Kort motivering (t.ex. från AI-optimeraren)',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uq_pension_scenario_acct` (`scenario_id`, `account_id`),
+    KEY `idx_pension_scenario_overrides_acct` (`account_id`),
+    CONSTRAINT `fk_pension_scen_ovr_scenario` FOREIGN KEY (`scenario_id`) REFERENCES `pension_scenarios` (`id`) ON DELETE CASCADE,
+    CONSTRAINT `fk_pension_scen_ovr_account` FOREIGN KEY (`account_id`) REFERENCES `accounts` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `account_import_aliases` (
@@ -1043,7 +1078,7 @@ CREATE TABLE IF NOT EXISTS `ai_usage_logs` (
     `id` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
     `family_id` INT UNSIGNED NOT NULL,
     `user_id` INT UNSIGNED NULL,
-    `workflow_type` ENUM('CATEGORIZE_BATCH', 'ANALYZE_IMPORT_FORMAT', 'IMPORT_TYPE_CLASSIFY', 'EXTRACT_DOCUMENT_ROWS', 'ANALYZE_DOCUMENT_TEMPLATE', 'FINANCE_CHAT', 'VISION_OCR', 'CHAT_SIMPLE', 'CHAT_DEEP', 'REPORT_ANALYSIS', 'NEWS_SWEEP', 'QUARTERLY_REPORT', 'REPORT_REWRITE', 'ENTITY_DISCOVERY', 'DAILY_NEWS_SWEEP', 'WEEKLY_NEWSLETTER', 'SINGLE_ASSET_ANALYSIS') NOT NULL,
+    `workflow_type` ENUM('CATEGORIZE_BATCH', 'ANALYZE_IMPORT_FORMAT', 'IMPORT_TYPE_CLASSIFY', 'EXTRACT_DOCUMENT_ROWS', 'ANALYZE_DOCUMENT_TEMPLATE', 'FINANCE_CHAT', 'VISION_OCR', 'CHAT_SIMPLE', 'CHAT_DEEP', 'REPORT_ANALYSIS', 'NEWS_SWEEP', 'QUARTERLY_REPORT', 'REPORT_REWRITE', 'ENTITY_DISCOVERY', 'DAILY_NEWS_SWEEP', 'WEEKLY_NEWSLETTER', 'SINGLE_ASSET_ANALYSIS', 'PENSION_OPTIMIZE') NOT NULL,
     `model_name` VARCHAR(80) NULL,
     `model_mode` VARCHAR(20) NULL,
     `tokens_in` INT UNSIGNED NOT NULL DEFAULT 0,

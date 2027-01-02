@@ -86,9 +86,17 @@ final class PensionOverviewService
     public function getCurrentAccountBalances(
         int $familyId,
         int $userId,
-        ?int $ownerUserId = null
+        ?int $ownerUserId = null,
+        bool $ownOnly = false
     ): array {
         $allVisiblePension = $this->loadVisiblePensionAccountsFast($familyId, $userId);
+        if ($ownOnly) {
+            $allVisiblePension = array_values(array_filter(
+                $allVisiblePension,
+                static fn (array $a): bool => !empty($a['is_owner']) && (int) ($a['owner_user_id'] ?? 0) === $userId
+            ));
+            $ownerUserId = $userId;
+        }
         $meta = $this->buildOwnerListAndFilter($allVisiblePension, $userId, $ownerUserId, null);
         $owners = $meta['owners'];
         $filteredAccounts = $meta['filtered'];

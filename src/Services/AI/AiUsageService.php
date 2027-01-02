@@ -36,6 +36,7 @@ final class AiUsageService
         'DAILY_NEWS_SWEEP'      => 'Dagligt nyhetssvep',
         'WEEKLY_NEWSLETTER'     => 'Veckobrev',
         'SINGLE_ASSET_ANALYSIS' => 'Bolagsanalys (On-demand)',
+        'PENSION_OPTIMIZE'      => 'Pensionsoptimerare (AI)',
     ];
 
     public const WORKFLOW_COLORS = [
@@ -50,6 +51,7 @@ final class AiUsageService
         'DAILY_NEWS_SWEEP'      => '#059669', // emerald-600
         'WEEKLY_NEWSLETTER'     => '#E11D48', // rose-600
         'SINGLE_ASSET_ANALYSIS' => '#0891B2', // cyan-600
+        'PENSION_OPTIMIZE'      => '#14B8A6', // teal-500
         'VISION_OCR'            => '#94A3B8',
         'CHAT_SIMPLE'           => '#818CF8',
         'CHAT_DEEP'             => '#4338CA',

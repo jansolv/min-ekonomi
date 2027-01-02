@@ -520,7 +520,7 @@ $assert(DecimalMath::compare($byYm['2033-07']['occupational_sek'], '5500.00', 2)
 $vis = new AccountVisibilityService($pdo);
 $vis->grantAccess(1, 1, $alectaAccId, 2, 'FAMILY_ADMIN');
 $viewerProj = $projSvc->getProjection(1, 2, 2028, 2030, null, '2026-12');
-$assert(count($viewerProj['accounts_plan']) === 1, 'Fullmaktsinnehavare ser endast delat pensionskonto i prognos');
+$assert(count($viewerProj['accounts_plan']) === 0, 'Strikt egen-användar-isolering: fullmaktsinnehavare ser 0 egna pensionskonton i Uttagsprognos');
 $assertThrowsCode(static function () use ($projSvc, $ctxViewer, $alectaAccId): void {
     $projSvc->saveAccountPlan($ctxViewer, $alectaAccId, [
         'pension_category' => 'OCCUPATIONAL', 'pension_subtype' => 'DEFINED_BENEFIT',

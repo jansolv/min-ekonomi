@@ -1519,12 +1519,41 @@ window.MinEkonomiCharts = (() => {
         ]
       : [];
 
-    // Återskapa instans om antalet serier eller visningsläge ändrats (ingen dubbelritning)
+    // Lägg till streckad jämförelselinje (Netto/mån) när compare_scenario_id är aktiv
+    const comp = projection?.comparison || null;
+    let compNetData = null;
+    if (comp) {
+      if (isYearly && Array.isArray(comp.yearly_net_series)) {
+        const cmpMap = new Map(comp.yearly_net_series.map((r) => [String(r.year), Math.round(Number(r.avg_monthly_net_sek || 0))]));
+        compNetData = categories.map((cat) => (cmpMap.has(cat) ? cmpMap.get(cat) : null));
+      } else if (!isYearly && Array.isArray(comp.monthly_net_series)) {
+        const cmpMap = new Map(comp.monthly_net_series.map((r) => [String(r.ym), Math.round(Number(r.net_sek || 0))]));
+        compNetData = categories.map((cat) => (cmpMap.has(cat) ? cmpMap.get(cat) : null));
+      }
+    }
+    const hasComparisonLine = Array.isArray(compNetData) && compNetData.some((v) => v !== null);
+    let strokeWidths = series.map(() => 0);
+    let strokeDashArrays = series.map(() => 0);
+    if (hasComparisonLine) {
+      series = series.map((s) => ({ ...s, type: 'bar' }));
+      series.push({
+        name: `Jämförelse: ${String(comp.label || 'Basplan')} (Netto)`,
+        type: 'line',
+        data: compNetData,
+      });
+      colors = [...colors, '#7C3AED'];
+      strokeWidths = [...strokeWidths, 2.5];
+      strokeDashArrays = [...strokeDashArrays, 6];
+    }
+
+    // Återskapa instans om antalet serier, visningsläge eller jämförelselinje ändrats (ingen dubbelritning)
     const prevEntry = instances.get(chartKey);
     const prevSeries = prevEntry?.chart?.w?.config?.series;
     const prevSeriesCount = Array.isArray(prevSeries) ? prevSeries.length : null;
     const prevFirstName = Array.isArray(prevSeries) && prevSeries[0] ? prevSeries[0].name : null;
-    if (prevSeriesCount !== null && (prevSeriesCount !== series.length || prevFirstName !== series[0].name)) {
+    const prevLastName = Array.isArray(prevSeries) && prevSeries.length > 0 ? prevSeries[prevSeries.length - 1].name : null;
+    const curLastName = series.length > 0 ? series[series.length - 1].name : null;
+    if (prevSeriesCount !== null && (prevSeriesCount !== series.length || prevFirstName !== series[0].name || prevLastName !== curLastName)) {
       destroyKey(chartKey);
     }
 
@@ -1533,7 +1562,7 @@ window.MinEkonomiCharts = (() => {
 
     return updateOrMount(chartKey, el, {
       chart: {
-        type: 'bar',
+        type: hasComparisonLine ? 'line' : 'bar',
         stacked: true,
         height: 340,
         width: '100%',
@@ -1543,6 +1572,7 @@ window.MinEkonomiCharts = (() => {
       },
       series,
       colors,
+      stroke: hasComparisonLine ? { width: strokeWidths, dashArray: strokeDashArrays, curve: 'smooth' } : { width: 0 },
       annotations: { yaxis: yAnnotations },
       plotOptions: {
         bar: {
@@ -1643,6 +1673,19 @@ window.MinEkonomiCharts = (() => {
                   <span style="font-variant-numeric:tabular-nums;font-weight:700;color:#047857;">${formatSekChart(netVal, 0)}</span>
                 </div>
               ` : ''}
+              ${hasComparisonLine && compNetData[idx] !== null && compNetData[idx] !== undefined ? (() => {
+                const cmpV = compNetData[idx];
+                const curV = (netVal !== null && netVal !== undefined) ? netVal : tot;
+                const d = curV - cmpV;
+                const dCol = d >= 0 ? '#047857' : '#BE123C';
+                const dSign = d > 0 ? '+' : '';
+                return `
+                  <div style="display:flex;justify-content:space-between;gap:14px;margin-top:3px;font-size:11px;color:#5B21B6;">
+                    <span>Jämf.: ${String(comp.label || 'Basplan')} (Netto)</span>
+                    <span style="font-variant-numeric:tabular-nums;font-weight:600;">${formatSekChart(cmpV, 0)} <span style="color:${dCol};">(${dSign}${formatSekChart(d, 0)})</span></span>
+                  </div>
+                `;
+              })() : ''}
             </div>
           `;
         },

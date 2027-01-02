@@ -18,12 +18,26 @@ $toYear = isset($_GET['to_year']) && ctype_digit((string) $_GET['to_year']) ? (i
 $ownerUserId = isset($_GET['owner_user_id']) && ctype_digit((string) $_GET['owner_user_id']) && (int) $_GET['owner_user_id'] > 0
     ? (int) $_GET['owner_user_id']
     : null;
+if ($ownerUserId !== null && $ownerUserId !== $ctx->userId) {
+    Response::error('Uttagsprognosen visar enbart dina egna pensionskonton (delade fullmaktskonton exkluderas).', 403, 'FORBIDDEN');
+}
+
 $displayModeOverride = null;
 if (isset($_GET['display_mode']) && is_string($_GET['display_mode'])) {
     $rawDm = strtoupper(trim($_GET['display_mode']));
     if ($rawDm === 'REAL' || $rawDm === 'NOMINAL') {
         $displayModeOverride = $rawDm;
     }
+}
+
+$scenarioId = isset($_GET['scenario_id']) && ctype_digit((string) $_GET['scenario_id']) && (int) $_GET['scenario_id'] > 0
+    ? (int) $_GET['scenario_id']
+    : null;
+$compareScenarioId = isset($_GET['compare_scenario_id']) && is_string($_GET['compare_scenario_id'])
+    ? trim($_GET['compare_scenario_id'])
+    : null;
+if ($compareScenarioId === '') {
+    $compareScenarioId = null;
 }
 
 $service = new PensionPayoutProjectionService();
@@ -34,9 +48,11 @@ try {
         $ctx->userId,
         $fromYear,
         $toYear,
-        $ownerUserId,
+        $ctx->userId,
         null,
-        $displayModeOverride
+        $displayModeOverride,
+        $scenarioId,
+        $compareScenarioId
     );
     Response::ok($data);
 } catch (RuntimeException $e) {

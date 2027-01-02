@@ -629,6 +629,17 @@ final class PensionPayoutProjectionService
             }
         }
 
+        // Valfritt scenario_id: när satt uppdateras uttagsinställningarna i scenariot utan att ändra Basplanen
+        $scenarioIdRaw = $input['scenario_id'] ?? null;
+        $scenarioId = ($scenarioIdRaw !== null && $scenarioIdRaw !== '' && strtoupper((string) $scenarioIdRaw) !== 'BASE' && (int) $scenarioIdRaw > 0)
+            ? (int) $scenarioIdRaw
+            : null;
+        $scenarioService = null;
+        if ($scenarioId !== null) {
+            $scenarioService = new PensionScenarioService($this->pdo);
+            $scenarioService->getScenarioForUser($familyId, $ctx->userId, $scenarioId);
+        }
+
         $hasCalcCols = $this->hasPlanCalcColumns();
         $hasEventsInput = array_key_exists('payout_events', $input) || array_key_exists('payout_events_json', $input);
         $rawEventsInput = array_key_exists('payout_events', $input)
@@ -643,7 +654,7 @@ final class PensionPayoutProjectionService
                 $durationYears,
                 $payoutStartMonth
             );
-        } elseif ($category !== 'PUBLIC' && $hasCalcCols) {
+        } elseif ($scenarioId === null && $category !== 'PUBLIC' && $hasCalcCols) {
             // Bevara befintliga uttagshändelser om anroparen inte skickade payout_events
             $oldEvStmt = $this->pdo->prepare('SELECT payout_events_json FROM pension_account_plans WHERE account_id = :aid AND family_id = :fid LIMIT 1');
             $oldEvStmt->execute([':aid' => $accountId, ':fid' => $familyId]);
@@ -663,7 +674,145 @@ final class PensionPayoutProjectionService
         $chk->execute([':aid' => $accountId]);
         $exists = $chk->fetchColumn() !== false;
 
-        if ($exists) {
+        if ($scenarioId !== null && $scenarioService !== null) {
+            // Uppdatera ENBART explicit medskickad grunddata i Basplanen (rör aldrig Basplanens uttagstid/längd/delningstal/events/schedule
+            // och skriv aldrig över utelämnade grunddatafält med standardvärden vid partiella scenariouppdateringar)
+            if ($exists) {
+                $setParts = [
+                    'pension_category = :cat',
+                    'pension_subtype = :sub',
+                    'expected_annual_return_pct = :ret',
+                ];
+                $baseParams = [
+                    ':cat' => $category,
+                    ':sub' => $subtype,
+                    ':ret' => $returnPct,
+                    ':aid' => $accountId,
+                    ':fid' => $familyId,
+                ];
+                if (array_key_exists('fixed_monthly_payout_sek', $input)) {
+                    $setParts[] = 'fixed_monthly_payout_sek = :fixed_pmt';
+                    $baseParams[':fixed_pmt'] = $fixedMonthly;
+                }
+                if ($hasExtendedCols) {
+                    if (array_key_exists('is_tax_free_payout', $input)) {
+                        $setParts[] = 'is_tax_free_payout = :tax_free';
+                        $baseParams[':tax_free'] = $isTaxFree ? 1 : 0;
+                    }
+                    if (array_key_exists('contribution_mode', $input)) {
+                        $setParts[] = 'contribution_mode = :c_mode';
+                        $setParts[] = 'contribution_monthly_sek = :c_monthly';
+                        $setParts[] = 'contribution_salary_pct = :c_pct';
+                        $setParts[] = 'contribution_end_month = :c_end';
+                        $setParts[] = 'target_monthly_pension_sek = :c_target';
+                        $baseParams[':c_mode'] = $contribMode;
+                        $baseParams[':c_monthly'] = $contribMonthly;
+                        $baseParams[':c_pct'] = $contribSalaryPct;
+                        $baseParams[':c_end'] = $contribEndMonth;
+                        $baseParams[':c_target'] = $targetMonthlyPension;
+                    }
+                    if ($hasCalcCols) {
+                        if (array_key_exists('capital_fee_pct', $input)) {
+                            $setParts[] = 'capital_fee_pct = :cap_fee';
+                            $baseParams[':cap_fee'] = $capitalFeePct;
+                        }
+                        if (array_key_exists('fixed_annual_fee_sek', $input)) {
+                            $setParts[] = 'fixed_annual_fee_sek = :fix_fee';
+                            $baseParams[':fix_fee'] = $fixedAnnualFeeSek;
+                        }
+                        if (array_key_exists('has_repayment_protection', $input)) {
+                            $setParts[] = 'has_repayment_protection = :rep_prot';
+                            $baseParams[':rep_prot'] = $hasRepaymentProtection ? 1 : 0;
+                        }
+                        if (array_key_exists('forecast_rate_pct', $input)) {
+                            $setParts[] = 'forecast_rate_pct = :fc_rate';
+                            $baseParams[':fc_rate'] = $forecastRatePct;
+                        }
+                        if (array_key_exists('guaranteed_monthly_sek', $input)) {
+                            $setParts[] = 'guaranteed_monthly_sek = :guar_pmt';
+                            $baseParams[':guar_pmt'] = $guaranteedMonthlySek;
+                        }
+                    }
+                }
+                $this->pdo->prepare(
+                    'UPDATE pension_account_plans SET ' . implode(', ', $setParts) . ' WHERE account_id = :aid AND family_id = :fid'
+                )->execute($baseParams);
+            } else {
+                // Om kontot helt saknade rad i pension_account_plans: skapa grundrad med tomma uttagsfält
+                if ($hasExtendedCols) {
+                    $calcColSql = $hasCalcCols
+                        ? ', capital_fee_pct, fixed_annual_fee_sek, has_repayment_protection, forecast_rate_pct, guaranteed_monthly_sek'
+                        : '';
+                    $calcValSql = $hasCalcCols
+                        ? ', :cap_fee, :fix_fee, :rep_prot, :fc_rate, :guar_pmt'
+                        : '';
+                    $baseParams = [
+                        ':aid'       => $accountId,
+                        ':fid'       => $familyId,
+                        ':cat'       => $category,
+                        ':sub'       => $subtype,
+                        ':ret'       => $returnPct,
+                        ':fixed_pmt' => $fixedMonthly,
+                        ':tax_free'  => $isTaxFree ? 1 : 0,
+                        ':c_mode'    => $contribMode,
+                        ':c_monthly' => $contribMonthly,
+                        ':c_pct'     => $contribSalaryPct,
+                        ':c_end'     => $contribEndMonth,
+                        ':c_target'  => $targetMonthlyPension,
+                    ];
+                    if ($hasCalcCols) {
+                        $baseParams[':cap_fee'] = $capitalFeePct;
+                        $baseParams[':fix_fee'] = $fixedAnnualFeeSek;
+                        $baseParams[':rep_prot'] = $hasRepaymentProtection ? 1 : 0;
+                        $baseParams[':fc_rate'] = $forecastRatePct;
+                        $baseParams[':guar_pmt'] = $guaranteedMonthlySek;
+                    }
+                    $this->pdo->prepare(
+                        "INSERT INTO pension_account_plans (
+                            account_id, family_id, pension_category, pension_subtype,
+                            expected_annual_return_pct, fixed_monthly_payout_sek,
+                            is_tax_free_payout, contribution_mode, contribution_monthly_sek,
+                            contribution_salary_pct, contribution_end_month, target_monthly_pension_sek{$calcColSql}
+                         ) VALUES (
+                            :aid, :fid, :cat, :sub,
+                            :ret, :fixed_pmt,
+                            :tax_free, :c_mode, :c_monthly,
+                            :c_pct, :c_end, :c_target{$calcValSql}
+                         )"
+                    )->execute($baseParams);
+                } else {
+                    $this->pdo->prepare(
+                        'INSERT INTO pension_account_plans (
+                            account_id, family_id, pension_category, pension_subtype,
+                            expected_annual_return_pct, fixed_monthly_payout_sek
+                         ) VALUES (
+                            :aid, :fid, :cat, :sub,
+                            :ret, :fixed_pmt
+                         )'
+                    )->execute([
+                        ':aid'       => $accountId,
+                        ':fid'       => $familyId,
+                        ':cat'       => $category,
+                        ':sub'       => $subtype,
+                        ':ret'       => $returnPct,
+                        ':fixed_pmt' => $fixedMonthly,
+                    ]);
+                }
+            }
+
+            // Spara uttagsinställningarna som override i det aktiva scenariot
+            $existingOvrs = $scenarioService->loadScenarioOverrides($scenarioId);
+            $prevOvr = $existingOvrs[$accountId] ?? null;
+            $scenarioService->upsertAccountOverride($scenarioId, $accountId, [
+                'payout_start_month'    => $payoutStartMonth,
+                'payout_duration_type'  => $durationType,
+                'payout_duration_years' => $durationYears,
+                'custom_divisor'        => $divisorOverride,
+                'payout_events_json'    => $hasEventsInput ? $payoutEventsJson : ($prevOvr['payout_events_json'] ?? null),
+                'payout_schedule_json'  => $hasScheduleInput ? $payoutScheduleJson : ($prevOvr['payout_schedule_json'] ?? null),
+                'rationale'             => $prevOvr['rationale'] ?? null,
+            ]);
+        } elseif ($exists) {
             if ($hasExtendedCols) {
                 $schSetSql = $hasScheduleCol ? ', payout_schedule_json = :p_sched' : '';
                 $calcSetSql = $hasCalcCols
@@ -856,6 +1005,7 @@ final class PensionPayoutProjectionService
 
         return [
             'account_id'                 => $accountId,
+            'scenario_id'                => $scenarioId,
             'pension_category'           => $category,
             'pension_subtype'            => $subtype,
             'expected_annual_return_pct' => $returnPct,
@@ -881,8 +1031,13 @@ final class PensionPayoutProjectionService
     }
 
     /**
-     * Beräknar komplett uttagsprognos för alla synliga pensionskonton (strikt AccountVisibilityService).
+     * Beräknar komplett uttagsprognos STRIKT för inloggad användares egna pensionskonton
+     * (delade fullmaktskonton via account_access_grants exkluderas alltid).
      *
+     * Stöder alternativa uttagsplaner (scenario_id), sid-vid-sid-jämförelse (compare_scenario_id)
+     * samt deterministisk förhandsvisning av AI-förslag (ephemeralScenario).
+     *
+     * @param array<string, mixed>|null $ephemeralScenario
      * @return array<string, mixed>
      */
     public function getProjection(
@@ -892,32 +1047,107 @@ final class PensionPayoutProjectionService
         ?int $toYear = null,
         ?int $ownerUserId = null,
         ?string $asOfYm = null,
-        ?string $displayModeOverride = null
+        ?string $displayModeOverride = null,
+        ?int $scenarioId = null,
+        ?string $compareScenarioId = null,
+        ?array $ephemeralScenario = null
     ): array {
-        $overview = (new PensionOverviewService($this->pdo))->getCurrentAccountBalances($familyId, $userId, $ownerUserId);
+        // Strikt egen-användar-isolering: endast konton där owner_user_id === $userId
+        $overview = (new PensionOverviewService($this->pdo))->getCurrentAccountBalances($familyId, $userId, $userId, true);
         $accounts = is_array($overview['accounts'] ?? null) ? $overview['accounts'] : [];
         $currentYm = ($asOfYm !== null && preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', $asOfYm) === 1)
             ? $asOfYm
             : date('Y-m');
         $currentIdx = $this->ymToIndex($currentYm);
 
+        $scenarioSvc = new PensionScenarioService($this->pdo);
+        $scenariosList = ($ephemeralScenario === null) ? $scenarioSvc->listScenarios($familyId, $userId) : [];
+        $activeScenario = null;
+        $scenarioOverrides = [];
+        $workEndOverride = null;
+
+        if ($ephemeralScenario !== null) {
+            $activeScenario = [
+                'id'                      => null,
+                'name'                    => (string) ($ephemeralScenario['name'] ?? 'AI-förslag (förhandsvisning)'),
+                'description'             => $ephemeralScenario['description'] ?? null,
+                'source_type'             => 'AI_OPTIMIZER',
+                'work_end_month_override' => $ephemeralScenario['work_end_month_override'] ?? null,
+                'ai_rationale'            => $ephemeralScenario['ai_rationale'] ?? null,
+            ];
+            $workEndOverride = isset($ephemeralScenario['work_end_month_override']) && preg_match('/^\d{4}-(0[1-9]|1[0-2])$/', (string) $ephemeralScenario['work_end_month_override']) === 1
+                ? (string) $ephemeralScenario['work_end_month_override']
+                : null;
+            if (is_array($ephemeralScenario['overrides'] ?? null)) {
+                foreach ($ephemeralScenario['overrides'] as $k => $ovr) {
+                    if (!is_array($ovr)) {
+                        continue;
+                    }
+                    $aid = (int) ($ovr['account_id'] ?? $k);
+                    if ($aid > 0) {
+                        $scenarioOverrides[$aid] = $ovr;
+                    }
+                }
+            }
+        } elseif ($scenarioId !== null && $scenarioId > 0) {
+            $activeScenario = $scenarioSvc->getScenarioForUser($familyId, $userId, $scenarioId);
+            $scenarioOverrides = $scenarioSvc->loadScenarioOverrides($scenarioId);
+            $workEndOverride = $activeScenario['work_end_month_override'] ?? null;
+        }
+
+        // Slå samman scenariots uttagsöverstyrningar ovanpå basplanens kontolista i minnet
+        if ($scenarioOverrides !== []) {
+            foreach ($accounts as &$accRef) {
+                $aid = (int) $accRef['id'];
+                if (!isset($scenarioOverrides[$aid])) {
+                    continue;
+                }
+                $ovr = $scenarioOverrides[$aid];
+                if (array_key_exists('payout_start_month', $ovr)) {
+                    $accRef['payout_start_month'] = $ovr['payout_start_month'];
+                }
+                if (isset($ovr['payout_duration_type']) && $ovr['payout_duration_type'] !== null && $ovr['payout_duration_type'] !== '') {
+                    $accRef['payout_duration_type'] = $ovr['payout_duration_type'];
+                }
+                if (array_key_exists('payout_duration_years', $ovr)) {
+                    $accRef['payout_duration_years'] = $ovr['payout_duration_years'];
+                }
+                if (array_key_exists('custom_divisor', $ovr)) {
+                    $accRef['divisor_override'] = $ovr['custom_divisor'];
+                } elseif (array_key_exists('divisor_override', $ovr)) {
+                    $accRef['divisor_override'] = $ovr['divisor_override'];
+                }
+                if (array_key_exists('payout_events', $ovr)) {
+                    $accRef['payout_events'] = $ovr['payout_events'];
+                } elseif (array_key_exists('payout_events_json', $ovr)) {
+                    $accRef['payout_events'] = self::decodePayoutEvents($ovr['payout_events_json']);
+                }
+                if (array_key_exists('payout_schedule', $ovr)) {
+                    $accRef['payout_schedule'] = $ovr['payout_schedule'];
+                } elseif (array_key_exists('payout_schedule_json', $ovr)) {
+                    $accRef['payout_schedule'] = self::decodePayoutSchedule($ovr['payout_schedule_json']);
+                }
+                if (array_key_exists('rationale', $ovr)) {
+                    $accRef['rationale'] = $ovr['rationale'];
+                }
+            }
+            unset($accRef);
+        }
+
         $hasMacroCols = $this->hasProfileMacroColumns();
         $taxSvc = new SwedishPensionTaxService();
 
-        // Batch-ladda pensionsprofiler för alla synliga ägare (+ aktiv användare) i max 1 fråga
-        $activeProfileUid = ($ownerUserId !== null && $ownerUserId > 0) ? $ownerUserId : $userId;
-        $profileUids = [$activeProfileUid => true];
-        foreach ($accounts as $acc) {
-            if (!empty($acc['owner_user_id'])) {
-                $profileUids[(int) $acc['owner_user_id']] = true;
-            }
-        }
-        $profilesByUid = $this->loadProfilesBatch($familyId, array_keys($profileUids));
+        // Strikt egen profil för $userId
+        $activeProfileUid = $userId;
+        $profilesByUid = $this->loadProfilesBatch($familyId, [$userId]);
         $activeProfile = $this->formatProfileRow(
             $activeProfileUid,
             $profilesByUid[$activeProfileUid] ?? null,
-            $activeProfileUid === $userId
+            true
         );
+        if ($workEndOverride !== null) {
+            $activeProfile['work_end_month'] = $workEndOverride;
+        }
 
         $overrideNorm = $displayModeOverride !== null ? strtoupper(trim($displayModeOverride)) : '';
         $effectiveDisplayMode = in_array($overrideNorm, self::VALID_DISPLAY_MODES, true)
@@ -1183,6 +1413,7 @@ final class PensionPayoutProjectionService
 
             $prepared[] = [
                 'account_id'                       => $aid,
+                'rationale'                        => isset($acc['rationale']) && $acc['rationale'] !== null ? (string) $acc['rationale'] : null,
                 'display_name'                     => (string) $acc['display_name'],
                 'institution'                      => (string) $acc['institution'],
                 'account_number_masked'            => $acc['account_number_masked'] ?? null,
@@ -1874,6 +2105,7 @@ final class PensionPayoutProjectionService
                 'effective_divisor'                 => $effectiveDivisorOut,
                 'payout_end_month'                  => $payoutEndMonthOut,
                 'payout_schedule'                   => $p['payout_schedule'],
+                'rationale'                         => $p['rationale'] ?? null,
             ];
 
             if ($startIdx === null) {
@@ -2132,11 +2364,101 @@ final class PensionPayoutProjectionService
             ];
         }
 
+        // Beräkna deterministiska nyckeltal för jämförelse mellan scenarier (bcmath)
+        $windowMonths = count($monthlySeries);
+        $kpiTotalGross = '0.00';
+        $kpiTotalNet = '0.00';
+        $kpiTotalStateTax = '0.00';
+        $kpiYearsStateTax = 0;
+        $kpiEndingCap = '0.00';
+        foreach ($yearlySummary as $ys) {
+            $kpiTotalGross = bcadd($kpiTotalGross, (string) $ys['annual_total_sek'], 2);
+            $netYr = $ys['annual_estimated_net_sek'] !== null ? (string) $ys['annual_estimated_net_sek'] : (string) $ys['annual_total_sek'];
+            $kpiTotalNet = bcadd($kpiTotalNet, $netYr, 2);
+            $kpiTotalStateTax = bcadd($kpiTotalStateTax, (string) ($ys['annual_state_tax_sek'] ?? '0.00'), 2);
+            if (!empty($ys['is_above_state_tax_threshold']) && bccomp((string) $ys['annual_total_sek'], '0.00', 2) > 0) {
+                $kpiYearsStateTax++;
+            }
+            $kpiEndingCap = (string) ($ys['remaining_capital_year_end_sek'] ?? '0.00');
+        }
+        $summaryKpis = [
+            'window_months'                => $windowMonths,
+            'total_gross_payout_sek'       => $kpiTotalGross,
+            'total_net_payout_sek'         => $kpiTotalNet,
+            'avg_monthly_net_sek'          => $windowMonths > 0 ? DecimalMath::div($kpiTotalNet, (string) $windowMonths, 2) : '0.00',
+            'total_state_tax_sek'          => $kpiTotalStateTax,
+            'years_above_state_tax_count'  => $kpiYearsStateTax,
+            'ending_remaining_capital_sek' => $kpiEndingCap,
+        ];
+
+        // Valfri sid-vid-sid-jämförelse mot Basplan eller annat eget scenario
+        $comparison = null;
+        if ($ephemeralScenario === null && $compareScenarioId !== null && trim($compareScenarioId) !== '') {
+            $cmpRaw = strtoupper(trim($compareScenarioId));
+            $cmpInt = null;
+            $cmpValid = false;
+            if ($cmpRaw === 'BASE') {
+                $cmpValid = ($scenarioId !== null && $scenarioId > 0);
+            } elseif (ctype_digit($cmpRaw) && (int) $cmpRaw > 0) {
+                $cmpInt = (int) $cmpRaw;
+                $cmpValid = ($scenarioId === null || $cmpInt !== $scenarioId);
+            }
+            if ($cmpValid) {
+                $cmpProj = $this->getProjection(
+                    $familyId,
+                    $userId,
+                    $resolvedFromYear,
+                    $resolvedToYear,
+                    $userId,
+                    $currentYm,
+                    $effectiveDisplayMode,
+                    $cmpInt,
+                    null,
+                    null
+                );
+                $cmpKpis = $cmpProj['summary_kpis'];
+                $cmpLabel = $cmpInt === null ? 'Basplan' : (string) ($cmpProj['active_scenario']['name'] ?? 'Alternativ plan');
+                $cmpMonthlyNet = [];
+                foreach ($cmpProj['monthly_series'] as $cms) {
+                    $cmpMonthlyNet[] = [
+                        'ym'      => $cms['ym'],
+                        'net_sek' => $cms['estimated_net_payout_sek'] ?? $cms['total_sek'],
+                    ];
+                }
+                $cmpYearlyNet = [];
+                foreach ($cmpProj['yearly_summary'] as $cys) {
+                    $cmpYearlyNet[] = [
+                        'year'                => $cys['year'],
+                        'avg_monthly_net_sek' => $cys['avg_monthly_estimated_net_sek'] ?? $cys['avg_monthly_total_sek'],
+                    ];
+                }
+                $comparison = [
+                    'scenario_id'        => $cmpInt,
+                    'label'              => $cmpLabel,
+                    'summary_kpis'       => $cmpKpis,
+                    'diffs'              => [
+                        'avg_monthly_net_diff_sek'          => bcsub($summaryKpis['avg_monthly_net_sek'], $cmpKpis['avg_monthly_net_sek'], 2),
+                        'total_net_payout_diff_sek'         => bcsub($summaryKpis['total_net_payout_sek'], $cmpKpis['total_net_payout_sek'], 2),
+                        'total_state_tax_diff_sek'          => bcsub($summaryKpis['total_state_tax_sek'], $cmpKpis['total_state_tax_sek'], 2),
+                        'years_above_state_tax_diff'        => $summaryKpis['years_above_state_tax_count'] - $cmpKpis['years_above_state_tax_count'],
+                        'ending_remaining_capital_diff_sek' => bcsub($summaryKpis['ending_remaining_capital_sek'], $cmpKpis['ending_remaining_capital_sek'], 2),
+                    ],
+                    'monthly_net_series' => $cmpMonthlyNet,
+                    'yearly_net_series'  => $cmpYearlyNet,
+                ];
+            }
+        }
+
         return [
             'as_of_month'                       => $currentYm,
             'from_year'                         => $resolvedFromYear,
             'to_year'                           => $resolvedToYear,
             'display_mode'                      => $effectiveDisplayMode,
+            'strict_own_accounts_only'          => true,
+            'active_scenario'                   => $activeScenario,
+            'scenarios'                         => $scenariosList,
+            'summary_kpis'                      => $summaryKpis,
+            'comparison'                        => $comparison,
             'target_retirement_age'             => $activeTargetAge,
             'uses_swedish_tax_module'           => $usesSwedishTaxModule,
             'break_even_gross_monthly_sek'      => $refBreakEvenMonthly,
@@ -2195,7 +2517,7 @@ final class PensionPayoutProjectionService
      *
      * @return list<array{start_month: string, payout_pct: int}>
      */
-    private function validateAndNormalizePayoutSchedule(mixed $raw, string $category): array
+    public function validateAndNormalizePayoutSchedule(mixed $raw, string $category): array
     {
         if ($raw === null || $raw === '') {
             return [];
@@ -2459,7 +2781,7 @@ final class PensionPayoutProjectionService
      *
      * @return list<array<string, mixed>>
      */
-    private function validateAndNormalizePayoutEvents(
+    public function validateAndNormalizePayoutEvents(
         mixed $raw,
         string $category,
         string $durationType,

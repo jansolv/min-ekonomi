@@ -83,6 +83,10 @@ window.MinEkonomiPension = (() => {
     createAccountModal: null, // null | { saving }
     planModal: null, // null | { account, draft, saving }
     isinModal: null, // null | { holding, isin, yahoo_symbol, saving }
+    scenarioModal: null, // null | { mode: 'create'|'rename', scenarioId, sourceScenarioId, name, description, work_end_month_override, saving }
+    optimizerModal: null, // null | { step: 1|2, loading, saving, error, draft, result, planName }
+    activeScenarioId: null, // null = Basplan | int = alternativt scenario
+    compareScenarioId: '', // '' | 'BASE' | '<scenario_id>'
     profileSaving: false,
     grantBusy: false,
   };
@@ -554,10 +558,11 @@ window.MinEkonomiPension = (() => {
     const ovUrl = buildOverviewUrl();
 
     const projQs = new URLSearchParams();
-    if (state.ownerFilter) projQs.set('owner_user_id', String(state.ownerFilter));
     if (state.projFromYear) projQs.set('from_year', String(state.projFromYear));
     if (state.projToYear) projQs.set('to_year', String(state.projToYear));
     if (state.projDisplayMode) projQs.set('display_mode', String(state.projDisplayMode));
+    if (state.activeScenarioId) projQs.set('scenario_id', String(state.activeScenarioId));
+    if (state.compareScenarioId) projQs.set('compare_scenario_id', String(state.compareScenarioId));
     const projUrl = `/api/pension/payout-projection.php${projQs.toString() ? `?${projQs.toString()}` : ''}`;
     const fetchOpts = ctrl ? { signal: ctrl.signal } : {};
 
@@ -628,10 +633,11 @@ window.MinEkonomiPension = (() => {
     }
     try {
       const projQs = new URLSearchParams();
-      if (state.ownerFilter) projQs.set('owner_user_id', String(state.ownerFilter));
       if (state.projFromYear) projQs.set('from_year', String(state.projFromYear));
       if (state.projToYear) projQs.set('to_year', String(state.projToYear));
       if (state.projDisplayMode) projQs.set('display_mode', String(state.projDisplayMode));
+      if (state.activeScenarioId) projQs.set('scenario_id', String(state.activeScenarioId));
+      if (state.compareScenarioId) projQs.set('compare_scenario_id', String(state.compareScenarioId));
       const res = await window.MinEkonomiApp.apiFetch(
         `/api/pension/payout-projection.php${projQs.toString() ? `?${projQs.toString()}` : ''}`,
         ctrl ? { signal: ctrl.signal } : {}
@@ -782,6 +788,8 @@ window.MinEkonomiPension = (() => {
       ${renderCreateAccountModal()}
       ${renderPlanModal()}
       ${renderIsinModal()}
+      ${renderScenarioModal()}
+      ${renderOptimizerModal()}
     `;
 
     bindEvents();
@@ -1229,6 +1237,157 @@ window.MinEkonomiPension = (() => {
     const taxWarnings = Array.isArray(p.tax_warning_years) ? p.tax_warning_years : [];
     const resolvedTargetAge = Number(p.target_retirement_age ?? prof.resolved_target_retirement_age ?? 67);
     const totalContribNum = Number.parseFloat(String(p.total_projected_contributions_sek || '0'));
+    const scenarios = Array.isArray(p.scenarios) ? p.scenarios : [];
+    const activeScen = p.active_scenario || null;
+    const isScenarioActive = Boolean(activeScen && activeScen.id);
+    const cmp = p.comparison || null;
+    const curKpis = p.summary_kpis || null;
+
+    // Jämförelseväljarens alternativ (exkludera det aktiva scenariot)
+    const compareOptions = [];
+    if (isScenarioActive) {
+      compareOptions.push({ value: 'BASE', label: 'Basplan' });
+    }
+    scenarios.forEach((sc) => {
+      if (!isScenarioActive || Number(sc.id) !== Number(activeScen.id)) {
+        compareOptions.push({
+          value: String(sc.id),
+          label: `${sc.name}${sc.source_type === 'AI_OPTIMIZER' ? ' (AI)' : ''}`,
+        });
+      }
+    });
+
+    const formatDiffBadge = (val, { isMoney = true, invertGood = false, suffix = '' } = {}) => {
+      const n = Number.parseFloat(String(val ?? '0'));
+      if (!Number.isFinite(n) || Math.abs(n) < 0.005) {
+        return `<span class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-500 tabular-nums">0${esc(suffix)}</span>`;
+      }
+      const isGood = invertGood ? n < 0 : n > 0;
+      const cls = isGood
+        ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+        : 'border-rose-200 bg-rose-50 text-rose-800';
+      const txt = isMoney
+        ? `${formatSignedKr(n, 0)}${suffix}`
+        : `${n > 0 ? '+' : '\u2212'}${Math.abs(Math.round(n))}${suffix}`;
+      return `<span class="rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${cls}">${esc(txt)}</span>`;
+    };
+
+    const activeAiRationale = (isScenarioActive && activeScen.ai_rationale && typeof activeScen.ai_rationale === 'object')
+      ? activeScen.ai_rationale
+      : null;
+
+    const scenarioBarHtml = `
+      <div class="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <span class="font-semibold text-slate-600 mr-1">Uttagsplan:</span>
+            <button type="button" data-select-scenario=""
+              class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-semibold transition-colors ${!isScenarioActive ? 'border-teal-700 bg-teal-700 text-white shadow-sm' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}">
+              Basplan
+            </button>
+            ${scenarios.map((sc) => {
+              const active = isScenarioActive && Number(activeScen.id) === Number(sc.id);
+              const isAi = sc.source_type === 'AI_OPTIMIZER';
+              return `
+                <button type="button" data-select-scenario="${sc.id}"
+                  class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-semibold transition-colors ${active ? 'border-teal-700 bg-teal-700 text-white shadow-sm' : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'}">
+                  <span class="max-w-[180px] truncate">${esc(sc.name)}</span>
+                  ${isAi ? `<span class="rounded px-1 py-0.5 text-[9.5px] font-bold ${active ? 'bg-white/20 text-white' : 'bg-violet-100 text-violet-800'}">AI</span>` : ''}
+                </button>
+              `;
+            }).join('')}
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <label class="inline-flex items-center gap-1.5 text-slate-600 font-medium">
+              <span>Jämför med</span>
+              <select id="proj-compare-select" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800">
+                <option value="">Ingen jämförelse</option>
+                ${compareOptions.map((opt) => `<option value="${esc(opt.value)}" ${String(state.compareScenarioId) === String(opt.value) ? 'selected' : ''}>${esc(opt.label)}</option>`).join('')}
+              </select>
+            </label>
+            <button type="button" id="proj-new-scenario-btn"
+              class="rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50">
+              + Ny alternativ plan
+            </button>
+            <button type="button" id="proj-open-optimizer-btn"
+              class="inline-flex items-center gap-1.5 rounded-lg bg-violet-700 px-3 py-1.5 font-semibold text-white hover:bg-violet-800 shadow-sm">
+              <span aria-hidden="true">✦</span>
+              <span>AI-pensionsoptimerare</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+          <span>Uttagsprognosen visar enbart dina egna pensionskonton (delade fullmaktskonton exkluderas).</span>
+          ${isScenarioActive ? `
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" id="proj-rename-scenario-btn" class="font-semibold text-slate-700 hover:text-teal-800 hover:underline">Byt namn</button>
+              <button type="button" id="proj-promote-scenario-btn" class="font-semibold text-teal-700 hover:underline">Gör till basplan</button>
+              <button type="button" id="proj-delete-scenario-btn" class="font-semibold text-rose-700 hover:underline">Radera</button>
+            </div>
+          ` : ''}
+        </div>
+
+        ${isScenarioActive ? `
+          <div class="rounded-lg border border-violet-200 bg-violet-50/60 px-3.5 py-2.5 text-xs text-violet-950 space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <strong>Redigerar alternativ plan: ${esc(activeScen.name)}</strong>
+                — ändringar i uttag påverkar inte din Basplan.
+                ${activeScen.work_end_month_override ? ` <span class="rounded border border-violet-200 bg-white px-1.5 py-0.5 text-[10px] font-semibold tabular-nums">Sista arbetsmånad: ${esc(activeScen.work_end_month_override)}</span>` : ''}
+              </div>
+              ${activeScen.source_type === 'AI_OPTIMIZER' ? '<span class="rounded-full border border-violet-300 bg-white px-2 py-0.5 text-[10px] font-semibold text-violet-800">Skapad med AI-optimerare</span>' : ''}
+            </div>
+            ${(activeScen.description || activeAiRationale?.strategy_summary) ? `
+              <p class="text-[11px] text-violet-900/85">${esc(activeScen.description || activeAiRationale.strategy_summary)}</p>
+            ` : ''}
+            ${Array.isArray(activeAiRationale?.applied_rules) && activeAiRationale.applied_rules.length > 0 ? `
+              <div class="flex flex-wrap gap-1 pt-0.5">
+                ${activeAiRationale.applied_rules.map((r) => `<span class="rounded-full border border-violet-200 bg-white px-2 py-0.5 text-[10px] text-violet-800">${esc(r)}</span>`).join('')}
+              </div>
+            ` : ''}
+          </div>
+        ` : ''}
+
+        ${cmp && curKpis ? `
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+            <div class="rounded-lg border border-violet-200 bg-white p-3">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10.5px] font-medium uppercase tracking-wider text-slate-500">Snitt netto/mån</span>
+                ${formatDiffBadge(cmp.diffs?.avg_monthly_net_diff_sek)}
+              </div>
+              <div class="mt-1 text-base font-bold tabular-nums text-slate-900">${formatKr(curKpis.avg_monthly_net_sek, 0)}</div>
+              <div class="text-[10.5px] tabular-nums text-slate-500">vs ${esc(cmp.label)}: ${formatKr(cmp.summary_kpis?.avg_monthly_net_sek, 0)}</div>
+            </div>
+            <div class="rounded-lg border border-violet-200 bg-white p-3">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10.5px] font-medium uppercase tracking-wider text-slate-500">Total statlig skatt</span>
+                ${formatDiffBadge(cmp.diffs?.total_state_tax_diff_sek, { invertGood: true })}
+              </div>
+              <div class="mt-1 text-base font-bold tabular-nums text-slate-900">${formatKr(curKpis.total_state_tax_sek, 0)}</div>
+              <div class="text-[10.5px] tabular-nums text-slate-500">vs ${esc(cmp.label)}: ${formatKr(cmp.summary_kpis?.total_state_tax_sek, 0)}</div>
+            </div>
+            <div class="rounded-lg border border-violet-200 bg-white p-3">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10.5px] font-medium uppercase tracking-wider text-slate-500">År över brytpunkt</span>
+                ${formatDiffBadge(cmp.diffs?.years_above_state_tax_diff, { isMoney: false, invertGood: true, suffix: ' år' })}
+              </div>
+              <div class="mt-1 text-base font-bold tabular-nums text-slate-900">${curKpis.years_above_state_tax_count} år</div>
+              <div class="text-[10.5px] tabular-nums text-slate-500">vs ${esc(cmp.label)}: ${cmp.summary_kpis?.years_above_state_tax_count ?? 0} år</div>
+            </div>
+            <div class="rounded-lg border border-violet-200 bg-white p-3">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10.5px] font-medium uppercase tracking-wider text-slate-500">Kvarvarande kapital vid slut</span>
+                ${formatDiffBadge(cmp.diffs?.ending_remaining_capital_diff_sek)}
+              </div>
+              <div class="mt-1 text-base font-bold tabular-nums text-slate-900">${formatKr(curKpis.ending_remaining_capital_sek, 0)}</div>
+              <div class="text-[10.5px] tabular-nums text-slate-500">vs ${esc(cmp.label)}: ${formatKr(cmp.summary_kpis?.ending_remaining_capital_sek, 0)}</div>
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    `;
 
     const firstPositiveYr = yearly.find((y) => Number.parseFloat(y.avg_monthly_total_sek || '0') > 0);
     const peakYr = yearly.reduce((best, cur) => (
@@ -1278,6 +1437,8 @@ window.MinEkonomiPension = (() => {
     return `
       <div class="space-y-5">
         ${renderErrorBanner(state.projectionError, 'pension-retry-btn')}
+
+        ${scenarioBarHtml}
 
         <!-- Kompakt & ihopfällbar profilpanel: Inkomst, Makro & Skatteantaganden -->
         <div class="rounded-xl border border-slate-200 bg-white p-4">
@@ -1487,6 +1648,7 @@ window.MinEkonomiPension = (() => {
                   <span class="inline-block h-2 w-2 rounded-sm mx-1" style="background:#D97706;"></span>${hasTaxFree ? 'Privat (skattepliktig)' : 'Privat pension'}
                   ${hasTaxFree ? ' · <span class="inline-block h-2 w-2 rounded-sm mx-1" style="background:#10B981;"></span>Skattefritt uttag' : ''}
                 `}
+                ${cmp ? ` · <span class="inline-block h-0.5 w-3 align-middle mx-1 border-t-2 border-dashed border-violet-600"></span>Jämförelse: ${esc(cmp.label)} (netto)` : ''}
               </p>
             </div>
             <span id="pension-projection-status" class="${state.projectionLoading ? '' : 'hidden'} text-xs text-slate-400">Räknar om…</span>
@@ -1532,6 +1694,7 @@ window.MinEkonomiPension = (() => {
                         ${pl.is_tax_free_payout ? '<span class="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800">Skattefri</span>' : ''}
                       </div>
                       <div class="text-[11px] text-slate-400">${esc(pl.institution)}${pl.account_number_masked ? ` · ${esc(pl.account_number_masked)}` : ''}</div>
+                      ${pl.rationale ? `<div class="mt-0.5 text-[10.5px] text-violet-700">${esc(pl.rationale)}</div>` : ''}
                     </td>
                     <td class="px-3 py-2.5">
                       ${categoryBadge(pl.pension_category)}
@@ -1795,6 +1958,16 @@ window.MinEkonomiPension = (() => {
             <button type="button" data-close-pension-modals class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
           </div>
           <p class="mt-1 text-xs text-slate-500">${esc(m.account.display_name)} (${esc(m.account.institution)})</p>
+          ${m.scenarioName ? `
+            <div class="mt-2 rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-[11px] text-violet-950">
+              <strong>Alternativ plan: ${esc(m.scenarioName)}</strong> — uttagsstart, längd, delningstal, pauser/förlängningar och deluttagsschema sparas enbart i denna plan. Kontots grunddata (avkastning, avgifter, skydd, skattefri, inbetalning) delas med Basplanen.
+            </div>
+          ` : ''}
+          ${m.rationale ? `
+            <div class="mt-2 rounded-lg border border-indigo-200 bg-indigo-50/60 px-3 py-1.5 text-[11px] text-indigo-900">
+              <strong>AI-motivering:</strong> ${esc(m.rationale)}
+            </div>
+          ` : ''}
 
           <form id="pension-plan-form" class="mt-4 space-y-4 text-xs">
             <!-- Avsnitt 1: Avkastning, avgifter & skydd -->
@@ -2026,6 +2199,319 @@ window.MinEkonomiPension = (() => {
     `;
   }
 
+  function renderScenarioModal() {
+    const m = state.scenarioModal;
+    if (!m) return '';
+    const isRename = m.mode === 'rename';
+    return `
+      <div class="fixed inset-0 z-50 flex items-center justify-center drawer-backdrop p-4">
+        <div class="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-xl">
+          <div class="flex items-center justify-between">
+            <h3 class="text-base font-semibold text-slate-900">${isRename ? 'Byt namn på alternativ plan' : 'Ny alternativ uttagsplan'}</h3>
+            <button type="button" data-close-pension-modals class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
+          </div>
+          <p class="mt-1 text-xs text-slate-500">
+            ${isRename
+              ? 'Uppdatera namn, beskrivning eller scenariosspecifik sista arbetsmånad.'
+              : `Klonar uttagsinställningarna från <strong>${esc(m.sourceLabel || 'Basplan')}</strong> så att du kan testa ändringar utan att påverka din Basplan.`}
+          </p>
+          <form id="pension-scenario-form" class="mt-4 space-y-3 text-xs">
+            <div>
+              <label class="block font-medium text-slate-600">Plannamn *</label>
+              <input type="text" name="name" required maxlength="120" value="${esc(m.name || '')}"
+                placeholder="t.ex. Tidig pension vid 63"
+                class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600">Beskrivning / anteckning (valfri)</label>
+              <textarea name="description" rows="2" maxlength="1000" placeholder="Kort notering om strategin..."
+                class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">${esc(m.description || '')}</textarea>
+            </div>
+            <div>
+              <label class="block font-medium text-slate-600">Sista arbetsmånad i denna plan (valfri)</label>
+              <input type="month" name="work_end_month_override" value="${esc(m.work_end_month_override || '')}"
+                class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm tabular-nums text-slate-900">
+              <p class="mt-0.5 text-[10.5px] text-slate-500">Lämna tomt för att använda profilens ordinarie sista arbetsmånad.</p>
+            </div>
+            <div class="flex justify-end gap-2 border-t border-slate-100 pt-3">
+              <button type="button" data-close-pension-modals class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
+              <button type="submit" ${m.saving ? 'disabled' : ''} class="rounded-lg bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50">
+                ${m.saving ? 'Sparar…' : (isRename ? 'Spara ändringar' : 'Skapa & öppna plan')}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderOptimizerModal() {
+    const m = state.optimizerModal;
+    if (!m) return '';
+    const d = m.draft || {};
+    const rules = d.optimization_rules || {};
+
+    if (m.step === 2 && m.result) {
+      const prop = m.result.proposal || {};
+      const cmp = m.result.comparison || {};
+      const baseKpis = cmp.baseline_kpis || {};
+      const propKpis = cmp.proposed_kpis || {};
+      const diffs = cmp.diffs || {};
+      const changes = Array.isArray(prop.account_changes) ? prop.account_changes : [];
+      const appliedRules = Array.isArray(prop.applied_rules) ? prop.applied_rules : [];
+      const warnings = Array.isArray(prop.warnings) ? prop.warnings : [];
+
+      const diffPill = (val, { isMoney = true, invertGood = false, suffix = '' } = {}) => {
+        const n = Number.parseFloat(String(val ?? '0'));
+        if (!Number.isFinite(n) || Math.abs(n) < 0.005) {
+          return `<span class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[10px] font-semibold text-slate-500 tabular-nums">0${esc(suffix)}</span>`;
+        }
+        const good = invertGood ? n < 0 : n > 0;
+        const cls = good ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-rose-200 bg-rose-50 text-rose-800';
+        const txt = isMoney ? `${formatSignedKr(n, 0)}${suffix}` : `${n > 0 ? '+' : '\u2212'}${Math.abs(Math.round(n))}${suffix}`;
+        return `<span class="rounded-full border px-2 py-0.5 text-[10px] font-semibold tabular-nums ${cls}">${esc(txt)}</span>`;
+      };
+
+      const fmtPlanSummary = (startM, durType, durYrs, events, sched) => {
+        const parts = [];
+        if (Array.isArray(sched) && sched.length > 0) {
+          parts.push(sched.map((s) => `${s.start_month}: ${s.payout_pct} %`).join(' → '));
+        } else {
+          parts.push(startM ? `Start ${startM}` : 'Ingen start');
+          if (durType === 'FIXED_YEARS' && durYrs) parts.push(`${durYrs} år`);
+          else if (durType === 'LIFETIME') parts.push('Livet ut');
+        }
+        if (Array.isArray(events) && events.length > 0) {
+          parts.push(`${events.length} flexhänd.`);
+        }
+        return parts.join(' · ');
+      };
+
+      return `
+        <div class="fixed inset-0 z-50 flex items-center justify-center drawer-backdrop p-4 overflow-y-auto">
+          <div class="w-full max-w-3xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl my-6 max-h-[92vh] overflow-y-auto space-y-4">
+            <div class="flex items-start justify-between gap-3">
+              <div>
+                <div class="inline-flex items-center gap-1.5 rounded-full border border-violet-200 bg-violet-50 px-2.5 py-0.5 text-[10.5px] font-semibold text-violet-800">
+                  <span>✦</span> AI-förslag verifierat deterministiskt i PHP (bcmath)
+                </div>
+                <h3 class="mt-1.5 text-base font-semibold text-slate-900">Granska &amp; spara alternativ uttagsplan</h3>
+              </div>
+              <button type="button" data-close-pension-modals class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
+            </div>
+
+            ${prop.strategy_summary ? `
+              <div class="rounded-lg border border-violet-200 bg-violet-50/50 p-3 text-xs text-violet-950">
+                <strong>Strategisammanfattning:</strong> ${esc(prop.strategy_summary)}
+              </div>
+            ` : ''}
+
+            ${appliedRules.length > 0 ? `
+              <div class="flex flex-wrap gap-1.5">
+                ${appliedRules.map((r) => `<span class="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[10.5px] font-medium text-slate-700">${esc(r)}</span>`).join('')}
+              </div>
+            ` : ''}
+
+            ${warnings.length > 0 ? `
+              <div class="rounded-lg border border-amber-200 bg-amber-50 p-3 text-[11px] text-amber-950 space-y-1">
+                <strong>Justeringar &amp; varningar från servervalideringen:</strong>
+                <ul class="list-disc pl-4 space-y-0.5">
+                  ${warnings.map((w) => `<li>${esc(w)}</li>`).join('')}
+                </ul>
+              </div>
+            ` : ''}
+
+            <!-- 4 PHP-verifierade jämförelsekort mot Basplan -->
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div class="rounded-lg border border-slate-200 bg-slate-50/60 p-3">
+                <div class="flex items-center justify-between gap-1">
+                  <span class="text-[10.5px] font-medium uppercase text-slate-500">Snitt netto/mån</span>
+                  ${diffPill(diffs.avg_monthly_net_diff_sek)}
+                </div>
+                <div class="mt-1 text-base font-bold tabular-nums text-slate-900">${formatKr(propKpis.avg_monthly_net_sek, 0)}</div>
+                <div class="text-[10.5px] tabular-nums text-slate-500">Basplan: ${formatKr(baseKpis.avg_monthly_net_sek, 0)}</div>
+              </div>
+              <div class="rounded-lg border border-slate-200 bg-slate-50/60 p-3">
+                <div class="flex items-center justify-between gap-1">
+                  <span class="text-[10.5px] font-medium uppercase text-slate-500">Statlig skatt</span>
+                  ${diffPill(diffs.total_state_tax_diff_sek, { invertGood: true })}
+                </div>
+                <div class="mt-1 text-base font-bold tabular-nums text-slate-900">${formatKr(propKpis.total_state_tax_sek, 0)}</div>
+                <div class="text-[10.5px] tabular-nums text-slate-500">Basplan: ${formatKr(baseKpis.total_state_tax_sek, 0)}</div>
+              </div>
+              <div class="rounded-lg border border-slate-200 bg-slate-50/60 p-3">
+                <div class="flex items-center justify-between gap-1">
+                  <span class="text-[10.5px] font-medium uppercase text-slate-500">År över brytpunkt</span>
+                  ${diffPill(diffs.years_above_state_tax_diff, { isMoney: false, invertGood: true, suffix: ' år' })}
+                </div>
+                <div class="mt-1 text-base font-bold tabular-nums text-slate-900">${propKpis.years_above_state_tax_count ?? 0} år</div>
+                <div class="text-[10.5px] tabular-nums text-slate-500">Basplan: ${baseKpis.years_above_state_tax_count ?? 0} år</div>
+              </div>
+              <div class="rounded-lg border border-slate-200 bg-slate-50/60 p-3">
+                <div class="flex items-center justify-between gap-1">
+                  <span class="text-[10.5px] font-medium uppercase text-slate-500">Slutkapital</span>
+                  ${diffPill(diffs.ending_remaining_capital_diff_sek)}
+                </div>
+                <div class="mt-1 text-base font-bold tabular-nums text-slate-900">${formatKr(propKpis.ending_remaining_capital_sek, 0)}</div>
+                <div class="text-[10.5px] tabular-nums text-slate-500">Basplan: ${formatKr(baseKpis.ending_remaining_capital_sek, 0)}</div>
+              </div>
+            </div>
+
+            <!-- Föreslagna ändringar per konto -->
+            <div class="overflow-x-auto rounded-lg border border-slate-200">
+              <table class="min-w-full divide-y divide-slate-200 text-xs">
+                <thead class="bg-slate-50 text-[10.5px] font-medium uppercase tracking-wider text-slate-500">
+                  <tr>
+                    <th class="px-3 py-2 text-left">Konto</th>
+                    <th class="px-3 py-2 text-left">Före (Basplan)</th>
+                    <th class="px-3 py-2 text-left">Efter (Förslag)</th>
+                    <th class="px-3 py-2 text-left">Motivering</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 bg-white">
+                  ${changes.length === 0 ? `
+                    <tr><td colspan="4" class="px-3 py-4 text-center text-slate-400">AI-förslaget ändrade inga uttagsinställningar jämfört med Basplanen.</td></tr>
+                  ` : changes.map((ch) => `
+                    <tr>
+                      <td class="px-3 py-2">
+                        <div class="font-semibold text-slate-900">${esc(ch.display_name)}</div>
+                        <div class="text-[10.5px] text-slate-400">${esc(ch.institution)}</div>
+                      </td>
+                      <td class="px-3 py-2 text-[11px] text-slate-500 tabular-nums">${esc(fmtPlanSummary(ch.before_start_month, ch.before_duration_type, ch.before_duration_years, null, null))}</td>
+                      <td class="px-3 py-2 text-[11px] font-medium text-teal-800 tabular-nums">${esc(fmtPlanSummary(ch.after_start_month, ch.after_duration_type, ch.after_duration_years, ch.after_payout_events, ch.after_payout_schedule))}</td>
+                      <td class="px-3 py-2 text-[11px] text-slate-600">${esc(ch.rationale || '—')}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+
+            <form id="pension-optimizer-save-form" class="space-y-3 border-t border-slate-100 pt-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-600">Namn på den nya alternativa planen *</label>
+                <input type="text" name="plan_name" required maxlength="120" value="${esc(m.planName || prop.name || 'AI-optimerad uttagsplan')}"
+                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <button type="button" id="optimizer-back-btn" class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                  ← Ändra mål / regler
+                </button>
+                <div class="flex items-center gap-2">
+                  <button type="button" data-close-pension-modals class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
+                  <button type="submit" ${m.saving ? 'disabled' : ''} class="rounded-lg bg-violet-700 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-800 disabled:opacity-50">
+                    ${m.saving ? 'Sparar…' : 'Spara & öppna som alternativ plan'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    const chips = [
+      'Jämn nettoinkomst utan statlig skatt',
+      'Maximal trygghet tidigt — ta ut försäkringar utan återbetalningsskydd först',
+      'Flexibel nedtrappning vid 63 med bevarad ISK-buffert',
+    ];
+
+    return `
+      <div class="fixed inset-0 z-50 flex items-center justify-center drawer-backdrop p-4 overflow-y-auto">
+        <div class="w-full max-w-2xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl my-6 max-h-[92vh] overflow-y-auto">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <span class="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-violet-100 text-violet-700 font-bold">✦</span>
+              <h3 class="text-base font-semibold text-slate-900">AI-pensionsoptimerare</h3>
+            </div>
+            <button type="button" data-close-pension-modals class="rounded p-1 text-slate-400 hover:bg-slate-100">✕</button>
+          </div>
+          <p class="mt-1 text-xs text-slate-500">
+            Skickar en anonymiserad sammanställning (inga personnummer, kontonummer eller försäkringsnummer) till MindStudio och verifierar alltid förslaget matematiskt i PHP (bcmath) innan du sparar det som en ny alternativ plan.
+          </p>
+
+          ${m.error ? `
+            <div class="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900">
+              ${esc(m.error)}
+            </div>
+          ` : ''}
+
+          <form id="pension-optimizer-generate-form" class="mt-4 space-y-4 text-xs">
+            <div>
+              <label class="block font-medium text-slate-700">Beskriv vad du vill uppnå med ditt pensionsuttag</label>
+              <textarea name="goal_description" id="optimizer-goal-input" rows="3" maxlength="1500"
+                placeholder="t.ex. Jag vill gå i pension 2028-06, ha jämn nettoinkomst och helst undvika statlig skatt."
+                class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900">${esc(d.goal_description || '')}</textarea>
+              <div class="mt-1.5 flex flex-wrap gap-1.5">
+                ${chips.map((ch) => `
+                  <button type="button" data-optimizer-chip="${esc(ch)}"
+                    class="rounded-full border border-violet-200 bg-violet-50 px-2.5 py-0.5 text-[10.5px] font-medium text-violet-800 hover:bg-violet-100">
+                    ${esc(ch)}
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+
+            <div class="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5 space-y-2">
+              <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-600">Optimeringsregler</div>
+              <label class="flex items-start gap-2 cursor-pointer">
+                <input type="checkbox" name="withdraw_no_repayment_protection_first" value="1" ${rules.withdraw_no_repayment_protection_first !== false ? 'checked' : ''}
+                  class="mt-0.5 h-4 w-4 rounded border-slate-300 text-violet-700 focus:ring-violet-600">
+                <span>Ta ut pensioner utan återbetalningsskydd först om möjligt</span>
+              </label>
+              <label class="flex items-start gap-2 cursor-pointer">
+                <input type="checkbox" name="avoid_state_tax" value="1" ${rules.avoid_state_tax !== false ? 'checked' : ''}
+                  class="mt-0.5 h-4 w-4 rounded border-slate-300 text-violet-700 focus:ring-violet-600">
+                <span>Undvik statlig inkomstskatt (+20 %) så långt det går</span>
+              </label>
+              <label class="flex items-start gap-2 cursor-pointer">
+                <input type="checkbox" name="preserve_tax_free_as_buffer" value="1" ${rules.preserve_tax_free_as_buffer !== false ? 'checked' : ''}
+                  class="mt-0.5 h-4 w-4 rounded border-slate-300 text-violet-700 focus:ring-violet-600">
+                <span>Använd skattefria uttag (t.ex. ISK/KF) som utjämningsbuffert</span>
+              </label>
+              <label class="flex items-start gap-2 cursor-pointer">
+                <input type="checkbox" name="defer_high_return_funds" value="1" ${rules.defer_high_return_funds ? 'checked' : ''}
+                  class="mt-0.5 h-4 w-4 rounded border-slate-300 text-violet-700 focus:ring-violet-600">
+                <span>Låt fonder med högst förväntad avkastning växa längst</span>
+              </label>
+              <label class="flex items-start gap-2 cursor-pointer">
+                <input type="checkbox" name="smooth_net_income" value="1" ${rules.smooth_net_income !== false ? 'checked' : ''}
+                  class="mt-0.5 h-4 w-4 rounded border-slate-300 text-violet-700 focus:ring-violet-600">
+                <span>Eftersträva jämn nettoinkomst över uttagsåren</span>
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label class="block font-medium text-slate-600">Önskat nettomål (kr/mån, valfritt)</label>
+                <input type="text" inputmode="decimal" name="target_net_monthly_sek" value="${esc(rules.target_net_monthly_sek || '')}" placeholder="t.ex. 35000"
+                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-right text-sm tabular-nums">
+              </div>
+              <div>
+                <label class="block font-medium text-slate-600">Sista arbetsmånad (valfritt)</label>
+                <input type="month" name="work_end_month" value="${esc(rules.work_end_month || '')}"
+                  class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm tabular-nums">
+              </div>
+            </div>
+
+            <div>
+              <label class="block font-medium text-slate-600">Egna tilläggsregler (valfritt)</label>
+              <input type="text" name="custom_rules" maxlength="600" value="${esc(rules.custom_rules || '')}"
+                placeholder="t.ex. Pausa inte tjänstepension under 2029..."
+                class="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm">
+            </div>
+
+            <div class="flex justify-end gap-2 border-t border-slate-100 pt-3">
+              <button type="button" data-close-pension-modals class="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Avbryt</button>
+              <button type="submit" ${m.loading ? 'disabled' : ''} class="inline-flex items-center gap-2 rounded-lg bg-violet-700 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-800 disabled:opacity-60">
+                ${m.loading ? '<span>Analyserar &amp; räknar om i PHP…</span>' : '<span>✦ Generera planförslag med AI</span>'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+  }
+
   function renderIsinModal() {
     const m = state.isinModal;
     if (!m || !m.holding) return '';
@@ -2209,12 +2695,18 @@ window.MinEkonomiPension = (() => {
     if (!src) return;
     const cMode = src.contribution_mode || 'NONE';
     const cPct = src.contribution_salary_pct ?? '';
+    const activeScen = (state.activeTab === 'projection' && state.activeScenarioId && state.projection?.active_scenario)
+      ? state.projection.active_scenario
+      : null;
     state.planModal = {
       account: {
         id: aid,
         display_name: src.display_name,
         institution: src.institution,
       },
+      scenarioId: activeScen ? Number(activeScen.id) : null,
+      scenarioName: activeScen ? String(activeScen.name || '') : null,
+      rationale: activeScen && prAcc?.rationale ? String(prAcc.rationale) : null,
       draft: {
         pension_category: src.pension_category || 'OCCUPATIONAL',
         pension_subtype: src.pension_subtype || 'FUND',
@@ -2284,7 +2776,9 @@ window.MinEkonomiPension = (() => {
         state.createAccountModal = null;
         state.planModal = null;
         state.isinModal = null;
-        render();
+        state.scenarioModal = null;
+        state.optimizerModal = null;
+        render({ animateCharts: false });
       });
     });
 
@@ -2498,6 +2992,265 @@ window.MinEkonomiPension = (() => {
     bindHoldingsCardEvents(document.getElementById('pension-holdings-card'));
 
     // Prognoskontroller
+    c.querySelectorAll('[data-select-scenario]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const raw = btn.getAttribute('data-select-scenario') || '';
+        const nextId = raw ? Number.parseInt(raw, 10) : null;
+        if (nextId === state.activeScenarioId) return;
+        state.activeScenarioId = Number.isFinite(nextId) && nextId > 0 ? nextId : null;
+        if (state.compareScenarioId && String(state.compareScenarioId) === String(state.activeScenarioId || 'BASE')) {
+          state.compareScenarioId = '';
+        }
+        reloadProjection();
+      });
+    });
+
+    document.getElementById('proj-compare-select')?.addEventListener('change', (e) => {
+      state.compareScenarioId = String(e.target.value || '');
+      reloadProjection();
+    });
+
+    document.getElementById('proj-new-scenario-btn')?.addEventListener('click', () => {
+      const activeScen = state.projection?.active_scenario;
+      state.scenarioModal = {
+        mode: 'create',
+        scenarioId: null,
+        sourceScenarioId: activeScen?.id || null,
+        sourceLabel: activeScen?.name || 'Basplan',
+        name: '',
+        description: '',
+        work_end_month_override: activeScen?.work_end_month_override || '',
+        saving: false,
+      };
+      render({ animateCharts: false });
+    });
+
+    document.getElementById('proj-rename-scenario-btn')?.addEventListener('click', () => {
+      const activeScen = state.projection?.active_scenario;
+      if (!activeScen?.id) return;
+      state.scenarioModal = {
+        mode: 'rename',
+        scenarioId: Number(activeScen.id),
+        sourceScenarioId: null,
+        sourceLabel: activeScen.name,
+        name: activeScen.name || '',
+        description: activeScen.description || '',
+        work_end_month_override: activeScen.work_end_month_override || '',
+        saving: false,
+      };
+      render({ animateCharts: false });
+    });
+
+    document.getElementById('proj-promote-scenario-btn')?.addEventListener('click', async () => {
+      const activeScen = state.projection?.active_scenario;
+      if (!activeScen?.id) return;
+      if (!window.confirm(`Vill du kopiera uttagsinställningarna från "${activeScen.name}" till din ordinarie Basplan? Befintliga uttagsinställningar i Basplanen skrivs över (grunddata som avkastning, avgifter och inbetalningar bevaras).`)) {
+        return;
+      }
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/pension/scenarios.php', {
+          method: 'POST',
+          body: { action: 'promote_to_base', scenario_id: Number(activeScen.id) },
+        });
+        window.MinEkonomiApp.toast(`"${activeScen.name}" har nu gjorts till din Basplan.`, 'success');
+        state.activeScenarioId = null;
+        if (state.compareScenarioId === 'BASE') state.compareScenarioId = '';
+        await loadAll();
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte göra planen till Basplan.', 'error');
+      }
+    });
+
+    document.getElementById('proj-delete-scenario-btn')?.addEventListener('click', async () => {
+      const activeScen = state.projection?.active_scenario;
+      if (!activeScen?.id) return;
+      if (!window.confirm(`Vill du radera den alternativa planen "${activeScen.name}"? Din Basplan påverkas inte.`)) {
+        return;
+      }
+      try {
+        await window.MinEkonomiApp.apiFetch('/api/pension/scenarios.php', {
+          method: 'POST',
+          body: { action: 'delete', scenario_id: Number(activeScen.id) },
+        });
+        window.MinEkonomiApp.toast(`Planen "${activeScen.name}" raderades.`, 'success');
+        if (String(state.compareScenarioId) === String(activeScen.id)) state.compareScenarioId = '';
+        state.activeScenarioId = null;
+        await reloadProjection();
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte radera planen.', 'error');
+      }
+    });
+
+    document.getElementById('pension-scenario-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const m = state.scenarioModal;
+      if (!m || m.saving) return;
+      const fd = new FormData(e.target);
+      const name = String(fd.get('name') || '').trim();
+      if (!name) return;
+      const body = {
+        action: m.mode === 'rename' ? 'rename' : 'clone',
+        scenario_id: m.mode === 'rename' ? m.scenarioId : undefined,
+        source_scenario_id: m.mode === 'create' ? (m.sourceScenarioId || null) : undefined,
+        name,
+        description: String(fd.get('description') || '').trim() || null,
+        work_end_month_override: String(fd.get('work_end_month_override') || '').trim() || null,
+      };
+      m.saving = true;
+      render({ animateCharts: false });
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/pension/scenarios.php', {
+          method: 'POST',
+          body,
+        });
+        const savedId = Number(res?.data?.scenario?.id || 0);
+        state.scenarioModal = null;
+        if (m.mode === 'create' && savedId > 0) {
+          state.activeScenarioId = savedId;
+          state.compareScenarioId = 'BASE';
+          window.MinEkonomiApp.toast(`Ny alternativ plan "${name}" skapad och öppnad (jämförs mot Basplan).`, 'success');
+        } else {
+          window.MinEkonomiApp.toast('Alternativ plan uppdaterades.', 'success');
+        }
+        await reloadProjection();
+      } catch (err) {
+        if (state.scenarioModal) state.scenarioModal.saving = false;
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara planen.', 'error');
+        render({ animateCharts: false });
+      }
+    });
+
+    document.getElementById('proj-open-optimizer-btn')?.addEventListener('click', () => {
+      const prof = state.projection?.profile || {};
+      state.optimizerModal = {
+        step: 1,
+        loading: false,
+        saving: false,
+        error: null,
+        draft: {
+          goal_description: '',
+          optimization_rules: {
+            withdraw_no_repayment_protection_first: true,
+            avoid_state_tax: true,
+            preserve_tax_free_as_buffer: true,
+            defer_high_return_funds: false,
+            smooth_net_income: true,
+            target_net_monthly_sek: '',
+            work_end_month: prof.work_end_month || '',
+            custom_rules: '',
+          },
+        },
+        result: null,
+        planName: '',
+      };
+      render({ animateCharts: false });
+    });
+
+    c.querySelectorAll('[data-optimizer-chip]').forEach((chip) => {
+      chip.addEventListener('click', () => {
+        const txt = chip.getAttribute('data-optimizer-chip') || '';
+        const ta = document.getElementById('optimizer-goal-input');
+        if (ta) ta.value = txt;
+        if (state.optimizerModal?.draft) state.optimizerModal.draft.goal_description = txt;
+      });
+    });
+
+    document.getElementById('optimizer-back-btn')?.addEventListener('click', () => {
+      if (!state.optimizerModal) return;
+      state.optimizerModal.step = 1;
+      state.optimizerModal.error = null;
+      render({ animateCharts: false });
+    });
+
+    document.getElementById('pension-optimizer-generate-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const m = state.optimizerModal;
+      if (!m || m.loading) return;
+      const fd = new FormData(e.target);
+      const goal = String(fd.get('goal_description') || '').trim();
+      const rules = {
+        withdraw_no_repayment_protection_first: Boolean(fd.get('withdraw_no_repayment_protection_first')),
+        avoid_state_tax: Boolean(fd.get('avoid_state_tax')),
+        preserve_tax_free_as_buffer: Boolean(fd.get('preserve_tax_free_as_buffer')),
+        defer_high_return_funds: Boolean(fd.get('defer_high_return_funds')),
+        smooth_net_income: Boolean(fd.get('smooth_net_income')),
+        target_net_monthly_sek: String(fd.get('target_net_monthly_sek') || '').trim(),
+        work_end_month: String(fd.get('work_end_month') || '').trim(),
+        custom_rules: String(fd.get('custom_rules') || '').trim(),
+      };
+      m.draft = { goal_description: goal, optimization_rules: rules };
+      m.loading = true;
+      m.error = null;
+      render({ animateCharts: false });
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/pension/optimize.php', {
+          method: 'POST',
+          body: {
+            action: 'generate',
+            goal_description: goal,
+            optimization_rules: rules,
+            from_year: state.projFromYear || undefined,
+            to_year: state.projToYear || undefined,
+            display_mode: state.projDisplayMode || state.projection?.display_mode || undefined,
+          },
+        });
+        if (!state.optimizerModal) return;
+        state.optimizerModal.result = res?.data || null;
+        state.optimizerModal.planName = String(res?.data?.proposal?.name || 'AI-optimerad uttagsplan');
+        state.optimizerModal.step = 2;
+        state.optimizerModal.loading = false;
+        render({ animateCharts: false });
+      } catch (err) {
+        if (!state.optimizerModal) return;
+        state.optimizerModal.loading = false;
+        state.optimizerModal.error = err.message || 'Kunde inte generera förslag med AI-pensionsoptimeraren.';
+        render({ animateCharts: false });
+      }
+    });
+
+    document.getElementById('pension-optimizer-save-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const m = state.optimizerModal;
+      if (!m || !m.result || m.saving) return;
+      const fd = new FormData(e.target);
+      const planName = String(fd.get('plan_name') || '').trim() || 'AI-optimerad uttagsplan';
+      const prop = m.result.proposal || {};
+      m.planName = planName;
+      m.saving = true;
+      render({ animateCharts: false });
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/pension/optimize.php', {
+          method: 'POST',
+          body: {
+            action: 'save_proposal',
+            name: planName,
+            description: prop.description || prop.strategy_summary || null,
+            work_end_month_override: prop.work_end_month_override || null,
+            overrides: prop.overrides || [],
+            ai_rationale: {
+              strategy_summary: prop.strategy_summary || '',
+              applied_rules: prop.applied_rules || [],
+              warnings: prop.warnings || [],
+              goal_description: prop.goal_description || '',
+              rules: prop.rules || {},
+            },
+          },
+        });
+        const savedId = Number(res?.data?.scenario?.id || 0);
+        state.optimizerModal = null;
+        if (savedId > 0) {
+          state.activeScenarioId = savedId;
+          state.compareScenarioId = 'BASE';
+        }
+        window.MinEkonomiApp.toast(`AI-planen "${planName}" sparades och öppnades i jämförelse med Basplan.`, 'success');
+        await reloadProjection();
+      } catch (err) {
+        if (state.optimizerModal) state.optimizerModal.saving = false;
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte spara AI-planen.', 'error');
+        render({ animateCharts: false });
+      }
+    });
+
     document.getElementById('proj-apply-range-btn')?.addEventListener('click', () => {
       const f = Number.parseInt(document.getElementById('proj-from-year')?.value || '', 10);
       const t = Number.parseInt(document.getElementById('proj-to-year')?.value || '', 10);
@@ -2857,6 +3610,7 @@ window.MinEkonomiPension = (() => {
 
       const body = {
         account_id: state.planModal.account.id,
+        scenario_id: state.planModal.scenarioId || null,
         pension_category: cat,
         pension_subtype: sub,
         expected_annual_return_pct: (retRaw !== null && String(retRaw).trim() !== '') ? String(retRaw).trim() : '2.10',
@@ -3047,6 +3801,12 @@ window.MinEkonomiPension = (() => {
     }
     destroyCharts();
     state.container = container;
+    state.snapshotModal = null;
+    state.createAccountModal = null;
+    state.planModal = null;
+    state.isinModal = null;
+    state.scenarioModal = null;
+    state.optimizerModal = null;
     state.overview = null;
     state.grantsData = null;
     state.projection = null;
