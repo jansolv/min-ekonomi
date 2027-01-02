@@ -965,6 +965,134 @@ $assert(
     'investments.js innehåller Okalens 10-kolumners innehavstabell, Mobilkort/Tabell-växlare och bottendiagrammen Portföljallokering & Totalt värdeskapande'
 );
 
+// =============================================================================
+// 10. Regressionstest: Deterministisk period_return_sek (v2.24.6)
+//     Verifierar att period_return_sek = (V_slut - V_start) - Nettoinsättningar_(t0, t1]
+//     summeras från investment_transactions och ALDRIG från stale snapshot.net_deposits_sek,
+//     samt respekterar Exkl. pension / Inkl. pension / Endast pension & AccountVisibilityService.
+// =============================================================================
+$prPdo = createInMemoryPhase14Db();
+$prPdo->exec('ALTER TABLE accounts ADD COLUMN owner_user_id INTEGER NULL');
+$prPdo->exec('ALTER TABLE users ADD COLUMN display_name TEXT NULL');
+$prPdo->exec("CREATE TABLE account_access_grants (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    family_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    granted_to_user_id INTEGER NOT NULL,
+    granted_by_user_id INTEGER NOT NULL,
+    access_level TEXT NOT NULL DEFAULT 'READ_ONLY',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+)");
+
+$prPdo->exec("UPDATE users SET display_name = 'Ägare' WHERE id = 1");
+$prPdo->exec("INSERT INTO users (id, email, display_name) VALUES (2, 'partner@test.se', 'Partner')");
+
+// Konto 101: INVESTMENT (user 1), Konto 102: INVESTMENT (user 1, öppnat 2025-09-01), Konto 103: privat PENSION (user 1)
+$prPdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, owner_user_id, is_active) VALUES
+    (101, 1, 'INVESTMENT', 'Avanza', 'ISK Huvud', '****101', 1, 1),
+    (102, 1, 'INVESTMENT', 'Avanza', 'ISK Barn',  '****102', 1, 1),
+    (103, 1, 'PENSION',    'Avanza', 'Privat Pension', '****103', 1, 1)");
+
+$prPdo->exec("INSERT INTO global_assets (id, isin, ticker, name, asset_type, currency, exchange) VALUES (9901, 'SE00PRTEST01', 'PRTEST', 'PR Test AB', 'STOCK', 'SEK', 'XSTO')");
+$prPdo->exec("INSERT INTO family_assets (id, family_id, global_asset_id, isin, ticker, name, asset_type, currency, is_active) VALUES (1901, 1, 9901, 'SE00PRTEST01', 'PRTEST', 'PR Test AB', 'STOCK', 'SEK', 1)");
+$prPdo->exec("INSERT INTO daily_prices (global_asset_id, price_date, close_price, currency, source) VALUES
+    (9901, '2023-12-01', '100.000000', 'SEK', 'TEST'),
+    (9901, '2023-12-30', '100.000000', 'SEK', 'TEST'),
+    (9901, '2025-09-01', '100.000000', 'SEK', 'TEST'),
+    (9901, '2027-01-01', '130.000000', 'SEK', 'TEST')");
+
+$prInsTx = $prPdo->prepare(
+    'INSERT INTO investment_transactions (
+        family_id, account_id, family_asset_id, transaction_date, broker_type_raw,
+        canonical_behavior_code, quantity, price_native, amount_sek, fx_rate, currency,
+        intra_day_seq, row_hash, is_quarantined
+    ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)'
+);
+// Konto 101 före from_date (2023-12-30): +100k insättning, köp 1000 st @ 100 kr, extern värdepappersinbokning +500 st (50k)
+$prInsTx->execute([101, null, '2023-12-01', 'Insättning', 'CASH_DEPOSIT', '0.000000', null, '100000.00', '1.000000', 'SEK', 1, 'pr_101_dep0']);
+$prInsTx->execute([101, 1901, '2023-12-01', 'Köp', 'BUY', '1000.000000', '100.000000', '-100000.00', '1.000000', 'SEK', 2, 'pr_101_buy0']);
+$prInsTx->execute([101, 1901, '2023-12-01', 'Övrigt', 'SECURITY_QTY_ADJUST', '500.000000', '0.000000', '0.00', '1.000000', 'SEK', 3, 'pr_101_inkind']);
+// Konto 101 på själva from_date (2023-12-30): +10k insättning (redan i V_start = 160 000 kr, får EJ dras av igen!)
+$prInsTx->execute([101, null, '2023-12-30', 'Insättning', 'CASH_DEPOSIT', '0.000000', null, '10000.00', '1.000000', 'SEK', 1, 'pr_101_dep_t0']);
+// Konto 101 i (2023-12-30, 2027-01-01]: +40k insättning, -10k uttag, +5k utdelning, -20k intern överföring till 102
+$prInsTx->execute([101, null, '2024-06-01', 'Insättning', 'CASH_DEPOSIT', '0.000000', null, '40000.00', '1.000000', 'SEK', 1, 'pr_101_dep1']);
+$prInsTx->execute([101, null, '2025-02-01', 'Uttag', 'CASH_WITHDRAWAL', '0.000000', null, '-10000.00', '1.000000', 'SEK', 1, 'pr_101_wd1']);
+$prInsTx->execute([101, 1901, '2025-06-01', 'Utdelning', 'DIVIDEND', '1500.000000', '3.333333', '5000.00', '1.000000', 'SEK', 1, 'pr_101_div1']);
+$prInsTx->execute([101, null, '2025-09-01', 'Intern överföring', 'INTERNAL_TRANSFER', '0.000000', null, '-20000.00', '1.000000', 'SEK', 1, 'pr_101_int_out']);
+
+// Konto 102 öppnat 2025-09-01 (ingen snapshot 2023-12-30): tar emot intern överföring +20k och köper 200 st @ 100 kr
+$prInsTx->execute([102, null, '2025-09-01', 'Intern överföring', 'INTERNAL_TRANSFER', '0.000000', null, '20000.00', '1.000000', 'SEK', 1, 'pr_102_int_in']);
+$prInsTx->execute([102, 1901, '2025-09-01', 'Köp', 'BUY', '200.000000', '100.000000', '-20000.00', '1.000000', 'SEK', 2, 'pr_102_buy1']);
+
+// Konto 103 (privat PENSION, user 1): +200k före from_date, köp 2000 st @ 100 kr, +50k insättning 2025-03-01
+$prInsTx->execute([103, null, '2023-12-01', 'Insättning', 'CASH_DEPOSIT', '0.000000', null, '200000.00', '1.000000', 'SEK', 1, 'pr_103_dep0']);
+$prInsTx->execute([103, 1901, '2023-12-01', 'Köp', 'BUY', '2000.000000', '100.000000', '-200000.00', '1.000000', 'SEK', 2, 'pr_103_buy0']);
+$prInsTx->execute([103, null, '2025-03-01', 'Insättning', 'CASH_DEPOSIT', '0.000000', null, '50000.00', '1.000000', 'SEK', 1, 'pr_103_dep1']);
+
+// Seeda medvetet STALE net_deposits_sek på 2023-12-30 (100k i stället för 160k) vs 2027-01-01 (190k -> fejkad +90k delta!)
+// samt familjetotal (account_id IS NULL) för TWR-grafen
+$prPdo->exec("INSERT INTO investment_performance_snapshots (family_id, account_id, snapshot_date, total_market_value_sek, total_cost_basis_sek, net_deposits_sek, realized_pnl_sek, unrealized_pnl_sek, dividends_sek, fees_sek, taxes_sek, twr_index) VALUES
+    (1, NULL, '2023-12-30', '150000.00', '150000.00', '100000.00', '0.00', '0.00', '0.00', '0.00', '0.00', '100.000000'),
+    (1, NULL, '2027-01-01', '221000.00', '170000.00', '190000.00', '0.00', '51000.00', '5000.00', '0.00', '0.00', '128.000000'),
+    (1, 101,  '2023-12-30', '150000.00', '150000.00', '100000.00', '0.00', '0.00', '0.00', '0.00', '0.00', '100.000000'),
+    (1, 101,  '2027-01-01', '195000.00', '150000.00', '190000.00', '0.00', '45000.00', '5000.00', '0.00', '0.00', '126.000000'),
+    (1, 102,  '2025-09-01', '20000.00',  '20000.00',  '20000.00',  '0.00', '0.00', '0.00', '0.00', '0.00', '100.000000'),
+    (1, 102,  '2027-01-01', '26000.00',  '20000.00',  '20000.00',  '0.00', '6000.00', '0.00', '0.00', '0.00', '130.000000'),
+    (1, 103,  '2023-12-30', '200000.00', '200000.00', '200000.00', '0.00', '0.00', '0.00', '0.00', '0.00', '100.000000'),
+    (1, 103,  '2027-01-01', '260000.00', '200000.00', '250000.00', '0.00', '60000.00', '0.00', '0.00', '0.00', '124.000000')");
+
+$prSvc = new PortfolioOverviewService($prPdo);
+
+// 10A: Exkl. pension (user 1) -> V_start = 160 000, V_slut = 246 000, delta = +86 000, CF_(t0,t1] = +40k -10k -20k +20k = +30k => +56 000,00 kr
+$prExcl = $prSvc->getOverview(1, null, false, null, 1, 'exclude', null, 'ALL', null, null, '2023-12-30', '2027-01-01');
+$assert(
+    ($prExcl['kpis']['portfolio_value_delta_sek'] ?? '') === '86000.00'
+    && ($prExcl['kpis']['period_return_sek'] ?? '') === '56000.00'
+    && (float) ($prExcl['kpis']['period_return_pct'] ?? 0) > 0,
+    sprintf(
+        'v2.24.6 10A Exkl. pension: delta=86000.00, period_return_sek=56000.00 trots stale net_deposits_sek, from_date-insättning & intern överföring (got delta=%s, ret=%s, pct=%s)',
+        $prExcl['kpis']['portfolio_value_delta_sek'] ?? 'null',
+        $prExcl['kpis']['period_return_sek'] ?? 'null',
+        $prExcl['kpis']['period_return_pct'] ?? 'null'
+    )
+);
+
+// 10B: Inkl. pension (user 1) -> V_start = 360 000, V_slut = 556 000, delta = +196 000, CF = +80k => +116 000,00 kr
+$prIncl = $prSvc->getOverview(1, null, false, null, 1, 'include', null, 'ALL', null, null, '2023-12-30', '2027-01-01');
+$assert(
+    ($prIncl['kpis']['portfolio_value_delta_sek'] ?? '') === '196000.00'
+    && ($prIncl['kpis']['period_return_sek'] ?? '') === '116000.00',
+    sprintf(
+        'v2.24.6 10B Inkl. pension (ägare): delta=196000.00, period_return_sek=116000.00 (got delta=%s, ret=%s)',
+        $prIncl['kpis']['portfolio_value_delta_sek'] ?? 'null',
+        $prIncl['kpis']['period_return_sek'] ?? 'null'
+    )
+);
+
+// 10C: Endast pension (user 1) -> V_start = 200 000, V_slut = 310 000, delta = +110 000, CF = +50k => +60 000,00 kr
+$prOnly = $prSvc->getOverview(1, null, false, null, 1, 'only', null, 'ALL', null, null, '2023-12-30', '2027-01-01');
+$assert(
+    ($prOnly['kpis']['portfolio_value_delta_sek'] ?? '') === '110000.00'
+    && ($prOnly['kpis']['period_return_sek'] ?? '') === '60000.00',
+    sprintf(
+        'v2.24.6 10C Endast pension (ägare): delta=110000.00, period_return_sek=60000.00 (got delta=%s, ret=%s)',
+        $prOnly['kpis']['portfolio_value_delta_sek'] ?? 'null',
+        $prOnly['kpis']['period_return_sek'] ?? 'null'
+    )
+);
+
+// 10D: Inkl. pension (user 2 utan fullmakt) -> ser enbart konto 101+102 (56 000,00 kr), konto 103 isolerat
+$prPartner = $prSvc->getOverview(1, null, false, null, 2, 'include', null, 'ALL', null, null, '2023-12-30', '2027-01-01');
+$assert(
+    ($prPartner['kpis']['portfolio_value_delta_sek'] ?? '') === '86000.00'
+    && ($prPartner['kpis']['period_return_sek'] ?? '') === '56000.00',
+    sprintf(
+        'v2.24.6 10D Inkl. pension (partner utan fullmakt): privat pension isolerat, period_return_sek=56000.00 (got delta=%s, ret=%s)',
+        $prPartner['kpis']['portfolio_value_delta_sek'] ?? 'null',
+        $prPartner['kpis']['period_return_sek'] ?? 'null'
+    )
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.4: {$passed} godkända, {$failed} misslyckade.\n";

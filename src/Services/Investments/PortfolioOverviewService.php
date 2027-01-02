@@ -476,6 +476,21 @@ final class PortfolioOverviewService
         ];
 
         $cashTimelineByAccount = is_array($calc['account_cash_timeline'] ?? null) ? $calc['account_cash_timeline'] : [];
+        $extCfTimelineByAccount = is_array($calc['account_ext_cf_timeline'] ?? null) ? $calc['account_ext_cf_timeline'] : [];
+        $intCfTimelineByAccount = is_array($calc['account_int_cf_timeline'] ?? null) ? $calc['account_int_cf_timeline'] : [];
+        $secTransferEventsByAccount = is_array($calc['account_sec_transfer_events'] ?? null) ? $calc['account_sec_transfer_events'] : [];
+        $txAccountIds = [];
+        foreach (array_keys($accStats) as $aidKey) {
+            $aidInt = (int) $aidKey;
+            if (
+                !empty($cashTimelineByAccount[$aidInt])
+                || !empty($extCfTimelineByAccount[$aidInt])
+                || !empty($intCfTimelineByAccount[$aidInt])
+                || !empty($secTransferEventsByAccount[$aidInt])
+            ) {
+                $txAccountIds[$aidInt] = true;
+            }
+        }
         $accountPeriodReturns = [];
         if ($accStats !== []) {
             $accountPeriodReturns = $this->computeAccountPeriodReturns(
@@ -484,7 +499,11 @@ final class PortfolioOverviewService
                 $rangeFromDate,
                 $rangeToDate,
                 $periodInfo['period'] === 'ALL' && $cleanCompare === null && $cleanValue === null ? 'Totalt' : $periodInfo['label'],
-                $cashTimelineByAccount
+                $cashTimelineByAccount,
+                $extCfTimelineByAccount,
+                $intCfTimelineByAccount,
+                $secTransferEventsByAccount,
+                $assets
             );
         }
 
@@ -494,6 +513,7 @@ final class PortfolioOverviewService
             $pct = DecimalMath::percent($st['unrealized_pnl_sek'], $st['cost_basis_sek'], 2);
             $st['unrealized_pnl_pct'] = $pct ?? '0.00';
             $st['total_value_sek'] = DecimalMath::add($st['market_value_sek'], $st['cash_balance_sek'], 2);
+            $accStats[$aid]['total_value_sek'] = $st['total_value_sek'];
 
             $pr = $accountPeriodReturns[$aid] ?? null;
             if ($pr !== null && !empty($pr['period_has_history'])) {
@@ -768,9 +788,9 @@ final class PortfolioOverviewService
             $rangeFromDate,
             $rangeToDate,
             $cashTimelineByAccount,
-            is_array($calc['account_ext_cf_timeline'] ?? null) ? $calc['account_ext_cf_timeline'] : [],
-            is_array($calc['account_int_cf_timeline'] ?? null) ? $calc['account_int_cf_timeline'] : [],
-            is_array($calc['account_sec_transfer_events'] ?? null) ? $calc['account_sec_transfer_events'] : [],
+            $extCfTimelineByAccount,
+            $intCfTimelineByAccount,
+            $secTransferEventsByAccount,
             $assets
         );
 
@@ -784,7 +804,8 @@ final class PortfolioOverviewService
             $normalizedPensionMode,
             $allowedAccIds,
             $effectiveCompareDate,
-            $cashTimelineByAccount
+            $cashTimelineByAccount,
+            $txAccountIds
         );
         $portValDeltaSek = null;
         $portValDeltaPct = null;
@@ -828,9 +849,62 @@ final class PortfolioOverviewService
             $totalReturnAccumPct = DecimalMath::percent($totalReturnAccumSek, $accumDenom, 2) ?? '0.00';
         }
 
-        $periodReturnSek = $scopedHasPeriodHist
-            ? $scopedPeriodReturn
-            : (($periodInfo['period'] === 'ALL' && $cleanCompare === null && $cleanValue === null) ? $totalReturnAccumSek : '0.00');
+        $scopeIdsForPeriod = ($accountId !== null && $accountId > 0) ? [$accountId] : $allowedAccIds;
+        $scopeHasTxHistory = false;
+        foreach ($scopeIdsForPeriod as $sAid) {
+            if (isset($txAccountIds[(int) $sAid])) {
+                $scopeHasTxHistory = true;
+                break;
+            }
+        }
+
+        if ($cmpBase !== null && $effectiveValueDate >= $maxHistoryDate && $scopeHasTxHistory) {
+            $cmpByAcc = is_array($cmpBase['by_account'] ?? null) ? $cmpBase['by_account'] : [];
+            $periodWindows = [];
+            $periodStartByAcc = [];
+            $periodEndByAcc = [];
+
+            foreach ($scopeIdsForPeriod as $sAidRaw) {
+                $sAid = (int) $sAidRaw;
+                if (isset($cmpByAcc[$sAid])) {
+                    $vStartAcc = (string) $cmpByAcc[$sAid]['total_value_sek'];
+                    $dt0Acc = (string) $cmpByAcc[$sAid]['date'];
+                } elseif (isset($txAccountIds[$sAid])) {
+                    $vStartAcc = '0.00';
+                    $dt0Acc = $effectiveCompareDate;
+                } else {
+                    // Manuellt-/positionssnapshotskonto utan transaktions- eller prestationshistorik
+                    continue;
+                }
+                $periodStartByAcc[$sAid] = $vStartAcc;
+                $periodEndByAcc[$sAid] = (string) ($accStats[$sAid]['total_value_sek'] ?? '0.00');
+                $periodWindows[$sAid] = ['from' => $dt0Acc, 'to' => $recalcDate];
+            }
+
+            if ($periodWindows !== []) {
+                $cfByAcc = $this->sumNetCashFlowsInWindows(
+                    $periodWindows,
+                    $extCfTimelineByAccount,
+                    $intCfTimelineByAccount,
+                    $secTransferEventsByAccount,
+                    $assets
+                );
+                $periodReturnSek = '0.00';
+                foreach ($periodWindows as $sAid => $_win) {
+                    $deltaVal = DecimalMath::sub($periodEndByAcc[$sAid], $periodStartByAcc[$sAid], 2);
+                    $accPeriodRet = DecimalMath::sub($deltaVal, $cfByAcc[$sAid] ?? '0.00', 2);
+                    $periodReturnSek = DecimalMath::add($periodReturnSek, $accPeriodRet, 2);
+                }
+            } else {
+                $periodReturnSek = $scopedHasPeriodHist
+                    ? $scopedPeriodReturn
+                    : (($periodInfo['period'] === 'ALL' && $cleanCompare === null && $cleanValue === null) ? $totalReturnAccumSek : '0.00');
+            }
+        } else {
+            $periodReturnSek = $scopedHasPeriodHist
+                ? $scopedPeriodReturn
+                : (($periodInfo['period'] === 'ALL' && $cleanCompare === null && $cleanValue === null) ? $totalReturnAccumSek : '0.00');
+        }
         $periodPortPct = $perfSeries['portfolio_return_pct'];
         $periodOmxPct = $perfSeries['omxspi_return_pct'];
         $alphaVsOmx = ($periodPortPct !== null && $periodOmxPct !== null)
@@ -2021,11 +2095,17 @@ final class PortfolioOverviewService
     /**
      * Beräknar kassaflödesjusterad periodutveckling per konto på totalt kontovärde (värdepapper + likvid)
      * mellan periodens första och sista tillgängliga snapshot (DecimalMath).
+     * För konton med transaktionshistorik summeras nettokassaflödet deterministiskt från
+     * investment_transactions i halvt öppet intervall (t0, t1], aldrig från snapshot.net_deposits_sek.
      * Procenttalet speglar kontots kedjelänkade twr_index så kortet och grafen alltid stämmer överens
      * även när alla innehav sålts till likvid.
      *
      * @param list<int> $accountIds
      * @param array<int, array<string, string>> $cashTimelineByAccount
+     * @param array<int, array<string, string>> $extCfTimelineByAccount
+     * @param array<int, array<string, string>> $intCfTimelineByAccount
+     * @param array<int, array<string, list<array<string, mixed>>>> $secTransferEventsByAccount
+     * @param array<int, array<string, mixed>> $assets
      * @return array<int, array{period_return_sek: string, period_return_pct: string, period_label: string, period_has_history: bool}>
      */
     private function computeAccountPeriodReturns(
@@ -2034,7 +2114,11 @@ final class PortfolioOverviewService
         ?string $fromDate,
         ?string $toDate,
         string $periodLabel,
-        array $cashTimelineByAccount = []
+        array $cashTimelineByAccount = [],
+        array $extCfTimelineByAccount = [],
+        array $intCfTimelineByAccount = [],
+        array $secTransferEventsByAccount = [],
+        array $assets = []
     ): array {
         $out = [];
         foreach ($accountIds as $aid) {
@@ -2078,7 +2162,8 @@ final class PortfolioOverviewService
             $byAccount[(int) $row['account_id']][] = $row;
         }
 
-        // Om ett konto har färre än 2 punkter i intervallet, försök hitta närmaste föregående snapshot före fromDate som baspunkt t0
+        // Om ett konto har färre än 2 punkter i intervallet eller saknar punkt exakt på fromDate (t.ex. helg),
+        // försök hitta närmaste föregående snapshot före fromDate som baspunkt t0 (i linje med resolveComparisonSnapshot)
         if ($fromDate !== null) {
             $priorStmt = $this->pdo->prepare(
                 'SELECT account_id, snapshot_date, total_market_value_sek, total_cost_basis_sek,
@@ -2091,7 +2176,7 @@ final class PortfolioOverviewService
             );
             foreach ($ids as $aid) {
                 $rows = $byAccount[$aid] ?? [];
-                if (count($rows) >= 1 && count($rows) < 2) {
+                if (count($rows) >= 1 && (count($rows) < 2 || (string) ($rows[0]['snapshot_date'] ?? '') > $fromDate)) {
                     $priorStmt->execute([':fid' => $familyId, ':aid' => $aid, ':dfrom' => $fromDate]);
                     $prior = $priorStmt->fetch();
                     if (is_array($prior)) {
@@ -2100,6 +2185,34 @@ final class PortfolioOverviewService
                 }
             }
         }
+
+        // Förberäkna deterministiska nettokassaflöden för alla konton med transaktionshistorik i (dt0, dt1]
+        $txWindows = [];
+        foreach ($ids as $aid) {
+            $rows = $byAccount[$aid] ?? [];
+            if (count($rows) < 2) {
+                continue;
+            }
+            $hasTxHistory = !empty($cashTimelineByAccount[$aid])
+                || !empty($extCfTimelineByAccount[$aid])
+                || !empty($intCfTimelineByAccount[$aid])
+                || !empty($secTransferEventsByAccount[$aid]);
+            if ($hasTxHistory) {
+                $txWindows[$aid] = [
+                    'from' => (string) ($rows[0]['snapshot_date'] ?? ''),
+                    'to'   => (string) ($rows[count($rows) - 1]['snapshot_date'] ?? ''),
+                ];
+            }
+        }
+        $txCashFlowsByAcc = $txWindows !== []
+            ? $this->sumNetCashFlowsInWindows(
+                $txWindows,
+                $extCfTimelineByAccount,
+                $intCfTimelineByAccount,
+                $secTransferEventsByAccount,
+                $assets
+            )
+            : [];
 
         foreach ($ids as $aid) {
             $rows = $byAccount[$aid] ?? [];
@@ -2127,21 +2240,25 @@ final class PortfolioOverviewService
             $t0 = DecimalMath::normalize((string) ($s0['taxes_sek'] ?? '0'), 2);
             $t1 = DecimalMath::normalize((string) ($s1['taxes_sek'] ?? '0'), 2);
 
-            $deltaDep = DecimalMath::sub($d1, $d0, 2);
-            $posDep = DecimalMath::compare($deltaDep, '0', 2) > 0 ? $deltaDep : '0.00';
             $dt0 = (string) ($s0['snapshot_date'] ?? '');
             $dt1 = (string) ($s1['snapshot_date'] ?? '');
             $cashTimeline = $cashTimelineByAccount[$aid] ?? [];
             $hasCashHistory = $cashTimeline !== [];
+            $hasTxHistory = isset($txWindows[$aid]);
+
+            $deltaDep = $hasTxHistory
+                ? ($txCashFlowsByAcc[$aid] ?? '0.00')
+                : DecimalMath::sub($d1, $d0, 2);
+            $posDep = DecimalMath::compare($deltaDep, '0', 2) > 0 ? $deltaDep : '0.00';
 
             $cash0 = '0.00';
             $cash1 = '0.00';
-            if ($hasCashHistory) {
+            if ($hasCashHistory || $hasTxHistory) {
                 $cash0 = $this->resolveCashOnTimeline($cashTimeline, $dt0);
                 $cash1 = $this->resolveCashOnTimeline($cashTimeline, $dt1);
                 $v0 = DecimalMath::add($m0, $cash0, 2);
                 $v1 = DecimalMath::add($m1, $cash1, 2);
-                // Totalt kontovärde (värdepapper + likvid) justerat för nettoinsättningar/uttag
+                // Totalt kontovärde (värdepapper + likvid) justerat för transaktionsbaserat nettokassaflöde i (t0, t1]
                 $deltaReturn = DecimalMath::sub(DecimalMath::sub($v1, $v0, 2), $deltaDep, 2);
             } elseif (DecimalMath::compare($c0, '0', 2) > 0 || DecimalMath::compare($c1, '0', 2) > 0) {
                 // Fallback för syntetiska snapshots utan transaktionskassa: totalavkastning ur snapshot-kolumner
@@ -2170,7 +2287,7 @@ final class PortfolioOverviewService
                 $v0Start = DecimalMath::add($m0, $posCash0, 2);
                 $deltaCost = DecimalMath::sub($c1, $c0, 2);
                 $posCost = DecimalMath::compare($deltaCost, '0', 2) > 0 ? $deltaCost : '0.00';
-                $capitalIn = $hasCashHistory ? $posDep : (DecimalMath::compare($posCost, '0', 2) > 0 ? $posCost : $posDep);
+                $capitalIn = ($hasCashHistory || $hasTxHistory) ? $posDep : (DecimalMath::compare($posCost, '0', 2) > 0 ? $posCost : $posDep);
 
                 if (DecimalMath::compare($v0Start, '0', 2) > 0) {
                     $halfIn = DecimalMath::div($capitalIn, '2', 2);
@@ -2195,6 +2312,171 @@ final class PortfolioOverviewService
         }
 
         return $out;
+    }
+
+    /**
+     * Summerar externa insättningar/uttag, interna överföringar och värdepappersflyttar
+     * per konto i strikt halvt öppet datumintervall (from, to] med DecimalMath (bcmath).
+     *
+     * @param array<int, array{from: string, to: ?string}> $windowByAccount
+     * @param array<int, array<string, string>> $extCfTimelineByAccount
+     * @param array<int, array<string, string>> $intCfTimelineByAccount
+     * @param array<int, array<string, list<array<string, mixed>>>> $secTransferEventsByAccount
+     * @param array<int, array<string, mixed>> $assets
+     * @return array<int, string>
+     */
+    private function sumNetCashFlowsInWindows(
+        array $windowByAccount,
+        array $extCfTimelineByAccount,
+        array $intCfTimelineByAccount,
+        array $secTransferEventsByAccount,
+        array $assets
+    ): array {
+        $result = [];
+        $neededGlobalIds = [];
+        $hasSecTransfers = false;
+        $maxSecDate = '';
+
+        foreach ($windowByAccount as $aid => $win) {
+            $from = (string) $win['from'];
+            $to = $win['to'];
+            $sum = '0.00';
+
+            foreach ($extCfTimelineByAccount[$aid] ?? [] as $fDt => $fAmt) {
+                $dtStr = (string) $fDt;
+                if ($dtStr > $from && ($to === null || $dtStr <= $to)) {
+                    $sum = DecimalMath::add($sum, (string) $fAmt, 2);
+                }
+            }
+            foreach ($intCfTimelineByAccount[$aid] ?? [] as $fDt => $fAmt) {
+                $dtStr = (string) $fDt;
+                if ($dtStr > $from && ($to === null || $dtStr <= $to)) {
+                    $sum = DecimalMath::add($sum, (string) $fAmt, 2);
+                }
+            }
+            foreach ($secTransferEventsByAccount[$aid] ?? [] as $fDt => $evList) {
+                $dtStr = (string) $fDt;
+                if ($dtStr > $from && ($to === null || $dtStr <= $to)) {
+                    $hasSecTransfers = true;
+                    if ($dtStr > $maxSecDate) {
+                        $maxSecDate = $dtStr;
+                    }
+                    foreach ($evList as $ev) {
+                        $rid = (int) ($ev['root_asset_id'] ?? 0);
+                        $gid = isset($assets[$rid]['global_asset_id']) && $assets[$rid]['global_asset_id'] !== null
+                            ? (int) $assets[$rid]['global_asset_id']
+                            : 0;
+                        if ($gid > 0) {
+                            $neededGlobalIds[$gid] = $gid;
+                        }
+                    }
+                }
+            }
+
+            $result[(int) $aid] = $sum;
+        }
+
+        if ($hasSecTransfers) {
+            $tfPrices = $neededGlobalIds !== [] ? $this->loadPriceHistoryForGlobals(array_values($neededGlobalIds), $maxSecDate) : [];
+            $tfFx = $neededGlobalIds !== [] ? $this->loadFxHistoryUpTo($maxSecDate) : [];
+
+            foreach ($windowByAccount as $aid => $win) {
+                $from = (string) $win['from'];
+                $to = $win['to'];
+                foreach ($secTransferEventsByAccount[$aid] ?? [] as $fDt => $evList) {
+                    $dtStr = (string) $fDt;
+                    if ($dtStr > $from && ($to === null || $dtStr <= $to)) {
+                        $evVal = $this->resolveSecTransferEventsValue($evList, $dtStr, $assets, $tfPrices, $tfFx);
+                        $result[(int) $aid] = DecimalMath::add($result[(int) $aid], $evVal, 2);
+                    }
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Värderar värdepappersflytt-händelser på datum $dt enligt samma prioritetshierarki som TWR-serien:
+     * manual_cost_basis_sek -> in_kind_value_sek -> daily_prices * fx -> tx_price_native * fx -> cost_delta.
+     *
+     * @param list<array<string, mixed>> $events
+     * @param array<int, array<string, mixed>> $assets
+     * @param array<int, list<array{price_date: string, close_price: string, currency: string}>> $tfPrices
+     * @param array<string, list<array{rate_date: string, rate: string}>> $tfFx
+     */
+    private function resolveSecTransferEventsValue(
+        array $events,
+        string $dt,
+        array $assets,
+        array $tfPrices,
+        array $tfFx
+    ): string {
+        $sum = '0.00';
+        foreach ($events as $ev) {
+            $rid = (int) ($ev['root_asset_id'] ?? 0);
+            $asset = $assets[$rid] ?? null;
+            $status = strtoupper((string) ($asset['status'] ?? 'ACTIVE'));
+            if ($status === 'DELISTED_FROZEN' || $status === 'INDIRECT_HOLDING') {
+                continue;
+            }
+            if (array_key_exists('manual_cost_basis_sek', $ev) && $ev['manual_cost_basis_sek'] !== null) {
+                $sum = DecimalMath::add($sum, (string) $ev['manual_cost_basis_sek'], 2);
+                continue;
+            }
+            if (!empty($ev['is_in_kind_deposit']) && isset($ev['in_kind_value_sek']) && $ev['in_kind_value_sek'] !== null) {
+                $sum = DecimalMath::add($sum, (string) $ev['in_kind_value_sek'], 2);
+                continue;
+            }
+            $qtyDelta = (string) ($ev['qty_delta'] ?? '0.000000');
+            $gid = isset($asset['global_asset_id']) && $asset['global_asset_id'] !== null ? (int) $asset['global_asset_id'] : 0;
+            $assetCcy = strtoupper(trim((string) ($asset['currency'] ?? 'SEK'))) ?: 'SEK';
+            $txFx = (string) ($ev['tx_fx_rate'] ?? '1.000000');
+            $txPx = (string) ($ev['tx_price_native'] ?? '0.000000');
+            $unitSek = null;
+
+            if ($gid > 0 && isset($tfPrices[$gid])) {
+                $bestPx = null;
+                foreach ($tfPrices[$gid] as $pr) {
+                    if ($pr['price_date'] <= $dt) {
+                        $bestPx = $pr;
+                    } else {
+                        break;
+                    }
+                }
+                if ($bestPx === null) {
+                    $bestPx = $tfPrices[$gid][0];
+                }
+                $pCcy = strtoupper(trim((string) $bestPx['currency'])) ?: $assetCcy;
+                $fx = '1.000000';
+                if ($pCcy !== 'SEK') {
+                    if (isset($tfFx[$pCcy])) {
+                        $bestFx = null;
+                        foreach ($tfFx[$pCcy] as $fxRow) {
+                            if ($fxRow['rate_date'] <= $dt) {
+                                $bestFx = $fxRow['rate'];
+                            } else {
+                                break;
+                            }
+                        }
+                        $fx = $bestFx ?? $tfFx[$pCcy][0]['rate'];
+                    } elseif (DecimalMath::compare($txFx, '0', 6) > 0 && DecimalMath::compare($txFx, '1.000000', 6) !== 0) {
+                        $fx = $txFx;
+                    }
+                }
+                $unitSek = DecimalMath::mul($bestPx['close_price'], $fx, 6);
+            } elseif (DecimalMath::compare($txPx, '0', 6) > 0) {
+                $fx = ($assetCcy === 'SEK' || DecimalMath::compare($txFx, '0', 6) <= 0) ? '1.000000' : $txFx;
+                $unitSek = DecimalMath::mul($txPx, $fx, 6);
+            }
+
+            if ($unitSek !== null) {
+                $sum = DecimalMath::add($sum, DecimalMath::mul($qtyDelta, $unitSek, 2), 2);
+            } else {
+                $sum = DecimalMath::add($sum, (string) ($ev['cost_delta'] ?? '0.00'), 2);
+            }
+        }
+        return $sum;
     }
 
     /**
@@ -2320,7 +2602,14 @@ final class PortfolioOverviewService
      *
      * @param list<int> $allowedAccountIds
      * @param array<int, array<string, string>> $cashTimelineByAccount
-     * @return array{date: string, market_value_sek: string, cash_balance_sek: string, total_value_sek: string}|null
+     * @param array<int, bool> $txAccountIds
+     * @return array{
+     *   date: string,
+     *   market_value_sek: string,
+     *   cash_balance_sek: string,
+     *   total_value_sek: string,
+     *   by_account: array<int, array{date: string, market_value_sek: string, cash_balance_sek: string, total_value_sek: string}>
+     * }|null
      */
     private function resolveComparisonSnapshot(
         int $familyId,
@@ -2328,7 +2617,8 @@ final class PortfolioOverviewService
         string $pensionMode,
         array $allowedAccountIds,
         string $compareDate,
-        array $cashTimelineByAccount
+        array $cashTimelineByAccount,
+        array $txAccountIds = []
     ): ?array {
         if (!CorporateActionEngine::hasTable($this->pdo, 'investment_performance_snapshots')) {
             return null;
@@ -2346,6 +2636,7 @@ final class PortfolioOverviewService
         $cashSek = '0.00';
         $foundDate = null;
         $anyFound = false;
+        $byAccount = [];
 
         $priorStmt = $this->pdo->prepare(
             'SELECT snapshot_date, total_market_value_sek
@@ -2362,12 +2653,30 @@ final class PortfolioOverviewService
              LIMIT 1'
         );
 
+        $priorRowsByAcc = [];
+        $anyPriorFound = false;
         foreach ($scopeIds as $aid) {
             $priorStmt->execute([':fid' => $familyId, ':aid' => $aid, ':dt' => $compareDate]);
             $row = $priorStmt->fetch();
+            if (is_array($row)) {
+                $priorRowsByAcc[$aid] = $row;
+                $anyPriorFound = true;
+            }
+        }
+
+        foreach ($scopeIds as $aid) {
+            $row = $priorRowsByAcc[$aid] ?? null;
             if (!is_array($row)) {
-                $firstStmt->execute([':fid' => $familyId, ':aid' => $aid]);
-                $row = $firstStmt->fetch();
+                // Falla bara tillbaka till första snapshot om compareDate ligger före ALLA kontosnapshots i urvalet,
+                // eller för konton utan transaktionshistorik. Nya transaktionskonton öppnade efter compareDate
+                // hade värdet 0,00 kr på compareDate (annars dubbelräknas interna överföringar vid start).
+                if (!$anyPriorFound || !isset($txAccountIds[$aid])) {
+                    $firstStmt->execute([':fid' => $familyId, ':aid' => $aid]);
+                    $fallbackRow = $firstStmt->fetch();
+                    if (is_array($fallbackRow)) {
+                        $row = $fallbackRow;
+                    }
+                }
             }
             if (is_array($row)) {
                 $anyFound = true;
@@ -2375,11 +2684,17 @@ final class PortfolioOverviewService
                 if ($foundDate === null || $rowDt > $foundDate) {
                     $foundDate = $rowDt;
                 }
-                $marketSek = DecimalMath::add($marketSek, DecimalMath::normalize((string) ($row['total_market_value_sek'] ?? '0'), 2), 2);
+                $accMv = DecimalMath::normalize((string) ($row['total_market_value_sek'] ?? '0'), 2);
                 $cashTimeline = $cashTimelineByAccount[$aid] ?? [];
-                if ($cashTimeline !== []) {
-                    $cashSek = DecimalMath::add($cashSek, $this->resolveCashOnTimeline($cashTimeline, $rowDt), 2);
-                }
+                $accCash = $cashTimeline !== [] ? $this->resolveCashOnTimeline($cashTimeline, $rowDt) : '0.00';
+                $marketSek = DecimalMath::add($marketSek, $accMv, 2);
+                $cashSek = DecimalMath::add($cashSek, $accCash, 2);
+                $byAccount[$aid] = [
+                    'date'             => $rowDt,
+                    'market_value_sek' => $accMv,
+                    'cash_balance_sek' => $accCash,
+                    'total_value_sek'  => DecimalMath::add($accMv, $accCash, 2),
+                ];
             }
         }
 
@@ -2430,6 +2745,7 @@ final class PortfolioOverviewService
             'market_value_sek' => $marketSek,
             'cash_balance_sek' => $cashSek,
             'total_value_sek'  => DecimalMath::add($marketSek, $cashSek, 2),
+            'by_account'       => $byAccount,
         ];
     }
 
@@ -2757,72 +3073,8 @@ final class PortfolioOverviewService
             $tfFx = $this->loadFxHistoryUpTo($maxDate);
         }
 
-        $resolveSecTransferCf = static function (array $events, string $dt) use ($assets, $tfPrices, $tfFx): string {
-            $sum = '0.00';
-            foreach ($events as $ev) {
-                $rid = (int) ($ev['root_asset_id'] ?? 0);
-                $asset = $assets[$rid] ?? null;
-                $status = strtoupper((string) ($asset['status'] ?? 'ACTIVE'));
-                if ($status === 'DELISTED_FROZEN' || $status === 'INDIRECT_HOLDING') {
-                    continue;
-                }
-                if (array_key_exists('manual_cost_basis_sek', $ev) && $ev['manual_cost_basis_sek'] !== null) {
-                    $sum = DecimalMath::add($sum, (string) $ev['manual_cost_basis_sek'], 2);
-                    continue;
-                }
-                if (!empty($ev['is_in_kind_deposit']) && isset($ev['in_kind_value_sek']) && $ev['in_kind_value_sek'] !== null) {
-                    $sum = DecimalMath::add($sum, (string) $ev['in_kind_value_sek'], 2);
-                    continue;
-                }
-                $qtyDelta = (string) ($ev['qty_delta'] ?? '0.000000');
-                $gid = isset($asset['global_asset_id']) && $asset['global_asset_id'] !== null ? (int) $asset['global_asset_id'] : 0;
-                $assetCcy = strtoupper(trim((string) ($asset['currency'] ?? 'SEK'))) ?: 'SEK';
-                $txFx = (string) ($ev['tx_fx_rate'] ?? '1.000000');
-                $txPx = (string) ($ev['tx_price_native'] ?? '0.000000');
-                $unitSek = null;
-
-                if ($gid > 0 && isset($tfPrices[$gid])) {
-                    $bestPx = null;
-                    foreach ($tfPrices[$gid] as $pr) {
-                        if ($pr['price_date'] <= $dt) {
-                            $bestPx = $pr;
-                        } else {
-                            break;
-                        }
-                    }
-                    if ($bestPx === null) {
-                        $bestPx = $tfPrices[$gid][0];
-                    }
-                    $pCcy = strtoupper(trim((string) $bestPx['currency'])) ?: $assetCcy;
-                    $fx = '1.000000';
-                    if ($pCcy !== 'SEK') {
-                        if (isset($tfFx[$pCcy])) {
-                            $bestFx = null;
-                            foreach ($tfFx[$pCcy] as $fxRow) {
-                                if ($fxRow['rate_date'] <= $dt) {
-                                    $bestFx = $fxRow['rate'];
-                                } else {
-                                    break;
-                                }
-                            }
-                            $fx = $bestFx ?? $tfFx[$pCcy][0]['rate'];
-                        } elseif (DecimalMath::compare($txFx, '0', 6) > 0 && DecimalMath::compare($txFx, '1.000000', 6) !== 0) {
-                            $fx = $txFx;
-                        }
-                    }
-                    $unitSek = DecimalMath::mul($bestPx['close_price'], $fx, 6);
-                } elseif (DecimalMath::compare($txPx, '0', 6) > 0) {
-                    $fx = ($assetCcy === 'SEK' || DecimalMath::compare($txFx, '0', 6) <= 0) ? '1.000000' : $txFx;
-                    $unitSek = DecimalMath::mul($txPx, $fx, 6);
-                }
-
-                if ($unitSek !== null) {
-                    $sum = DecimalMath::add($sum, DecimalMath::mul($qtyDelta, $unitSek, 2), 2);
-                } else {
-                    $sum = DecimalMath::add($sum, (string) ($ev['cost_delta'] ?? '0.00'), 2);
-                }
-            }
-            return $sum;
+        $resolveSecTransferCf = function (array $events, string $dt) use ($assets, $tfPrices, $tfFx): string {
+            return $this->resolveSecTransferEventsValue($events, $dt, $assets, $tfPrices, $tfFx);
         };
 
         $lastSnapByAcc = [];
