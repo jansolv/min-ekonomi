@@ -394,9 +394,11 @@ final class UniversalImportGate
 
         if ($autoImportAllowed) {
             $receipt = $this->dispatcher->dispatch($ctx, $resolvedParse, $profile, [
-                'filename'         => $extracted['filename_clean'],
-                'file_hash_sha256' => $extracted['file_hash_sha256'],
-                'account_id'       => $acctEval['default_account_id'],
+                'filename'             => $extracted['filename_clean'],
+                'file_hash_sha256'     => $extracted['file_hash_sha256'],
+                'account_id'           => $acctEval['default_account_id'],
+                'closing_balance_sek'  => $resolvedParse['closing_balance_sek'] ?? null,
+                'closing_balance_date' => $resolvedParse['closing_balance_date'] ?? null,
             ]);
             if (!empty($profile['id'])) {
                 try {
@@ -837,9 +839,11 @@ final class UniversalImportGate
         }
 
         $receipt = $this->dispatcher->dispatch($ctx, $finalParse, $profile, [
-            'filename'         => (string) $session['original_filename_clean'],
-            'file_hash_sha256' => $extracted['file_hash_sha256'] ?? null,
-            'account_id'       => $fallbackAcctId ?? $acctEval['default_account_id'],
+            'filename'             => (string) $session['original_filename_clean'],
+            'file_hash_sha256'     => $extracted['file_hash_sha256'] ?? null,
+            'account_id'           => $fallbackAcctId ?? $acctEval['default_account_id'],
+            'closing_balance_sek'  => $finalParse['closing_balance_sek'] ?? null,
+            'closing_balance_date' => $finalParse['closing_balance_date'] ?? null,
         ]);
 
         if (!empty($profile['id'])) {
@@ -2196,6 +2200,8 @@ final class UniversalImportGate
         $rows = is_array($extracted['rows'] ?? null) ? $extracted['rows'] : [];
         $pensionAccounts = is_array($extracted['pension_accounts'] ?? null) ? $extracted['pension_accounts'] : [];
         $documentTotalSek = $extracted['document_total_sek'] ?? null;
+        $closingBalanceSek = $extracted['closing_balance_sek'] ?? null;
+        $closingBalanceDate = $extracted['closing_balance_date'] ?? $extracted['snapshot_date'] ?? null;
         $balanceCheck = is_array($extracted['balance_check'] ?? null)
             ? $extracted['balance_check']
             : ($targetDomain === 'PENSION_SNAPSHOT'
@@ -2244,6 +2250,8 @@ final class UniversalImportGate
             'snapshot_date'              => $extracted['snapshot_date'],
             'pension_category'           => $extracted['pension_category'] ?? null,
             'document_total_sek'         => $documentTotalSek,
+            'closing_balance_sek'        => $closingBalanceSek,
+            'closing_balance_date'       => $closingBalanceDate,
             'invert_amount_sign'         => false,
             'confidence_pct'             => $confidencePct,
             'uncertainties'              => $uncertainties,
@@ -2263,6 +2271,8 @@ final class UniversalImportGate
             'document_account_identifier' => $docAcctId,
             'document_account_name'       => $docAcctName,
             'document_total_sek'          => $documentTotalSek,
+            'closing_balance_sek'         => $closingBalanceSek,
+            'closing_balance_date'        => $closingBalanceDate,
             'rows'                        => $rows,
             'pension_accounts'            => $pensionAccounts,
             'bidx_to_raw'                 => $acctEval['bidx_to_raw'],
@@ -2395,6 +2405,8 @@ final class UniversalImportGate
         $rows = is_array($extracted['rows'] ?? null) ? $extracted['rows'] : [];
         $pensionAccounts = is_array($extracted['pension_accounts'] ?? null) ? $extracted['pension_accounts'] : [];
         $documentTotalSek = $extracted['document_total_sek'] ?? null;
+        $closingBalanceSek = $extracted['closing_balance_sek'] ?? null;
+        $closingBalanceDate = $extracted['closing_balance_date'] ?? $extracted['snapshot_date'] ?? null;
         $balanceCheck = is_array($extracted['balance_check'] ?? null)
             ? $extracted['balance_check']
             : ($targetDomain === 'PENSION_SNAPSHOT'
@@ -2440,6 +2452,8 @@ final class UniversalImportGate
         $proposedMeta['snapshot_date'] = $extracted['snapshot_date'];
         $proposedMeta['pension_category'] = $extracted['pension_category'] ?? null;
         $proposedMeta['document_total_sek'] = $documentTotalSek;
+        $proposedMeta['closing_balance_sek'] = $closingBalanceSek;
+        $proposedMeta['closing_balance_date'] = $closingBalanceDate;
         $proposedMeta['invert_amount_sign'] = false;
         $proposedMeta['confidence_pct'] = $confidencePct;
         $proposedMeta['uncertainties'] = $uncertainties;
@@ -2458,6 +2472,8 @@ final class UniversalImportGate
             'document_account_identifier' => $docAcctId,
             'document_account_name'       => $docAcctName,
             'document_total_sek'          => $documentTotalSek,
+            'closing_balance_sek'         => $closingBalanceSek,
+            'closing_balance_date'        => $closingBalanceDate,
             'rows'                        => $rows,
             'pension_accounts'            => $pensionAccounts,
             'bidx_to_raw'                 => $acctEval['bidx_to_raw'],
@@ -2930,12 +2946,28 @@ final class UniversalImportGate
             ? 'ACCOUNT_BALANCES'
             : ($fileKind === 'OCR_VISION' ? 'VISION_OCR' : 'AI_DOCUMENT');
 
+        $rawClosingOverride = $confirmPayload['closing_balance_sek']
+            ?? $confirmPayload['closing_balance']
+            ?? $confirmPayload['ending_balance']
+            ?? ($payload['closing_balance_sek'] ?? $proposedMeta['closing_balance_sek'] ?? null);
+        $closingBalanceSek = (is_scalar($rawClosingOverride) && trim((string) $rawClosingOverride) !== '')
+            ? BankRowNormalizer::normalizeAmount((string) $rawClosingOverride)
+            : null;
+        $rawClosingDateOverride = $confirmPayload['closing_balance_date']
+            ?? ($payload['closing_balance_date'] ?? $proposedMeta['closing_balance_date'] ?? $snapshotDate);
+        $closingBalanceDate = (is_scalar($rawClosingDateOverride) && trim((string) $rawClosingDateOverride) !== '')
+            ? BankRowNormalizer::normalizeDate((string) $rawClosingDateOverride)
+            : null;
+
         $receipt = $this->dispatcher->dispatch($ctx, $finalParse, $effectiveProfile, [
-            'filename'          => (string) $session['original_filename_clean'],
-            'file_hash_sha256'  => $payload['file_hash_sha256'] ?? null,
-            'account_id'        => $fallbackAcctId,
-            'import_profile_id' => $linkedProfileId,
-            'source_type'       => $batchSourceType,
+            'filename'             => (string) $session['original_filename_clean'],
+            'file_hash_sha256'     => $payload['file_hash_sha256'] ?? null,
+            'account_id'           => $fallbackAcctId,
+            'import_profile_id'    => $linkedProfileId,
+            'source_type'          => $batchSourceType,
+            'invert_amount_sign'   => $invertSign,
+            'closing_balance_sek'  => $closingBalanceSek,
+            'closing_balance_date' => $closingBalanceDate,
         ]);
 
         if ($linkedProfileId !== null && $linkedProfileId > 0) {

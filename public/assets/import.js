@@ -294,6 +294,21 @@ window.MinEkonomiImport = (() => {
                   <div class="rounded-lg bg-slate-50 p-2.5"><dt class="text-slate-500">Karantän</dt><dd class="mt-0.5 text-base font-bold tabular-nums ${(univ.quarantined_rows || 0) > 0 ? 'text-amber-700' : 'text-slate-700'}">${univ.quarantined_rows ?? 0}</dd></div>
                 </dl>
                 ${univ.investment_override_warning ? '<p class="rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-[11px] text-amber-900">Obs: Importerat investeringskonto har redan portföljtransaktioner, så manuella/importerade saldosnapshots överskuggas i översikten för att undvika dubbelräkning.</p>' : ''}
+                ${(Number(univ.balance_snapshots_upserted || 0) > 0 && Array.isArray(univ.updated_account_balances) && univ.updated_account_balances.length > 0) ? `
+                  <div class="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 space-y-1 text-xs text-emerald-900">
+                    <div class="font-semibold">
+                      Kontosaldo uppdaterat (${Number(univ.balance_snapshots_upserted)} snapshot${Number(univ.balance_snapshots_upserted) === 1 ? '' : 's'})
+                    </div>
+                    <ul class="space-y-0.5 text-[11px]">
+                      ${univ.updated_account_balances.map((ub) => `
+                        <li class="flex items-center justify-between gap-2">
+                          <span class="truncate">${esc(ub.account_display_name || 'Konto')}${ub.account_number_masked ? ` <span class="text-emerald-700/80 tabular-nums">(${esc(ub.account_number_masked)})</span>` : ''}</span>
+                          <span class="shrink-0 font-semibold tabular-nums whitespace-nowrap">→ ${formatKr(ub.latest_balance_sek, 2)} <span class="font-normal text-emerald-700">(${esc(ub.latest_snapshot_date || '')})</span></span>
+                        </li>
+                      `).join('')}
+                    </ul>
+                  </div>
+                ` : ''}
               </div>
             ` : `
               <div class="rounded-xl border border-slate-200 bg-white p-6 space-y-2.5">
@@ -1973,7 +1988,7 @@ window.MinEkonomiImport = (() => {
               ? `Detta raderar samtliga <strong>${b.inserted_new}</strong> importerade saldosnapshots från filen <strong>${esc(b.original_filename)}</strong>.`
               : isAvanza
                 ? `Detta raderar samtliga <strong>${b.inserted_new}</strong> importerade Avanza-rader (investeringstransaktioner, positionssnapshots och ev. karantänposter) från filen <strong>${esc(b.original_filename)}</strong> samt räknar om portfölj- och kontovärden.`
-                : `Detta raderar samtliga <strong>${b.inserted_new}</strong> transaktioner, eventuella splittar, AI-förslag och transfer-länkar från filen <strong>${esc(b.original_filename)}</strong>.`
+                : `Detta raderar samtliga <strong>${b.inserted_new}</strong> transaktioner, eventuella splittar, AI-förslag, transfer-länkar och tillhörande saldosnapshots från filen <strong>${esc(b.original_filename)}</strong>.`
             }${Number(b.quarantined_rows || 0) > 0 ? ` Samtliga <strong>${Number(b.quarantined_rows)}</strong> karantänrader i batchen raderas också.` : ''} Åtgärden sker i en databastransaktion och kan inte ångras.
           </p>
           <div class="mt-5 flex justify-end gap-2">
@@ -2104,9 +2119,15 @@ window.MinEkonomiImport = (() => {
         state.rollbackModalBatch = null;
         const delTx = Number(res.data.deleted_transactions || 0);
         const delQ = Number(res.data.deleted_staging_rows || 0);
-        const rbMsg = delQ > 0
-          ? `Batch #${b.id} tillbakarullad (${delTx} transaktioner, ${delQ} karantänrader borttagna).`
-          : `Batch #${b.id} tillbakarullad (${delTx} transaktioner borttagna).`;
+        const delBal = Number(res.data.deleted_balance_snapshots || 0);
+        const parts = [`${delTx} transaktioner`];
+        if (delBal > 0 && b.source_type !== 'ACCOUNT_BALANCES') {
+          parts.push(`${delBal} saldosnapshots`);
+        }
+        if (delQ > 0) {
+          parts.push(`${delQ} karantänrader`);
+        }
+        const rbMsg = `Batch #${b.id} tillbakarullad (${parts.join(', ')} borttagna).`;
         window.MinEkonomiApp.toast(rbMsg, 'success');
         loadAll();
       } catch (err) {

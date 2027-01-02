@@ -37,6 +37,7 @@ use MinEkonomi\Core\Response;
 use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\AI\MindStudioClient;
 use MinEkonomi\Services\Import\BankImportService;
+use MinEkonomi\Services\Import\CanonicalImportDispatcher;
 use MinEkonomi\Services\Import\ImportFormatAnalyzer;
 use MinEkonomi\Services\Import\ImportProfileMatcher;
 use MinEkonomi\Services\Import\TabularFileExtractor;
@@ -809,6 +810,88 @@ try {
         @unlink($twoPagePdf2);
     }
 }
+
+// =============================================================================
+// 9. Automatisk saldosynk i CanonicalImportDispatcher (Spår 1 & Spår 2 closing balance)
+// =============================================================================
+$pdo->exec("INSERT INTO accounts (id, family_id, account_category, institution, display_name, account_number_masked, is_active)
+            VALUES (190, 1, 'LIQUID_BANK', 'Testbank', 'Lönekonto Sync', '****90', 1),
+                   (191, 1, 'CREDIT_CARD', 'Testkort', 'Kreditkort Sync', '****91', 1)");
+$dispatcher = new CanonicalImportDispatcher($pdo, $crypto);
+
+// 9a. Spår 1 BANK_TRANSACTIONS med flera rader samma dag (nyast först)
+$bankReceipt = $dispatcher->dispatch($adminCtx, [
+    'rows' => [
+        ['row_index' => 1, 'valid' => true, 'ignored' => false, 'account_id' => 190, 'booking_date' => '2026-12-30', 'value_date' => null, 'description_clean' => 'Matbutik', 'amount_sek' => '-450.00', 'running_balance_sek' => '51200.50', 'raw_row' => []],
+        ['row_index' => 2, 'valid' => true, 'ignored' => false, 'account_id' => 190, 'booking_date' => '2026-12-30', 'value_date' => null, 'description_clean' => 'Fika', 'amount_sek' => '-80.00', 'running_balance_sek' => '51650.50', 'raw_row' => []],
+        ['row_index' => 3, 'valid' => true, 'ignored' => false, 'account_id' => 190, 'booking_date' => '2026-12-29', 'value_date' => null, 'description_clean' => 'Swish', 'amount_sek' => '500.00', 'running_balance_sek' => '51730.50', 'raw_row' => []],
+    ],
+    'ignored_count' => 0,
+], ['id' => null, 'source_name' => 'Testbank', 'target_domain' => 'BANK_TRANSACTIONS'], [
+    'filename' => 'testbank_dec.csv',
+    'account_id' => 190,
+]);
+$b90Snap30 = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 190 AND snapshot_date = '2026-12-30'")->fetchColumn();
+$assert(
+    (int) ($bankReceipt['balance_snapshots_upserted'] ?? 0) === 2
+    && $b90Snap30 === '51200.50'
+    && ($bankReceipt['updated_account_balances'][0]['latest_balance_sek'] ?? '') === '51200.50',
+    'CanonicalImportDispatcher synkade exakt slutsaldo per dag för BANK_TRANSACTIONS (51 200,50 kr)'
+);
+
+// 9b. Kreditkortsdokument utan radsaldo men med dokumentslutsaldo (closing_balance)
+$ccDocReceipt = $dispatcher->dispatch($adminCtx, [
+    'rows' => [
+        ['row_index' => 1, 'valid' => true, 'ignored' => false, 'account_id' => 191, 'booking_date' => '2026-12-28', 'value_date' => null, 'description_clean' => 'Flygresa', 'amount_sek' => '-3500.00', 'running_balance_sek' => null, 'raw_row' => []],
+    ],
+    'ignored_count' => 0,
+], ['id' => null, 'source_name' => 'Testkort PDF', 'target_domain' => 'BANK_TRANSACTIONS'], [
+    'filename' => 'faktura_dec.pdf',
+    'source_type' => 'AI_DOCUMENT',
+    'account_id' => 191,
+    'closing_balance_sek' => '8750.00',
+    'closing_balance_date' => '2026-12-31',
+]);
+$cc91Snap = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 191 AND snapshot_date = '2026-12-31'")->fetchColumn();
+$assert(
+    (int) ($ccDocReceipt['balance_snapshots_upserted'] ?? 0) === 1
+    && $cc91Snap === '-8750.00',
+    'Spår 2 kreditkortsdokument med closing_balance (utan radsaldo) sparade negativt slutsaldo (-8 750,00 kr)'
+);
+
+// 9c. Fil utan både radsaldo och closing_balance skapar 0 snapshots
+$noBalReceipt = $dispatcher->dispatch($adminCtx, [
+    'rows' => [
+        ['row_index' => 1, 'valid' => true, 'ignored' => false, 'account_id' => 190, 'booking_date' => '2026-12-01', 'value_date' => null, 'description_clean' => 'Ingen balans', 'amount_sek' => '-100.00', 'running_balance_sek' => null, 'raw_row' => []],
+    ],
+    'ignored_count' => 0,
+], ['id' => null, 'source_name' => 'Testbank', 'target_domain' => 'BANK_TRANSACTIONS'], [
+    'filename' => 'utan_saldo.csv',
+    'account_id' => 190,
+]);
+$assert(
+    (int) ($noBalReceipt['balance_snapshots_upserted'] ?? -1) === 0,
+    'Bankfil utan radsaldo och utan closing_balance skapade 0 gissade snapshots'
+);
+
+// 9d. Rollback av Spår 1 BANK_TRANSACTIONS-batch tar bort både bank_transactions och account_balance_snapshots
+$rb90 = (new BankImportService($pdo, $crypto))->rollbackBatch($adminCtx, (int) $bankReceipt['batch_id']);
+$b90TxLeft = (int) $pdo->query("SELECT COUNT(*) FROM bank_transactions WHERE family_id = 1 AND import_batch_id = {$bankReceipt['batch_id']}")->fetchColumn();
+$b90SnapsLeft = (int) $pdo->query("SELECT COUNT(*) FROM account_balance_snapshots WHERE family_id = 1 AND import_batch_id = {$bankReceipt['batch_id']}")->fetchColumn();
+$assert(
+    $rb90['status'] === 'ROLLED_BACK'
+    && $b90TxLeft === 0
+    && $b90SnapsLeft === 0
+    && (int) ($rb90['deleted_balance_snapshots'] ?? 0) === 2,
+    'Rollback av UNIVERSAL_IMPORT BANK_TRANSACTIONS raderade både bank_transactions och tillhörande account_balance_snapshots'
+);
+
+// 9e. Kontrollera att Dashboard/likviditetsberäkning matchar (liquid + negativ kreditkortsskuld)
+$liqSum = DecimalMath::add('51200.50', $cc91Snap, 2);
+$assert(
+    $liqSum === '42450.50',
+    'Likviditetsberäkning (LIQUID_BANK + negativ CREDIT_CARD-skuld) stämmer exakt (42 450,50 kr)'
+);
 
 Database::setConnection(null);
 

@@ -31,6 +31,7 @@ use MinEkonomi\Core\DecimalMath;
 use MinEkonomi\Core\TenantContext;
 use MinEkonomi\Services\AI\MindStudioClient;
 use MinEkonomi\Services\Budget\BudgetAndForecastEngine;
+use MinEkonomi\Services\Import\BankBalanceSnapshotSyncService;
 use MinEkonomi\Services\Import\BankImportService;
 use MinEkonomi\Services\Import\GenericBankCsvImporter;
 use MinEkonomi\Services\Import\SkandiabankenImporter;
@@ -1070,6 +1071,129 @@ $assert(
     'CategorizationPipeline exkluderar inaktiv kategori ur categories_json och avvisar AI-förslag mot inaktiv kategori'
 );
 
+// =============================================================================
+// 11. Automatisk saldosynk vid bank- & kreditkortsimport + rollback + retroaktiv synk
+// =============================================================================
+Database::setConnection($pdo);
+$pdo->exec("DELETE FROM account_balance_snapshots WHERE family_id = 1");
+
+// 11a. Nyast först med flera transaktioner på samma datum (2026-12-20)
+$newestFirstCsv = $tmpDir . '/sync_newest_first.csv';
+file_put_contents($newestFirstCsv, implode("\n", [
+    'Bokf. datum;Beskrivning;Belopp;Saldo',
+    '2026-12-20;ICA Kvantum;-300,00;42 150,00',
+    '2026-12-20;Kaffe Bar;-50,00;42 450,00',
+    '2026-12-19;Lön;20 000,00;42 500,00',
+]));
+$resNewest = $importService->importFromTempFile($ctx, $newestFirstCsv, 'sync_newest_first.csv', 'SKANDIABANKEN_CSV', 12, ['run_pipeline' => false]);
+$snap19 = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-19'")->fetchColumn();
+$snap20 = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-20'")->fetchColumn();
+$snap20Src = (string) $pdo->query("SELECT source FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-20'")->fetchColumn();
+$assert(
+    $snap19 === '42500.00'
+    && $snap20 === '42150.00'
+    && $snap20Src === 'IMPORT'
+    && (int) ($resNewest['balance_snapshots_upserted'] ?? 0) === 2
+    && ($resNewest['updated_account_balances'][0]['latest_balance_sek'] ?? '') === '42150.00'
+    && ($resNewest['updated_account_balances'][0]['latest_snapshot_date'] ?? '') === '2026-12-20',
+    'Nyast-först bankimport med flera transaktioner samma dag sparade exakt slutsaldo (42 150,00 kr) i account_balance_snapshots och returnerade kvitto'
+);
+
+// 11b. Äldst först med flera transaktioner på samma datum (2026-12-21)
+$oldestFirstCsv = $tmpDir . '/sync_oldest_first.csv';
+file_put_contents($oldestFirstCsv, implode("\n", [
+    'Bokf. datum;Beskrivning;Belopp;Saldo',
+    '2026-12-20;Tidigare rad;-100,00;42 150,00',
+    '2026-12-21;Bageri;-40,00;42 110,00',
+    '2026-12-21;Apotek;-110,00;42 000,00',
+]));
+$resOldest = $importService->importFromTempFile($ctx, $oldestFirstCsv, 'sync_oldest_first.csv', 'SKANDIABANKEN_CSV', 12, ['run_pipeline' => false]);
+$snap21 = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-21'")->fetchColumn();
+$assert(
+    $snap21 === '42000.00' && (int) ($resOldest['balance_snapshots_upserted'] ?? 0) === 1,
+    'Äldst-först bankimport med flera transaktioner samma dag sparade exakt slutsaldo (42 000,00 kr)'
+);
+
+// 11c. Kreditkort (invert_amounts = true + positiv skuldkolumn -> sparas negativt)
+$ccCsv = $tmpDir . '/sync_credit_card.csv';
+file_put_contents($ccCsv, implode("\n", [
+    'Köpdatum;Inköpsställe;Belopp;Saldo',
+    '2026-12-22;Hotell;2 450,00;12 450,00',
+    '2026-12-21;Restaurang;1 000,00;10 000,00',
+]));
+$resCc = $importService->importFromTempFile($ctx, $ccCsv, 'sync_credit_card.csv', 'SKANDIABANKEN_CSV', 11, ['run_pipeline' => false, 'invert_amounts' => true]);
+$ccSnap22 = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 11 AND snapshot_date = '2026-12-22'")->fetchColumn();
+$ccSnap21 = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 11 AND snapshot_date = '2026-12-21'")->fetchColumn();
+$assert(
+    $ccSnap22 === '-12450.00' && $ccSnap21 === '-10000.00' && (int) ($resCc['balance_snapshots_upserted'] ?? 0) === 2,
+    'Kreditkortsimport (CREDIT_CARD) med positiv skuldkolumn sparade negativt saldo (-12 450,00 kr)'
+);
+
+// 11d. Äldre fil skriver inte över nyare saldo och aldrig över MANUAL snapshot
+$pdo->exec("INSERT INTO account_balance_snapshots (family_id, account_id, snapshot_date, balance_sek, source, note)
+            VALUES (1, 12, '2026-12-15', '99999.00', 'MANUAL', 'Manuell kontroll')");
+$olderCsv = $tmpDir . '/sync_older.csv';
+file_put_contents($olderCsv, implode("\n", [
+    'Bokf. datum;Beskrivning;Belopp;Saldo',
+    '2026-12-15;Gammal rad;-50,00;30 000,00',
+    '2026-12-14;Äldre rad;-20,00;30 050,00',
+]));
+$resOlder = $importService->importFromTempFile($ctx, $olderCsv, 'sync_older.csv', 'SKANDIABANKEN_CSV', 12, ['run_pipeline' => false]);
+$snap15After = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-15'")->fetchColumn();
+$snap21AfterOlder = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-21'")->fetchColumn();
+$assert(
+    $snap15After === '99999.00' && $snap21AfterOlder === '42000.00' && (int) ($resOlder['balance_sync']['balance_snapshots_skipped_manual'] ?? 0) === 1,
+    'Äldre bankfil skrev inte över nyare saldo (2026-12-21) eller MANUAL-snapshot (2026-12-15)'
+);
+
+// 11e. Dubblettfil fyller i saknade snapshots
+$pdo->exec("DELETE FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-14'");
+$dupCsv = $tmpDir . '/sync_older_dup.csv';
+file_put_contents($dupCsv, implode("\n", [
+    'Bokf. datum;Beskrivning;Belopp;Saldo',
+    '2026-12-15;Gammal rad;-50,00;30 000,00',
+    '2026-12-14;Äldre rad;-20,00;30 050,00',
+]));
+$resDupBackfill = $importService->importFromTempFile($ctx, $dupCsv, 'sync_older_dup.csv', 'SKANDIABANKEN_CSV', 12, ['run_pipeline' => false]);
+$snap14Backfilled = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-14'")->fetchColumn();
+$assert(
+    (int) ($resDupBackfill['inserted_new'] ?? -1) === 0
+    && (int) ($resDupBackfill['skipped_duplicates'] ?? 0) === 2
+    && $snap14Backfilled === '30050.00',
+    'Ren dubblettfil (0 nya transaktioner) fyllde i saknad snapshot för 2026-12-14'
+);
+
+// 11f. Rollback av bankimport raderar både bank_transactions och batchens account_balance_snapshots
+$rbBank = $importService->rollbackBatch($ctx, (int) $resOldest['batch_id']);
+$snap21AfterRb = $pdo->query("SELECT COUNT(*) FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-21'")->fetchColumn();
+$snap20StillThere = $pdo->query("SELECT COUNT(*) FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-20'")->fetchColumn();
+$snap15ManualStillThere = $pdo->query("SELECT COUNT(*) FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-15' AND source = 'MANUAL'")->fetchColumn();
+$assert(
+    $rbBank['status'] === 'ROLLED_BACK'
+    && (int) ($rbBank['deleted_balance_snapshots'] ?? 0) === 1
+    && (int) $snap21AfterRb === 0
+    && (int) $snap20StillThere === 1
+    && (int) $snap15ManualStillThere === 1,
+    'Rollback av bankimport raderade både bank_transactions och batchens snapshots utan att röra andra batcher eller MANUAL'
+);
+
+// 11g. Retroaktiv synk skapar saknade snapshots från befintliga bank_transactions och är idempotent
+$pdo->exec("DELETE FROM account_balance_snapshots WHERE family_id = 1 AND source = 'IMPORT'");
+$syncSvc = new BankBalanceSnapshotSyncService($pdo);
+$retro1 = $syncSvc->syncFromExistingTransactions(1, null, false);
+$retroSnap20 = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-20'")->fetchColumn();
+$retroCc22 = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 11 AND snapshot_date = '2026-12-22'")->fetchColumn();
+$retroManual15 = (string) $pdo->query("SELECT balance_sek FROM account_balance_snapshots WHERE family_id = 1 AND account_id = 12 AND snapshot_date = '2026-12-15' AND source = 'MANUAL'")->fetchColumn();
+$retro2 = $syncSvc->syncFromExistingTransactions(1, null, false);
+$assert(
+    (int) ($retro1['balance_snapshots_inserted'] ?? 0) >= 4
+    && $retroSnap20 === '42150.00'
+    && $retroCc22 === '-12450.00'
+    && $retroManual15 === '99999.00'
+    && (int) ($retro2['balance_snapshots_upserted'] ?? -1) === 0,
+    'Retroaktiv synk fyllde i saknade bank- och kreditkortssnapshots korrekt (idempotent på 2:a körning, bevarade MANUAL)'
+);
+
 Database::setConnection(null);
 
 echo "\nResultat Fas 1.3: {$passed} godkända, {$failed} misslyckade.\n";
@@ -1254,6 +1378,17 @@ function createInMemoryPhase13Db(): PDO
         error_code TEXT NULL
     )");
     $pdo->exec('CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL)');
+    $pdo->exec("CREATE TABLE account_balance_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        family_id INTEGER NOT NULL,
+        account_id INTEGER NOT NULL,
+        snapshot_date TEXT NOT NULL,
+        balance_sek TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT 'MANUAL',
+        import_batch_id INTEGER NULL,
+        note TEXT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )");
 
     $pdo->exec("INSERT INTO families (id, name) VALUES (1, 'Testfamiljen')");
     $pdo->exec("INSERT INTO users (id, email) VALUES (1, 'admin@familj1.se')");

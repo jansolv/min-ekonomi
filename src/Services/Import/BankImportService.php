@@ -161,16 +161,32 @@ final class BankImportService
                 $pipelineStats = $this->runPostImportEnrichment($ctx, $stats['inserted_ids']);
             }
 
+            $balanceSync = (new BankBalanceSnapshotSyncService($this->pdo))->syncFromImportedRows(
+                $familyId,
+                $batchId,
+                $stats['sync_rows'],
+                $accountId,
+                [
+                    'source_name'          => (string) ($parsed['institution'] ?? 'Bankimport'),
+                    'invert_amount_sign'   => $invertAmounts,
+                    'closing_balance_sek'  => $parsed['closing_balance_sek'] ?? null,
+                    'closing_balance_date' => $parsed['closing_balance_date'] ?? null,
+                ]
+            );
+
             $summaryPayload = [
-                'account_id'            => $accountId,
-                'account_display_name'  => (string) $account['display_name'],
-                'account_number_masked' => $account['account_number_masked'],
-                'sub_profile'           => $parsed['sub_profile'] ?? null,
-                'total_rows'            => $stats['total_rows'],
-                'inserted_new'          => $stats['inserted_new'],
-                'skipped_duplicates'    => $stats['skipped_duplicates'],
-                'quarantined_rows'      => $stats['quarantined_rows'],
-                'pipeline'              => $pipelineStats,
+                'account_id'                 => $accountId,
+                'account_display_name'       => (string) $account['display_name'],
+                'account_number_masked'      => $account['account_number_masked'],
+                'sub_profile'                => $parsed['sub_profile'] ?? null,
+                'total_rows'                 => $stats['total_rows'],
+                'inserted_new'               => $stats['inserted_new'],
+                'skipped_duplicates'         => $stats['skipped_duplicates'],
+                'quarantined_rows'           => $stats['quarantined_rows'],
+                'balance_snapshots_upserted' => (int) ($balanceSync['balance_snapshots_upserted'] ?? 0),
+                'updated_account_balances'   => $balanceSync['updated_account_balances'] ?? [],
+                'balance_sync'               => $balanceSync,
+                'pipeline'                   => $pipelineStats,
             ];
 
             $this->pdo->prepare(
@@ -207,26 +223,30 @@ final class BankImportService
                 [
                     'source_type'        => $sourceType,
                     'account_id'         => $accountId,
-                    'inserted_new'       => $stats['inserted_new'],
-                    'skipped_duplicates' => $stats['skipped_duplicates'],
-                    'quarantined_rows'   => $stats['quarantined_rows'],
+                    'inserted_new'               => $stats['inserted_new'],
+                    'skipped_duplicates'         => $stats['skipped_duplicates'],
+                    'quarantined_rows'           => $stats['quarantined_rows'],
+                    'balance_snapshots_upserted' => (int) ($balanceSync['balance_snapshots_upserted'] ?? 0),
                 ]
             );
 
             return [
-                'batch_id'              => $batchId,
-                'source_type'           => $sourceType,
-                'filename'              => $safeFilename,
-                'account_id'            => $accountId,
-                'account_display_name'  => (string) $account['display_name'],
-                'account_number_masked' => $account['account_number_masked'],
-                'auto_detected_account' => $explicitAccountId === null,
-                'source_deleted'        => !is_file($tmpFilePath),
-                'total_rows'            => $stats['total_rows'],
-                'inserted_new'          => $stats['inserted_new'],
-                'skipped_duplicates'    => $stats['skipped_duplicates'],
-                'quarantined_rows'      => $stats['quarantined_rows'],
-                'pipeline'              => $pipelineStats,
+                'batch_id'                   => $batchId,
+                'source_type'                => $sourceType,
+                'filename'                   => $safeFilename,
+                'account_id'                 => $accountId,
+                'account_display_name'       => (string) $account['display_name'],
+                'account_number_masked'      => $account['account_number_masked'],
+                'auto_detected_account'      => $explicitAccountId === null,
+                'source_deleted'             => !is_file($tmpFilePath),
+                'total_rows'                 => $stats['total_rows'],
+                'inserted_new'               => $stats['inserted_new'],
+                'skipped_duplicates'         => $stats['skipped_duplicates'],
+                'quarantined_rows'           => $stats['quarantined_rows'],
+                'balance_snapshots_upserted' => (int) ($balanceSync['balance_snapshots_upserted'] ?? 0),
+                'updated_account_balances'   => $balanceSync['updated_account_balances'] ?? [],
+                'balance_sync'               => $balanceSync,
+                'pipeline'                   => $pipelineStats,
             ];
         } catch (Throwable $e) {
             $this->markBatchFailed($batchId, $familyId, $e->getMessage());
@@ -709,6 +729,17 @@ final class BankImportService
                 $deletedTransactions = $delTx->rowCount();
             }
 
+            if (!isset($deletedBalanceSnaps)) {
+                $deletedBalanceSnaps = 0;
+                if (CorporateActionEngine::hasTable($tx, 'account_balance_snapshots')) {
+                    $delBalSnap = $tx->prepare(
+                        'DELETE FROM account_balance_snapshots WHERE family_id = :fid AND import_batch_id = :bid'
+                    );
+                    $delBalSnap->execute([':fid' => $familyId, ':bid' => $batchId]);
+                    $deletedBalanceSnaps = $delBalSnap->rowCount();
+                }
+            }
+
             $delStaging = $tx->prepare(
                 'DELETE FROM import_staging_rows WHERE family_id = :fid AND import_batch_id = :bid'
             );
@@ -721,10 +752,9 @@ final class BankImportService
                  WHERE id = :bid AND family_id = :fid"
             )->execute([':bid' => $batchId, ':fid' => $familyId]);
 
-            $deletedTotal = $deletedTransactions
-                + ($deletedInvestmentTx ?? 0)
-                + ($deletedPositionSnaps ?? 0)
-                + ($deletedBalanceSnaps ?? 0);
+            $deletedTotal = $deletedTransactions > 0
+                ? $deletedTransactions
+                : (($deletedInvestmentTx ?? 0) + ($deletedPositionSnaps ?? 0) + $deletedBalanceSnaps);
 
             return [
                 'batch_id'                        => $batchId,
@@ -733,7 +763,7 @@ final class BankImportService
                 'deleted_transactions'            => $deletedTotal,
                 'deleted_investment_transactions' => $deletedInvestmentTx ?? 0,
                 'deleted_position_snapshots'      => $deletedPositionSnaps ?? 0,
-                'deleted_balance_snapshots'       => $deletedBalanceSnaps ?? 0,
+                'deleted_balance_snapshots'       => $deletedBalanceSnaps,
                 'deleted_splits'                  => $deletedSplits,
                 'deleted_suggestions'             => $deletedSuggestions,
                 'deleted_transfer_links'          => $deletedTransferLinks,
@@ -765,7 +795,8 @@ final class BankImportService
      *   inserted_new: int,
      *   skipped_duplicates: int,
      *   quarantined_rows: int,
-     *   inserted_ids: list<int>
+     *   inserted_ids: list<int>,
+     *   sync_rows: list<array<string, mixed>>
      * }
      */
     private function persistParsedRows(
@@ -780,6 +811,7 @@ final class BankImportService
         $skippedDuplicates = 0;
         $quarantinedRows = 0;
         $insertedIds = [];
+        $syncRows = [];
 
         // Räknare för Intra_Day_Sequence inom samma import/dag: key = "date|amount|desc"
         $intraDayCounters = [];
@@ -821,7 +853,8 @@ final class BankImportService
             &$insertedNew,
             &$skippedDuplicates,
             &$quarantinedRows,
-            &$insertedIds
+            &$insertedIds,
+            &$syncRows
         ): void {
             foreach ($parsedRows as $row) {
                 $rawRow = is_array($row['raw_row'] ?? null) ? $row['raw_row'] : [];
@@ -861,6 +894,17 @@ final class BankImportService
                 $intraDayCounters[$dayKey] = ($intraDayCounters[$dayKey] ?? 0) + 1;
                 $seq = $intraDayCounters[$dayKey];
 
+                // Behåll samtliga giltiga rader (även dubbletter) med faktiskt belopp efter ev. inversion för saldosynk
+                $syncRows[] = [
+                    'valid'               => true,
+                    'ignored'             => false,
+                    'account_id'          => $accountId,
+                    'booking_date'        => $bookingDate,
+                    'amount_sek'          => $amountSek,
+                    'running_balance_sek' => $balanceSek,
+                    'intra_day_seq'       => $seq,
+                ];
+
                 $rowHash = self::computeRowHash($familyId, $accountId, $bookingDate, $amountSek, $descClean, $seq);
 
                 $existsStmt->execute([':fid' => $familyId, ':hash' => $rowHash]);
@@ -893,6 +937,7 @@ final class BankImportService
             'skipped_duplicates' => $skippedDuplicates,
             'quarantined_rows'   => $quarantinedRows,
             'inserted_ids'       => $insertedIds,
+            'sync_rows'          => $syncRows,
         ];
     }
 

@@ -1868,12 +1868,25 @@ window.MinEkonomiMobile = (function () {
     var receiptHtml = '';
     if (state.uploadReceipt) {
       var r = state.uploadReceipt;
+      var balSyncHtml = '';
+      if (Number(r.balance_snapshots_upserted || 0) > 0 && Array.isArray(r.updated_account_balances) && r.updated_account_balances.length > 0) {
+        balSyncHtml = '<div class="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 text-[11px] text-emerald-900 space-y-0.5">'
+          + '<div class="font-semibold">Kontosaldo uppdaterat (' + Number(r.balance_snapshots_upserted) + ')</div>'
+          + r.updated_account_balances.map(function (ub) {
+            var masked = ub.account_number_masked ? ' (' + esc(ub.account_number_masked) + ')' : '';
+            return '<div class="flex items-center justify-between gap-2">'
+              + '<span class="truncate">' + esc(ub.account_display_name || 'Konto') + masked + '</span>'
+              + '<span class="shrink-0 font-semibold tabular-nums">' + formatKr(ub.latest_balance_sek, 2) + ' (' + esc(ub.latest_snapshot_date || '') + ')</span>'
+              + '</div>';
+          }).join('')
+          + '</div>';
+      }
       receiptHtml = '<div class="rounded-2xl border border-emerald-200 bg-white p-4 space-y-2.5">'
         + '<div class="text-sm font-semibold text-emerald-800">✓ Import klar (Batch #' + esc(r.batch_id || '') + ')</div>'
         + '<div class="grid grid-cols-2 gap-2 text-xs">'
         + '<div class="rounded-lg bg-slate-50 p-2.5"><div class="text-slate-500">Nya rader</div><div class="text-base font-bold tabular-nums text-emerald-700">' + (r.inserted_new || 0) + '</div></div>'
         + '<div class="rounded-lg bg-slate-50 p-2.5"><div class="text-slate-500">Dubbletter</div><div class="text-base font-bold tabular-nums text-slate-700">' + (r.skipped_duplicates || 0) + '</div></div>'
-        + '</div></div>';
+        + '</div>' + balSyncHtml + '</div>';
     }
 
     var batchesHtml = '';

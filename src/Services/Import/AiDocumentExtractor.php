@@ -482,6 +482,26 @@ final class AiDocumentExtractor
         $rawDocTotal = self::firstScalar($raw, ['document_total_sek', 'total_capital_sek', 'total_sek']);
         $documentTotalSek = $rawDocTotal !== '' ? BankRowNormalizer::normalizeAmount($rawDocTotal) : null;
 
+        $rawClosingBal = self::firstScalar($raw, [
+            'closing_balance',
+            'ending_balance',
+            'closing_balance_sek',
+            'ending_balance_sek',
+            'utgaende_saldo',
+            'slutsaldo',
+        ]);
+        $closingBalanceSek = $rawClosingBal !== '' ? BankRowNormalizer::normalizeAmount($rawClosingBal) : null;
+
+        $rawClosingDate = self::firstScalar($raw, [
+            'closing_balance_date',
+            'ending_balance_date',
+            'statement_date',
+            'period_end_date',
+            'snapshot_date',
+            'document_date',
+        ]);
+        $closingBalanceDate = $rawClosingDate !== '' ? BankRowNormalizer::normalizeDate($rawClosingDate) : $snapshotDate;
+
         $pensionCategoryRaw = strtoupper(trim((string) ($raw['pension_category'] ?? '')));
         $pensionCategory = in_array($pensionCategoryRaw, self::ALLOWED_PENSION_CATEGORIES, true)
             ? $pensionCategoryRaw
@@ -515,6 +535,8 @@ final class AiDocumentExtractor
             'document_date'               => $snapshotDate,
             'pension_category'            => $pensionCategory,
             'document_total_sek'          => $documentTotalSek,
+            'closing_balance_sek'         => $closingBalanceSek,
+            'closing_balance_date'        => $closingBalanceDate,
             'confidence_pct'              => $confidencePct,
             'uncertainties'               => $uncertainties,
             'summary'                     => $summary,

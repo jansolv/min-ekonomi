@@ -244,6 +244,8 @@ final class CanonicalImportDispatcher
         $ignoredCount = 0;
         $ignoredInfoCount = 0;
         $totalDataRows = 0;
+        $closingBalanceSek = null;
+        $closingBalanceDate = null;
 
         $dataStartIdx = isset($rules['data_start_row_index']) && is_numeric($rules['data_start_row_index'])
             ? max($headerRowIdx + 1, (int) $rules['data_start_row_index'])
@@ -266,7 +268,30 @@ final class CanonicalImportDispatcher
             // Hoppa över uppenbara summa-/saldorader, sidnummer, upprepade sidrubriker, sidfötter och lagtext
             // före $totalDataRows++ så att de aldrig drar ned valid_ratio / validity_pct
             $firstCellLower = mb_strtolower(trim((string) ($cells[0] ?? '')), 'UTF-8');
-            if (in_array($firstCellLower, ['summa', 'totalt', 'total', 'summa:', 'ingående saldo', 'utgående saldo', 'överfört', 'transport'], true)) {
+            if (in_array($firstCellLower, ['summa', 'totalt', 'total', 'summa:', 'ingående saldo', 'utgående saldo', 'slutsaldo', 'closing balance', 'ending balance', 'överfört', 'transport'], true)) {
+                if (in_array($firstCellLower, ['utgående saldo', 'slutsaldo', 'closing balance', 'ending balance'], true)) {
+                    $balCand = $this->readMappedCell($cells, $colMap, $colIdxByName, ['running_balance_sek', 'balance', 'amount', 'amount_sek']);
+                    if ($balCand === '') {
+                        for ($ci = count($cells) - 1; $ci >= 1; $ci--) {
+                            $cv = trim((string) ($cells[$ci] ?? ''));
+                            if ($cv !== '' && $this->normalizeNumber($cv, $decimalSep, 2) !== null) {
+                                $balCand = $cv;
+                                break;
+                            }
+                        }
+                    }
+                    $parsedClosing = $balCand !== '' ? $this->normalizeNumber($balCand, $decimalSep, 2) : null;
+                    if ($parsedClosing !== null) {
+                        $closingBalanceSek = $parsedClosing;
+                        foreach ($cells as $cv) {
+                            $dCand = $this->normalizeDateWithFormat(trim((string) $cv), $dateFormat);
+                            if ($dCand !== null) {
+                                $closingBalanceDate = $dCand;
+                                break;
+                            }
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -643,6 +668,8 @@ final class CanonicalImportDispatcher
             'paired_issue_duplicates'   => $pairedIssueDuplicates,
             'detected_accounts'         => array_values($detectedAccountsMap),
             'snapshot_date_resolved'    => $resolvedSnapshotDate,
+            'closing_balance_sek'       => $closingBalanceSek,
+            'closing_balance_date'      => $closingBalanceDate,
         ];
     }
 
@@ -868,15 +895,37 @@ final class CanonicalImportDispatcher
             }
         }
 
+        $invertSign = !empty($meta['invert_amount_sign']) || !empty($profile['profile_json']['parsing_rules']['invert_amount_sign']);
+        $closingBalMeta = $meta['closing_balance_sek']
+            ?? $meta['closing_balance']
+            ?? $meta['ending_balance']
+            ?? ($parsed['closing_balance_sek'] ?? null);
+        $closingDateMeta = $meta['closing_balance_date'] ?? ($parsed['closing_balance_date'] ?? null);
+        $balanceSync = (new BankBalanceSnapshotSyncService($this->injectedPdo))->syncFromImportedRows(
+            $familyId,
+            $batchId,
+            $parsed['rows'],
+            $batchAccountId ?? ($defaultAccountId !== null ? (int) $defaultAccountId : null),
+            [
+                'source_name'          => $sourceName,
+                'invert_amount_sign'   => $invertSign,
+                'closing_balance_sek'  => is_scalar($closingBalMeta) ? (string) $closingBalMeta : null,
+                'closing_balance_date' => is_scalar($closingDateMeta) ? (string) $closingDateMeta : null,
+            ]
+        );
+
         $summary = [
-            'source_name'              => $sourceName,
-            'target_domain'            => 'BANK_TRANSACTIONS',
-            'total_rows'               => $totalRows,
-            'inserted_new'             => $insertedNew,
-            'skipped_duplicates'       => $skippedDuplicates,
-            'skipped_ignored_accounts' => $skippedIgnored,
-            'quarantined_rows'         => $quarantinedRows,
-            'pipeline'                 => $pipelineStats,
+            'source_name'                => $sourceName,
+            'target_domain'              => 'BANK_TRANSACTIONS',
+            'total_rows'                 => $totalRows,
+            'inserted_new'               => $insertedNew,
+            'skipped_duplicates'         => $skippedDuplicates,
+            'skipped_ignored_accounts'   => $skippedIgnored,
+            'quarantined_rows'           => $quarantinedRows,
+            'balance_snapshots_upserted' => (int) ($balanceSync['balance_snapshots_upserted'] ?? 0),
+            'updated_account_balances'   => $balanceSync['updated_account_balances'] ?? [],
+            'balance_sync'               => $balanceSync,
+            'pipeline'                   => $pipelineStats,
         ];
 
         $this->finalizeBatch($batchId, $familyId, $summary, $batchAccountId);

@@ -220,6 +220,8 @@ final class SkandiabankenImporter
         }
 
         $parsedRows = [];
+        $closingBalanceSek = null;
+        $closingBalanceDate = null;
         foreach ($indexedRows as $rowNum => $row) {
             if ((int) $rowNum <= $headerRowNumber) {
                 continue;
@@ -233,9 +235,24 @@ final class SkandiabankenImporter
             $rawAmount = (string) ($row[$colMap['amount_sek']] ?? '');
             $rawBalance = isset($colMap['running_balance_sek']) ? (string) ($row[$colMap['running_balance_sek']] ?? '') : '';
 
-            // Hoppa över eventuella summeringsrader eller helt tomma datarader
+            // Hoppa över eventuella summeringsrader eller helt tomma datarader (fånga ev. slutsaldo)
             $descNorm = mb_strtolower(trim($rawDesc), 'UTF-8');
             $dateNorm = mb_strtolower(trim($rawDate), 'UTF-8');
+            if (
+                in_array($dateNorm, ['utgående saldo', 'slutsaldo', 'closing balance', 'ending balance'], true)
+                || in_array($descNorm, ['utgående saldo', 'slutsaldo', 'closing balance', 'ending balance'], true)
+            ) {
+                $balRawCand = trim($rawBalance) !== '' ? $rawBalance : $rawAmount;
+                $parsedClosing = trim($balRawCand) !== '' ? BankRowNormalizer::normalizeAmount($balRawCand) : null;
+                if ($parsedClosing !== null) {
+                    $closingBalanceSek = $parsedClosing;
+                    $dCand = BankRowNormalizer::normalizeDate($rawDate);
+                    if ($dCand !== null) {
+                        $closingBalanceDate = $dCand;
+                    }
+                }
+                continue;
+            }
             if (
                 ($rawDate === '' && ($descNorm === 'summa' || $descNorm === 'totalt' || $rawAmount === ''))
                 || in_array($dateNorm, ['summa', 'totalt'], true)
@@ -278,6 +295,8 @@ final class SkandiabankenImporter
             'sub_profile'             => $isCreditCard ? 'SKANDIABANKEN_CREDIT_CARD' : 'SKANDIABANKEN_BANK',
             'institution'             => 'Skandiabanken',
             'detected_account_number' => $detectedAccount,
+            'closing_balance_sek'     => $closingBalanceSek,
+            'closing_balance_date'    => $closingBalanceDate,
             'rows'                    => $parsedRows,
         ];
     }
@@ -294,6 +313,8 @@ final class SkandiabankenImporter
 
         $detectedAccount = null;
         $parsedRows = [];
+        $closingBalanceSek = null;
+        $closingBalanceDate = null;
         $lineIdx = 0;
 
         foreach ($tableRows as $row) {
@@ -308,6 +329,17 @@ final class SkandiabankenImporter
             }
 
             $joined = trim(implode(' ', $cells));
+
+            if (preg_match('/^(?:utgående saldo|slutsaldo|closing balance|ending balance)\b.*?(\d{4}-\d{2}-\d{2})?.*?([−\-+]?\d[\d\s\x{00A0}]*[,.]\d{2})\s*(?:kr|SEK)?$/iu', $joined, $cm) === 1) {
+                $parsedClosing = BankRowNormalizer::normalizeAmount($cm[2]);
+                if ($parsedClosing !== null) {
+                    $closingBalanceSek = $parsedClosing;
+                    if (!empty($cm[1])) {
+                        $closingBalanceDate = BankRowNormalizer::normalizeDate($cm[1]);
+                    }
+                }
+                continue;
+            }
 
             // 1. Direkt cellbaserad rad: [Datum, Beskrivning, Belopp, (Saldo)]
             $matchedRow = false;
@@ -362,6 +394,8 @@ final class SkandiabankenImporter
             'sub_profile'             => 'SKANDIABANKEN_BANK',
             'institution'             => 'Skandiabanken',
             'detected_account_number' => $detectedAccount,
+            'closing_balance_sek'     => $closingBalanceSek,
+            'closing_balance_date'    => $closingBalanceDate,
             'rows'                    => $parsedRows,
         ];
     }

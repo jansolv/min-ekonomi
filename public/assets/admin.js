@@ -33,6 +33,7 @@ window.MinEkonomiAdmin = (() => {
     activeTab: 'accounts',
     loading: false,
     accounts: [],
+    syncingBankBalances: false,
     canCreatePension: false,
     accountFamilyMembers: [],
     categoriesTree: [],
@@ -773,7 +774,12 @@ window.MinEkonomiAdmin = (() => {
             <h2 class="text-base font-semibold text-slate-900">Kontoregister (7 kontoklasser)</h2>
             <p class="text-xs text-slate-500">Kontonummer, clearingnummer, kortnummer och lånenummer krypteras med AES-256-GCM och visas enbart som maskat suffix. Pensionskonton är privata tills fullmakt ges.</p>
           </div>
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            ${
+              admin
+                ? `<button type="button" id="sync-bank-balances-btn" ${state.syncingBankBalances ? 'disabled' : ''} class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">${state.syncingBankBalances ? 'Synkar saldon…' : 'Synka saldon från transaktioner'}</button>`
+                : ''
+            }
             <a href="/pension" data-spa-link class="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50">Pensionsvy &amp; Fullmakter →</a>
             ${
               admin || state.canCreatePension
@@ -1775,6 +1781,31 @@ window.MinEkonomiAdmin = (() => {
     });
 
     // Konton
+    container.querySelector('#sync-bank-balances-btn')?.addEventListener('click', async () => {
+      if (state.syncingBankBalances) return;
+      state.syncingBankBalances = true;
+      render(container);
+      try {
+        const res = await window.MinEkonomiApp.apiFetch('/api/accounts/sync-balances-from-transactions.php', {
+          method: 'POST',
+          body: {},
+        });
+        const d = res?.data || {};
+        const upserted = Number(d.balance_snapshots_upserted || 0);
+        const acctCount = Array.isArray(d.updated_account_balances) ? d.updated_account_balances.length : 0;
+        const msg = upserted > 0
+          ? `Saldon synkade: ${upserted} snapshot${upserted === 1 ? '' : 's'} på ${acctCount} konto${acctCount === 1 ? '' : 'n'}.`
+          : 'Alla kontosaldon från importerade transaktioner var redan uppdaterade.';
+        window.MinEkonomiApp.toast(msg, 'success');
+        await loadTabData(container);
+      } catch (err) {
+        window.MinEkonomiApp.toast(err.message || 'Kunde inte synka saldon från transaktioner.', 'error');
+      } finally {
+        state.syncingBankBalances = false;
+        render(container);
+      }
+    });
+
     container.querySelector('#new-account-btn')?.addEventListener('click', () => {
       state.accountModal = { mode: 'create', account: null };
       render(container);
