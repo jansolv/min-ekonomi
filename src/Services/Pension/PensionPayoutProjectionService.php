@@ -1652,6 +1652,18 @@ final class PensionPayoutProjectionService
                 $activeMonthlyExact = '0.000000000000';
                 $hadContribSinceRecalc = false;
 
+                // Följsamhetsindexering för Inkomstpension under uttag (nominellt):
+                // eftersom delningstalet redan har 1,60 % förskottsränta inbakad ska utbetalningen
+                // räknas upp med (expected_annual_return_pct - 1,60 %) nominellt (före real deflatering).
+                $incomePayoutMonthlyFactor = '1.000000000000';
+                if ($hasMacroCols && $isIncomePension) {
+                    $effectiveIncomePayoutPct = bcsub($p['expected_annual_return_pct'], '1.60', 2);
+                    if (bccomp($effectiveIncomePayoutPct, '0.00', 2) !== 0) {
+                        $effRateDec = DecimalMath::div($effectiveIncomePayoutPct, '100', self::WORK_SCALE);
+                        $incomePayoutMonthlyFactor = bcadd('1', $this->computeMonthlyRate($effRateDec), self::WORK_SCALE);
+                    }
+                }
+
                 if ($startIdx !== null && $startIdx <= $currentIdx) {
                     $projectedStartCapital = DecimalMath::round($remCap, 2);
                 }
@@ -1689,10 +1701,6 @@ final class PensionPayoutProjectionService
                     $capBefore = bcadd($remCap, $contribThisMonthNom, self::WORK_SCALE);
                     if ($hasGrowth && bccomp($capBefore, '0', self::WORK_SCALE) > 0) {
                         $capBefore = bcmul($capBefore, $monthlyFactor, self::WORK_SCALE);
-                    }
-                    // I nominell simulering för Allmän pension (inkomstindexering = inflation) justeras även kapitalet om inflation > 0 och ej redan inräknat i returnPct
-                    if ($hasMacroCols && $hasInflation && bccomp($capBefore, '0', self::WORK_SCALE) > 0) {
-                        $capBefore = bcmul($capBefore, $inflMonthlyFactor, self::WORK_SCALE);
                     }
 
                     $pmtNomRounded = '0.00';
@@ -1734,11 +1742,14 @@ final class PensionPayoutProjectionService
                             }
                             $hadContribSinceRecalc = false;
                         } else {
-                            if ($hasGrowth) {
+                            if ($hasMacroCols && $isIncomePension) {
+                                // Inkomstpension under uttag: följsamhetsindexering (nominell avkastning minus 1,60 % förskottsränta)
+                                if ($incomePayoutMonthlyFactor !== '1.000000000000') {
+                                    $activeMonthlyExact = bcmul($activeMonthlyExact, $incomePayoutMonthlyFactor, self::WORK_SCALE);
+                                }
+                            } elseif ($hasGrowth) {
+                                // Premiepension (rent livslängdsdelningstal utan förskottsränta): växer med nominell avkastning
                                 $activeMonthlyExact = bcmul($activeMonthlyExact, $monthlyFactor, self::WORK_SCALE);
-                            }
-                            if ($hasMacroCols && $hasInflation) {
-                                $activeMonthlyExact = bcmul($activeMonthlyExact, $inflMonthlyFactor, self::WORK_SCALE);
                             }
                         }
 

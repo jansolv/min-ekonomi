@@ -1495,6 +1495,131 @@ $assert(
     'PENSION_SNAPSHOT-återimport bevarade payout_schedule_json oförändrat'
 );
 
+echo "\n=== 10. Regressionstest: följsamhetsindexering & real deflatering för Allmän pension (v2.24.4) ===\n";
+$s10Pdo = new PDO('sqlite::memory:', null, null, [
+    PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+]);
+$s10Pdo->exec("
+    CREATE TABLE families (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL);
+    CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, display_name TEXT NOT NULL, is_active INTEGER NOT NULL DEFAULT 1);
+    CREATE TABLE family_memberships (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL, role TEXT NOT NULL DEFAULT 'FAMILY_ADMIN', is_active INTEGER NOT NULL DEFAULT 1, UNIQUE(family_id, user_id));
+    CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_category TEXT NOT NULL,
+        owner_user_id INTEGER NULL, institution TEXT NOT NULL, display_name TEXT NOT NULL,
+        account_number_masked TEXT NULL, opening_balance_sek TEXT NOT NULL DEFAULT '0.00',
+        opening_balance_date TEXT NULL, include_in_net_worth INTEGER NOT NULL DEFAULT 1, is_active INTEGER NOT NULL DEFAULT 1
+    );
+    CREATE TABLE account_access_grants (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        granted_to_user_id INTEGER NOT NULL, granted_by_user_id INTEGER NOT NULL, access_level TEXT NOT NULL DEFAULT 'READ_ONLY',
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, account_id, granted_to_user_id)
+    );
+    CREATE TABLE account_balance_snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL,
+        snapshot_date TEXT NOT NULL, balance_sek TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'MANUAL', import_batch_id INTEGER NULL, note TEXT NULL
+    );
+    CREATE TABLE pension_account_plans (
+        account_id INTEGER PRIMARY KEY, family_id INTEGER NOT NULL, pension_category TEXT NOT NULL DEFAULT 'OCCUPATIONAL',
+        pension_subtype TEXT NOT NULL DEFAULT 'FUND', expected_annual_return_pct TEXT NOT NULL DEFAULT '2.10',
+        payout_start_month TEXT NULL, payout_duration_type TEXT NOT NULL DEFAULT 'LIFETIME',
+        payout_duration_years INTEGER NULL, divisor_override TEXT NULL, fixed_monthly_payout_sek TEXT NULL,
+        is_tax_free_payout INTEGER NOT NULL DEFAULT 0, contribution_mode TEXT NOT NULL DEFAULT 'NONE',
+        contribution_monthly_sek TEXT NULL, contribution_salary_pct TEXT NULL,
+        contribution_end_month TEXT NULL, target_monthly_pension_sek TEXT NULL,
+        payout_schedule_json TEXT NULL,
+        capital_fee_pct TEXT NOT NULL DEFAULT '0.000', fixed_annual_fee_sek TEXT NOT NULL DEFAULT '0.00',
+        has_repayment_protection INTEGER NOT NULL DEFAULT 1, forecast_rate_pct TEXT NULL,
+        guaranteed_monthly_sek TEXT NULL, payout_events_json TEXT NULL,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE pension_user_profiles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+        birth_month TEXT NULL, monthly_gross_salary_sek TEXT NULL, work_end_month TEXT NULL,
+        ibb_sek TEXT NOT NULL DEFAULT '86600.00', estimated_tax_rate_pct TEXT NULL,
+        display_mode TEXT NOT NULL DEFAULT 'REAL', inflation_rate_pct TEXT NOT NULL DEFAULT '2.00',
+        slr_rate_pct TEXT NOT NULL DEFAULT '2.50', target_retirement_age INTEGER NULL,
+        municipal_tax_rate_pct TEXT NOT NULL DEFAULT '32.40', state_tax_threshold_sek TEXT NOT NULL DEFAULT '643100.00',
+        pbb_sek TEXT NOT NULL DEFAULT '59600.00',
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(family_id, user_id)
+    );
+    CREATE TABLE investment_transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, is_quarantined INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE position_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NOT NULL, account_id INTEGER NOT NULL, family_asset_id INTEGER NOT NULL, snapshot_date TEXT NOT NULL, quantity TEXT NOT NULL DEFAULT '0.000000', avg_cost_sek TEXT NOT NULL DEFAULT '0.000000', market_price_native TEXT NOT NULL DEFAULT '0.000000', fx_rate TEXT NOT NULL DEFAULT '1.000000', market_value_sek TEXT NOT NULL DEFAULT '0.00', unrealized_pnl_sek TEXT NOT NULL DEFAULT '0.00', import_batch_id INTEGER NULL);
+    CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, family_id INTEGER NULL, user_id INTEGER NULL, actor_role TEXT NULL, action TEXT NOT NULL, entity_type TEXT NULL, entity_id TEXT NULL, metadata_json TEXT NULL, ip_address TEXT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+");
+$s10Pdo->exec("
+    INSERT INTO families (id, name) VALUES (1, 'Familj S10');
+    INSERT INTO users (id, email, display_name) VALUES (1, 's10@test.local', 'Test S10');
+    INSERT INTO family_memberships (family_id, user_id, role, is_active) VALUES (1, 1, 'FAMILY_ADMIN', 1);
+    INSERT INTO accounts (id, family_id, account_category, owner_user_id, institution, display_name, opening_balance_sek, opening_balance_date, is_active) VALUES
+        (1, 1, 'PENSION', 1, 'Pensionsmyndigheten', 'Inkomstpension', '4033114.00', '2027-01-01', 1),
+        (2, 1, 'PENSION', 1, 'Pensionsmyndigheten', 'Premiepension', '688941.00', '2027-01-01', 1);
+    INSERT INTO pension_user_profiles (family_id, user_id, birth_month, monthly_gross_salary_sek, work_end_month, ibb_sek, display_mode, inflation_rate_pct, slr_rate_pct, municipal_tax_rate_pct, state_tax_threshold_sek, pbb_sek)
+    VALUES (1, 1, '1963-06', '50000.00', '2027-05', '86600.00', 'REAL', '2.00', '2.50', '32.40', '643100.00', '59600.00');
+");
+$s10Ctx = new TenantContext(1, 's10@test.local', 'Test S10', false, 1, 'Familj S10', 'FAMILY_ADMIN', 120, 'csrf-s10');
+$s10Svc = new PensionPayoutProjectionService($s10Pdo);
+$s10Svc->saveAccountPlan($s10Ctx, 1, [
+    'pension_category'           => 'PUBLIC',
+    'pension_subtype'            => 'INCOME_PENSION',
+    'expected_annual_return_pct' => '3.00',
+    'payout_duration_type'       => 'LIFETIME',
+    'divisor_override'           => '18.43',
+    'contribution_mode'          => 'PUBLIC_INCOME',
+    'payout_schedule'            => [
+        ['start_month' => '2027-06', 'payout_pct' => 25],
+        ['start_month' => '2028-06', 'payout_pct' => 100],
+    ],
+]);
+$s10Svc->saveAccountPlan($s10Ctx, 2, [
+    'pension_category'           => 'PUBLIC',
+    'pension_subtype'            => 'PREMIUM_PENSION',
+    'expected_annual_return_pct' => '5.00',
+    'payout_start_month'         => '2027-06',
+    'payout_duration_type'       => 'LIFETIME',
+    'divisor_override'           => '23.00',
+    'contribution_mode'          => 'NONE',
+]);
+
+// 10a. Endast Inkomstpension
+$s10Pdo->exec('UPDATE accounts SET is_active = 0 WHERE id = 2');
+$p10Inc = $s10Svc->getProjection(1, 1, 2027, 2052, null, '2027-01', 'REAL');
+$m10Inc = array_column($p10Inc['monthly_series'], 'public_sek', 'ym');
+$inc2028 = (float) $m10Inc['2028-06'];
+$inc2052 = (float) $m10Inc['2052-06'];
+$inc2912 = (float) $m10Inc['2029-12'];
+$inc3001 = (float) $m10Inc['2030-01'];
+$assert(
+    $inc2052 >= 15000.0 && $inc2052 <= 21000.0 && $inc2052 < $inc2028,
+    sprintf('10a: Inkomstpension 2052-06 (realt)=%.2f kr/mån (spann 15 000–21 000, svagt sjunkande från 2028-06=%.2f)', $inc2052, $inc2028)
+);
+$assert(
+    $inc3001 <= $inc2912 && abs($inc3001 - $inc2912) / max(1.0, $inc2912) < 0.01,
+    sprintf('10b: Ingen felaktig januari-omräkning efter work_end_month (2029-12=%.2f -> 2030-01=%.2f)', $inc2912, $inc3001)
+);
+
+// 10c. Endast Premiepension
+$s10Pdo->exec('UPDATE accounts SET is_active = 0 WHERE id = 1');
+$s10Pdo->exec('UPDATE accounts SET is_active = 1 WHERE id = 2');
+$p10Ppm = $s10Svc->getProjection(1, 1, 2027, 2052, null, '2027-01', 'REAL');
+$m10Ppm = array_column($p10Ppm['monthly_series'], 'public_sek', 'ym');
+$ppm2027 = (float) $m10Ppm['2027-06'];
+$ppm2052 = (float) $m10Ppm['2052-06'];
+$assert(
+    $ppm2052 >= 4500.0 && $ppm2052 <= 6000.0 && $ppm2052 > $ppm2027,
+    sprintf('10c: Premiepension 2052-06 (realt)=%.2f kr/mån (spann 4 500–6 000, från 2027-06=%.2f)', $ppm2052, $ppm2027)
+);
+
+// 10d. Total Allmän pension kombinerat
+$s10Pdo->exec('UPDATE accounts SET is_active = 1 WHERE id IN (1, 2)');
+$p10All = $s10Svc->getProjection(1, 1, 2027, 2052, null, '2027-01', 'REAL');
+$m10All = array_column($p10All['monthly_series'], 'public_sek', 'ym');
+$all2052 = (float) $m10All['2052-06'];
+$assert(
+    $all2052 >= 20000.0 && $all2052 <= 27000.0,
+    sprintf('10d: Total Allmän pension 2052-06 (realt)=%.2f kr/mån (spann 20 000–27 000)', $all2052)
+);
+
 echo "\n====================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "====================================\n";
