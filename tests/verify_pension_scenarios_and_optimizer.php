@@ -771,6 +771,57 @@ okThrowsCode(static function () use ($optEmpty, $ctxAnna): void {
 // Återställ testkonton
 $pdo->exec('UPDATE accounts SET is_active = 1 WHERE id IN (20, 21, 22)');
 
+echo "\n=== 6. Rekursiv uppackning unwrapOptimizerPayload() (v2.24.3) ===\n";
+$sampleOverrides = [
+    [
+        'account_id'            => 20,
+        'payout_start_month'    => '2030-06',
+        'payout_duration_type'  => 'LIFETIME',
+        'payout_duration_years' => null,
+        'payout_schedule'       => [['start_month' => '2030-06', 'payout_pct' => 100]],
+    ],
+];
+$baseInner = ['suggested_plan_name' => 'Smart Plan 2030', 'account_overrides' => $sampleOverrides];
+$baseInnerJson = json_encode($baseInner, JSON_UNESCAPED_UNICODE);
+
+// 6a. JSON-sträng under optimizer_result + suggested_plan_name
+$u1 = $optObj->unwrapOptimizerPayload(['optimizer_result' => $baseInnerJson]);
+ok(
+    isset($u1['account_overrides']) && count($u1['account_overrides']) === 1 && ($u1['suggested_plan_name'] ?? '') === 'Smart Plan 2030',
+    '6a: JSON-sträng under optimizer_result packas upp korrekt'
+);
+
+// 6b. Dubbelt inlindad array
+$u2 = $optObj->unwrapOptimizerPayload(['optimizer_result' => ['optimizer_result' => ['account_overrides' => $sampleOverrides]]]);
+ok(isset($u2['account_overrides']) && count($u2['account_overrides']) === 1, '6b: dubbelt inlindad optimizer_result-array packas upp korrekt');
+
+// 6c. Strängifierad dubbelinlindning
+$u3 = $optObj->unwrapOptimizerPayload(['optimizer_result' => json_encode(['optimizer_result' => ['account_overrides' => $sampleOverrides]])]);
+ok(isset($u3['account_overrides']) && count($u3['account_overrides']) === 1, '6c: strängifierad dubbelinlindning packas upp korrekt');
+
+// 6d. Markdown-kodblock
+$u4 = $optObj->unwrapOptimizerPayload(['optimizer_result' => "```json\n" . json_encode(['account_overrides' => $sampleOverrides]) . "\n```"]);
+ok(isset($u4['account_overrides']) && count($u4['account_overrides']) === 1, '6d: markdown-kodblock (```json```) packas upp korrekt');
+
+// 6e. Dubbelkodad JSON-sträng (json_encode av JSON-sträng)
+$doubleEncoded = json_encode($baseInnerJson, JSON_UNESCAPED_UNICODE);
+$optDouble = new PensionOptimizerService($pdo, new MindStudioClient($pdo, static fn (): array => [
+    'success'     => true,
+    'result'      => ['optimizer_result' => $doubleEncoded],
+    'billingCost' => 0.0010,
+]));
+$resDouble = $optDouble->generateProposal($ctxAnna, [
+    'goal_description' => 'Testa dubbelkodad JSON-sträng',
+    'from_year'        => 2028,
+    'to_year'          => 2040,
+    'as_of_ym'         => '2026-12',
+]);
+ok(
+    count($resDouble['proposal']['account_overrides'] ?? []) === 1
+        && ($resDouble['proposal']['name'] ?? '') === 'Smart Plan 2030',
+    '6e: dubbelkodad JSON-sträng via generateProposal() ger 1 override & suggested_plan_name'
+);
+
 echo "\n========================================\n";
 echo "RESULTAT: {$passed} OK, {$failed} FAIL\n";
 echo "========================================\n";

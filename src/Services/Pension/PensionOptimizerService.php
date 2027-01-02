@@ -225,15 +225,37 @@ final class PensionOptimizerService
             }
         }
 
-        $rawPayload = $this->extractProposalPayload($aiRes['result'] ?? null);
+        $rawPayload = $this->unwrapOptimizerPayload($aiRes['result'] ?? null);
         $sanitized = $this->sanitizeProposal($rawPayload, $ownAccounts, $rules);
 
-        // Säkerhetsspärr mot tyst tomhet: kasta 422 om inga giltiga kontoförslag extraherades
+        // Säkerhetsspärr mot tyst tomhet: kasta 422 med PII-fri nyckel-/typdiagnostik om inga giltiga kontoförslag extraherades
         if ($sanitized['overrides'] === []) {
-            $topKeys = is_array($aiRes['result'] ?? null) ? array_keys($aiRes['result']) : [gettype($aiRes['result'] ?? null)];
-            $innerKeys = array_keys($rawPayload);
+            $describeMap = static function (mixed $val): string {
+                if (!is_array($val)) {
+                    $t = gettype($val);
+                    return is_string($val) ? "{$t}(len=" . strlen($val) . ')' : $t;
+                }
+                $parts = [];
+                $count = 0;
+                foreach ($val as $k => $v) {
+                    if ($count >= 12) {
+                        $parts[] = '...';
+                        break;
+                    }
+                    $vt = gettype($v);
+                    if (is_string($v)) {
+                        $parts[] = "{$k}:string(len=" . strlen($v) . ')';
+                    } elseif (is_array($v)) {
+                        $parts[] = "{$k}:array(" . count($v) . ')';
+                    } else {
+                        $parts[] = "{$k}:{$vt}";
+                    }
+                    $count++;
+                }
+                return implode(', ', $parts);
+            };
             $keyInfo = PiiScrubber::scrubString(
-                'toppnycklar=[' . implode(', ', array_slice($topKeys, 0, 12)) . '], payloadnycklar=[' . implode(', ', array_slice($innerKeys, 0, 12)) . ']'
+                'toppnycklar=[' . $describeMap($aiRes['result'] ?? null) . '], payloadnycklar=[' . $describeMap($rawPayload) . ']'
             );
             throw new RuntimeException(
                 'AI-pensionsoptimeraren returnerade inga giltiga kontoförslag (0 matchade account_overrides). ' . $keyInfo,
@@ -241,7 +263,7 @@ final class PensionOptimizerService
             );
         }
 
-        $proposalName = trim((string) ($rawPayload['name'] ?? ($rawPayload['plan_name'] ?? '')));
+        $proposalName = trim((string) ($rawPayload['name'] ?? ($rawPayload['suggested_plan_name'] ?? ($rawPayload['plan_name'] ?? ''))));
         if ($proposalName === '') {
             $proposalName = 'AI-optimerad uttagsplan';
         }
@@ -675,104 +697,161 @@ final class PensionOptimizerService
     }
 
     /**
-     * Avkodar flexibel JSON (objekt, sträng, ev. ```json```-stängsel eller kringliggande text).
+     * Packar rekursivt upp MindStudio-svaret (objekt, nästlade arrayer, JSON-strängar,
+     * dubbelkodade JSON-strängar och markdown-kodblock) fram till objektet med `account_overrides`.
      *
-     * @return array<string, mixed>|null
-     */
-    private function decodeJsonObjectFlexible(mixed $raw): ?array
-    {
-        if (is_array($raw)) {
-            return $raw;
-        }
-        if (!is_string($raw)) {
-            return null;
-        }
-        $trimmed = trim($raw);
-        if ($trimmed === '') {
-            return null;
-        }
-        if (preg_match('/```(?:json)?\s*(\{.*\})\s*```/is', $trimmed, $m) === 1) {
-            $trimmed = trim($m[1]);
-        }
-        $decoded = json_decode($trimmed, true);
-        if (is_array($decoded)) {
-            return $decoded;
-        }
-        // Fallback: plocka ut substring mellan första '{' och sista '}'
-        $firstBrace = strpos($trimmed, '{');
-        $lastBrace = strrpos($trimmed, '}');
-        if ($firstBrace !== false && $lastBrace !== false && $lastBrace > $firstBrace) {
-            $slice = substr($trimmed, $firstBrace, $lastBrace - $firstBrace + 1);
-            $decodedSlice = json_decode($slice, true);
-            if (is_array($decodedSlice)) {
-                return $decodedSlice;
-            }
-        }
-        return null;
-    }
-
-    /**
      * @return array<string, mixed>
      */
-    private function extractProposalPayload(mixed $rawResult, int $depth = 0): array
+    public function unwrapOptimizerPayload(mixed $raw, int $maxDepth = 6): array
     {
-        if ($depth > 3) {
-            return is_array($rawResult) ? $rawResult : [];
+        $current = $raw;
+        $wrapKeys = [
+            'optimizer_result',
+            'optimization_result',
+            'pension_optimizer_result',
+            'result',
+            'output',
+            'Output',
+            'response',
+            'data',
+            'payload',
+            'json',
+            'proposal',
+            'plan',
+        ];
+
+        for ($step = 0; $step < max(1, $maxDepth); $step++) {
+            if (is_string($current)) {
+                $str = $current;
+                if (str_starts_with($str, "\xEF\xBB\xBF")) {
+                    $str = substr($str, 3);
+                }
+                $str = trim($str);
+                if ($str === '') {
+                    break;
+                }
+                // Strippa ev. markdown-stängsel (```json ... ``` eller ``` ... ```)
+                if (preg_match('/^```(?:json)?\s*(.*?)\s*```$/is', $str, $m) === 1) {
+                    $str = trim($m[1]);
+                } elseif (preg_match('/```(?:json)?\s*(\{.*\})\s*```/is', $str, $m) === 1) {
+                    $str = trim($m[1]);
+                }
+
+                $decoded = json_decode($str, true);
+                if (json_last_error() === JSON_ERROR_NONE) {
+                    if (is_string($decoded)) {
+                        // Dubbelkodad JSON-sträng — avkoda en gång till i nästa varv
+                        $current = $decoded;
+                        continue;
+                    }
+                    if (is_array($decoded)) {
+                        $current = $decoded;
+                        // Faller vidare ned till array-kontrollen direkt i samma varv
+                    } else {
+                        break;
+                    }
+                } else {
+                    // Fallback: extrahera substring från första '{' till sista '}' och försök igen
+                    $firstBrace = strpos($str, '{');
+                    $lastBrace = strrpos($str, '}');
+                    if ($firstBrace !== false && $lastBrace !== false && $lastBrace > $firstBrace) {
+                        $slice = substr($str, $firstBrace, $lastBrace - $firstBrace + 1);
+                        $decodedSlice = json_decode($slice, true);
+                        if (json_last_error() === JSON_ERROR_NONE) {
+                            if (is_string($decodedSlice)) {
+                                $current = $decodedSlice;
+                                continue;
+                            }
+                            if (is_array($decodedSlice)) {
+                                $current = $decodedSlice;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            if (!is_array($current)) {
+                break;
+            }
+
+            // Redan uppackad om account_overrides (eller overrides) finns som array på denna nivå
+            if (
+                (isset($current['account_overrides']) && is_array($current['account_overrides']))
+                || (isset($current['overrides']) && is_array($current['overrides']))
+            ) {
+                return $current;
+            }
+
+            // Leta i kända omslagsnycklar (array eller icke-tom sträng)
+            $unwrapped = false;
+            foreach ($wrapKeys as $wrapKey) {
+                if (!array_key_exists($wrapKey, $current)) {
+                    continue;
+                }
+                $candidate = $current[$wrapKey];
+                if (is_array($candidate) || (is_string($candidate) && trim($candidate) !== '')) {
+                    $current = $candidate;
+                    $unwrapped = true;
+                    break;
+                }
+            }
+            if ($unwrapped) {
+                continue;
+            }
+
+            // Om arrayen bara har en enda nyckel (och den inte är account_overrides), packa upp värdet om det är en array eller JSON-lik sträng
+            if (count($current) === 1) {
+                $onlyVal = reset($current);
+                if (is_array($onlyVal)) {
+                    $current = $onlyVal;
+                    continue;
+                }
+                if (is_string($onlyVal)) {
+                    $trimmedOnly = trim($onlyVal);
+                    if ($trimmedOnly !== '' && (str_contains($trimmedOnly, '{') || str_contains($trimmedOnly, '```') || str_starts_with($trimmedOnly, '"'))) {
+                        $current = $onlyVal;
+                        continue;
+                    }
+                }
+            }
+
+            // Sista fallback: skanna övriga nycklar efter ett objekt som innehåller account_overrides/overrides/accounts
+            foreach ($current as $val) {
+                if (!is_array($val) && !(is_string($val) && trim($val) !== '')) {
+                    continue;
+                }
+                $probe = is_array($val) ? $val : json_decode(trim($val), true);
+                if (
+                    is_array($probe)
+                    && (
+                        (isset($probe['account_overrides']) && is_array($probe['account_overrides']))
+                        || (isset($probe['overrides']) && is_array($probe['overrides']))
+                        || (isset($probe['accounts']) && is_array($probe['accounts']))
+                    )
+                ) {
+                    $current = $probe;
+                    $unwrapped = true;
+                    break;
+                }
+            }
+            if (!$unwrapped) {
+                break;
+            }
         }
 
-        $decoded = $this->decodeJsonObjectFlexible($rawResult);
-        if ($decoded === null) {
-            if (is_string($rawResult)) {
+        if (!is_array($current)) {
+            if (is_string($raw)) {
                 throw new RuntimeException('AI-pensionsoptimeraren returnerade inte giltig JSON.', 502);
             }
             throw new RuntimeException('AI-pensionsoptimeraren returnerade ett tomt eller ogiltigt svar.', 502);
         }
 
-        // Redan uppackad om account_overrides eller overrides finns som array på denna nivå
-        if (
-            (isset($decoded['account_overrides']) && is_array($decoded['account_overrides']) && $decoded['account_overrides'] !== [])
-            || (isset($decoded['overrides']) && is_array($decoded['overrides']) && $decoded['overrides'] !== [])
-        ) {
-            return $decoded;
-        }
-
-        // Kända wrapper-nycklar från MindStudio-workflows (inkl. optimizer_result)
-        $wrapKeys = [
-            'optimizer_result',
-            'optimization_result',
-            'pension_optimizer_result',
-            'proposal',
-            'plan',
-            'result',
-            'output',
-            'Output',
-            'data',
-        ];
-        foreach ($wrapKeys as $wrapKey) {
-            if (!array_key_exists($wrapKey, $decoded)) {
-                continue;
-            }
-            $inner = $this->decodeJsonObjectFlexible($decoded[$wrapKey]);
-            if (is_array($inner)) {
-                return $this->extractProposalPayload($inner, $depth + 1);
-            }
-        }
-
-        // Fallback: sök igenom samtliga nycklar efter ett objekt som innehåller account_overrides / overrides / accounts
-        foreach ($decoded as $val) {
-            $inner = $this->decodeJsonObjectFlexible($val);
-            if (!is_array($inner)) {
-                continue;
-            }
-            if (
-                (isset($inner['account_overrides']) && is_array($inner['account_overrides']))
-                || (isset($inner['overrides']) && is_array($inner['overrides']))
-                || (isset($inner['accounts']) && is_array($inner['accounts']))
-            ) {
-                return $this->extractProposalPayload($inner, $depth + 1);
-            }
-        }
-
-        return $decoded;
+        return $current;
     }
 }
